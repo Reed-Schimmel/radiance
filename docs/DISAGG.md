@@ -102,8 +102,8 @@ When `prefill-model` names a virtual pool (`Front::partner_candidates`), `Server
 
 Prometheus metrics (`/metrics`):
 - `radiance:handoff_prefixes_total`, `radiance:handoff_entries_total`, `radiance:handoff_bytes_total`, `radiance:handoff_seconds_total`
-- `radiance:handoff_failed_total{why="..."}` (export, import, refused, room, pool_full)
-- `radiance:handoff_pool_bytes`, `radiance:handoff_pool_cap_bytes`, `radiance:handoff_pool_inflight`
+- `radiance:handoff_failed_total{why="..."}` (`copy`, `pool`, `layout`, `room`)
+- `radiance:handoff_pool_bytes`, `radiance:handoff_pool_in_use_bytes`
 - `radiance:handoff_p2p_stream_chunks_total`, `radiance:handoff_p2p_backpressure_seconds_total`, `radiance:handoff_p2p_ring_cap_slots`, `radiance:handoff_p2p_ring_free_slots`
 
 ---

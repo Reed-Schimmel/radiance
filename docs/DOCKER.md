@@ -7,10 +7,11 @@ Docker, an AMD GPU and an `amdgpu` kernel driver that supports ROCm 10.1. It doe
 compiler or FFmpeg.
 
 The image is published as [`stilldeadcode/radiance`](https://hub.docker.com/r/stilldeadcode/radiance),
-with its kernels built for RDNA4 (`gfx1201` & `gfx12-generic`, libr4d), RDNA3 (`gfx11-generic`,
-libr3d) and Strix Halo (`gfx1151`, libhalo): `docker pull stilldeadcode/radiance`. Build it yourself
-for other cards or another commit. The examples below use `radiance`, the tag a local build gets;
-with the published image, write `stilldeadcode/radiance` instead.
+with its kernels built for RDNA4 (`gfx1201` & `gfx12-generic`, `libr4d`), RDNA3 (`gfx11-generic`,
+`libr3d`), Strix Halo (`gfx1151`, `libhalo`) and the shared hardware-neutral fallback (`libgeneric`):
+`docker pull stilldeadcode/radiance`. Build it yourself with `-t` for other cards (`gfx906` for
+`libv20`, `gfx908` for `libcdna`) or another commit. The examples below use `radiance`, the tag a
+local build gets; with the published image, write `stilldeadcode/radiance` instead.
 
 Besides radiance (Apache-2.0, `/opt/radiance/share/doc/radiance/`), the image holds glibc,
 libstdc++, the ROCm runtime, FFmpeg, busybox, curl, jq and a few other libraries, each under its own
@@ -43,10 +44,10 @@ The `Dockerfile` stages:
 
 | stage | what it does |
 |---|---|
-| `ffmpeg` | FFmpeg 8.1.3 with only the demuxers `core/mm/media.cpp` admits, the decoders their streams carry (still images, H.264, HEVC, VP8, VP9, AV1 through dav1d, MPEG-1/2/4, Theora, FLV/H.263, and audio) and the three encoders the images API writes (PNG, JPEG, WebP). The distribution's build brings about 200 packages the engine never uses |
+| `ffmpeg` | FFmpeg 8.1.3 with only the demuxers `core/mm/media.cpp` admits, the decoders their streams carry (still images, H.264, HEVC, VP8, VP9, AV1 through dav1d, MPEG-1/2/4, Theora, FLV/H.263, and audio), the five encoders the image/video APIs write (PNG, JPEG, WebP, H.264 via libopenh264, AAC) and the MP4 muxer. The distribution's build brings about 200 packages the engine never uses |
 | `llvm` | ROCm's `libLLVM` rebuilt from ROCm's llvm-project at the commit the image's `clang --version` names, configured as ROCm ships it, with `docker/llvm-vopd-pairing.patch` applied. ROCm 10.1's clang does not compile the same source to the same code twice (its VOPD pairing follows heap addresses); the patch makes it repeatable. This library is the only compiler file that changes |
 | `build` | `rocm/dev-ubuntu-24.04:10.1.0-full` plus cmake, ninja and g++-14. Device code is compiled by ROCm's clang from `/opt/rocm-repeatable`, a shadow of the ROCm tree whose `libLLVM` is the `llvm` stage's (`-DRAD_HIP_VOPD_REPEATABLE=ON`, `--rocm-path=/opt/rocm`); the HIP runtime and comgr in the image are ROCm's own. Configures with kernels for `GPU_TARGETS`, builds, and installs to `/opt/radiance` with the recipes. Device code is not stored compressed: the engine's AQL backend reads the fat binaries itself and refuses a compressed bundle |
-| `test` | `docker/llvm-check.sh`, then `ctest -LE 'gpu\|oot'`: every suite that runs without a card. The check recompiles one kernel file four ways: with pairing off, the image's compiler must emit ROCm's device code byte for byte; with pairing on, two compiles must match the build's own object. The image is produced only if both pass |
+| `test` | `docker/llvm-check.sh`, then `ctest -LE 'gpu\|oot\|parity'`: every suite that runs without a card. The check recompiles one kernel file four ways: with pairing off, the image's compiler must emit ROCm's device code byte for byte; with pairing on, two compiles must match the build's own object. The image is produced only if both pass |
 | `rootfs` | The stripped install tree, every shared library its binaries and plugins load (resolved by `ldd`, glibc and the ROCm runtime included) in one directory the loader searches by default, a static busybox, and `curl`, `jq` and the CA bundle. ROCm's `libdrm_amdgpu` has the card name table compiled in, so no `amdgpu.ids` is needed. Every ELF file is then resolved from inside a chroot of the tree, so the build fails on a library the image lacks |
 | `runtime` | `FROM scratch` and the rootfs. This is the image that ships |
 
@@ -136,8 +137,8 @@ docker run ... -v /srv/radiance-plugins:/plugins:ro \
 
 `/plugins` holds any of `kernels/`, `architectures/` and `quantizers/`, built against the same
 radiance version (`docs/PLUGIN.md` §13). The engine in the image starts on any AMD GPU family: the
-image's `GPU_TARGETS` are what its bundled kernel libraries (`libr4d`, `libhalo`, `libr3d`)
-are compiled for, not a limit on the cards the engine runs on.
+image's `GPU_TARGETS` are what its bundled kernel libraries (`libr4d`, `libhalo`, `libr3d`,
+`libgeneric`) are compiled for, not a limit on the cards the engine runs on.
 
 ## Compose
 
@@ -186,8 +187,8 @@ docker compose -f tp2.yaml down       # stop
 
 `tp1.yaml` takes the same commands. The two files listen on the same port, so run one at a time:
 `down` one before `up` on the other. The server runs as the host user given in `.env`. `/health`,
-`/ping` and the dashboard page answer without the API key, and the health check fetches `/health`
-with busybox's `wget`.
+`/v1/health`, `/ping` and the dashboard page answer without the API key, and the health check
+fetches `/health` with busybox's `wget`.
 
 A container serving MiniMax-H3 also serves ComfyUI's Radiance MiniMax node
 (`integrations/comfyui/ComfyUI-Radiance-MiniMax`), a client of `/v1/videos`. With

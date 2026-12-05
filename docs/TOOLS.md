@@ -100,7 +100,8 @@ rad-kbench --fixture data/kernels.rkb --fixture data/kernels_moe.rkb --bench
 # Test kernels resolved for a specific container
 rad-kbench -m model.rad --op gemm --bench --report report.md
 
-# Record a minimal fixture from a model
+# Record a fixture from a model, or write a sparse metadata-only skeleton container
+rad-kbench -m model.rad --record model.rkb
 rad-kbench -m model.rad --skeleton model.skel.rad
 ```
 
@@ -135,5 +136,6 @@ rad-export /path/to/hf-finetune -o out.rad --recipe data/recipes/q38-27b-iq8r.re
 
 Configured under a model entry in `radiance.yaml`:
 - **`diagnose: DIR`** — Runs the built-in latency, throughput, concurrency and parity measurement suite ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
+- **`autodiagnose: true`** — Runs automated correctness checks (greedy determinism, op-repeat, op-oracle vs `libref`, prefix cache) and exits ([`docs/DIAGNOSE.md`](DIAGNOSE.md)).
 - **`calib-corpus` / `calib-dir`** — Records activation Hessians/Grams for GPTQ/IQR calibration.
-- **`kld-record` / `kld-eval`** — Measures KL divergence between a reference container and a quantised container.
+- **`kld-record` / `kld-ref`** — Measures KL divergence between a reference container and a quantised container.
