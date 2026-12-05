@@ -1,5 +1,6 @@
 /* gen_rows.cpp -- kernel table, schemas, and plugin exports for libgeneric. */
 #include "gen_plugin.h"
+#include <cstdlib>
 #include "rad_abi_layout.h"
 #include "rad_op_schemas.h"
 #include "rad_plugin.h"
@@ -120,6 +121,10 @@ static const RadConstraint cAttnLocalRel[] = {
 };
 static const RadConstraint cAttnNa3d[] = { C_EQ("head_dim", 64), C_IN("dtype", "bf16 f32") };
 static const RadConstraint cAttnUmt5[] = { C_IN("dtype", "bf16") };
+static const RadConstraint cMoeBiasAdd[] = {
+    C_GE("M", 1), C_GE("N", 1), C_GE("n_expert", 1), C_LE("n_expert", 65536),
+    C_GE("top_k", 1), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAudioAny[] = { C_IN("dtype", "bf16 f32") };
 static const RadConstraint cCastF16[] = {
     C_IN("from", "bf16"), C_IN("to", "f16"),
@@ -151,6 +156,13 @@ static const RadConstraint cKdaUpdate[] = {
     C_EQ("head_k", 128),   C_EQ("head_v", 128), C_IN("mode", "prefill verify"),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cRaonMhc[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 2), C_LE("streams", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cRdaVScale[] = {
+    C_GE("M", 1), C_GE("heads", 1), C_LE("heads", 65535),
+    C_GE("head_v", 1), C_LE("head_v", 65535), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cKvResolve[] = {
     C_GE("blocks", 1), C_GE("slots", 1), C_GE("sel_pitch", 1), C_GE("block_bytes", 1),
 };
@@ -163,6 +175,11 @@ static const RadConstraint cMhcPre[] = {
     C_GE("M", 1),          C_LE("M", 65535),      C_GE("n", 1),
     C_LE("n", 16384),      C_GE("hc", 2),         C_LE("hc", 8),
     C_IN("dtype", "bf16"), C_GE("iterations", 1), C_LE("iterations", 256),
+};
+static const RadConstraint cMhcPreNq[] = {
+    C_GE("M", 1),          C_LE("M", 65535),      C_EQ("n", 4096),
+    C_EQ("hc", 4),         C_IN("dtype", "bf16"), C_GE("iterations", 1),
+    C_LE("iterations", 256),
 };
 static const RadConstraint cMhcPreFinish[] = {
     C_GE("M", 1),        C_LE("M", 65535),      C_EQ("n", 4096),       C_EQ("hc", 4),
@@ -346,6 +363,58 @@ static const RadConstraint cNormJoinRoute[] = {
 #define D_6 "i32 cand_id, f32 cand_val, RadSampleParams"
 #define D_7 "any M and vocabulary; one workgroup a row"
 #define D_8 "any M, row pitches honoured; n a multiple of 8"
+
+static const RadConstraint cRmsStore[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("head_dim", 1), C_GE("n_head_kv", 1),
+    C_GE("block_size", 1), C_IN("dtype", "bf16"),
+    C_IN("kv_dtype", "bf16 fp8_e4m3 i8"),
+};
+
+/* rmsnorm into y, then kv_store of y's two halves, in one launch. */
+static int gen_rad_rmsnorm_kv_store(const RadArgs* a, RadStream s) {
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
+    const int64_t n = rad_args_geti_or(a, "n", 0), hd = rad_args_geti_or(a, "head_dim", 0);
+    const int64_t kvh = rad_args_geti_or(a, "n_head_kv", 1);
+    const int64_t M = a->t[2].rank >= 1 ? a->t[2].shape[0] : 0;
+    if (n <= 0 || hd <= 0 || kvh <= 0 || n != 2 * hd * kvh || M <= 0) return RAD_E_SHAPE;
+    for (int i = 0; i < 5; ++i)
+        if (!rad_arg_in(a, i)) return RAD_E_INVAL;
+    const char* dt = rad_args_gets(a, "kv_dtype");
+    if (!dt) return RAD_E_INVAL;
+    const bool i8 = !strcmp(dt, "i8");
+    const bool fp8 = !strcmp(dt, "fp8_e4m3") || !strcmp(dt, "fp8_e5m2");
+    if (!i8 && !fp8 && strcmp(dt, "bf16")) return RAD_E_UNSUPPORTED;
+
+    const RadParam np[] = { RAD_INT("M", M), RAD_INT("n", n),
+                            RAD_F64("eps", rad_args_getf_or(a, "eps", 1e-6)),
+                            RAD_F64("wadd", rad_args_getf_or(a, "wadd", 0.0)),
+                            RAD_STR("dtype", "bf16") };
+    const RadTensor nt[] = { a->t[0], a->t[1], a->t[2] };
+    RadArgs na = *a;
+    na.t = nt; na.n_t = 3; na.p = np; na.n_p = NELEM(np);
+    const int rc = gen_rad_rmsnorm(&na, s);
+    if (rc < 0) return rc;
+
+    const RadTensor& y = a->t[2];
+    RadTensor k = y, v = y;
+    k.rank = v.rank = 2;
+    k.shape[0] = v.shape[0] = M;
+    k.shape[1] = v.shape[1] = kvh * hd;
+    k.stride[0] = v.stride[0] = y.stride[0];
+    k.stride[1] = v.stride[1] = 1;
+    v.data = (uint8_t*)y.data + rad_dtype_bytes(y.dtype, kvh * hd);
+
+    const RadParam sp[] = { RAD_INT("M", M), RAD_INT("head_dim", hd),
+                            RAD_INT("n_head_kv", kvh),
+                            RAD_INT("block_size", rad_args_geti_or(a, "block_size", 0)),
+                            RAD_STR("kv_dtype", dt),
+                            RAD_F64("k_scale", rad_args_getf_or(a, "k_scale", 1.0)),
+                            RAD_F64("v_scale", rad_args_getf_or(a, "v_scale", 1.0)) };
+    const RadTensor st[] = { k, v, a->t[3], a->t[4] };
+    RadArgs sa = *a;
+    sa.t = st; sa.n_t = 4; sa.p = sp; sa.n_p = NELEM(sp);
+    return (i8 ? gen_rad_kv_store_i8 : gen_rad_kv_store)(&sa, s);
+}
 
 static const RadKernelInfo kRows[] = {
 ROW_DEV_NOTUNE("sample_ngram_ban_f32", "sample_ngram_ban", "sample",
@@ -718,13 +787,18 @@ ROW_DEV_NOTUNE("window_order_i32", "window_order", "elem",
 ROW_DEV_NOTUNE("kda_update_k128_v128_bf16", "kda_update", "gdn",
     "per-channel KDA recurrence and candidate rollback",
     "heads 1..65535, K=V=128, prefill and verify",
-    "bf16 activations, f32 gates and state",
+    "bf16 activations, f32 gates; the state cache f32 or f16 (state_fp16)",
     GEN_PRIO_ONLY, cKdaUpdate, gen_rad_kda_update, nullptr, nullptr, nullptr, gen_shape_kda_update),
 ROW_DEV_NOTUNE("mhc_pre_bf16", "mhc_pre", "norm",
     "manifold residual gates and Sinkhorn mixing",
     "M 1..65535, n 1..16384, hc 2..8, iterations 1..256",
     "bf16 activation, f32 weights and coefficients",
     GEN_PRIO_ONLY, cMhcPre, gen_rad_mhc_pre, nullptr, nullptr, nullptr, gen_shape_mhc_pre),
+ROW_DEV_NOTUNE("mhc_pre_rmsnorm_had_quant_i8g", "mhc_pre_rmsnorm_had_quant_i8g", "norm",
+    "fused mhc_pre + rmsnorm_had_quant_i8g (LDS collapse, RMSNorm, FWHT128, int8)",
+    "M 1..65535, n 4096, hc 4, group 128 or 256, iterations 1..256",
+    "bf16 activation, f32 weights/coefficients/scales, i8 rotated codes",
+    GEN_PRIO_ONLY, cMhcPreNq, gen_rad_mhc_pre_rmsnorm_had_quant_i8g, nullptr, nullptr, nullptr, gen_shape_mhc_pre_rmsnorm_had_quant_i8g),
 ROW_DEV_NOTUNE("mhc_pre_partial_bf16", "mhc_pre_partial", "norm",
     "mHC projection partials of a chunk range",
     "n 4096, hc 4, chunk 2048 (GLM)",
@@ -856,6 +930,30 @@ ROW_DEV_NOTUNE("situ_mul_bf16", "situ_mul", "elem",
     "any n; the gate is the first half; a cap of 0 is no softcap",
     "bf16 in and out, fp32 arithmetic",
     GEN_PRIO_ONLY, cAttnUmt5, gen_rad_situ_mul, nullptr, nullptr, nullptr, gen_shape_silu_mul),
+ROW_DEV_NOTUNE("raon_mhc_route_bf16", "raon_mhc_route", "norm",
+    "the selector: the RMS-scaled GEMM over the wide row, the gates and the Helmert chart point",
+    "any M, any n, streams 2..8",
+    "bf16 stream and selector, f32 scale and base, f32 gates and chart",
+    GEN_PRIO_ONLY, cRaonMhc, gen_rad_raon_mhc_route, nullptr, nullptr, nullptr,
+    gen_shape_raon_mhc_route),
+ROW_DEV_NOTUNE("raon_mhc_agg_bf16", "raon_mhc_agg", "norm",
+    "the block input: the h_pre-weighted sum of the streams, one rounding at the store",
+    "any M, any n, streams 2..8",
+    "bf16 stream and output, f32 gates",
+    GEN_PRIO_ONLY, cRaonMhc, gen_rad_raon_mhc_agg, nullptr, nullptr, nullptr,
+    gen_shape_raon_mhc_agg),
+ROW_DEV_NOTUNE("raon_mhc_mix_bf16", "raon_mhc_mix", "norm",
+    "the write-back: chart mixing plus the branch into every stream, one rounding at the store",
+    "any M, any n, streams 2..8",
+    "bf16 stream, branch and output, f32 coefficients",
+    GEN_PRIO_ONLY, cRaonMhc, gen_rad_raon_mhc_mix, nullptr, nullptr, nullptr,
+    gen_shape_raon_mhc_mix),
+ROW_DEV_NOTUNE("rda_v_scale_bf16", "rda_v_scale", "rda",
+    "the erase/write fold: v times the write-over-erase sigmoid ratio, per (row, head)",
+    "any M, heads 1..65535, head_v 1..65535",
+    "bf16 v and output, f32 beta and delta",
+    GEN_PRIO_ONLY, cRdaVScale, gen_rad_rda_v_scale, nullptr, nullptr, nullptr,
+    gen_shape_rda_v_scale),
 ROW_DEV_NOTUNE("lili_cand_bf16", "lili_cand", "draft",
     "LiLiCorr candidates: the ranks' logprob rows merged, five rank features through layernorm, the up projection and silu, and the lattice rows' additive part",
     "k <= 64, world <= 16; one workgroup a draft position",
@@ -1654,6 +1752,18 @@ ROW_DEV_NOTUNE("swiglu_step_bf16", "swiglu_step", "elem",
     "bf16 in and out, fp32 arithmetic",
     GEN_PRIO_ONLY, cAttnUmt5, gen_rad_swiglu_step, nullptr, nullptr, nullptr, gen_shape_silu_mul),
 
+ROW_DEV_NOTUNE("swiglu_oss_bf16", "swiglu_oss", "elem",
+    "GPT-OSS clamped SwiGLU with alpha and up+1",
+    "positive finite alpha and limit; pitched rows",
+    "bf16 in and out, fp32 arithmetic",
+    GEN_PRIO_ONLY, cAttnUmt5, gen_rad_swiglu_oss, nullptr, nullptr, nullptr, gen_shape_silu_mul),
+
+ROW_DEV_NOTUNE("moe_bias_add_bf16", "moe_bias_add", "moe",
+    "per-expert bias add over expert-sorted rows",
+    "n_expert <= 65536; pitched rows",
+    "bf16 y inout, f32 or bf16 bias, i32 expert_offset",
+    GEN_PRIO_ONLY, cMoeBiasAdd, gen_rad_moe_bias_add, nullptr, nullptr, nullptr, gen_shape_moe_bias_add),
+
 ROW_DEV_NOTUNE("swiglu_clamped_bf16", "swiglu_clamped", "elem",
     "asymmetrically clipped SwiGLU",
     "positive finite limit; pitched rows",
@@ -1708,6 +1818,12 @@ ROW_DEV_NOTUNE("kv_store_streamed_bf16", "kv_store_streamed", "attn",
     "bf16 k / v, bf16 mirror and ring, i32 slot mapping and residency map",
     GEN_PRIO_ONLY, cKvStore, gen_rad_kv_store_streamed, nullptr, nullptr, nullptr, gen_shape_kv_store_streamed),
 
+ROW_DEV_NOTUNE("rmsnorm_kv_store_bf16", "rmsnorm_kv_store", "attn",
+    "rmsnorm into y, then scatter its two halves into the paged cache",
+    "M >= 1; n = 2*head_dim*n_head_kv; bf16 x/y and f32 gain; bf16, fp8_e4m3 or int8 cache",
+    "bf16 x/y, f32 gain, f32 norm reduction; the store row's cache bytes",
+    GEN_PRIO_ONLY, cRmsStore, gen_rad_rmsnorm_kv_store, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("router_sigmoid_group_topk_f32", "router_sigmoid_group_topk", "moe",
     "group-limited sigmoid correction-bias routing, one wave a row",
     "experts <=512, groups <=32, top_k<=32",
@@ -1725,6 +1841,12 @@ ROW_DEV_NOTUNE("router_ernie_topk_f32", "router_ernie_topk", "moe",
     "experts <=512, top_k<=32",
     "f32 logits [M, 2*n_expert], f32 bias/scale [n_expert] and weights [M, k]; i32 ids",
     GEN_PRIO_ONLY, cRouterSigmoid, gen_rad_router_ernie_topk, nullptr, nullptr, nullptr, gen_shape_router_ernie_topk),
+
+ROW_DEV_NOTUNE("router_ernie_topk_scatter_f32", "router_ernie_topk_scatter", "moe",
+    "ERNIE-5.5 dual-sigmoid routing and stable counting sort in one launch",
+    "experts <=512, top_k<=32, M*top_k<=1024",
+    "f32 logits/bias/scale/weights; i32 ids, sorted slots, offsets and counts",
+    GEN_PRIO_ONLY, cRouterSigmoidScatter, gen_rad_router_ernie_topk_scatter, nullptr, nullptr, nullptr, gen_shape_router_ernie_topk_scatter, nullptr, gen_fuse_router_ernie_topk_scatter),
 
 ROW_DEV_NOTUNE("router_sigmoid_topk_scatter_f32", "router_sigmoid_topk_scatter", "moe",
     "sigmoid correction-bias routing, the stable counting sort and the ungated shared gate in one launch",
@@ -2020,7 +2142,9 @@ extern "C" int rad_kernel_chain(int i) {
         "rowtopk_bf16",
         "rowtopk_merge",
         "add_bf16",
+        "add_f32",
         "add_rmsnorm_bf16",
+        "cast_bf16",
         "embed_lookup_bf16",
         "gather_rows_bf16",
         "gelu_mul_bf16",
@@ -2031,7 +2155,12 @@ extern "C" int rad_kernel_chain(int i) {
         "logit_rerank_iqr",
         "logit_softcap_bf16",
         "logit_softcap_f32",
+        "mhc_pre_bf16",
+        "mhc_pre_rmsnorm_had_quant_i8g",
+        "mhc_post_bf16",
         "mul_bf16",
+        "multimax_bf16",
+        "multimax_f32",
         "qk_norm_rope_gate",
         "qk_norm_rope_gate_kv_store_bf16",
         "qk_norm_rope_gate_kv_store_i8",
@@ -2040,8 +2169,11 @@ extern "C" int rad_kernel_chain(int i) {
         "qkv_norm_rope_kv_store_bf16",
         "qkv_norm_rope_kv_store_i8",
         "rmsnorm_bf16",
+        "rmsnorm_p_bf16",
         "rope_bf16",
         "rope_table_f32",
+        "router_ernie_topk_f32",
+        "router_ernie_topk_scatter_f32",
         "router_sigmoid_topk_f32",
         "router_sigmoid_topk_scatter_f32",
         "sigmoid_bf16",
@@ -2049,5 +2181,13 @@ extern "C" int rad_kernel_chain(int i) {
     };
     for (int k = 0; k < NELEM(kChained); ++k)
         if (!strcmp(n, kChained[k])) return 2;
+    /* DeepSeek V4.1's decode pass, behind its opt-in (RADIANCE_DS41_CHAIN=1, deepseek41.cpp), as
+     * libr4d's kChainedDs41: rows other plugins issue too, not yet measured chained in their steps.
+     * shortcut: an environment gate, move the rows into kChained once every plugin issuing them is measured. */
+    static const bool ds41 = [] {
+        const char* s = std::getenv("RADIANCE_DS41_CHAIN");
+        return s && !strcmp(s, "1");
+    }();
+    if (ds41 && !strcmp(n, "mhc_contract_bf16")) return 2;
     return 0;
 }

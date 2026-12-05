@@ -127,6 +127,73 @@ int ref_vha_postmix(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* The two halves of ref_vha_postmix, for the attention ranks to divide the heads: `partial` is
+ * sum_j U[j,k] x[m,j,:] over the heads this rank holds, in f32 because the world sums those parts,
+ * and `finish` folds the sum back into the rank's own rows. The pair is not bit-identical to the
+ * whole op, which rounds I + V U^T one head pair at a time; see the note in libavx/avx_ernie.cpp. */
+int ref_vha_postmix_partial(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = t_in(a, 0), *u = t_in(a, 1), *part = t_in(a, 2);
+    if (!is_fdt(x->dtype) || u->dtype != x->dtype) return RAD_E_DTYPE;
+    if (part->dtype != (uint32_t)RAD_F32) return RAD_E_DTYPE;
+    const int64_t M_t = x->rank >= 2 ? x->shape[0] : 0, M_b = p_int(a, "M", M_t);
+    const int64_t M_p = std::min(M_t, M_b);
+    const int64_t heads = p_int(a, "heads", 0), hd = p_int(a, "head_dim", 0),
+                  rk = p_int(a, "rank", 0);
+    if (M_t <= 0 || M_b <= 0 || M_p <= 0) return RAD_E_SHAPE;
+    if (heads < 1 || hd < 1 || rk < 1) return RAD_E_SHAPE;
+    int64_t x_rs = 0, x_hs = 0, p_rs = 0, p_hs = 0;
+    if (!parse_head_mat(x, M_p, heads, hd, &x_rs, &x_hs)) return RAD_E_SHAPE;
+    if (!parse_head_mat(part, M_p, rk, hd, &p_rs, &p_hs)) return RAD_E_SHAPE;
+    if (u->rank != 2 || u->shape[0] != heads || u->shape[1] != rk || u->stride[1] < 1 ||
+        u->stride[0] < rk * u->stride[1])
+        return RAD_E_SHAPE;
+    const int64_t total = M_p * rk * hd;
+    REF_PAR_FOR(total)
+    for (int64_t idx = 0; idx < total; ++idx) {
+        const int64_t m = idx / (rk * hd), rem = idx % (rk * hd);
+        const int64_t k = rem / hd, d = rem % hd;
+        float acc = 0.0f;
+        for (int64_t j = 0; j < heads; ++j)
+            acc += ldt(u, j * u->stride[0] + k * u->stride[1]) * ldt(x, m * x_rs + j * x_hs + d);
+        stt(part, m * p_rs + k * p_hs + d, acc);
+    }
+    return RAD_OK;
+}
+
+int ref_vha_postmix_finish(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = t_in(a, 0), *v = t_in(a, 1), *part = t_in(a, 2), *out = t_in(a, 3);
+    if (x->data == out->data) return RAD_E_INVAL;
+    if (!is_fdt(x->dtype) || v->dtype != x->dtype || out->dtype != x->dtype) return RAD_E_DTYPE;
+    if (part->dtype != (uint32_t)RAD_F32) return RAD_E_DTYPE;
+    const int64_t M_t = x->rank >= 2 ? x->shape[0] : 0, M_b = p_int(a, "M", M_t);
+    const int64_t M_p = std::min(M_t, M_b);
+    const int64_t heads = p_int(a, "heads", 0), hd = p_int(a, "head_dim", 0),
+                  rk = p_int(a, "rank", 0);
+    if (M_t <= 0 || M_b <= 0 || M_p <= 0) return RAD_E_SHAPE;
+    if (heads < 1 || hd < 1 || rk < 1) return RAD_E_SHAPE;
+    int64_t x_rs = 0, x_hs = 0, o_rs = 0, o_hs = 0, p_rs = 0, p_hs = 0;
+    if (!parse_head_mat(x, M_p, heads, hd, &x_rs, &x_hs)) return RAD_E_SHAPE;
+    if (!parse_head_mat(out, M_p, heads, hd, &o_rs, &o_hs)) return RAD_E_SHAPE;
+    if (!parse_head_mat(part, M_p, rk, hd, &p_rs, &p_hs)) return RAD_E_SHAPE;
+    if (v->rank != 2 || v->shape[0] != heads || v->shape[1] != rk || v->stride[1] < 1 ||
+        v->stride[0] < rk * v->stride[1])
+        return RAD_E_SHAPE;
+    const int64_t v_rs = v->stride[0], v_ds = v->stride[1];
+    const int64_t total = M_p * heads * hd;
+    REF_PAR_FOR(total)
+    for (int64_t idx = 0; idx < total; ++idx) {
+        const int64_t m = idx / (heads * hd), rem = idx % (heads * hd);
+        const int64_t i = rem / hd, d = rem % hd;
+        float acc = ldt(x, m * x_rs + i * x_hs + d);
+        for (int64_t k = 0; k < rk; ++k)
+            acc += ldt(v, i * v_rs + k * v_ds) * ldt(part, m * p_rs + k * p_hs + d);
+        stt(out, m * o_rs + i * o_hs + d, acc);
+    }
+    return RAD_OK;
+}
+
 int ref_hca_compress(const RadArgs* a, RadStream) {
     const RadTensor* kg   = t_in(a, 0);
     const RadTensor* ape  = t_in(a, 1);

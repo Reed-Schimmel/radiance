@@ -327,6 +327,14 @@ public:
     int64_t unshared_tokens() const;
     /* Forget every entry, in VRAM or off it, and give back whatever the tiers held for them. */
     void    clear();
+    /* Retire any cached checkpoint entry holding `slot` (e.g. after a disk write/read I/O error). */
+    void    retire_ckpt_slot(int32_t slot);
+    /* Release every VRAM-resident entry's KV blocks (used before Engine::park discards elastic
+     * VRAM). With an active, demotable host tier, entries whose host copy has landed move to
+     * off-device status and stay restorable, and their reachable linear-state checkpoints stay in
+     * the host snapshot store; VRAM-only entries are forgotten and any unreachable checkpoints
+     * swept. Without a host tier, drops everything like clear(). Returns entries that left VRAM. */
+    int64_t drop_vram();
     /* Diagnostic: the LRU order, oldest first. */
     std::vector<BlockHash> lru_order() const;
     /* Diagnostic: clean entries drop_clean() is waiting to recheck, each listed once. */
@@ -369,6 +377,48 @@ public:
      * references. */
     int rebind(const BlockHash& key, const std::vector<int32_t>& blocks);
 
+
+    /* ---------------- a handoff's parcel (core/mem/parcel.h, docs/DISAGG.md) ----------------
+     *
+     * A prefix another engine of this model computed arrives as bytes: the engine scatters each
+     * entry into blocks it reserved (KVManager::reserve_blocks) and hands them over here, where
+     * they become entries held by the cache as a restore's rebind leaves them. The admission's
+     * lookup then finds an ordinary hit. Nothing is told to the tiers: the request that brought
+     * the parcel publishes its chain when it closes, as every request does, and that queues the
+     * host copies.
+     *
+     * absent(): which of the chain's first `n_entries` entries the cache holds in no tier,
+     * ascending. The rest are left alone: an entry in VRAM is the bytes a snapshot deeper in the
+     * chain may have been computed from (insert()), and one in host memory comes back by the
+     * tiers' own restore. */
+    void absent(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                int64_t n_entries, std::vector<int64_t>* out) const;
+    /* Entry `at[i]` of the chain now lives in `blocks[i]`, one reserved block per entry_groups()
+     * slot; the reservations become the cache's references. An entry that exists after all (the
+     * caller asked absent() under another lock hold) keeps what it has, and its blocks here go
+     * back to the pool. Returns how many entries were taken. */
+    int64_t import_entries(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                           const std::vector<int64_t>& at,
+                           const std::vector<std::vector<int32_t>>& blocks);
+    /* Room for a parcel when no entry can leave without being lost (trim_for found too few with
+     * a host copy): evict_lru, with this prompt's own chain made the most recently used first, so
+     * the conversations idle longest give way and the prefix the parcel continues goes last. What
+     * an admission does for a sequence the pool has no room for (Scheduler::admit_one), which is
+     * what the request would be without its parcel, only then with the whole prompt to compute. */
+    int64_t evict_for(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                      int64_t n_entries);
+    /* Whether a committed snapshot stands at `prefix`. */
+    bool has_checkpoint(const BlockHash& prefix) const;
+    /* What an admission of this prompt would find in its first `upto` tokens, without looking it
+     * up: no clock moves, no snapshot is handed out, nothing is counted. `*held` is how far the
+     * chain's entries run in any tier (a restore brings the host tier's back); the answer is the
+     * tokens it would not compute, which with state is the deepest snapshot under them. The decode
+     * end of a handoff asks this to say what it needs brought (Engine::handoff_range). */
+    int64_t probe(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                  int64_t upto, int64_t* held) const;
+    /* The chained hash of the first `pos` tokens (whole entries), the key a snapshot there has. */
+    BlockHash prefix_key(const std::vector<int32_t>& tokens, const std::vector<MMContentKey>& mm,
+                         int64_t pos) const;
 
     /* ---------------- the linear half of an idle session ----------------
      *
@@ -427,6 +477,33 @@ public:
      * session table (no tiers attached). */
     int release_session(const std::string& label, uint64_t id, int64_t keep_tokens,
                         SessionRelease* out);
+    /* ---------------- across a restart (--prefix-cache-save) ----------------
+     *
+     * A restart empties the cache, and every conversation that comes back after it is prefilled
+     * cold. save() writes what the host tier and the snapshot store hold to `path` once, at a
+     * graceful stop; load() reads it back at the next start, before any request, and unlinks it,
+     * so a file is used once. Nothing touches the file while the server runs, and a load never
+     * causes a write.
+     *
+     * Only entries with a landed host copy are written (the engine flushes waiting copies first),
+     * with the valid snapshots on their chains and the session rows that name them. A row served
+     * under a runtime LoRA adapter is left out, with its chain: the adapter's load uid is part of
+     * every block's key, and the next process loads adapters under new uids.
+     *
+     * `identity` names everything that decides whether the bytes are still valid (the model file,
+     * the engine build, the KV layout and its sizes); a file written under another one is
+     * unlinked and the server starts cold, as it does on a short file or a bad checksum. Clocks
+     * are saved as ages, so an entry is as old after a restart as before it (the downtime does
+     * not count toward --prefix-cache-ttl). `ck_store` is the engine's snapshot store: a slot
+     * there holds every rank's shard, like a host-tier slot. */
+    struct FileStats {
+        int64_t entries = 0, snapshots = 0, sessions = 0, bytes = 0;
+    };
+    int save(const std::string& path, const std::string& identity, const HostArena* ck_store,
+             FileStats* out) const;
+    int load(const std::string& path, const std::string& identity, HostArena* ck_store,
+             FileStats* out);
+
     /* ---------------- linear checkpoints ---------------- */
     /* The next position strictly after `pos` at which the scheduler must split a chunk so that a
      * checkpoint lands on a boundary (spec §7.1, §7.3). */
@@ -474,6 +551,10 @@ public:
         /* Entries and snapshots sweep_dead gave up: cached KV past the deepest snapshot a lookup
          * can still reach, and snapshots past a block the cache lost. Nothing could hit them. */
         int64_t dead = 0, ckpt_dead = 0;
+        /* Every entry the cache gave up, by where it was and why, for one drop counter
+         * (radiance:kv_dropped_tokens_total): kDropVram and kDropHost lose the KV, kDropToHost
+         * only moves it off the card. In entries; an entry is block_size() tokens. */
+        int64_t drop[kDropFroms][kDropWhys] = {};
     };
     const Stats& stats() const { return stats_; }
 

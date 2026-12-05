@@ -1,0 +1,66 @@
+# raon-1-mini-df2-i8.recipe -- KRAFTON Raon-1-mini fully rotated-int8 (IQ8_R), as
+# raon-1-mini-full-iq8r.recipe makes it, with KRAFTON's DFlash2 drafter (Raon-1-mini-DFlash2)
+# merged under `draft.` at its own rotated int8. Served by arch/raon1mini (the drafter:
+# arch/raon1mini/dflash2.h).
+#
+#   python3 tools/pad_tp.py <Raon-1-mini MXFP8 checkpoint> <padded> --moe-ffn 1152
+#   python3 tools/pad_verify.py <Raon-1-mini MXFP8 checkpoint> <padded>
+#   rad-convert <padded> --draft-model <Raon-1-mini-DFlash2> \
+#       --recipe data/recipes/raon-1-mini-df2-i8.recipe --max-spec 7 \
+#       -o raon-1-mini-df2-i8.rad
+#
+#   served with `model: raon-1-mini-df2-i8.rad` and `num-speculative-tokens: auto` (the plugin's
+#   probe names the drafter's fixed depth 7)
+#
+# The trunk is the full-iq8r recipe's, rule for rule: every quantisable trunk and expert linear
+# in 128-wide Hadamard-domain int8 against a rotated int8 activation (transform=fwht128,
+# group=128), round to nearest with a scale search, the same bf16 keep-list. The checkpoint is
+# padded to 1152 as full-iq8r pads it.
+#
+# The drafter is KRAFTON's DFlash2: five sliding-window Qwen3-shaped layers at 2560 (20 heads /
+# 5 kv x 128, MLP 8192), an fc over the trunk's four mHC streams at five tapped layers
+# (target_feature_size 51200 = 5 x 4 x 2560), a grouped dynamic convolution around each sublayer
+# (kernel 2, group 16) and a candidate selector (rank 256, top-k 16). It proposes 7 tokens a pass
+# (block 8); rad_block_dflash2.h is the block.
+#
+# Its seven linears become the same rotated int8 the trunk takes (read at i8a8h against the
+# rotated int8 activation), one bf16 scale per (row, 128 of K): the fc reads the tap buffer,
+# which the block rotates the same way before its GEMM, so the rotation is consistent end to
+# end. The convolution projections, the candidate selector and the norms stay bf16, as the block
+# reads them.
+#
+# The draft head: a copy of the trunk's bf16 table under the block's own name, int8 with an f16
+# scale per (row, 128 of K), which the block reads at w8a8 (rad_block_dflash2.h, head_i8) -- not
+# the 2-bit grid the Qwen3.8 recipes use: the selector then ranks the candidates an 8-bit head
+# proposes. The candidates are still rescored against the trunk's own bf16 head
+# (logit_rerank_bf16), so the coarser draft head changes what is proposed, never what is
+# accepted.
+#
+# The drafter costs ~1.45 GiB: ~0.53 GiB of rotated int8 codes and scales for the linears, the
+# two selector codebooks at bf16 (2 x 128 MiB) and the int8 head copy (~0.66 GiB).
+
+# ---- trunk and experts (as raon-1-mini-full-iq8r) ----
+blk.*.attn_qkv.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_forget_a.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_gate.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_gate_up.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_down.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_gate_up_exps.*.weight   rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.ffn_down_exps.*.weight      rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*blk.*.hc_attn.fn                  cast dtype=bf16
+*blk.*.hc_ffn.fn                   cast dtype=bf16
+
+# ---- the drafter (rad_block_dflash2.h) ----
+dflash.fc.weight                 rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight     rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The draft head (rad_block_dflash2.h, head_i8); the trunk's own head stays bf16 as full-iq8r
+# keeps it and is the head the candidates are rescored against.
+dflash.draft_head.weight         rtn codes=i8 group=128 scale=f16 clamp=sym

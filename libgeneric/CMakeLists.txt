@@ -49,6 +49,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_attn_res.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_lili.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_kda.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_raon_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_vit_muse.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_expert_scale_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_l2_clip_bf16.hip

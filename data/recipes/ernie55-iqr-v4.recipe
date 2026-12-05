@@ -1,0 +1,45 @@
+# ERNIE-5.5-Flash-Preview IQR-V4 (IQ8R trunk + u4 trellis experts + RTN IQ8R lm_head,
+# attn_comp_proj and router; BF16 router correction/scale).
+#
+# Calibrated build with trunk BF16 Hessians ($CALIB) and per-expert Hessians ($EXPCALIB):
+#   CALIB=/path/to/trunk_gram EXPCALIB=/path/to/exp_gram \
+#       rad-convert /path/to/ERNIE-5.5-Flash-Preview-BF16 \
+#       --recipe data/recipes/ernie55-iqr-v4.recipe --max-spec 7 -o ernie55-iqrv4c-dspark.rad
+#
+# RTN-only experts (with calibrated $CALIB trunk) drop `damp=0.01 tcq_order=1 calib=$EXPCALIB`:
+#   CALIB=/path/to/trunk_gram rad-convert /path/to/ERNIE-5.5-Flash-Preview-BF16 \
+#       --recipe <(sed 's/ damp=0\.01 tcq_order=1 calib=\$EXPCALIB//' data/recipes/ernie55-iqr-v4.recipe) \
+#       --max-spec 7 -o ernie55-iqrv4-dspark.rad
+
+*attn_kv_a_rope.weight             cast dtype=bf16
+*attn_kv_b.weight                   cast dtype=bf16
+*.hc_attn.fn                        cast dtype=f32
+*.hc_ffn.fn                         cast dtype=f32
+output_hc.fn                        cast dtype=f32
+dspark.output_hc.fn                 cast dtype=f32
+dspark.markov_w1                    cast dtype=bf16
+
+blk.*.ffn_gate_up_exps.*.weight     gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.*.ffn_down_exps.*.weight        gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+
+blk.*.attn_q_a.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_q_up.weight              gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_q_b.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_kv.weight                gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_kv_a_lat.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_gate.weight              gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_idx_wq_b.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_wo_a.*.weight            gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_output.weight            gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up.weight            gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up_shexp.weight      gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down_shexp.weight         gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_latent_in.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_latent_out.weight         gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+dspark.feature_proj.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+
+# No Hessian for these inputs in the trunk gram; RTN in the trunk's IQ8R form.
+output.weight                        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_comp_proj.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ernie_router.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search

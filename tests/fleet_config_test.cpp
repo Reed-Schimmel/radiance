@@ -15,8 +15,13 @@
 #include "rad_core.h"
 #include "fleet/config.h"
 #include "fleet/policy.h"
+#include "plugin/registry.h"
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -75,6 +80,19 @@ TEST(server_and_memory_keys_reach_every_model) {
     CHECK_EQ(fc.disk_tier, "/var/cache/r");
     CHECK(fc.card_headroom_mib.empty());
     CHECK_EQ(fc.queue_reserve, 0);   /* unset: fleet.cpp's own default stands */
+}
+
+/* server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: reaches every model's Config, and is refused beside
+ * server.api-key. */
+TEST(keyless_remote_access_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("server:\n  DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true\nmodels:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n", &fc),
+             RAD_OK);
+    for (const fleet::ModelEntry& m : fc.models) CHECK(m.cfg.keyless_remote_access);
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n", &fc), RAD_OK);
+    CHECK(!fc.models.front().cfg.keyless_remote_access);
+    CHECK(refused("server:\n  DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true\n  api-key: k\n"
+                  "models:\n  a: {model: /m/a.rad}\n"));
 }
 
 /* memory.queue-reserve: the hardware queues a card keeps ready, for a fleet whose entries claim
@@ -386,6 +404,17 @@ TEST(defaults_sit_under_models) {
     CHECK_EQ(fc.models[1].cfg.given.at("--max-model-len"), "models.b.max-model-len");
     CHECK_EQ(fc.models[0].priority, 5);
     CHECK_EQ(fc.models[1].priority, 5);
+}
+
+/* The scheduling policy is a model key like any other: defaults set it fleet-wide. */
+TEST(sched_policy_is_a_model_key) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("defaults:\n  sched-policy: throughput\n  sched-max-wait-ms: 1200000\n"
+                   "models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n    sched-policy: latency\n", &fc),
+             RAD_OK);
+    CHECK(fc.models[0].cfg.sched_policy == Config::SchedPolicy::Throughput);
+    CHECK_EQ(fc.models[0].cfg.sched_max_wait_ms, 1200000);
+    CHECK(fc.models[1].cfg.sched_policy == Config::SchedPolicy::Latency);
 }
 
 /* One model of a fleet holds slots and another none: the flag is per model like any other. */
@@ -737,6 +766,289 @@ TEST(park_and_flex_accept_documented_scalar_shorthands) {
 
     CHECK(refused("models:\n  a: {model: /m/a.rad, park: bogus}\n"));
     CHECK(refused("models:\n  a: {model: /m/a.rad, flex: maybe}\n"));
+}
+
+/* Heterogeneous fleet configuration: a fleet spanning four cards can assign disjoint card groups
+ * (e.g. RDNA4 [0, 1] and Vega 20 [2, 3]) to separate engines in one process. */
+TEST(heterogeneous_fleet_config_parses) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("cards: [0, 1, 2, 3]\n"
+                   "models:\n"
+                   "  model_a:\n"
+                   "    model: /m/qwen.rad\n"
+                   "    cards: [0, 1]\n"
+                   "    tp: 2\n"
+                   "    pin: true\n"
+                   "  model_b:\n"
+                   "    model: /m/qwen.rad\n"
+                   "    cards: [2, 3]\n"
+                   "    tp: 2\n"
+                   "    pin: true\n",
+                   &fc),
+             RAD_OK);
+    CHECK(fc.cards == std::vector<int>({ 0, 1, 2, 3 }));
+    REQUIRE_EQ(fc.models.size(), 2u);
+    CHECK_EQ(fc.models[0].name, "model_a");
+    CHECK(fc.models[0].cards == std::vector<int>({ 0, 1 }));
+    CHECK_EQ(fc.models[0].cfg.tp, 2);
+    CHECK_EQ(fc.models[1].name, "model_b");
+    CHECK(fc.models[1].cards == std::vector<int>({ 2, 3 }));
+    CHECK_EQ(fc.models[1].cfg.tp, 2);
+}
+
+/* Two shared Registries bound to different GPU devices filter kernel plugins independently without
+ * dropping another architecture's device rows from the shared plugin set. */
+TEST(shared_registries_filter_code_device_independently) {
+    Registry base;
+    CHECK_EQ(base.code_device(), -1);
+
+    /* Unloaded share independence: each shared Registry owns its own code_device_. */
+    {
+        auto a = base.share();
+        auto b = base.share();
+        a->set_code_device(0);
+        b->set_code_device(2);
+        CHECK_EQ(base.code_device(), -1);
+        CHECK_EQ(a->code_device(), 0);
+        CHECK_EQ(b->code_device(), 2);
+    }
+
+    const std::string dir = home() + "/testkernels";
+    struct stat st {};
+    if (stat((dir + "/radtest_over.so").c_str(), &st) != 0 ||
+        stat((dir + "/radtest_base.so").c_str(), &st) != 0)
+        return;
+
+    /* Load both plugins once into the shared set: radtest_over ahead of radtest_base. */
+    CHECK_EQ(base.load_dir(dir, { "radtest_over", "radtest_base" }), RAD_OK);
+
+    /* Simulate heterogeneous cards: radtest_over runs only on device 0 (e.g. gfx1201) and
+     * radtest_base runs only on device 2 (e.g. gfx906). */
+    base.set_device_code_probe([](const Plugin& p, int dev, std::string* why) -> bool {
+        if (p.name == "radtest_over") {
+            if (dev == 0) return true;
+            if (why) *why = "mock: radtest_over built only for device 0";
+            return false;
+        }
+        if (p.name == "radtest_base") {
+            if (dev == 2) return true;
+            if (why) *why = "mock: radtest_base built only for device 2";
+            return false;
+        }
+        return true;
+    });
+
+    auto r_dev0 = base.share();
+    auto r_dev2 = base.share();
+    r_dev0->set_code_device(0);
+    r_dev2->set_code_device(2);
+
+    CHECK_EQ(base.code_device(), -1);
+    CHECK_EQ(r_dev0->code_device(), 0);
+    CHECK_EQ(r_dev2->code_device(), 2);
+
+    Geometry norm_g;
+    norm_g.set_i("M", 4);
+    norm_g.set_i("n", 4096);
+    norm_g.set_s("dtype", "bf16");
+
+    Geometry gemm_g;
+    gemm_g.set_i("M", 8);
+    gemm_g.set_i("N", 4096);
+    gemm_g.set_i("K", 4096);
+    gemm_g.set_s("dtype", "bf16");
+
+    /* Unfiltered parent still sees the full hierarchy. */
+    const KernelRow* base_norm = base.select("t_norm", norm_g, RAD_DOMAIN_DEVICE);
+    REQUIRE(base_norm != nullptr);
+    CHECK_EQ(std::string(base_norm->info->name), "t_over_norm");
+
+    /* Device 0 selects radtest_over for t_norm, has no device row for t_gemm, and keeps host rows. */
+    const KernelRow* d0_norm = r_dev0->select("t_norm", norm_g, RAD_DOMAIN_DEVICE);
+    REQUIRE(d0_norm != nullptr);
+    CHECK_EQ(std::string(d0_norm->info->name), "t_over_norm");
+    CHECK(r_dev0->select("t_gemm", gemm_g, RAD_DOMAIN_DEVICE) == nullptr);
+    CHECK(r_dev0->select_in("radtest_base", "t_norm", norm_g, RAD_DOMAIN_DEVICE) == nullptr);
+
+    const KernelRow* d0_gemm_host = r_dev0->select("t_gemm", gemm_g, RAD_DOMAIN_HOST);
+    REQUIRE(d0_gemm_host != nullptr);
+    CHECK_EQ(std::string(d0_gemm_host->info->name), "t_gemm_host");
+    CHECK(r_dev0->row_runs_on_device(*d0_norm));
+    CHECK(r_dev0->row_runs_on_device(*d0_gemm_host));
+
+    /* Device 2 skips radtest_over (despite order 0) and selects radtest_base on device. */
+    const KernelRow* d2_norm = r_dev2->select("t_norm", norm_g, RAD_DOMAIN_DEVICE);
+    REQUIRE(d2_norm != nullptr);
+    CHECK_EQ(std::string(d2_norm->info->name), "t_norm_specialised");
+    const KernelRow* d2_gemm = r_dev2->select("t_gemm", gemm_g, RAD_DOMAIN_DEVICE);
+    REQUIRE(d2_gemm != nullptr);
+    CHECK_EQ(std::string(d2_gemm->info->name), "t_gemm_m16");
+    CHECK(!r_dev2->row_runs_on_device(*d0_norm));
+    CHECK(r_dev2->row_runs_on_device(*d2_norm));
+    CHECK(!r_dev0->row_runs_on_device(*d2_norm));
+
+    /* Bucket tables follow each registry's own code_device_. */
+    Geometry gemm_base;
+    gemm_base.set_i("N", 4096);
+    gemm_base.set_i("K", 4096);
+    gemm_base.set_s("dtype", "bf16");
+    const auto d0_bands = r_dev0->build_bands("t_gemm", "M", 1, 256, gemm_base);
+    REQUIRE(!d0_bands.empty());
+    CHECK(!d0_bands[0].dom[RAD_DOMAIN_DEVICE]);
+    CHECK(static_cast<bool>(d0_bands[0].dom[RAD_DOMAIN_HOST]));
+
+    const auto d2_bands = r_dev2->build_bands("t_gemm", "M", 1, 256, gemm_base);
+    REQUIRE_EQ(d2_bands.size(), 3u);
+    CHECK_EQ(std::string(d2_bands[0].dom[RAD_DOMAIN_DEVICE].row->info->name), "t_gemm_m16");
+    CHECK_EQ(std::string(d2_bands[1].dom[RAD_DOMAIN_DEVICE].row->info->name), "t_gemm_m64");
+    CHECK_EQ(std::string(d2_bands[2].dom[RAD_DOMAIN_DEVICE].row->info->name), "t_gemm_any");
+
+    /* Closing one engine's shared Registry leaves the peer engine's Registry intact. */
+    r_dev0->close();
+    const KernelRow* d2_after = r_dev2->select("t_norm", norm_g, RAD_DOMAIN_DEVICE);
+    REQUIRE(d2_after != nullptr);
+    CHECK_EQ(std::string(d2_after->info->name), "t_norm_specialised");
+}
+
+
+/* Heterogeneous engines sharing one loaded plugin set must never share or leak TuneCache rows
+ * across devices: binding a shared Registry to a card clears inherited rows from device 0, and
+ * each card loads its own machine-key cache independently (e.g. RDNA3.5 vs RDNA3 under libhalo). */
+TEST(shared_registries_isolate_tune_cache_per_device) {
+    const std::string base_dir = home() + "/testkernels";
+    const std::string extra_dir = base_dir + "/extra";
+    struct stat st {};
+    if (stat((base_dir + "/radtest_base.so").c_str(), &st) != 0 ||
+        stat((extra_dir + "/radtest_extra.so").c_str(), &st) != 0)
+        return;
+
+    Registry base;
+    CHECK_EQ(base.load_dirs({ base_dir, extra_dir }, { "radtest_base", "radtest_extra" }), RAD_OK);
+
+    Geometry wide;
+    wide.set_i("M", 64);
+    wide.set_i("N", 2048);
+    wide.set_i("K", 4096);
+    const std::string gkey = base.resolve("t_tune", wide, RAD_DOMAIN_DEVICE).geom_key;
+    REQUIRE(!gkey.empty());
+
+    char tmpl[] = "/tmp/radtest_het_tune_XXXXXX";
+    char* tmp_root = mkdtemp(tmpl);
+    REQUIRE(tmp_root != nullptr);
+    const std::string tmp_home(tmp_root);
+
+    auto write_cache = [&](const std::string& machine, const std::string& choice,
+                           const std::string& ts) {
+        TuneCache tc;
+        tc.set_machine(machine);
+        TuneRow r;
+        r.kernel = "t_tune_picky";
+        r.plugin = "radtest_extra";
+        r.choice = choice;
+        r.geom = gkey;
+        r.us = 10.0;
+        r.measured = ts;
+        tc.put(r);
+        REQUIRE_EQ(tc.save(tmp_home), RAD_OK);
+    };
+    const std::string k_card0 = "gfx1201-x1-Card0";
+    const std::string k_card1 = "gfx1100-x1-Card1";
+    const std::string k_card2 = "gfx1151-x1-Card2";
+    write_cache(k_card0, "bn=128", "2026-12-02T01:00:00Z");
+    write_cache(k_card1, "bn=64",  "2026-12-02T02:00:00Z");
+    /* k_card2 intentionally has no cache file on disk. */
+
+    /* Load card 0's cache onto the root registry (simulating rad_tools_load). */
+    CHECK_EQ(base.load_tune(tmp_home, k_card0), 1);
+
+    auto r0 = base.share();
+    auto r1 = base.share();
+    auto r2 = base.share();
+    r0->set_code_device(0);
+    r1->set_code_device(1);
+    r2->set_code_device(2);
+
+    /* Binding to a specific device immediately isolates from the root cache until loaded. */
+    CHECK(r1->tune().empty());
+    CHECK(r2->tune().empty());
+
+    CHECK_EQ(r0->load_tune(tmp_home, k_card0), 1);
+    CHECK_EQ(r1->load_tune(tmp_home, k_card1), 1);
+    CHECK_EQ(r2->load_tune(tmp_home, k_card2), 0);
+
+    auto resolve_bn = [&](Registry& reg, std::string* src) -> long long {
+        const Resolved res = reg.resolve("t_tune", wide, RAD_DOMAIN_DEVICE);
+        CHECK(res.row != nullptr);
+        if (!res.row) return -1ll;
+        if (src) *src = res.tune_source;
+        long long bn = 0;
+        CHECK(res.geom.get_i("bn", &bn));
+        return bn;
+    };
+    std::string s_base, s0, s1, s2;
+    CHECK_EQ(resolve_bn(base, &s_base), 128ll);
+    CHECK_EQ(resolve_bn(*r0, &s0), 128ll);
+    CHECK_EQ(s0, std::string("tuned 2026-12-02T01:00:00Z"));
+    CHECK_EQ(resolve_bn(*r1, &s1), 64ll);
+    CHECK_EQ(s1, std::string("tuned 2026-12-02T02:00:00Z"));
+    CHECK_EQ(resolve_bn(*r2, &s2), 64ll);
+    CHECK_EQ(s2, std::string("axis defaults")); /* never inherits card 0's bn=128 */
+
+    /* Cleanup temp directory. */
+    std::remove((tmp_home + "/" + TuneCache::rel_path(k_card0)).c_str());
+    std::remove((tmp_home + "/" + TuneCache::rel_path(k_card1)).c_str());
+    rmdir((tmp_home + "/tune").c_str());
+    rmdir(tmp_home.c_str());
+}
+
+TEST(handoff_mixed_quant_fleet_config_parses) {
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload(
+        "models:\n"
+        "  pre:\n"
+        "    model: /tmp/pre-iq8r.rad\n"
+        "    handoff-pool-mib: 4096\n"
+        "  dec:\n"
+        "    model: /tmp/dec-s4.rad\n"
+        "    prefill-model: pre\n"
+        "    handoff-mixed-quant: true\n",
+        &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), (size_t)2);
+    CHECK(!fc.models[0].cfg.handoff_mixed_quant);
+    CHECK(fc.models[1].cfg.handoff_mixed_quant);
+}
+
+TEST(dp_prefill_virtual_pool_fleet_config_parses_and_rejects_self) {
+    fleet::FleetConfig fc;
+    REQUIRE_EQ(yload(
+        "models:\n"
+        "  pre0:\n"
+        "    model: /tmp/pre.rad\n"
+        "    handoff-pool-mib: 4096\n"
+        "  pre1:\n"
+        "    model: /tmp/pre.rad\n"
+        "    handoff-pool-mib: 4096\n"
+        "  pre-pool:\n"
+        "    pool: [pre0, pre1]\n"
+        "  dec:\n"
+        "    model: /tmp/dec.rad\n"
+        "    prefill-model: pre-pool\n",
+        &fc), RAD_OK);
+    REQUIRE_EQ(fc.virtuals.size(), (size_t)1);
+    REQUIRE_EQ(fc.models.size(), (size_t)3);
+    CHECK_EQ(fc.models[2].cfg.prefill_model, std::string("pre-pool"));
+
+    /* A virtual pool containing the decode model itself must be rejected. */
+    CHECK(refused(
+        "models:\n"
+        "  pre0:\n"
+        "    model: /tmp/pre.rad\n"
+        "    handoff-pool-mib: 4096\n"
+        "  bad-pool:\n"
+        "    pool: [pre0, dec]\n"
+        "  dec:\n"
+        "    model: /tmp/dec.rad\n"
+        "    prefill-model: bad-pool\n"));
 }
 
 RAD_TEST_MAIN()

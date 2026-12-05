@@ -718,6 +718,7 @@ static int r4d_attn_ps(const void* q, const void* k, const void* k8, const float
         case 1: R4D_PS(1, 16, 64, false);
         case 2: R4D_PS(2, 4, 64, false);
         case 4: R4D_PS(4, 2, 64, false);
+        case 7: R4D_PS(7, 1, 64, false);
         case 8: R4D_PS(8, 1, 64, false);
         default: return -1;
     }

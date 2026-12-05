@@ -717,7 +717,9 @@ struct runtime {
                 if (p[r].is_input == p[w].is_input) {
                     p[w].val += p[r].val;
                 } else {
-                    p[++w] = std::move(p[r]);
+                    if (++w != r) {
+                        p[w] = std::move(p[r]);
+                    }
                 }
             }
             p.resize(w + 1);

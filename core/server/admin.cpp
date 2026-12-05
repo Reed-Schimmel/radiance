@@ -6,7 +6,7 @@
  * None of these touch the step path (no admission, no Sink, no cancellation); each is answered on
  * the HTTP thread before it returns, so they are kept out of server.cpp.
  *
- * Deliberately absent, answering 404: vLLM's /pooling, /classify and /score,
+ * Deliberately absent, answering 404: vLLM's /pooling and /score,
  * /sleep, /wake_up and /is_sleeping (no sleep mode; weights
  * are placed once, spec §5), /invocations (a SageMaker envelope), stored Responses-API responses
  * (would need a conversation store), and llama-server's /slots and /lora-adapters (a runtime LoRA
@@ -187,9 +187,9 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
         std::string why;
         if (const int rs = deps_.chat->apply(*msgs, tools, opt, &render, &why); rs < 0)
             return error_response(template_refusal(opt, lim_, rs, why), req.peer);
-        toks = deps_.tok->encode(render.prompt,
-                                 get_bool_or(b, "add_special_tokens", false),
-                                 /*parse_special=*/true);
+        toks = deps_.tok->encode_no_special_spans(render.prompt,
+                                                  get_bool_or(b, "add_special_tokens", false),
+                                                  render.input_spans);
     } else {
         if (prom == b.end() || !prom->is_string())
             return error_response(err_bad("prompt", "must be a string, or send `messages`"),
@@ -409,6 +409,7 @@ json Server::capabilities() const {
     /* Laya runs on the embedding path, but answers /v1/systemone, not /v1/embeddings. */
     caps["embedding"] = deps_.embed != nullptr && !rerank && opt_.decision_type != "laya";
     if (rerank) caps["rerank"] = true;
+    if (is_classifier(deps_.embed)) caps["classify"] = true;
     caps["image"]     = deps_.mm && deps_.mm->accepts(MediaKind::Image);
     caps["video"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Video);
     caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
@@ -621,6 +622,64 @@ HttpResponse Server::handle_max_in_flight(const HttpRequest& req) {
     o["max_num_seqs"]  = opt_.max_seqs;
     o["running"]       = sm.running;
     o["waiting"]       = sm.waiting;
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(o));
+}
+
+HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
+    if (!deps_.save_prefix_cache)
+        return error_response(
+            err_not_implemented("this server does not support saving the prefix cache"), req.peer);
+    if (opt_.api_key.empty() && !local_operator(req))
+        return error_response(
+            err_forbidden("without --api-key, /admin/prefix-cache/save runs only from a loopback "
+                          "client naming this machine; start the server with --api-key to run "
+                          "it from elsewhere"),
+            req.peer);
+
+    std::string path;
+    if (!req.body.empty()) {
+        bool over = false, deep = false;
+        const json body = parse_json_bounded(req.body, 0, &over, &deep);
+        if (over || deep || body.is_discarded() || !body.is_object()) {
+            return error_response(
+                err_bad("body", "body must be a JSON object (optional `path` and `model` fields)"),
+                req.peer);
+        }
+        if (const auto it = body.find("path"); it != body.end() && !it->is_null()) {
+            if (!it->is_string())
+                return error_response(err_bad("path", "`path` must be a string"), req.peer);
+            path = it->get<std::string>();
+            if (path.find('\0') != std::string::npos)
+                return error_response(err_bad("path", "`path` contains a NUL byte"), req.peer);
+        }
+    }
+
+    Deps::PrefixCacheSaveResult res;
+    std::string why;
+    const int rc = deps_.save_prefix_cache(path, &res, &why);
+    if (rc == RAD_E_UNSUPPORTED)
+        return error_response(
+            err_not_implemented(why.empty() ? "prefix cache save requires a host tier "
+                                              "(--prefix-cache-mib) and a .rad container"
+                                            : why),
+            req.peer);
+    if (rc == RAD_E_INVAL)
+        return error_response(
+            err_bad("path", why.empty() ? "no path given and --prefix-cache-save is not configured"
+                                        : why),
+            req.peer);
+    if (rc < 0)
+        return error_response(
+            err_internal(why.empty() ? "saving the prefix cache failed" : why), req.peer);
+
+    json o;
+    o["path"]      = res.path;
+    o["entries"]   = res.entries;
+    o["tokens"]    = res.tokens;
+    o["snapshots"] = res.snapshots;
+    o["sessions"]  = res.sessions;
+    o["bytes"]     = res.bytes;
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(o));
 }

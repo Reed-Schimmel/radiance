@@ -56,6 +56,7 @@ set(AVX_KERNEL_SRC
   avx_qsa.cpp
   avx_moe.cpp
   avx_gdn.cpp
+  avx_rda.cpp
   avx_ssd.cpp
   avx_sample.cpp
   avx_misc.cpp
@@ -104,6 +105,10 @@ foreach(lvl RANGE 0 3)
     target_link_libraries(avx_lvl${lvl} PRIVATE OpenMP::OpenMP_CXX)
   endif()
 endforeach()
+
+# Sampler outputs are token ids and thresholded candidate masks, where a 1-ulp FMA contraction
+# in `cum += exp(v - mx) * inv` flips a boundary draw (issue #795).
+set_source_files_properties(avx_sample.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 # The GEMMs over llama.cpp's native blocks dequantise with libquant's one definition of them, its
 # sources compiled once into the plugin as libref compiles them (nothing is linked, so abi/ stays the

@@ -178,6 +178,25 @@ public:
      * neither brings a model back nor keeps one from going idle. */
     std::string peek(const std::string& model, const std::string& path);
 
+    /* One model's call of another (disaggregated prefill: a decode end's prompt on its prefill
+     * end, Server::handoff_prefill): `model`'s server, open for as long as `*held` lives, waited
+     * for as a request for it would be. Null when there is no such model or it did not open. */
+    Server* partner(const std::string& model, std::shared_ptr<void>* held);
+    struct PartnerCandidate {
+        std::string           name;
+        Server*               server = nullptr;
+        int64_t               busy = 0;   /* other active leases on this replica */
+        std::shared_ptr<void> held;
+    };
+    /* All currently open partner replicas for `model` (supporting data-parallel prefill pools
+     * defined as a virtual id with `pool: [pre0, pre1, ...]`). When `model` is a virtual pool and
+     * one or more members are Open, returns a quiet lease on every Open member with its current
+     * busy lease count; otherwise falls back to partner() to wake a single model or member. */
+    void partner_candidates(const std::string& model, std::vector<PartnerCandidate>* out);
+    /* Record a real handoff use on a partner chosen from `partner_candidates`, updating `uses`
+     * and `last_used_ns` so active DP prefill replicas do not appear idle to LRU/park logic. */
+    void note_partner_use(const std::string& name);
+
     /* Blocks serving until stop(). */
     int  run();
     int  port() const { return transport_.port(); }
@@ -229,6 +248,7 @@ private:
         bool                     removed = false;
         bool                     cvec_names = false;
         int64_t                  leases = 0;
+        int64_t                  quiet_leases = 0;
         int64_t                  waiting = 0;
         /* Leases taken under the name `name:adapter`, keyed by what the request put after the
          * colon. The Front knows no adapters -- it counts the name a request asked by, so the

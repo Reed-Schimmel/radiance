@@ -73,6 +73,7 @@ REF_OP_DECL(ref_mhc_contract);
 REF_OP_DECL(ref_mhc_mix);
 REF_OP_DECL(ref_mhc_collapse);
 REF_OP_DECL(ref_kda_update);
+REF_OP_DECL(ref_rda_v_scale);
 REF_OP_DECL(ref_ssd_update);
 REF_OP_DECL(ref_hc_read);
 REF_OP_DECL(ref_hc_write);
@@ -88,6 +89,9 @@ REF_OP_DECL(ref_posemb_resample);
 REF_OP_DECL(ref_window_order);
 REF_OP_DECL(ref_attn_res_mix);
 REF_OP_DECL(ref_situ_mul);
+REF_OP_DECL(ref_raon_mhc_route);
+REF_OP_DECL(ref_raon_mhc_agg);
+REF_OP_DECL(ref_raon_mhc_mix);
 REF_OP_DECL(ref_lili_cand);
 REF_OP_DECL(ref_lili_attn);
 REF_OP_DECL(ref_lili_factor);
@@ -106,6 +110,8 @@ REF_OP_DECL(ref_ds41_pack3x3);
 REF_OP_DECL(ref_ds41_span_rows);
 REF_OP_DECL(ref_router_sigmoid_group_topk);
 REF_OP_DECL(ref_swiglu_step);
+REF_OP_DECL(ref_swiglu_oss);
+REF_OP_DECL(ref_moe_bias_add);
 REF_OP_DECL(ref_dsa_pool);
 REF_OP_DECL(ref_dsa_query);
 REF_OP_DECL(ref_gemm_nt_f32);
@@ -169,6 +175,7 @@ REF_OP_DECL(ref_dequant_w4);
 
 /* ---- gemm and the vocabulary edges */
 REF_OP_DECL(ref_gemm_nt);
+REF_OP_DECL(ref_gemm_nt_multi);
 REF_OP_DECL(ref_gemm_nt_bias);
 REF_OP_DECL(ref_gemm_nt_q);
 REF_OP_DECL(ref_gemm_nt_q_bias);
@@ -195,6 +202,7 @@ REF_OP_DECL(ref_chan_stats);
  * (ref_sam_attn.cpp). */
 REF_OP_DECL(ref_sam_attn);
 REF_OP_DECL(ref_kv_store);
+REF_OP_DECL(ref_rmsnorm_kv_store);
 /* the store of a streamed group: the host mirror always, the ring slot when the block is
  * resident */
 REF_OP_DECL(ref_kv_store_streamed);
@@ -239,6 +247,7 @@ REF_OP_DECL(ref_flow_euler);
 REF_OP_DECL(ref_kd_input);
 REF_OP_DECL(ref_kd_step);
 REF_OP_DECL(ref_rms_mod);
+REF_OP_DECL(ref_rms_mod_had_quant_i8g);
 REF_OP_DECL(ref_flow_x0_step);
 REF_OP_DECL(ref_flow_res_multistep);
 /* ref_video.cpp */
@@ -423,6 +432,8 @@ REF_OP_DECL(ref_mhc_head);
 REF_OP_DECL(ref_multimax);
 REF_OP_DECL(ref_router_ernie_topk);
 REF_OP_DECL(ref_vha_postmix);
+REF_OP_DECL(ref_vha_postmix_partial);
+REF_OP_DECL(ref_vha_postmix_finish);
 REF_OP_DECL(ref_hca_compress);
 REF_OP_DECL(ref_hca_attn);
 REF_OP_DECL(ref_dsa_index_store);

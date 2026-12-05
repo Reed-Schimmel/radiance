@@ -833,16 +833,23 @@ const RadBatch* VideoDriver::pick_pass_locked(int step) {
         if (decl_.audio_channels > 0 && !j.audio_done) return build_audio(j, step);
         if (j.chunk < j.n_chunks) return build_chunk(j, step);
     }
-    /* 2. The encodes of an admitted request's media, before its prompt. */
+    /* 2. The encodes of an admitted request's media, before its prompt. The VAE encoders write to
+     * shared persistent slots (not per-lane), so a younger request with media waits until every
+     * older request with media has finished denoising. */
+    bool enc_busy = false;
     for (auto& jp : jobs_) {
         Job& j = *jp;
-        if (!j.admitted || j.failed || j.cond_done) continue;
-        if (j.enc_next < j.enc_pre) return build_encode(j, step);
+        if (!j.admitted || j.failed) continue;
+        if (!j.cond_done && j.enc_next < j.enc_pre) {
+            if (!enc_busy) return build_encode(j, step);
+        }
+        if (!j.enc_q.empty() && j.step < j.sched.steps) enc_busy = true;
     }
-    /* 3. A prompt. */
+    /* 3. A prompt (once any pre-prompt media encodes for this job are done). */
     for (auto& jp : jobs_) {
         Job& j = *jp;
-        if (j.admitted && !j.failed && !j.cond_done) return build_cond(j, step);
+        if (j.admitted && !j.failed && !j.cond_done && j.enc_next >= j.enc_pre)
+            return build_cond(j, step);
     }
     /* 4. The oldest lane's next step, or its upscale once its small steps are done, and after it
      * the keyframes again at the full size. */

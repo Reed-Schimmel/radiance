@@ -310,6 +310,84 @@ AVX_KERNEL(vha_postmix) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ vha_postmix_partial, vha_postmix_finish
+ *
+ * The two halves of vha_postmix for a rank holding a range of the heads. The mix is I + V U^T, so
+ * head i's row is x_i + sum_k V[i,k] * (sum_j U[j,k] * x_j), and the sum over j runs over heads a
+ * rank need not hold. `partial` is that inner sum over the heads this rank holds: rank * head_dim
+ * f32 a token, which the world adds and `finish` folds back into the rank's own rows. The pair is
+ * not bit-identical to the whole op, which rounds I + V U^T to the activation dtype one head pair
+ * at a time and then mixes; these carry the low-rank product in f32 and round once at the end. */
+AVX_KERNEL(vha_postmix_partial) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = rad_arg_in(a, 0), *u = rad_arg_in(a, 1), *part = rad_arg_in(a, 2);
+    if (!is_fdt(x->dtype) || u->dtype != x->dtype) return RAD_E_DTYPE;
+    if (part->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int64_t M_t = x->rank >= 2 ? x->shape[0] : 0, M_p = p_int(a, "M", M_t),
+                  M = std::min(M_t, M_p);
+    const int64_t heads = p_int(a, "heads", 0), hd = p_int(a, "head_dim", 0),
+                  rk = p_int(a, "rank", 0);
+    if (M_t <= 0 || M_p <= 0 || M <= 0) return RAD_E_SHAPE;
+    if (heads < 1 || hd < 1 || rk < 1) return RAD_E_SHAPE;
+    int64_t x_rs = 0, x_hs = 0, p_rs = 0, p_hs = 0;
+    if (!parse_head_mat(x, M, heads, hd, &x_rs, &x_hs)) return RAD_E_SHAPE;
+    if (!parse_head_mat(part, M, rk, hd, &p_rs, &p_hs)) return RAD_E_SHAPE;
+    if (u->rank != 2 || u->shape[0] != heads || u->shape[1] != rk || u->stride[1] < 1 ||
+        u->stride[0] < rk * u->stride[1])
+        return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(M * rk * heads * hd >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* pv = scratch_f32((size_t)(rk * hd));
+        float* xv = scratch_f32_b((size_t)hd);
+        for (int64_t k = 0; k < rk * hd; ++k) pv[k] = 0.0f;
+        for (int64_t j = 0; j < heads; ++j) {
+            row_to_f32(x->dtype, byte_at(x->data, x->dtype, m * x_rs + j * x_hs), xv, hd);
+            for (int64_t k = 0; k < rk; ++k)
+                vaxpy(pv + k * hd, ldt(u, j * u->stride[0] + k * u->stride[1]), xv, hd);
+        }
+        for (int64_t k = 0; k < rk; ++k)
+            row_from_f32(part->dtype, pv + k * hd,
+                         (void*)byte_at(part->data, part->dtype, m * p_rs + k * p_hs), hd);
+    }
+    return RAD_OK;
+}
+
+AVX_KERNEL(vha_postmix_finish) {
+    if (!rad_args_have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = rad_arg_in(a, 0), *v = rad_arg_in(a, 1), *part = rad_arg_in(a, 2),
+                    *out = rad_arg_in(a, 3);
+    if (x->data == out->data) return RAD_E_INVAL;
+    if (!is_fdt(x->dtype) || v->dtype != x->dtype || out->dtype != x->dtype) return RAD_E_DTYPE;
+    if (part->dtype != RAD_F32) return RAD_E_DTYPE;
+    const int64_t M_t = x->rank >= 2 ? x->shape[0] : 0, M_p = p_int(a, "M", M_t),
+                  M = std::min(M_t, M_p);
+    const int64_t heads = p_int(a, "heads", 0), hd = p_int(a, "head_dim", 0),
+                  rk = p_int(a, "rank", 0);
+    if (M_t <= 0 || M_p <= 0 || M <= 0) return RAD_E_SHAPE;
+    if (heads < 1 || hd < 1 || rk < 1) return RAD_E_SHAPE;
+    int64_t x_rs = 0, x_hs = 0, o_rs = 0, o_hs = 0, p_rs = 0, p_hs = 0;
+    if (!parse_head_mat(x, M, heads, hd, &x_rs, &x_hs)) return RAD_E_SHAPE;
+    if (!parse_head_mat(out, M, heads, hd, &o_rs, &o_hs)) return RAD_E_SHAPE;
+    if (!parse_head_mat(part, M, rk, hd, &p_rs, &p_hs)) return RAD_E_SHAPE;
+    if (v->rank != 2 || v->shape[0] != heads || v->shape[1] != rk || v->stride[1] < 1 ||
+        v->stride[0] < rk * v->stride[1])
+        return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(M * rk * heads * hd >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* acc = scratch_f32((size_t)hd);
+        for (int64_t i = 0; i < heads; ++i) {
+            row_to_f32(x->dtype, byte_at(x->data, x->dtype, m * x_rs + i * x_hs), acc, hd);
+            for (int64_t k = 0; k < rk; ++k) {
+                const float* pk = (const float*)byte_at(part->data, part->dtype, m * p_rs + k * p_hs);
+                vaxpy(acc, ldt(v, i * v->stride[0] + k * v->stride[1]), pk, hd);
+            }
+            row_from_f32(out->dtype, acc,
+                         (void*)byte_at(out->data, out->dtype, m * o_rs + i * o_hs), hd);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ hca_compress */
 AVX_KERNEL(hca_compress) {
     const RadTensor* kg = rad_arg_in(a, 0);
@@ -854,6 +932,8 @@ AVX_KERNEL(mla_attn_sparse) {
     if (kvd && *kvd) {
         if (!std::strcmp(kvd, "fp8_e4m3")) {
             if (kv->dtype != RAD_F8E4M3) return RAD_E_DTYPE;
+        } else if (!std::strcmp(kvd, "i8")) {
+            if (kv->dtype != RAD_I8) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "bf16")) {
             if (kv->dtype != RAD_BF16) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "f32") || !std::strcmp(kvd, "fp32")) {
@@ -872,8 +952,14 @@ AVX_KERNEL(mla_attn_sparse) {
     if (!parse_head_mat(q, M, heads, L, &q_rs, &q_hs)) return RAD_E_SHAPE;
     if (R > 0 && !parse_head_mat(qr, M, heads, R, &qr_rs, &qr_hs)) return RAD_E_SHAPE;
     if (!parse_head_mat(out, M, heads, L, &o_rs, &o_hs)) return RAD_E_SHAPE;
+    /* The int8 cache is kv_store_i8's row with head_dim (L + R) / 2: the token's L + R codes in
+     * order, then one f16 scale for each half (abi/rad_builder.h). */
+    const bool    i8  = kv->dtype == RAD_I8;
+    const int64_t hd  = (L + R) / 2;
+    const int64_t row = i8 ? 2 * hd + 4 : L + R;
+    if (i8 && ((L + R) % 2 != 0 || kv->rank != 4 || kv->shape[3] != row)) return RAD_E_SHAPE;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
-        kv->shape[3] < L + R || kv->stride[3] != 1 || kv->stride[2] < L + R ||
+        kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
         return RAD_E_SHAPE;
     if (slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 || slots->stride[1] < 1 ||
@@ -885,6 +971,17 @@ AVX_KERNEL(mla_attn_sparse) {
     const int64_t kv_ps = kv->stride[0], kv_ts = kv->stride[2];
     const int64_t sk_ds = sinks ? laststride(sinks) : 0;
     const int64_t W = L + R;
+    /* A key's first n elements as f32: decoded into `buf` for an int8 cache, else run_f32. */
+    auto key_f32 = [&](int64_t kb, int64_t n, float* buf) -> const float* {
+        if (!i8) return run_f32(kv, kb, n, buf);
+        const uint8_t* rp = (const uint8_t*)kv->data + kb;
+        uint16_t s0, s1;
+        std::memcpy(&s0, rp + 2 * hd, sizeof s0);
+        std::memcpy(&s1, rp + 2 * hd + 2, sizeof s1);
+        const float f0 = rad_f16_to_f32(s0), f1 = rad_f16_to_f32(s1);
+        for (int64_t c = 0; c < n; ++c) buf[c] = (float)(int8_t)rp[c] * (c < hd ? f0 : f1);
+        return buf;
+    };
 
     AVX_PARALLEL_FOR_IF(M * heads * L >= AVX_PAR_MIN / 64)
     for (int64_t rh = 0; rh < M * heads; ++rh) {
@@ -908,7 +1005,7 @@ AVX_KERNEL(mla_attn_sparse) {
                 ((const int32_t*)slots->data)[r * slots->stride[0] + k * slots->stride[1]];
             if (sl < 0 || sl >= max_slots) continue;
             const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
-            const float* kf = run_f32(kv, kb, W, kr);
+            const float* kf = key_f32(kb, W, kr);
             float dot = vdot(qv, kf, L);
             if (R > 0) dot += vdot(qv + L, kf + L, R);
             const float sc = dot * scale;
@@ -929,7 +1026,7 @@ AVX_KERNEL(mla_attn_sparse) {
         for (size_t i = 0; i < off.size(); ++i) {
             const float wgt = sc_exp(scores[i] - mx);
             den += wgt;
-            vaxpy(acc, wgt, run_f32(kv, off[i], L, kr), L);
+            vaxpy(acc, wgt, key_f32(off[i], L, kr), L);
         }
         const float inv = 1.0f / den;
         for (int64_t c = 0; c < L; ++c) acc[c] *= inv;

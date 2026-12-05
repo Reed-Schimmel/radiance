@@ -48,6 +48,16 @@ const RadConstraint kMlaI8C[] = {
     RAD_CEQ("block_size", 4), RAD_CIN("dtype", "bf16"), RAD_CIN("kv_dtype", "i8"),
 };
 
+/* mla_attn's band at the rotated int6 latent cache: the i8 geometry with the cache as
+ * abi/rad_kv_i4r.h's two 256-wide rotated halves (388-byte rows at latent 512). The wave form only;
+ * libr4d declines i6r at the shape, so a deployment without this plugin fails at declare rather
+ * than reading the cache as bf16. */
+const RadConstraint kMlaI6rC[] = {
+    RAD_CGE("M", 1),       RAD_CLE("M", 65535),   RAD_CEQ("latent_dim", 512),
+    RAD_CGE("heads", 1),   RAD_CLE("heads", 64),  RAD_CGE("blocks", 1),
+    RAD_CEQ("block_size", 4), RAD_CIN("dtype", "bf16"), RAD_CIN("kv_dtype", "i6r"),
+};
+
 RadOpdDesc desc(uint32_t dt, int64_t rows, int64_t cols) {
     RadOpdDesc d;
     std::memset(&d, 0, sizeof d);
@@ -106,6 +116,26 @@ RadKernelInfo rad_glm_mla_i8_row(RadLaunchFn launch, RadScratchFn scratch) {
     r.priority = 100;
     r.constraints = kMlaI8C;
     r.n_constraints = (int)(sizeof kMlaI8C / sizeof kMlaI8C[0]);
+    r.launch = launch;
+    r.scratch = scratch;
+    return r;
+}
+
+RadKernelInfo rad_glm_mla_i6r_row(RadLaunchFn launch, RadScratchFn scratch) {
+    RadKernelInfo r{};
+    r.name = "glm_mla_attn_i6rkv";
+    r.op = "mla_attn";
+    r.family = "attn";
+    r.computes = "absorbed MLA over a rotated int6 latent cache: the query's two halves rotated "
+                 "once, a wave a (row, head), each key decoded from its nibble and high-pair planes "
+                 "by its half's f16 scale for the score and the rotated value sum, the output half "
+                 "un-rotated once";
+    r.shape = "latent_dim=512, heads<=64, block_size=4, cache rows of 388 bytes";
+    r.dtypes = "bf16 Q/output, i6r cache (two rotated halves and two f16 scales a row), f32 softmax";
+    r.domain = RAD_DOMAIN_DEVICE;
+    r.priority = 100;
+    r.constraints = kMlaI6rC;
+    r.n_constraints = (int)(sizeof kMlaI6rC / sizeof kMlaI6rC[0]);
     r.launch = launch;
     r.scratch = scratch;
     return r;

@@ -322,9 +322,21 @@ __global__ void halo_ar_gather_hc_write_kernel(
 // The IPC handle goes into a caller-owned buffer of HALO_AR_HANDLE_BYTES so this stays a C ABI.
 static_assert(sizeof(hipIpcMemHandle_t) <= HALO_AR_HANDLE_BYTES, "ipc handle larger than the ABI buffer");
 
+// The memory class of the peer scratch and flags. Fine-grained everywhere but gfx110x. On gfx110x
+// (RDNA 3 discrete) the first request of a two-card run hung both cards spinning on the peer flag
+// (issue #742, 2x RX 7900 XTX, tp 2); hipDeviceMallocUncached keeps the P2P all-reduce working.
+static unsigned int halo_ar_peer_flags() {
+  int dev = 0;
+  hipDeviceProp_t pr;
+  if (hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&pr, dev) == hipSuccess &&
+      std::strncmp(pr.gcnArchName, "gfx110", 6) == 0)
+    return hipDeviceMallocUncached;
+  return hipDeviceMallocFinegrained;
+}
+
 long halo_ar_ipc_alloc(long size, int finegrained, char* out_handle, int* out_len) {
   void* p = nullptr;
-  if (finegrained) HIPOK(hipExtMallocWithFlags(&p, size, hipDeviceMallocFinegrained));
+  if (finegrained) HIPOK(hipExtMallocWithFlags(&p, size, halo_ar_peer_flags()));
   else HIPOK(hipMalloc(&p, size));
   HIPOK(hipMemset(p, 0, size));
   // The zeroes must land before the pointer reaches a peer, or its first push or flag store could

@@ -1855,9 +1855,13 @@ int main(int argc, char** argv) {
             for (int k = 0; k < L.enc.n_planes; ++k) {
                 const std::vector<const SrcTensor*>& src = k == 0 ? L.src.pieces : L.src.scales;
                 const int64_t pb = w.plane_bytes(idx, k);
-                /* An imported weight is re-laid row by row (ckpt_plane_rows); its bytes are not
-                 * the plane's. */
-                if (!L.src.imported && (L.src.concat_dim == 0 || src.size() == 1)) {
+                /* An imported, padded, or LoRA-adapted weight is re-laid / padded / patched row by
+                 * row (ckpt_plane_rows); its raw bytes are not the plane's. */
+                const bool has_lora =
+                    k == 0 && std::any_of(src.begin(), src.end(),
+                                          [](const SrcTensor* s) { return s && !s->loras.empty(); });
+                if (!L.src.imported && !L.src.padded && !has_lora &&
+                    (L.src.concat_dim == 0 || src.size() == 1)) {
                     /* Pieces that share one scale tensor (shards under `X.weight_scale`) have
                      * that one plane, written once. */
                     const bool shared = k > 0 && std::all_of(src.begin(), src.end(),

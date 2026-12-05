@@ -144,9 +144,9 @@ struct Gemma4HeadT {
         rad_buf     q = 0, attn = 0;
         rad_weight  w_norm = 0, w_qn = 0, w_post = 0, w_fnorm = 0, w_fpost = 0, w_scalar = 0;
         LinearT     ln_q{}, ln_o{}, ln_gu{}, ln_down{};
-        rad_op      op_norm = 0, op_qn = 0, op_rq = 0, op_attn = 0, op_ar = 0, op_post = 0,
-                    op_add = 0, op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0,
-                    op_scale = 0;
+        rad_op      op_norm = 0, op_qn = 0, op_rq = 0, op_qnr = 0, op_attn = 0, op_ar = 0,
+                    op_post = 0, op_add = 0, op_fnorm = 0, op_j_am = 0, op_act = 0, op_far = 0,
+                    op_fpost = 0, op_fadd = 0, op_scale = 0, op_j_ma = 0;
     };
 
     Geom    g{};
@@ -393,6 +393,19 @@ struct Gemma4HeadT {
                                       RAD_STR("ladder", L.cls.head_ladder ? "head" : "rotary")),
                            RAD_NOWEIGHTS),
                          {L.q}, {L.q});
+            const bool qnr_hd_ok = L.cls.head_dim == 128 || L.cls.head_dim == 256 || L.cls.head_dim == 512;
+            if (!g.rope_mc && g.yarn.factor == 0.0f && std::strcmp(g.dtype, "bf16") == 0 && qnr_hd_ok &&
+                rad_op_declared(b, "q_norm_rope")) {
+                L.op_qnr = rw(b, RAD_OP(b, "q_norm_rope",
+                                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", L.cls.head_dim),
+                                           RAD_INT("n_head", L.cls.n_head), RAD_F64("theta", L.cls.theta),
+                                           RAD_F64("eps", eps), RAD_F64("scale", L.cls.scale),
+                                           RAD_STR("mode", "neox"), RAD_INT("rotary_dim", L.cls.n_rot),
+                                           RAD_STR("ladder", L.cls.head_ladder ? "head" : "rotary"),
+                                           RAD_F64("wadd", 0.0), RAD_STR("dtype", g.dtype)),
+                                RAD_WEIGHTS(L.w_qn)),
+                              {L.q}, {L.q});
+            }
             L.op_attn = rw(b, RAD_OP(b, "attn_paged",
                              RAD_PARAMS(RAD_RANGE("q_len", 1, 1), RAD_INT("head_dim", L.cls.head_dim),
                                         RAD_INT("gqa", L.cls.gqa()), RAD_INT("causal", 1),
@@ -430,6 +443,31 @@ struct Gemma4HeadT {
         w_lm = decl_w(b, nm.f("mtp.output.weight"), weight_codes_dtype(b, nm.f("mtp.output.weight"), RAD_BF16),
                       {g.n_vocab, n}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_layer((int)(base + n_l)));
         op_norm = norm(w_norm, b_x, b_hd);
+        if (g.world == 2 && g.wire_exact && std::strcmp(g.dtype, "bf16") == 0 &&
+            (n % 8) == 0 && n <= 30720 && rad_op_declared(b, "ar_sandwich_rmsnorm")) {
+            auto decl_j = [&](rad_weight w_next, rad_weight w_post, rad_weight w_sc, rad_buf y_out) {
+                const RadParam pj[] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                        RAD_F64("eps", eps), RAD_INT("world_size", g.world),
+                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", 0.0) };
+                const rad_weight ws[3] = { w_next, w_post, w_sc };
+                const int nw = w_sc ? 3 : 2;
+                rad_op op = rad_decl_op(b, "ar_sandwich_rmsnorm", pj, (int)(sizeof pj / sizeof pj[0]), ws, nw);
+                if (op) {
+                    const rad_buf rd[2] = { b_h, b_x };
+                    const rad_buf wr[3] = { b_h, b_x, y_out };
+                    rad_op_reads (b, op, rd, 2);
+                    rad_op_writes(b, op, wr, y_out == b_h ? 2 : 3);
+                }
+                return op;
+            };
+            for (int64_t l = 0; l < n_l; ++l) {
+                HLayer& L = layers[(size_t)l];
+                L.op_j_am = decl_j(L.w_fnorm, L.w_post, 0, b_h);
+                const rad_weight w_nx = (l + 1 < n_l) ? layers[(size_t)(l + 1)].w_norm : w_norm;
+                const rad_buf    y_nx = (l + 1 < n_l) ? b_h : b_hd;
+                L.op_j_ma = decl_j(w_nx, L.w_fpost, L.w_scalar, y_nx);
+            }
+        }
         op_logits = rw(b, RAD_OP(b, "logits_gemm",
                          RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_vocab", g.n_vocab),
                                     RAD_INT("n_embd", n), RAD_STR("dtype", g.dtype)),
@@ -483,12 +521,19 @@ struct Gemma4HeadT {
         RAD_ISSUE_N(c, op_ecopy, T, brows(b_e, T), bcol(b_c, 0, n_trunk, T));
         ln_pre.step(c, b_c, b_x, T);
 
-        for (const HLayer& L : layers) {
+        bool entry_normed = false;
+        for (size_t li = 0; li < layers.size(); ++li) {
+            const HLayer& L = layers[li];
+            const bool last = (li + 1 == layers.size());
             const RadKVGroupBatch* kvb = kv_batch(batch, L.kv);
-            RAD_ISSUE(c, L.op_norm, brows(b_x, T), RAD_W(L.w_norm), brows(b_h, T));
+            if (!entry_normed) RAD_ISSUE(c, L.op_norm, brows(b_x, T), RAD_W(L.w_norm), brows(b_h, T));
             L.ln_q.step(c, b_h, L.q, T);
-            RAD_ISSUE_N(c, L.op_qn, T * L.cls.n_head, brows(L.q, T), RAD_W(L.w_qn), brows(L.q, T));
-            RAD_ISSUE(c, L.op_rq, brows(L.q, T), rope_posmc(g, batch, T));
+            if (L.op_qnr) {
+                RAD_ISSUE(c, L.op_qnr, brows(L.q, T), rope_posmc(g, batch, T), RAD_W(L.w_qn));
+            } else {
+                RAD_ISSUE_N(c, L.op_qn, T * L.cls.n_head, brows(L.q, T), RAD_W(L.w_qn), brows(L.q, T));
+                RAD_ISSUE(c, L.op_rq, brows(L.q, T), rope_posmc(g, batch, T));
+            }
             RAD_ISSUE_N(c, L.op_attn, batch->max_q_len,
                         brows(L.q, T), kv_cache(L.kv, L.trunk_layer),
                         praw2(kvb ? kvb->block_table : nullptr, RAD_I32, batch->n_seq,
@@ -498,21 +543,34 @@ struct Gemma4HeadT {
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(L.attn, T));
             L.ln_o.step(c, L.attn, b_h, T);
-            if (L.op_ar) RAD_ISSUE_N(c, L.op_ar, T * n, brows(b_h, T), RAD_NONE);
-            RAD_ISSUE_N(c, L.op_post, T, brows(b_h, T), RAD_W(L.w_post), brows(b_h, T));
-            RAD_ISSUE(c, L.op_add, brows(b_x, T), brows(b_h, T), brows(b_x, T));
-
-            RAD_ISSUE(c, L.op_fnorm, brows(b_x, T), RAD_W(L.w_fnorm), brows(b_h, T));
+            if (L.op_j_am) {
+                RAD_ISSUE_N(c, L.op_j_am, T, brows(b_h, T), brows(b_x, T), RAD_W(L.w_fnorm),
+                            brows(b_h, T), RAD_W(L.w_post), RAD_NONE);
+            } else {
+                if (L.op_ar) RAD_ISSUE_N(c, L.op_ar, T * n, brows(b_h, T), RAD_NONE);
+                RAD_ISSUE_N(c, L.op_post, T, brows(b_h, T), RAD_W(L.w_post), brows(b_h, T));
+                RAD_ISSUE(c, L.op_add, brows(b_x, T), brows(b_h, T), brows(b_x, T));
+                RAD_ISSUE(c, L.op_fnorm, brows(b_x, T), RAD_W(L.w_fnorm), brows(b_h, T));
+            }
             L.ln_gu.step(c, b_h, b_gu, T);
             RAD_ISSUE(c, L.op_act, brows(b_gu, T), brows(b_ffn, T));
             L.ln_down.step(c, b_ffn, b_h, T);
-            if (L.op_far) RAD_ISSUE_N(c, L.op_far, T * n, brows(b_h, T), RAD_NONE);
-            RAD_ISSUE_N(c, L.op_fpost, T, brows(b_h, T), RAD_W(L.w_fpost), brows(b_h, T));
-            RAD_ISSUE(c, L.op_fadd, brows(b_x, T), brows(b_h, T), brows(b_x, T));
-            RAD_ISSUE(c, L.op_scale, brows(b_x, T), RAD_W(L.w_scalar), brows(b_x, T));
+            if (L.op_j_ma) {
+                const rad_weight w_nx = !last ? layers[li + 1].w_norm : w_norm;
+                const rad_buf    y_nx = !last ? b_h : b_hd;
+                RAD_ISSUE_N(c, L.op_j_ma, T, brows(b_h, T), brows(b_x, T), RAD_W(w_nx),
+                            brows(y_nx, T), RAD_W(L.w_fpost), RAD_W(L.w_scalar));
+                entry_normed = true;
+            } else {
+                if (L.op_far) RAD_ISSUE_N(c, L.op_far, T * n, brows(b_h, T), RAD_NONE);
+                RAD_ISSUE_N(c, L.op_fpost, T, brows(b_h, T), RAD_W(L.w_fpost), brows(b_h, T));
+                RAD_ISSUE(c, L.op_fadd, brows(b_x, T), brows(b_h, T), brows(b_x, T));
+                RAD_ISSUE(c, L.op_scale, brows(b_x, T), RAD_W(L.w_scalar), brows(b_x, T));
+                entry_normed = false;
+            }
         }
 
-        RAD_ISSUE(c, op_norm, brows(b_x, T), RAD_W(w_norm), brows(b_hd, T));
+        if (!entry_normed) RAD_ISSUE(c, op_norm, brows(b_x, T), RAD_W(w_norm), brows(b_hd, T));
         RAD_ISSUE_N(c, op_logits, T, brows(b_hd, T), RAD_W(w_lm), brows(logits, T));
         if (op_cap) RAD_ISSUE_N(c, op_cap, T, brows(logits, T), brows(logits, T));
         ln_post.step(c, b_hd, b_hn, T);

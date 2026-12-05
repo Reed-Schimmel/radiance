@@ -346,7 +346,7 @@ void r4d_ar_oneshot_3rank_exact(long peer_scratch0, long peer_scratch1,
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub);
+                                long pub, long chain = 0);
 void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                 long peer_flags0, long peer_flags1, long peer_flags2,
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
@@ -803,6 +803,15 @@ int  r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long peer_scra
                           float mult, int rank, long stream, int nblocks, int drain, int acq,
                           int pub, long gate, long gate_ctr, long tail_ctr, int tail_nbt,
                           int chain);
+// The same at three ranks (two peers): the fold is the three-rank one-shot's, ascending rank.
+int  r4d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                          long peer_flags1, long my_scratch, long my_flags, long seq_ctrs,
+                          long slot_stride16, long x, long h, long hp, long post, long ptp,
+                          long comb, long cbp, long out, long op, long pre, long pp, long pst,
+                          long xc, long xc_ld, long w, int w_f32, long y, long y_ld, int M, int n,
+                          int hc, float eps, float wadd, float mult, int rank, long stream,
+                          int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
+                          long tail_ctr, int tail_nbt, int chain);
 
 // ---- sampling ----------------------------------------------------------------------------------
 //

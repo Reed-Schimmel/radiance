@@ -35,7 +35,7 @@ struct Route {
     const int32_t* sorted;
     const int32_t* off;
     uint16_t* Y;
-    uint32_t T, N, n_expert, top_k, a_ld, as_ld, y_ld, a_group, a_sorted;
+    uint32_t T, N, n_expert, top_k, a_ld, as_ld, y_ld, a_group, a_sorted, parts, cshift;
 };
 /* One class of experts: entry e of the weight and scale tables (a pointer array where the
  * stride is 0, else a stacked plane), `w_ld` bytes a weight row, `s_ld` an E4M3 scale a row and
@@ -209,6 +209,210 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
         if (r < cnt) R.Y[(size_t)(y + r) * R.y_ld + n0 + col] = halo::f32_to_bf16(acc[r]);
 }
 
+typedef uint32_t v4u __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ Cls pick4(const Cls& c0, const Cls& c1, const Cls& c2, const Cls& c3,
+                                     uint32_t ex, uint32_t cshift) {
+    const uint32_t cls = ex & ((1u << cshift) - 1u);
+    return cls == 0u ? c0 : cls == 1u ? c1 : cls == 2u ? c2 : c3;
+}
+
+/* Int8 routed-expert decode GEMV (i8a8 / i8a8h): each wave splits into 4 sub-groups of 8 lanes,
+ * each sub-group streaming a full 128-byte K-block via 8 coalesced global_load_b128 reads across
+ * RPG output rows and dotting against the active run's staged activation via v_dot4_i32_i8.
+ * K-blocks start at (ex + block_n0 / 128) % nkb and fold with the exact same scale factor as
+ * moe_gemm_q_kernel<5>, matching the WMMA prefill/decode forms bit-for-bit. */
+template <uint32_t MR, uint32_t D, uint32_t NW, uint32_t RPG>
+__device__ __forceinline__ void i8_gemv_body(const Route& R, const Cls& c0, const Cls& c1,
+                                             const Cls& c2, const Cls& c3) {
+    constexpr uint32_t kNthr = NW * kWave;
+    constexpr uint32_t kWaveCols = 4u * RPG;
+    constexpr uint32_t kBlkCols = NW * kWaveCols;
+    extern __shared__ __attribute__((aligned(16))) uint8_t smem[];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid / kWave, lane = tid & (kWave - 1u);
+    const uint32_t g_id = lane >> 3, p = lane & 7u;
+    const uint32_t y = blockIdx.x;
+    const uint32_t blk_n0 = blockIdx.y * kBlkCols;
+    const uint32_t live = (uint32_t)halo_ldg(R.off + R.n_expert);
+    if (y >= live) {
+        if (y == live && blk_n0 < R.N) {
+            const uint32_t nr = R.T - live;
+            for (uint32_t idx = tid; idx < nr * kBlkCols; idx += kNthr) {
+                const uint32_t r = idx / kBlkCols, c = idx - r * kBlkCols;
+                if (blk_n0 + c < R.N) R.Y[(size_t)(live + r) * R.y_ld + blk_n0 + c] = 0u;
+            }
+        }
+        return;
+    }
+    const uint32_t ex = expert_of(R.off, R.n_expert, y);
+    const uint32_t run_start = (uint32_t)halo_ldg(R.off + ex);
+    if (((y - run_start) % MR) != 0u) return;
+    const uint32_t r1 = (uint32_t)halo_ldg(R.off + ex + 1u);
+    const uint32_t rem = r1 - y;
+    const uint32_t cnt = rem < MR ? rem : MR;
+
+    const Cls C = pick4(c0, c1, c2, c3, ex, R.cshift);
+    const uint32_t fy = R.N / R.parts, fc = C.n / R.parts;
+    const uint32_t part = blk_n0 / fy, j0 = blk_n0 - part * fy;
+    if (j0 >= fc) {
+        for (uint32_t idx = tid; idx < cnt * kBlkCols; idx += kNthr) {
+            const uint32_t r = idx / kBlkCols, c = idx - r * kBlkCols;
+            R.Y[(size_t)(y + r) * R.y_ld + blk_n0 + c] = 0u;
+        }
+        return;
+    }
+
+    int32_t tok[MR];
+    bool any_live = false;
+#pragma unroll
+    for (uint32_t r = 0; r < MR; ++r) {
+        if (r < cnt) {
+            if (R.a_sorted) {
+                tok[r] = (int32_t)(y + r);
+            } else {
+                const int32_t f = halo_ldg(R.sorted + y + r);
+                tok[r] = f >= 0 ? f / (int32_t)R.top_k : -1;
+            }
+        } else {
+            tok[r] = -1;
+        }
+        any_live = any_live || (tok[r] >= 0);
+    }
+    if (!any_live) {
+        for (uint32_t idx = tid; idx < cnt * kBlkCols; idx += kNthr) {
+            const uint32_t r = idx / kBlkCols, c = idx - r * kBlkCols;
+            R.Y[(size_t)(y + r) * R.y_ld + blk_n0 + c] = 0u;
+        }
+        return;
+    }
+
+    const uint32_t K = C.k, nkb = K / 128u;
+    const uint32_t agsh = R.a_group == 256u ? 1u : 0u;
+    const uint32_t nsc = K / R.a_group;
+    int8_t* sa = (int8_t*)smem;
+    float* ss = (float*)(smem + (size_t)MR * K);
+
+    const uint32_t k16 = K / 16u;
+    for (uint32_t i = tid; i < cnt * k16; i += kNthr) {
+        const uint32_t r = i / k16, o = i - r * k16;
+        const int32_t t = tok[r];
+        v4u v = { 0u, 0u, 0u, 0u };
+        if (t >= 0) v = halo_ldg((const v4u*)(R.A + (size_t)t * R.a_ld + o * 16u));
+        *(v4u*)(sa + (size_t)r * K + o * 16u) = v;
+    }
+    for (uint32_t i = tid; i < cnt * nsc; i += kNthr) {
+        const uint32_t r = i / nsc, j = i - r * nsc;
+        const int32_t t = tok[r];
+        ss[i] = t >= 0 ? halo_ldg(R.As + (size_t)t * R.as_ld + j) : 0.0f;
+    }
+
+    const uint32_t eidx = ex >> R.cshift;
+    const uint8_t* Wp = C.w_s0 == 0 ? (const uint8_t*)halo_ldg(C.w + eidx)
+                                    : (const uint8_t*)C.w + (size_t)eidx * C.w_s0;
+    const uint16_t* Wsp = C.s_s0 == 0 ? (const uint16_t*)halo_ldg(C.s + eidx)
+                                      : (const uint16_t*)((const uint8_t*)C.s + (size_t)eidx * C.s_s0);
+    const uint32_t wn0 = part * fc + j0 + wave * kWaveCols;
+    const uint8_t* wrow[RPG];
+    const uint16_t* wsrow[RPG];
+#pragma unroll
+    for (uint32_t q = 0; q < RPG; ++q) {
+        const uint32_t wn = wn0 + q * 4u + g_id;
+        wrow[q] = Wp + (size_t)wn * C.w_ld + p * 16u;
+        wsrow[q] = Wsp + (size_t)wn * C.s_ld;
+    }
+
+    const uint32_t gstep = (nkb % 3u) != 0u ? 3u : 1u;
+    const uint32_t rot = (ex + blockIdx.y * NW + wave + g_id * gstep) % nkb;
+    auto kmap = [&](uint32_t step) -> uint32_t {
+        const uint32_t q = step + rot;
+        return q < nkb ? q : q - nkb;
+    };
+    struct Slot {
+        v4u w[RPG];
+        uint16_t ws[RPG];
+    };
+    auto load_slot = [&](Slot& s, uint32_t step) {
+        const uint32_t gk = kmap(step);
+#pragma unroll
+        for (uint32_t q = 0; q < RPG; ++q) {
+            s.w[q] = halo_ldg((const v4u*)(wrow[q] + (size_t)gk * 128u));
+            s.ws[q] = halo_ldg(wsrow[q] + gk);
+        }
+    };
+
+    /* Issue the first D weight prefetches before the LDS-only barrier so DRAM traffic overlaps
+     * with the activation staging sync. */
+    Slot slot[D];
+#pragma unroll
+    for (uint32_t d = 0; d < D; ++d) load_slot(slot[d], d < nkb ? d : nkb - 1u);
+    lds_barrier();
+
+    float acc[RPG][MR];
+#pragma unroll
+    for (uint32_t q = 0; q < RPG; ++q)
+#pragma unroll
+        for (uint32_t r = 0; r < MR; ++r) acc[q][r] = 0.0f;
+
+    for (uint32_t kb0 = 0; kb0 < nkb; kb0 += D) {
+#pragma unroll
+        for (uint32_t d = 0; d < D; ++d) {
+            const uint32_t kb = kb0 + d;
+            if (kb >= nkb) break;
+            const uint32_t gk = kmap(kb);
+            const uint32_t sidx = gk >> agsh;
+            float wsc[RPG];
+#pragma unroll
+            for (uint32_t q = 0; q < RPG; ++q)
+                wsc[q] = halo_fp8::bscale((uint32_t)slot[d].ws[q]) * 0x1p16f;
+#pragma unroll
+            for (uint32_t r = 0; r < MR; ++r) {
+                if (r >= cnt) break;
+                if constexpr (MR > 1u) {
+                    if (tok[r] < 0) continue;
+                }
+                const v4u a = *(const v4u*)(sa + (size_t)r * K + gk * 128u + p * 16u);
+                const float asc = ss[r * nsc + sidx];
+#pragma unroll
+                for (uint32_t q = 0; q < RPG; ++q) {
+                    int32_t dot = 0;
+                    dot = __builtin_amdgcn_sudot4(true, (int)slot[d].w[q][0], true, (int)a[0], dot, false);
+                    dot = __builtin_amdgcn_sudot4(true, (int)slot[d].w[q][1], true, (int)a[1], dot, false);
+                    dot = __builtin_amdgcn_sudot4(true, (int)slot[d].w[q][2], true, (int)a[2], dot, false);
+                    dot = __builtin_amdgcn_sudot4(true, (int)slot[d].w[q][3], true, (int)a[3], dot, false);
+                    dot += (int32_t)halo_xor_lane_u32<4>((uint32_t)dot);
+                    dot += (int32_t)halo_xor_lane_u32<2>((uint32_t)dot);
+                    dot += (int32_t)halo_xor_lane_u32<1>((uint32_t)dot);
+                    acc[q][r] += ((float)dot * 0x1p-16f) * wsc[q] * asc;
+                }
+            }
+            if (kb0 + D < nkb) {
+                const uint32_t nxt = kb + D < nkb ? kb + D : nkb - 1u;
+                load_slot(slot[d], nxt);
+            }
+        }
+    }
+
+    if (p == 0u) {
+        const uint32_t wave_n0 = blk_n0 + wave * kWaveCols;
+#pragma unroll
+        for (uint32_t r = 0; r < MR; ++r) {
+            if (r >= cnt) break;
+#pragma unroll
+            for (uint32_t q = 0; q < RPG; ++q) {
+                R.Y[(size_t)(y + r) * R.y_ld + wave_n0 + q * 4u + g_id] = halo::f32_to_bf16(acc[q][r]);
+            }
+        }
+    }
+}
+
+template <uint32_t MR, uint32_t D, uint32_t NW, uint32_t RPG, class CH>
+__global__ __launch_bounds__(NW * kWave) void moe_i8_gemv_kernel(Route R, Cls c0, Cls c1, Cls c2, Cls c3) {
+    if (CH::on) halo_chain_wait();
+    i8_gemv_body<MR, D, NW, RPG>(R, c0, c1, c2, c3);
+    if (CH::on) halo_chain_done();
+}
+
 template <class CH>
 __global__ __launch_bounds__(kWaves * kWave) void moe_w4nl_gemv_kernel(Route R, Cls c0, Cls c1, Lv lv) {
     if (CH::on) halo_chain_wait();
@@ -320,9 +524,137 @@ int halo_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain) {
     R.y_ld = (uint32_t)y_ld;
     R.a_group = (uint32_t)a_group;
     R.a_sorted = a_sorted ? 1u : 0u;
+    R.parts = 1u;
+    R.cshift = 1u;
     const dim3 grid((unsigned)((N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)T), block(kWaves * kWave);
     const int rc = chain ? HALO_EMIT(stream, moe_w4nl_gemv_kernel<r4dchain>, grid, block, 0, R, cl[0], cl[1], lv)
                          : HALO_EMIT(stream, moe_w4nl_gemv_kernel<HaloUnchained>, grid, block, 0, R, cl[0], cl[1], lv);
+    if (rc != RAD_OK) return rc;
+    return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
+}
+
+/* Int8 routed-expert GEMV (moe_gemm_i8a8 / moe_gemm_i8a8_mod4) at decode / small verify heights
+ * (T <= 8 * top_k), supporting both parts == 1 (down) and parts >= 2 (gate_up), both a_order
+ * modes, and 2- or 4-class tables. Returns RAD_E_UNSUPPORTED with nothing launched if a shape
+ * falls outside the GEMV's band. */
+int halo_moe_i8a8_gemv(const RadArgs* a, RadStream stream, bool chain, int ncls) {
+    if (ncls != 2 && ncls != 4) return RAD_E_UNSUPPORTED;
+    const char* wdt = halo_gets(a, "dtype");
+    if (!wdt || (std::strcmp(wdt, "i8a8") && std::strcmp(wdt, "i8a8h"))) return RAD_E_UNSUPPORTED;
+    const RadTensor *A = halo_opt(a, 0), *As = halo_opt(a, 1),
+                    *sorted = halo_opt(a, 4), *off = halo_opt(a, 5),
+                    *Y = halo_opt(a, ncls == 4 ? 12 : 8);
+    const RadTensor* Wc[4] = { halo_opt(a, 2), halo_opt(a, 6),
+                               ncls == 4 ? halo_opt(a, 8) : nullptr,
+                               ncls == 4 ? halo_opt(a, 10) : nullptr };
+    const RadTensor* Wsc[4] = { halo_opt(a, 3), halo_opt(a, 7),
+                                ncls == 4 ? halo_opt(a, 9) : nullptr,
+                                ncls == 4 ? halo_opt(a, 11) : nullptr };
+    if (!A || !As || !sorted || !off || !Y) return RAD_E_UNSUPPORTED;
+    for (int q = 0; q < ncls; ++q)
+        if (!Wc[q] || !Wsc[q]) return RAD_E_UNSUPPORTED;
+
+    static const char* const kNk[4][2] = { { "N", "K" }, { "N_1", "K_1" }, { "N_2", "K_2" },
+                                           { "N_3", "K_3" } };
+    long long Nc[4] = { 0, 0, 0, 0 }, Kc[4] = { 0, 0, 0, 0 };
+    Nc[0] = halo_geti_or(a, "N", 0);
+    Kc[0] = halo_geti_or(a, "K", 0);
+    for (int q = 1; q < ncls; ++q) {
+        Nc[q] = halo_geti_or(a, ncls == 4 ? kNk[q][0] : "N_odd", Nc[0]);
+        Kc[q] = halo_geti_or(a, ncls == 4 ? kNk[q][1] : "K_odd", Kc[0]);
+    }
+    const long long parts = halo_geti_or(a, "parts", 1);
+    const long long n_expert = halo_geti_or(a, "n_expert", 0);
+    const long long top_k = halo_geti_or(a, "top_k", 0);
+    const long long group = halo_geti_or(a, "group", 128);
+    const long long a_group = halo_geti_or(a, "a_group", 128);
+    if (parts <= 0 || n_expert <= 0 || top_k <= 0 || group != 128) return RAD_E_UNSUPPORTED;
+    if (a_group != 128 && a_group != 256) return RAD_E_UNSUPPORTED;
+
+    long long N = 0, K = 0;
+    for (int q = 0; q < ncls; ++q) {
+        if (Nc[q] <= 0 || Kc[q] <= 0 || Nc[q] % (64 * parts) || Kc[q] % a_group)
+            return RAD_E_UNSUPPORTED;
+        if (Nc[q] > N) N = Nc[q];
+        if (Kc[q] > K) K = Kc[q];
+    }
+    if (A->dtype != RAD_I8 || As->dtype != RAD_F32 || Y->dtype != RAD_BF16 ||
+        sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        return RAD_E_UNSUPPORTED;
+    long long T = 0, M = 0, Ms = 0;
+    const long long y_ld = halo_rows_pitch(Y, N, &T);
+    const long long a_ld = halo_rows_pitch(A, K, &M);
+    const long long as_ld = halo_rows_pitch(As, K / a_group, &Ms);
+    if (y_ld < 0 || T <= 0 || a_ld < 0 || a_ld % 16 || M <= 0 || as_ld < 0 || Ms < M)
+        return RAD_E_UNSUPPORTED;
+    if (T > 8 * top_k) return RAD_E_UNSUPPORTED;
+    if (halo_numel(sorted) < T || halo_numel(off) < n_expert + 1) return RAD_E_UNSUPPORTED;
+    const char* ord = halo_gets(a, "a_order");
+    const bool a_sorted = ord && !std::strcmp(ord, "sorted");
+    if (ord && !a_sorted && std::strcmp(ord, "token")) return RAD_E_UNSUPPORTED;
+    if (M < (a_sorted ? T : (T + top_k - 1) / top_k) || !halo_aligned(A->data, 16))
+        return RAD_E_UNSUPPORTED;
+
+    Cls cl[4]{};
+    for (int q = 0; q < ncls; ++q) {
+        const long long cnt = (n_expert + ncls - 1 - q) / ncls;
+        long long wld = 0, sld = 0;
+        if (tab_of(Wc[q], (uint32_t)RAD_I8, 8, cnt, Nc[q], Kc[q], &cl[q].w, &cl[q].w_s0, &wld) != RAD_OK ||
+            tab_of(Wsc[q], (uint32_t)RAD_BF16, 16, cnt, Nc[q], Kc[q] / 128, &cl[q].s, &cl[q].s_s0, &sld) != RAD_OK ||
+            wld % 16)
+            return RAD_E_UNSUPPORTED;
+        cl[q].w_ld = (uint32_t)wld;
+        cl[q].s_ld = (uint32_t)sld;
+        cl[q].n = (uint32_t)Nc[q];
+        cl[q].k = (uint32_t)Kc[q];
+    }
+
+    const size_t row_bytes = (size_t)K + (size_t)(K / a_group) * sizeof(float);
+    uint32_t mr = 1u;
+    if (T > 4 * top_k && 8u * row_bytes <= 32768u) mr = 8u;
+    else if (T > top_k && 4u * row_bytes <= 32768u) mr = 4u;
+    else if (row_bytes > 32768u) return RAD_E_UNSUPPORTED;
+    const size_t smem = (size_t)mr * row_bytes;
+
+    Route R{};
+    R.A = (const int8_t*)A->data;
+    R.As = (const float*)As->data;
+    R.sorted = (const int32_t*)sorted->data;
+    R.off = (const int32_t*)off->data;
+    R.Y = (uint16_t*)Y->data;
+    R.T = (uint32_t)T;
+    R.N = (uint32_t)N;
+    R.n_expert = (uint32_t)n_expert;
+    R.top_k = (uint32_t)top_k;
+    R.a_ld = (uint32_t)a_ld;
+    R.as_ld = (uint32_t)as_ld;
+    R.y_ld = (uint32_t)y_ld;
+    R.a_group = (uint32_t)a_group;
+    R.a_sorted = a_sorted ? 1u : 0u;
+    R.parts = (uint32_t)parts;
+    R.cshift = ncls == 4 ? 2u : 1u;
+
+    int rc = RAD_E_UNSUPPORTED;
+#define I8MV_LAUNCH(MR_, D_, NW_, RPG_, CH_) \
+    HALO_EMIT(stream, (moe_i8_gemv_kernel<MR_, D_, NW_, RPG_, CH_>), \
+              dim3((unsigned)T, (unsigned)(N / (4 * NW_ * RPG_))), dim3(NW_ * kWave), smem, \
+              R, cl[0], cl[1], cl[2], cl[3])
+#define I8MV_CH(MR_, D_, NW_, RPG_) \
+    (chain ? I8MV_LAUNCH(MR_, D_, NW_, RPG_, r4dchain) \
+           : I8MV_LAUNCH(MR_, D_, NW_, RPG_, HaloUnchained))
+    if (mr == 1u) {
+        bool div128 = (N % (128 * parts)) == 0;
+        for (int q = 0; q < ncls; ++q) div128 = div128 && (Nc[q] % (128 * parts)) == 0;
+        if (K >= 1024)       rc = I8MV_CH(1u, 2u, 8u, 2u);
+        else if (div128)     rc = I8MV_CH(1u, 2u, 4u, 8u);
+        else                 rc = I8MV_CH(1u, 2u, 4u, 4u);
+    } else if (mr == 4u) {
+        rc = I8MV_CH(4u, 2u, 4u, 2u);
+    } else {
+        rc = I8MV_CH(8u, 2u, 4u, 2u);
+    }
+#undef I8MV_CH
+#undef I8MV_LAUNCH
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }

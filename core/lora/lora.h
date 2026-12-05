@@ -83,6 +83,10 @@ struct PackedSite {
     std::vector<uint16_t> a;       /* [R, K_r] bf16, zero rows past the module's rank in each block */
     std::vector<uint16_t> b;       /* [N_r, R] bf16, zero outside the module's rows / rank block */
     std::vector<float>    scale;   /* [N_r]: the module's alpha/r (alpha/sqrt(r) rsLoRA) on its rows */
+    std::vector<float>    r_scale; /* [R]: per-rank scale applied by lora_shrink (1.0f default) */
+    /* Optional per-rank adapter index [R] for scale-separable side-by-side generator stacks
+     * (0..M-1 for active ranks, -1 for unused). Empty when strengths are baked into `b`. */
+    std::vector<int16_t>  rank_adapter;
     int32_t pool = -1;
     bool    empty = true;          /* no module of this adapter lands in this pool */
     /* Packed compact (pack_modules): the ranks the modules take, from j = 0; R otherwise. */
@@ -181,7 +185,23 @@ struct AdModule {
     int64_t         rank = 0;
     double          alpha = 0.0;
     float           scale = 0.0f;
+    /* Optional [rank] adapter index map for scale-separable side-by-side stacks. */
+    const std::vector<int16_t>* rank_adapter = nullptr;
 };
+
+/* Compute per-rank f32 scale vector `out` (same length as `rank_adapter`) from `rank_adapter`
+ * (-1 = unused -> 0.0f; 0..M-1 -> (float)weights[idx]). */
+void fill_r_scale(const std::vector<int16_t>& rank_adapter, const std::vector<double>& weights,
+                  std::vector<float>* out);
+
+/* Check whether a VRAM slot holding `slot_adapters` (ordered (name, version) pairs) is an exact
+ * match or superset of `req_adapters` (at `req_weights`). On match, fills `out_weights` (length
+ * `slot_adapters.size()`) with `0.0` for any adapter in the slot omitted from the request, and
+ * sets `*exact` to true iff the sets have the same size. */
+bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& slot_adapters,
+                         const std::vector<std::pair<std::string, uint64_t>>& req_adapters,
+                         const std::vector<double>& req_weights,
+                         std::vector<double>* out_weights, bool* exact);
 
 /* load_adapter's second half, for any source of factors: `mods` (by name) packed into one
  * PackedSite per pool of `sites`, in the slot layout of the pool's sites. Fills info->modules and

@@ -49,6 +49,15 @@ extern "C" int rad_kernel_reference(int i) {
 #endif
 }
 
+extern "C" int rad_kernel_chain(int i) {
+#ifdef RAD_SPECHUB_WITH_DEVICE
+    return (i >= 0 && i < RAD_SPECHUB_N_OPS) ? 2 : 0;
+#else
+    (void)i;
+    return 0;
+#endif
+}
+
 extern "C" int rad_kernel_schema_count(void) { return rad_spechub_schema_count(); }
 extern "C" const RadOpSchema* rad_kernel_schema_at(int i) { return rad_spechub_schema_at(i); }
 

@@ -23,6 +23,7 @@
 #include "r4d_chain.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <type_traits>
 
@@ -147,21 +148,39 @@ __global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_m64(
     __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
   r4d_gemm_bf16_nt_m64_body<MT, true>(A, W, C, M, K, N, WV, SK, LDA, LDC);
 }
+/* The f32-output forms: an op whose `y` is an f32 plane (the Raon RDA's beta/delta/decay_low,
+ * which rda_v_scale reads in f32 while kda_update reads a bf16 rounding of them) gets an f32
+ * store, exactly like r4d_logits_wmma_kernel below. Launching the bf16 store over an f32 plane
+ * fills only the first half of the buffer and the consumer reads the untouched rest. */
+template <int MT>
+__global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_m64_kernel_f(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    float* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
+  r4d_gemm_bf16_nt_m64_body<MT, false, float>(A, W, C, M, K, N, WV, SK, LDA, LDC);
+}
+template <int MT>
+__global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_m64_f(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    float* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
+  r4d_gemm_bf16_nt_m64_body<MT, true, float>(A, W, C, M, K, N, WV, SK, LDA, LDC);
+}
 
 // grid = ceil(ceil(N/16)/WV) x ceil(ceil(M/16)/MB) blocks; block = WV*SK waves. MT = MB is
 // compile-time so the accumulators are sized exactly.
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                 int MB, long stream, bool chain, long long lda, long long ldc);
+                                 int MB, long stream, bool chain, long long lda, long long ldc,
+                                 bool f32_c);
 void r4d_gemm_bf16_nt_m64(long a, long w, long c, int M, int K, int N, int WV, int SK, int MB,
                           long stream) {
-  gemm_bf16_m64_launch(a, w, c, M, K, N, WV, SK, MB, stream, false, K, N);
+  gemm_bf16_m64_launch(a, w, c, M, K, N, WV, SK, MB, stream, false, K, N, false);
 }
 /* `chain`: the chained form (r4d_rad_gemm_bf16_m64 passes the row's parameter; M <= 64 always). */
 /* `lda` / `ldc`: the rows' pitches in elements (K and N for contiguous planes). A's fragments are
  * 8-byte loads, so its pitch is a multiple of 4; its offsets are 32-bit from each launch's base,
  * so a launch takes at most 2^32 / lda rows (r4d_bf16_gemm_chunk_rows_lda). */
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                 int MB, long stream, bool chain, long long lda, long long ldc) {
+                                 int MB, long stream, bool chain, long long lda, long long ldc,
+                                 bool f32_c) {
   if (M < 1) throw std::runtime_error("r4d gemm_bf16_nt_m64: M out of range");
   if (lda < K || ldc < N || lda % 4 || ldc > INT32_MAX)
     throw std::runtime_error("r4d gemm_bf16_nt_m64: row pitch unsupported");
@@ -182,13 +201,22 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
   auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
 #define LAUNCH(MT)                                                                                 \
-  hipLaunchKernelGGL((chain ? r4dchain_gemm_bf16_nt_m64<MT> : r4d_gemm_bf16_nt_m64_kernel<MT>),    \
-                     grid, block, smem, st, Ap, Wp, Cp, mm, K, N, WV, SK, (int)lda, (int)ldc)
+  do {                                                                                             \
+    if (f32_c)                                                                                     \
+      hipLaunchKernelGGL(                                                                          \
+          (chain ? r4dchain_gemm_bf16_nt_m64_f<MT> : r4d_gemm_bf16_nt_m64_kernel_f<MT>),           \
+          grid, block, smem, st, Ap, Wp, Cf, mm, K, N, WV, SK, (int)lda, (int)ldc);                \
+    else                                                                                           \
+      hipLaunchKernelGGL(                                                                          \
+          (chain ? r4dchain_gemm_bf16_nt_m64<MT> : r4d_gemm_bf16_nt_m64_kernel<MT>),               \
+          grid, block, smem, st, Ap, Wp, Cb, mm, K, N, WV, SK, (int)lda, (int)ldc);                \
+  } while (0)
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
     const int mm = (int)std::min<int64_t>(chunk, M - m0), mtiles = (mm + 15) / 16;
     dim3 grid((ntiles + WV - 1) / WV, (mtiles + MB - 1) / MB);
     auto Ap = (const unsigned short*)a + m0 * lda;
-    auto Cp = (__hip_bfloat16*)c + m0 * ldc;
+    auto Cb = (__hip_bfloat16*)c + m0 * ldc;
+    auto Cf = (float*)c + m0 * ldc;
     switch (MB) {
     case 1:
       LAUNCH(1);
@@ -258,6 +286,13 @@ extern "C" int r4d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     GemmOps g;
     int rc = gemm_ops(a, &g, 0, 0, /*pitched=*/1);
     if (rc != RAD_OK) return rc;
+    /* The row's contract is "bf16 A / W / C" — honour operand dtypes instead of reinterpreting
+     * them. A bf16 store into an f32 plane fills only the plane's first half, and reading an f32
+     * plane as bf16 pairs indexes the wrong elements: the consumer then computes from bytes no
+     * kernel ever wrote. (Raon RDA beta/delta/decay_low: the prefill-NaN source.) */
+    if (g.a->dtype != RAD_BF16 || g.b->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (g.y->dtype != RAD_BF16 && g.y->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    const bool f32_c = g.y->dtype == RAD_F32;
     if (!r4d_bf16_gemm_chunk_rows(g.M, g.N, g.K, 16, 16)) return R4D_NO(RAD_E_SHAPE);
     if (g.lda % 4 || g.ldc > INT32_MAX) return R4D_NO(RAD_E_STRIDE);
     Cfg c;
@@ -269,7 +304,7 @@ extern "C" int r4d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     R4D_TRY("gemm_bf16_nt_m64",
         gemm_bf16_m64_launch(r4d_addr(g.a), r4d_addr(g.b), r4d_addr(g.y),
                              (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb,
-                             (long)(uintptr_t)s, chain, g.lda, g.ldc));
+                             (long)(uintptr_t)s, chain, g.lda, g.ldc, f32_c));
     return RAD_OK;
 }
 

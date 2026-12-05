@@ -4,9 +4,12 @@
 #include "engine.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <sys/stat.h>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -175,6 +178,96 @@ TEST(validation_keeps_the_only_held_slot_and_rejects_present_incompatible_files)
     CHECK_EQ(engine.gen_lora_acquire({{"other", 1.0}}, &rejected_slot, &rejected, &note, &why), RAD_E_FULL);
     CHECK(!rejected);
     CHECK(first_hold.use_count() > 0);
+}
+
+TEST(superset_in_place_r_scale_update_and_unload_of_zeroed_adapter) {
+    tiny::TempDir dir("generator-lora-rscale-superset");
+    REQUIRE(dir.ok());
+    const std::string pipeline = dir / "pipeline", library = dir / "loras";
+    REQUIRE_EQ(::mkdir(pipeline.c_str(), 0700), 0);
+    REQUIRE_EQ(::mkdir(library.c_str(), 0700), 0);
+    const std::string home = generator_test_home();
+    REQUIRE(!home.empty());
+    tiny::QwenImage shape;
+    shape.te_hidden = 128;
+    shape.te_head_dim = 32;
+    shape.te_ffn = 256;
+    REQUIRE(tiny::write_qwen_image(pipeline, shape));
+    const std::string model = dir / "tiny.rad";
+    std::string conversion_log;
+    const int conversion_status = tiny::run({RAD_E2E_CONVERT, pipeline, "-o", model, "--kernels", "libref"},
+        {std::string("RADIANCE_HOME=") + home, "ROCR_VISIBLE_DEVICES=99"},
+        &conversion_log, 60);
+    if (conversion_status != 0) std::fprintf(stderr, "conversion failed (%d):\n%s\n", conversion_status, conversion_log.c_str());
+    REQUIRE_EQ(conversion_status, 0);
+
+    auto write_adapter = [&](const std::string& to, uint32_t seed) {
+        tiny::Rng random(seed);
+        const std::string key = "transformer.transformer_blocks.0.attn.to_q";
+        return tiny::write_safetensors(to, {
+            tiny::noise(key + ".lora_A.weight", {1, 128}, random, 0, 1, "F32"),
+            tiny::noise(key + ".lora_B.weight", {128, 1}, random, 0, 1, "F32")});
+    };
+    REQUIRE(write_adapter(library + "/a.safetensors", 1));
+    REQUIRE(write_adapter(library + "/b.safetensors", 2));
+
+    rad::Config config;
+    config.model = model;
+    config.radiance_home = home;
+    config.kernel_hierarchy = {"libref"};
+    config.accept_reference_kernels = true;
+    config.max_seqs = 2;
+    config.max_ctx = 2048;
+    config.image_gen_max_pixels = 64 * 64;
+    config.prefix_cache = false;
+    config.lora.dir = library;
+    config.lora.max_rank = 4;
+    config.lora.max_loras = 1;  /* Single VRAM slot: forces in-place r_scale reuse. */
+    rad::Engine engine(std::move(config));
+    REQUIRE_EQ(engine.start(), RAD_OK);
+
+    int32_t slot = -1;
+    std::shared_ptr<void> hold;
+    std::string note, why;
+    /* 1. Cold load {a:1.0, b:0.8} into slot 0. */
+    REQUIRE_EQ(engine.gen_lora_acquire({{"a", 1.0}, {"b", 0.8}}, &slot, &hold, &note, &why), RAD_OK);
+    REQUIRE_EQ(slot, 0);
+    hold.reset();
+
+    std::atomic<bool> stop_ticker{false};
+    std::thread ticker([&] {
+        while (!stop_ticker.load(std::memory_order_relaxed)) {
+            engine.test_advance_lora_epoch(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    /* 2. Superset in-place r_scale update: {a:0.6} (b zeroed/omitted) reuses slot 0. */
+    REQUIRE_EQ(engine.gen_lora_acquire({{"a", 0.6}}, &slot, &hold, &note, &why), RAD_OK);
+    CHECK_EQ(slot, 0);
+    hold.reset();
+
+    /* 3. Re-enable b at {a:0.6, b:0.4}: base_adapters preserved, reuses slot 0 in place! */
+    REQUIRE_EQ(engine.gen_lora_acquire({{"a", 0.6}, {"b", 0.4}}, &slot, &hold, &note, &why), RAD_OK);
+    CHECK_EQ(slot, 0);
+    hold.reset();
+
+    /* 4. Superset update to {a:0.6} again, then unload `b` while slot 0 holds {a:0.6}:
+     *    lora_unload("b") must detect `b` in base_adapters and drain slot 0 (held == 1). */
+    REQUIRE_EQ(engine.gen_lora_acquire({{"a", 0.6}}, &slot, &hold, &note, &why), RAD_OK);
+    CHECK_EQ(slot, 0);
+    int held = 0;
+    REQUIRE_EQ(engine.lora_unload("b", &why, &held), RAD_OK);
+    CHECK_EQ(held, 1);
+    hold.reset();
+
+    /* 5. Re-acquiring {a:0.6} after `b` was unloaded succeeds cleanly via fresh pack. */
+    REQUIRE_EQ(engine.gen_lora_acquire({{"a", 0.6}}, &slot, &hold, &note, &why), RAD_OK);
+    CHECK_EQ(slot, 0);
+    hold.reset();
+
+    stop_ticker.store(true, std::memory_order_relaxed);
+    ticker.join();
 }
 
 int main(int argc, char** argv) {

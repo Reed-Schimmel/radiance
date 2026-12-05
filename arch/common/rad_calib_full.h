@@ -105,7 +105,8 @@ struct CalibFull {
      * the largest split input and the largest input of any recorded site, which size the gather
      * buffer and the scratch. */
     int begin(RadBuilder* b, Names& nm, const Geom& g, const RadBuildCtx* ctx, int64_t n_layer,
-              int64_t widest_split, int64_t widest) {
+              int64_t widest_split, int64_t widest,
+              const char* prefix = "calib", rad_buf shared_scratch = 0) {
         if (!ctx->calib_dir || !*ctx->calib_dir) return RAD_OK;
         on     = true;
         dir    = ctx->calib_dir;
@@ -126,11 +127,14 @@ struct CalibFull {
         }
         if (world > 1) {
             gather_w = widest_split;
-            gathered = decl_b(b, nm.f("calib.gathered"), RAD_BF16, { g.max_tok, gather_w });
+            gathered = decl_b(b, nm.f("%s.gathered", prefix), RAD_BF16, { g.max_tok, gather_w });
             if (!gathered) return RAD_E_INVAL;
         }
         kmax = widest;
-        scratch = decl_b(b, nm.f("calib.scratch"), RAD_F32, { kmax, kmax }, RAD_BUF_PERSIST);
+        scratch = shared_scratch
+                      ? shared_scratch
+                      : decl_b(b, nm.f("%s.scratch", prefix), RAD_F32, { kmax, kmax },
+                               RAD_BUF_PERSIST);
         return scratch ? RAD_OK : RAD_E_INVAL;
     }
 
@@ -207,6 +211,7 @@ struct CalibFull {
     /* Site `i` over a step's T rows: gather (every rank), then on the owner the scratch zeroed,
      * the Gram into it, copied to a free square, and the square handed to the worker. */
     void tap(RadCtx* c, size_t i, int64_t T) {
+        if (written) return;
         Site& s = sites[i];
         RadOperand a = s.col0 ? bcol(s.local, s.col0, s.K, T) : brows(s.local, T);
         if (s.op_gather) {

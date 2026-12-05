@@ -63,6 +63,13 @@ struct MlpQ {
     /* Set before declare: a clamped product (`swiglu_limit`) and its quantiser as one launch
      * (GateQuant::fuse_clamped). */
     bool swiglu_quant = false;
+    /* Set before declare: the product is the capped SiTU (Raon-1's dense layers and shared
+     * experts): `situ_mul` over the bf16 plane (docs/OPS.md, `gate_cap`/`up_cap` params).
+     * GateQuant has no quantised situ form, so a situ product is the bf16
+     * plane only (silu_only), the fused gated folds are off, and a down projection that
+     * reads codes (an int8 fed its codes) must get them from elsewhere. */
+    bool   situ = false;
+    double situ_gate_cap = 0.0, situ_up_cap = 0.0;
 
     /* `fold`: a predecessor's delta is still in `w.h.x` and this norm does its residual add
      * (false for the first block of a chain). `add_out`: issue the trailing add here. See
@@ -164,15 +171,21 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
      * int8 one fed its codes (ActQ::q8_fed). */
     const char* down_base = nm.f("blk.%d.ffn_down", l);
     RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src.down }));
-    gq_ffn.fuse_clamped = swiglu_quant;
-    RAD_ARCH_TRY(gq_ffn.declare(b, g, w.gate_up, w.ffn, g.n_ff, "silu", 0,
+    gq_ffn.fuse_clamped = swiglu_quant && !situ;
+    if (situ) {
+        gq_ffn.silu_only = true;
+        if (situ_gate_cap > 0) gq_ffn.situ_beta = situ_gate_cap;
+        if (situ_up_cap > 0) gq_ffn.situ_linear_beta = situ_up_cap;
+    }
+    RAD_ARCH_TRY(gq_ffn.declare(b, g, w.gate_up, w.ffn, g.n_ff, situ ? "situ" : "silu", 0,
                                down.reads_x && !(w.ffn.q8_fed && down.probed_i8), false,
                                swiglu_limit));
 
     /* The fold: decl_gated_fold (an fp8a8 tile) for block-fp8 weights, decl_gated_fold_iqr for an
      * IQR weight whose input and output are the rotated int8 trunk's fed pairs, to 16 rows. Other
-     * gate_up encodings, and a clamped (swiglu_limit) product, take the pair. */
-    const bool fold_ok = swiglu_limit <= 0 && !gate_up.f32_scale;
+     * gate_up encodings, a clamped (swiglu_limit) product, and a capped SiTU product (bf16 plane
+     * only) take the pair. */
+    const bool fold_ok = swiglu_limit <= 0 && !gate_up.f32_scale && !situ;
     if (fold_ok && !gate_up.bf16 && !gate_up.w4 && !gate_up.i8 && !gate_up.row_i8)
         op_gated = decl_gated_fold(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w, gate_up.ws,
                                    { w.h.q, w.h.s },

@@ -5,7 +5,8 @@
     "qwen3.6":  { "bos": "",    "eos": "<|im_end|>", "media": "<|vision_start|><|image_pad|><|vision_end|>" },
     "minicpm5": { "bos": "<s>", "eos": "</s>",       "media": "" },
     "gemma4":   { "bos": "<bos>", "eos": "<eos>",    "media": "<|image|>" },
-    "glm53":    { "bos": "",    "eos": "<|endoftext|>", "media": "<|begin_of_image|><|image|><|end_of_image|>" }
+    "glm53":    { "bos": "",    "eos": "<|endoftext|>", "media": "<|begin_of_image|><|image|><|end_of_image|>" },
+    "raon1-mini": { "bos": "",    "eos": "<|end_of_text|>", "media": "" }
   },
   "tools": [
     { "type": "function", "function": { "name": "read", "description": "Read a file.",

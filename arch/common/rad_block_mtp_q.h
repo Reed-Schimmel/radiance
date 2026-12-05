@@ -168,6 +168,9 @@ struct MtpBlockQ {
     int64_t    off_e = 0, off_h = 0;   /* the two halves' column offsets inside `c` */
     rad_weight w_tok = 0, w_lm = 0, w_fc = 0, w_norm = 0, w_pre_h = 0, w_pre_e = 0;
     DraftHeadQ2 dhead{};               /* 2-bit lm_head + topk */
+    ActQ       a_c{};
+    LinearQ    lin_fc{};
+    bool       fc_use_linq = false;
     bool       q2 = false;             /* is the draft round reading it? */
     AttnGatedQ attn{};
     Ffn          mlp{};
@@ -227,6 +230,20 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
     RAD_ARCH_TRY(map_copy(b, nm.f("mtp.pre_fc_norm_embedding.weight"), src.pre_norm_embedding));
     RAD_ARCH_TRY(map_copy(b, nm.f("mtp.norm.weight"),                  src.norm));
     RAD_ARCH_TRY(map_copy(b, nm.f("mtp.fc.weight"),                    src.fc));
+    int64_t fc_g8 = RAD_SCALE_GROUP;
+    bool fc_i8_act = false;
+    bool fc_fp8_act = false;
+    {
+        RadEncoding fc_enc{};
+        if (weight_enc(b, nm.f("mtp.fc.weight"), &fc_enc) && fc_enc.n_planes > 0) {
+            const bool rot8 = linear_is_w8h(fc_enc) || linear_is_wnh(fc_enc);
+            fc_i8_act = linear_is_w8(fc_enc) || rot8;
+            if (rot8) fc_g8 = linear_w8h_group(fc_enc);
+            fc_fp8_act = !fc_i8_act && fc_enc.plane[0].dtype == RAD_F8E4M3;
+            fc_use_linq = fc_i8_act || fc_fp8_act || linear_is_w4(fc_enc) ||
+                          linear_is_row_i8(fc_enc) || ggml_type_of(fc_enc) != nullptr;
+        }
+    }
 
     w_pre_h = decl_w(b, nm.f("mtp.pre_fc_norm_hidden.weight"),    RAD_F32, {g.n_embd},
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
@@ -234,8 +251,10 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     w_norm  = decl_w(b, nm.f("mtp.norm.weight"),                  RAD_F32, {g.n_embd},
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
-    w_fc    = decl_w(b, nm.f("mtp.fc.weight"), RAD_BF16, {g.n_embd, 2 * g.n_embd},
-                     RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+    if (!fc_use_linq) {
+        w_fc = decl_w(b, nm.f("mtp.fc.weight"), RAD_BF16, {g.n_embd, 2 * g.n_embd},
+                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
+    }
 
     /* Separate gather_rows and embed_lookup ops over the trunk's buffers and weights, because
      * they write different buffers and liveness comes from each op's read/write sets. */
@@ -269,11 +288,22 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
                       RAD_WEIGHTS(w_pre_e)),
                   {w.e}, {w.c});
 
-    op_fc = rw(b, RAD_OP(b, "gemm_nt",
-                   RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", g.n_embd),
-                              RAD_INT("K", 2 * g.n_embd), RAD_STR("dtype", g.dtype)),
-                   RAD_WEIGHTS(w_fc)),
-               {w.c}, {w.x});
+    if (fc_use_linq) {
+        a_c.x = w.c;
+        if (fc_i8_act || fc_fp8_act) {
+            RAD_ARCH_TRY(a_c.declare_qs(b, nm, g, "mtp_fc", 2 * g.n_embd, rows,
+                                        fc_i8_act, fc_fp8_act, fc_g8));
+        }
+        lin_fc.mapped = true;
+        RAD_ARCH_TRY(lin_fc.declare(b, nm, g, nm.f("mtp.fc"), g.n_embd, 2 * g.n_embd,
+                                    RAD_SHARD_NONE, grp_layer(l), { src.fc }, a_c, w.x));
+    } else {
+        op_fc = rw(b, RAD_OP(b, "gemm_nt",
+                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", g.n_embd),
+                                  RAD_INT("K", 2 * g.n_embd), RAD_STR("dtype", g.dtype)),
+                       RAD_WEIGHTS(w_fc)),
+                   {w.c}, {w.x});
+    }
 
     RAD_ARCH_TRY(attn.declare(b, nm, g, l, kv, rotary_dim, w.attn, src.attn));
 
@@ -414,7 +444,8 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE(c, op_pre_h, brows(w.hout, T), RAD_W(w_pre_h), bcol(w.c, off_h, g.n_embd, T));
     RAD_ISSUE(c, op_pre_e, brows(w.e, T),    RAD_W(w_pre_e), bcol(w.c, off_e, g.n_embd, T));
 
-    RAD_ISSUE(c, op_fc, brows(w.c, T), RAD_W(w_fc), brows(w.x, T));
+    if (fc_use_linq) lin_fc.step(c, a_c, w.x, T);
+    else             RAD_ISSUE(c, op_fc, brows(w.c, T), RAD_W(w_fc), brows(w.x, T));
 
     /* The ordinary history fast path only stores K/V. A selected MTP calibration layer instead
      * runs every prompt row through the block so the U2 draft head gets a real, full-rank Gram. */

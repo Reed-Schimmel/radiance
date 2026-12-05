@@ -81,6 +81,7 @@ struct Engine::Rank {
      * container into one of the mover's two file buffers before the layer's first expert op, on
      * every pass. With both stagers in use, the chain hands each the passes it armed for. */
     FileStager  fstager;
+    LayerStager lstager;
     StagerChain stagers;
     Ctx       ctx;
     Sampler   sampler;          /* one per rank: each samples its own vocab shard (spec §9) */
@@ -112,5 +113,13 @@ struct TierPump {
  * still hold the previous step's values when the step loop dumps. */
 void dump_buffers(Ctx& ctx, int step, const char* phase = "");
 
+/* Load-time --shard-trunk / --shard-attn auto trade decision (engine_bringup.cpp). */
+struct ShardDecision {
+    int on = 0;
+    std::string why;
+};
+ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, int mode,
+                                  int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
+                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec);
 
 }  /* namespace rad */

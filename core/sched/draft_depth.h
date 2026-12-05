@@ -133,7 +133,7 @@ struct DraftDepthRow {
     int    depth  = 1;       /* rounds decided to run so far (round 1 always does) */
     bool   done   = false;   /* a round was refused: depth is final */
     bool   lawless = false;  /* no law: the fixed fallback depth */
-    float  s[8]   = {};      /* each observed round's statistic (RAD_MTP_COUPLE_MAX_ROUNDS) */
+    float  s[RAD_MTP_COUPLE_MAX_ROUNDS] = {};      /* each observed round's statistic */
     int    rule   = 1;       /* the round the load-aware rule sent the chain to (the late choice may cut it) */
 };
 

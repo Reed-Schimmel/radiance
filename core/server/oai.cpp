@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -1106,7 +1107,7 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
     if (over || deep || !v.is_string()) return;
     auto m = lim.reasoning_effort_map.find(v.get<std::string>());
     if (m == lim.reasoning_effort_map.end()) return;
-    if (m->second == "none" || m->second == "minimal") {
+    if (is_off_effort(m->second)) {
         /* By value: the entry is erased or rewritten under it. */
         const std::string word = m->second;
         opt->template_kwargs.erase(it);
@@ -1146,14 +1147,17 @@ std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
 
 void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
                       bool replace, ChatRenderOptions* opt) {
-    if (std::find(template_off.begin(), template_off.end(), word) == template_off.end()) {
+    /* "off" is a client alias of "none", so it follows "none" on templates whose own ladder names
+     * "none" rather than reading enable_thinking. */
+    const std::string eff = word == "off" ? std::string("none") : word;
+    if (std::find(template_off.begin(), template_off.end(), eff) == template_off.end()) {
         opt->enable_thinking = false;
         return;
     }
     /* enable_thinking is left alone: the template does not read it, and a level such as
      * "minimal" may still reason, which the reply parser must go on expecting. */
-    if (replace) opt->template_kwargs["reasoning_effort"] = json(word).dump();
-    else opt->template_kwargs.emplace("reasoning_effort", json(word).dump());
+    if (replace) opt->template_kwargs["reasoning_effort"] = json(eff).dump();
+    else opt->template_kwargs.emplace("reasoning_effort", json(eff).dump());
 }
 
 std::string off_efforts_note(const std::vector<std::string>& template_off) {
@@ -1317,11 +1321,11 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * be answered with the deployment's none. */
     if (effort.empty()) {
         const std::string& def = lim.default_reasoning_effort;
-        const bool off = def == "none" || def == "minimal";
+        const bool off = is_off_effort(def);
         if (off ? !says.thinking : !says.effort) effort = def;
     }
     if (!effort.empty()) {
-        if (effort == "none" || effort == "minimal")
+        if (is_off_effort(effort))
             apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
     }
@@ -1749,9 +1753,21 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
  *
  * Media is processed here, on the request's worker, because decoding and resizing video is the
  * most expensive host work a request brings and must not stall the scheduler thread. */
+static std::vector<std::pair<size_t, size_t>> slice_spans(
+    const std::vector<std::pair<size_t, size_t>>& spans, size_t lo, size_t hi) {
+    std::vector<std::pair<size_t, size_t>> out;
+    for (const auto& s : spans) {
+        if (s.second <= lo) continue;
+        if (s.first >= hi) break;
+        out.emplace_back(s.first > lo ? s.first - lo : 0, std::min(s.second, hi) - lo);
+    }
+    return out;
+}
+
 int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
                         std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
-                        const MediaOpts& opts, PromptInput* out, ApiError* err) {
+                        const MediaOpts& opts, PromptInput* out, ApiError* err,
+                        const std::vector<std::pair<size_t, size_t>>* input_spans) {
     out->text = rendered;
     auto pm = std::make_shared<mm::PromptMedia>();
     const std::string marker = RAD_MEDIA_MARKER;
@@ -1771,7 +1787,10 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
         if (!seg.empty()) {
             /* add_special is false for every segment: the template already renders the special
              * tokens, and an extra BOS would shift every position after it. */
-            auto ids = d.tok->encode(seg, false, /*parse_special=*/true);
+            auto ids = input_spans && !input_spans->empty()
+                ? d.tok->encode_no_special_spans(seg, false,
+                                                 slice_spans(*input_spans, pos, pos + seg.size()))
+                : d.tok->encode(seg, false, /*parse_special=*/true);
             out->tokens.insert(out->tokens.end(), ids.begin(), ids.end());
         }
         if (at == std::string::npos) break;
@@ -2041,13 +2060,16 @@ static int parse_logprobs(const json& b, const OaiLimits& lim, Endpoint ep, OaiR
  * same text, so the second pass costs little. */
 int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
                          const std::string& generation_prompt, const std::vector<int32_t>& tokens,
-                         int64_t lead) {
+                         int64_t lead,
+                         const std::vector<std::pair<size_t, size_t>>* input_spans) {
     if (generation_prompt.empty() || generation_prompt.size() >= rendered.size() ||
         !rendered.ends_with(generation_prompt) || lead < 0 || lead > (int64_t)tokens.size())
         return 0;
-    const std::vector<int32_t> h = tok.encode(
-        rendered.substr(0, rendered.size() - generation_prompt.size()), false,
-        /*parse_special=*/true);
+    const size_t n = rendered.size() - generation_prompt.size();
+    const std::string prefix = rendered.substr(0, n);
+    const std::vector<int32_t> h = input_spans && !input_spans->empty()
+        ? tok.encode_no_special_spans(prefix, false, slice_spans(*input_spans, 0, n))
+        : tok.encode(prefix, false, /*parse_special=*/true);
     const int64_t end = lead + (int64_t)h.size();
     if (h.empty() || end >= (int64_t)tokens.size() ||
         !std::equal(h.begin(), h.end(), tokens.begin() + lead))
@@ -2419,15 +2441,16 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     PromptInput p;
     if (media.empty()) {
         /* add_special is false: the template renders the model's special tokens; BOS is placed
-         * below. */
-        p.tokens = d.tok->encode(rendered, false, /*parse_special=*/true);
+         * below. Control tokens inside caller-supplied message/tool spans are tokenised as
+         * ordinary text so user content cannot inject control tokens. */
+        p.tokens = d.tok->encode_no_special_spans(rendered, false, render.input_spans);
         p.text = rendered;
     } else {
         MediaOpts mo;
         mo.image_mode = out->image_mode;
         mo.image_base_size = out->image_base_size;
         mo.image_size = out->image_size;
-        RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err));
+        RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err, &render.input_spans));
     }
     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it
@@ -2455,7 +2478,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * that point further from the prompt's end. The scheduler snapshots the linear state there
      * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
     if (media.empty() && opt.add_generation_prompt) {
-        p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead);
+        p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead,
+                                         &render.input_spans);
         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
     }
@@ -3342,6 +3366,178 @@ std::string embeddings_body(const OaiRequest& r, const std::vector<std::vector<f
     out += std::to_string(u.prompt);
     out += "}}";
     return out;
+}
+
+/* ================================================================== classification */
+
+namespace {
+
+/* id2label's names in label order, or empty when the config does not number them 0..n-1. */
+std::vector<std::string> classifier_labels(const RadModelMeta* meta) {
+    std::vector<std::string> out;
+    if (!meta) return out;
+    for (int64_t i = 0;; ++i) {
+        const std::string k = "id2label." + std::to_string(i);
+        const char* v = rad_meta_gets(meta, k.c_str(), nullptr);
+        if (!v) break;
+        out.emplace_back(v);
+    }
+    return out;
+}
+
+}  /* namespace */
+
+bool is_classifier(const IEmbedder* embed) {
+    if (!embed || is_reranker(embed)) return false;
+    const RadModelMeta* meta = embed->metadata();
+    if (!meta) return false;
+    if (!std::strstr(rad_meta_gets(meta, "architectures", ""), "ForSequenceClassification"))
+        return false;
+    const int64_t n = (int64_t)classifier_labels(meta).size();
+    return n >= 1 && n == embed->dim();
+}
+
+void classify_probs(const IEmbedder* embed, bool use_activation, std::vector<float>* v) {
+    if (!use_activation || v->empty()) return;
+    const char* pt = embed && embed->metadata()
+                         ? rad_meta_gets(embed->metadata(), "problem_type", "") : "";
+    if (!std::strcmp(pt, "regression")) return;
+    if (!std::strcmp(pt, "multi_label_classification") || v->size() == 1) {
+        for (float& x : *v) x = (float)(1.0 / (1.0 + std::exp(-(double)x)));
+        return;
+    }
+    double mx = -std::numeric_limits<double>::infinity();
+    for (float x : *v) mx = std::max(mx, (double)x);
+    double sum = 0.0;
+    for (float x : *v) sum += std::exp((double)x - mx);
+    for (float& x : *v) x = (float)(std::exp((double)x - mx) / sum);
+}
+
+int parse_classify_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                           OaiRequest* out, ApiError* err) {
+    if (!is_classifier(d.embed)) {
+        *err = err_unsupported("model", "/classify requires a sequence classification model");
+        return RAD_E_UNSUPPORTED;
+    }
+    json b;
+    RAD_TRY(parse_request_object(body, lim, &b, err));
+    /* vLLM's completion form. What would change the answer and is not served is refused by name;
+     * its defaults (no truncation, the tokenizer's special tokens, priority 0) are accepted. */
+    for (auto it = b.begin(); it != b.end(); ++it) {
+        const std::string& k = it.key();
+        if (k == "model" || k == "input" || k == "use_activation" || k == "user" ||
+            k == "request_id")
+            continue;
+        const json& v = it.value();
+        if (v.is_null()) continue;
+        if (k == "truncate_prompt_tokens") {
+            *err = err_unsupported(k, "this server never truncates a classification input; an "
+                                      "input longer than the model's maximum is refused");
+            return RAD_E_UNSUPPORTED;
+        }
+        if ((k == "add_special_tokens" && v.is_boolean() && v.get<bool>()) ||
+            (k == "priority" && v.is_number_integer() && v.get<int64_t>() == 0))
+            continue;
+        *err = err_unsupported(k, k == "messages"
+                                      ? "a classifier reads `input`, a string or a list of strings"
+                                      : "this classifier serves model, input and use_activation");
+        return RAD_E_UNSUPPORTED;
+    }
+    begin_request(out, Endpoint::Classify, "classify-", lim);
+    if (!read_model(b, lim, out, err) || !get_bool(b, "use_activation", &out->use_activation, err))
+        return RAD_E_INVAL;
+
+    /* vLLM's four forms: a string, a list of strings, one list of token ids, or a list of them.
+     * Ids are taken as given (no special tokens added), so a client can send what transformers'
+     * tokenizer made of a text. */
+    auto it = b.find("input");
+    const char* kForms = "expected a string, a nonempty list of strings, a list of token ids or a "
+                         "nonempty list of them";
+    if (it == b.end() || it->is_null()) {
+        *err = err_bad("input", "is required");
+        return RAD_E_INVAL;
+    }
+    std::vector<json> items;
+    if (it->is_string() || (it->is_array() && !it->empty() && it->front().is_number_integer()))
+        items.push_back(*it);
+    else if (it->is_array() && !it->empty())
+        for (const auto& t : *it) items.push_back(t);
+    else {
+        *err = err_bad("input", kForms);
+        return RAD_E_INVAL;
+    }
+
+    /* The model's own limit (max_position_embeddings), or max-model-len when that is lower. */
+    const RadModelMeta* meta = d.embed->metadata();
+    int64_t cap = meta->n_ctx_train;
+    if (lim.max_ctx > 0 && (cap <= 0 || lim.max_ctx < cap)) cap = lim.max_ctx;
+    for (size_t i = 0; i < items.size(); ++i) {
+        PromptInput p;
+        if (items[i].is_string()) {
+            p.text = items[i].get<std::string>();
+            /* The tokenizer's special tokens around the text, as transformers' tokenizer call adds
+             * them (embedding_input's rule). */
+            p.tokens = d.tok->encode(p.text, true, /*parse_special=*/true);
+        } else if (items[i].is_array() && !items[i].empty()) {
+            RAD_TRY(token_ids(items[i], "input", &p.tokens, err));
+            for (int32_t id : p.tokens)
+                if (meta->n_vocab > 0 && id >= meta->n_vocab) {
+                    *err = err_bad("input", "input " + std::to_string(i) + " holds token id " +
+                                                std::to_string(id) + ", past the vocabulary's " +
+                                                std::to_string(meta->n_vocab));
+                    return RAD_E_INVAL;
+                }
+        } else {
+            *err = err_bad("input", kForms);
+            return RAD_E_INVAL;
+        }
+        const int64_t n = (int64_t)p.tokens.size();
+        if (n == 0) {
+            *err = err_bad("input", "input " + std::to_string(i) + " tokenised to nothing");
+            return RAD_E_INVAL;
+        }
+        if (cap > 0 && n > cap) {
+            *err = err_bad("input", "This model's maximum context length is " +
+                                        std::to_string(cap) + " tokens. However, input " +
+                                        std::to_string(i) + " contains " + std::to_string(n) +
+                                        " tokens. Please reduce the length of the input; it is "
+                                        "not truncated.");
+            err->code = "context_length_exceeded";
+            err->n_prompt_tokens = n;
+            err->n_ctx = cap;
+            return RAD_E_INVAL;
+        }
+        out->prompts.push_back(std::move(p));
+    }
+    return RAD_OK;
+}
+
+std::string classify_body(const OaiRequest& r, const IEmbedder* embed,
+                          const std::vector<std::vector<float>>& probs, const UsageOut& u) {
+    const std::vector<std::string> labels =
+        classifier_labels(embed ? embed->metadata() : nullptr);
+    json data = json::array();
+    for (size_t i = 0; i < probs.size(); ++i) {
+        const std::vector<float>& p = probs[i];
+        size_t top = 0;
+        for (size_t j = 1; j < p.size(); ++j)
+            if (p[j] > p[top]) top = j;
+        json row = {{"index", i}};
+        row["label"] = top < labels.size() ? json(labels[top]) : json(nullptr);
+        row["probs"] = p;
+        row["num_classes"] = p.size();
+        data.push_back(std::move(row));
+    }
+    return json({{"id", r.id},
+                 {"object", "list"},
+                 {"created", r.created},
+                 {"model", r.model},
+                 {"data", std::move(data)},
+                 {"usage", {{"prompt_tokens", u.prompt},
+                            {"total_tokens", u.prompt},
+                            {"completion_tokens", 0},
+                            {"prompt_tokens_details", nullptr}}}})
+        .dump();
 }
 
 std::string rerank_body(const OaiRequest& r, const std::vector<std::vector<float>>& scores,

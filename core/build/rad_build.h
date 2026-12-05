@@ -109,6 +109,8 @@ public:
 
     /* The C surface, one method per rad_builder.h entry point. */
     rad_weight  decl_weight  (const char* name, const RadWeightDecl* d);
+    rad_weight  weight_alias (rad_weight base, const char* name, const RadWeightDecl* d,
+                              int64_t row_off);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);
@@ -117,7 +119,7 @@ public:
     int64_t     kv_layer_bytes(rad_kvgroup g);
     int         bind_layer_kv(int layer, rad_kvgroup g);
     rad_op      decl_op      (const char* op, const RadParam* p, int n_p,
-                              const rad_weight* w, int n_w);
+                              const rad_weight* w, int n_w, bool optional = false);
     int         op_resolved  (rad_op h) const;
     int         op_declared  (const char* op) const;
     int         decl_name_map(const RadNameMap* m);
@@ -160,6 +162,7 @@ public:
     int kv_group_zero(rad_kvgroup g);
     int kv_group_dense_read(rad_kvgroup g);
     int kv_group_replicated(rad_kvgroup g);
+    int kv_group_head_span(rad_kvgroup g, int64_t head_off, int64_t n_head_all);
 
     /* Finalise: weight first/last use, KV group geometry, buffer liveness and packing. Returns
      * RAD_OK, or the first structural error class. Resolution misses are not errors here: an

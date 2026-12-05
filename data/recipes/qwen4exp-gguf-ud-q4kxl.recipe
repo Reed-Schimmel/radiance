@@ -1,0 +1,35 @@
+# qwen4exp-gguf-ud-q4kxl.recipe -- the Qwen3.8-Flash-Next UD-Q4_K_XL GGUF, re-quantised to
+# the encodings this tree serves. Q4_K/Q5_1 dense tensors are decoded exactly by the converter and
+# written as the int4/int8 grids below; nothing here is read by a K-quant kernel.
+#
+#   rad-convert --recipe data/recipes/qwen4exp-gguf-ud-q4kxl.recipe \
+#       --home <radiance>/share/radiance -o qwen38-flash-next-ud-q4kxl.rad \
+#       Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+
+# The routed experts: Q4_K gate/up and Q5_1 down become the int4 grid the grouped GEMM reads.
+blk.*.ffn_gate_up_exps.*.weight      rtn  codes=i4 group=128 scale=bf16
+blk.*.ffn_down_exps.*.weight         rtn  codes=i4 group=128 scale=bf16
+
+# The 51 GB PLE table: IQ4_NL to the E4M3 table the host gather reads, one fixed scale.
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=1.99317932128906e-4
+
+# The hyper-connection mixing matrices are read as E4M3 rows, not int8. Their columns are
+# `hc * n_embd` for the down matrix and `lowrank` (320, so 80-wide groups) for the up matrix.
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=80 scale=f32
+*_hc_inject.weight                   cast dtype=bf16
+
+# Tensors the graph reads as bf16 by design: the delta net's a|b projection and convolution, the
+# router logits, and the PLE projections and convolution.
+blk.*.ssm_ab.weight                  cast dtype=bf16
+blk.*.ssm_conv1d.weight              cast dtype=bf16
+blk.*.ffn_gate_inp.weight            cast dtype=bf16
+blk.*.ple_conv.weight                cast dtype=bf16
+
+# Everything else in the trunk: Q8_0 and the dense F32/BF16 tensors to int8 or leave as stored.
+# `rtn` declines rank-1 tensors, so the norm gains keep their checkpoint encoding.
+blk.*.weight                         rtn  codes=i8 group=128 scale=bf16 clamp=sym
+
+# The vocabulary edges and the final head.
+token_embd.weight                    cast dtype=bf16
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym

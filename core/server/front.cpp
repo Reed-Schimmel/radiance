@@ -482,9 +482,12 @@ std::shared_ptr<void> Front::lease_entry(Entry* e, const std::string& adapter) {
  * idle clock and the use count do not see it. For the dashboard's reads. Under mu_. */
 std::shared_ptr<void> Front::lease_quiet(Entry* e) {
     ++e->leases;
+    ++e->quiet_leases;
     return std::shared_ptr<void>(static_cast<void*>(e), [this](void* p) {
         std::lock_guard<std::mutex> lk(mu_);
-        --static_cast<Entry*>(p)->leases;
+        Entry* x = static_cast<Entry*>(p);
+        --x->leases;
+        --x->quiet_leases;
         changed_.notify_all();
     });
 }
@@ -802,6 +805,64 @@ Handler Front::kept_job(const HttpRequest& q) {
         return h;
     }
     return nullptr;
+}
+
+Server* Front::partner(const std::string& model, std::shared_ptr<void>* held) {
+    Entry* e = nullptr;
+    HttpResponse refusal;
+    if (model.empty() ||
+        lease(model, "", -1, nullptr, &e, held, &refusal, /*operator_ok=*/false) != Got::Leased)
+        return nullptr;
+    return e->server;
+}
+
+void Front::partner_candidates(const std::string& model, std::vector<PartnerCandidate>* out) {
+    if (!out) return;
+    out->clear();
+    if (model.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        Entry* r = resolve(model);
+        if (r && !r->members.empty()) {
+            for (const std::string& m : r->members) {
+                Entry* me = resolve(m);
+                if (!me || !me->members.empty() || me->state != State::Open || !me->server)
+                    continue;
+                std::shared_ptr<void> h = lease_quiet(me);
+                PartnerCandidate c;
+                c.name = me->name;
+                c.server = me->server;
+                /* Count only active non-quiet leases so temporary quiet holds (/metrics, /health,
+                 * or concurrent candidate probes) never skew DP prefill load balancing. */
+                c.busy = std::max<int64_t>(0, me->leases - me->quiet_leases);
+                c.held = std::move(h);
+                out->push_back(std::move(c));
+            }
+            if (!out->empty()) return;
+        }
+    }
+    /* Non-virtual model, or cold virtual pool: wake via partner(). */
+    Entry* e = nullptr;
+    std::shared_ptr<void> held;
+    HttpResponse refusal;
+    if (lease(model, "", -1, nullptr, &e, &held, &refusal, /*operator_ok=*/false) == Got::Leased &&
+        e && e->server) {
+        PartnerCandidate c;
+        c.name = e->name;
+        c.server = e->server;
+        c.busy = 0;
+        c.held = std::move(held);
+        out->push_back(std::move(c));
+    }
+}
+
+void Front::note_partner_use(const std::string& name) {
+    if (name.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    Entry* e = resolve(name);
+    if (!e || e->removed) return;
+    ++e->uses;
+    e->last_used_ns = rad_mono_ns();
 }
 
 HttpResponse Front::forward(HttpRequest q) {

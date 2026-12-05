@@ -47,6 +47,8 @@ static Fn pick(int hd, int gqa, KvFmt kv, bool ahead) {
 }
 static Fn pick_sink(int hd, int gqa, KvFmt kv) {
     const bool i8 = kv == KvFmt::I8;
+    if (hd == 64 && gqa == 8)
+        return i8 ? r4d_rad_attn_window_sink_h64_gqa8_i8 : r4d_rad_attn_window_sink_h64_gqa8_bf16;
     if (hd == 128 && gqa == 8)
         return i8 ? r4d_rad_attn_window_sink_h128_gqa8_i8 : r4d_rad_attn_window_sink_h128_gqa8_bf16;
     if (hd == 128 && gqa == 16)
@@ -56,11 +58,513 @@ static Fn pick_sink(int hd, int gqa, KvFmt kv) {
 #endif
 
 static int run_case(const Case& c) {
+#if !defined(RAD_EMU_BACKEND_HALO)
+    if (c.entry == 1) return attn_test::run(c, r4d_rad_attn_prefill_h256_gqa1_bf16, rng);
+#endif
     Fn fn = c.sink ? pick_sink(c.hd, c.gqa, c.kv_fmt) : pick(c.hd, c.gqa, c.kv_fmt, c.ahead);
     return attn_test::run(c, fn, rng);
 }
 
+#if !defined(RAD_EMU_BACKEND_HALO)
+#include "r4d.h"
+static float nrm() {
+    static std::normal_distribution<float> d(0.f, 1.f);
+    return d(rng);
+}
+using emu_test::tens;
+extern "C" int r4d_attn_prefill_h256_gqa1_partial(const R4DArgs* a, hipStream_t s);
+extern "C" int r4d_attn_prefill_h256_gqa1_partial_merge(const R4DArgs* a, const float* block,
+                                                       hipStream_t s);
+extern "C" int r4d_attn_prefill_h256_gqa1_combine(const R4DArgs* a, hipStream_t s);
+
+/* The two-partial merge (r4d_prefill_partial_merge): the running state plus one block partial.
+ * Both tables are seeded with known values - row 0 the ordinary case, row 1 an empty running
+ * state (the zero weight cut), row 2 an empty block (the same cut), row 3 both empty - and the
+ * merged O/m/l is checked against an f64 (O, m, l) combine. The O/m/l partial is the unnormalised
+ * form the O_PSPLIT store writes, so the merge leaves it a partial: the final combine applies the
+ * bf16 normalise, not this kernel. */
+static int run_merge_case() {
+    constexpr int HD = 256, ROWS = 4;
+    const size_t m_off = (size_t)ROWS * HD, l_off = m_off + ROWS;
+    const size_t nbytes = (size_t)ROWS * (HD + 2) * 4;
+    std::vector<char> run(nbytes, 0), blk(nbytes, 0);
+    float* o_run = (float*)run.data();
+    float* m_run = (float*)run.data() + m_off;
+    float* l_run = (float*)run.data() + l_off;
+    float* o_blk = (float*)blk.data();
+    float* m_blk = (float*)blk.data() + m_off;
+    float* l_blk = (float*)blk.data() + l_off;
+    float m0[ROWS], m1[ROWS], l0[ROWS], l1[ROWS];
+    for (int r = 0; r < ROWS; ++r) {
+        for (int d = 0; d < HD; ++d) {
+            o_run[(size_t)r * HD + d] = 0.02f * (float)((d * 3 + r) % 11) - 0.05f;
+            o_blk[(size_t)r * HD + d] = 0.03f * (float)((d * 5 + r) % 7) - 0.06f;
+        }
+        m0[r] = 1.5f + 0.25f * r;
+        m1[r] = 2.0f + 0.25f * r;
+        l0[r] = 2.5f + 0.5f * r;
+        l1[r] = 1.25f + 0.5f * r;
+    }
+    m0[1] = -3.0e38f; l0[1] = 0.0f;      /* the empty running state */
+    m1[2] = -3.0e38f; l1[2] = 0.0f;      /* the empty block */
+    m0[3] = -3.0e38f; m1[3] = -3.0e38f;  /* both empty */
+    l0[3] = 0.0f; l1[3] = 0.0f;
+    std::vector<float> o_run_seed(ROWS * HD), o_blk_seed(ROWS * HD);
+    for (int i = 0; i < ROWS * HD; ++i) { o_run_seed[i] = o_run[i]; o_blk_seed[i] = o_blk[i]; }
+    for (int r = 0; r < ROWS; ++r) { m_run[r] = m0[r]; m_blk[r] = m1[r]; l_run[r] = l0[r]; l_blk[r] = l1[r]; }
+    R4DArgs a{};
+    a.head_dim = HD; a.block_size = 16; a.q_heads = 1; a.kv_heads = 1;
+    a.num_seqs = 1; a.q_len = ROWS; a.total_q = ROWS; a.causal = 0;
+    a.splits = 1; a.scratch = run.data();
+    const int rc = r4d_attn_prefill_h256_gqa1_partial_merge(&a, (const float*)blk.data(), nullptr);
+    if (rc != 0) { std::printf("two-partial merge: launch returned %d\n", rc); return 1; }
+    int bad = 0;
+    for (int r = 0; r < ROWS; ++r) {
+        const double mg = std::max((double)m0[r], (double)m1[r]);
+        const double w0 = m0[r] <= -3.0e38f ? 0.0 : std::exp2(m0[r] - mg);
+        const double w1 = m1[r] <= -3.0e38f ? 0.0 : std::exp2(m1[r] - mg);
+        const double ref_l = w0 * l0[r] + w1 * l1[r];
+        auto tol = [](double ref) { return 0.002 + 0.008 * std::fabs(ref); };
+        for (int d = 0; d < HD; ++d) {
+            const double ref = w0 * o_run_seed[(size_t)r * HD + d] + w1 * o_blk_seed[(size_t)r * HD + d];
+            if (std::fabs((double)o_run[(size_t)r * HD + d] - ref) > tol(ref)) ++bad;
+        }
+        if (std::fabs((double)((const float*)run.data() + m_off)[r] - mg) > 0.001) ++bad;
+        if (std::fabs((double)((const float*)run.data() + l_off)[r] - ref_l) > tol(ref_l)) ++bad;
+    }
+    std::printf("%-44s two-partial merge %s\n", "two-partial merge (f64 combine)",
+                bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+}
+
+/* One history segment of the decompressed chain: its keys as a paged cache, identity table. */
+struct ChainSeg {
+    int ctx, nblk;
+    std::vector<uint16_t> kv;
+    std::vector<float> kvf;
+    std::vector<int> bt, su;
+};
+static ChainSeg make_seg(int ctx, int qh) {
+    constexpr int HD = 256, BS = 16;
+    const size_t slot = 2 * HD;
+    ChainSeg s{};
+    s.ctx = ctx;
+    s.nblk = (ctx + BS - 1) / BS;
+    s.kv.resize((size_t)s.nblk * (size_t)qh * BS * slot);
+    s.kvf.resize(s.kv.size());
+    for (size_t i = 0; i < s.kv.size(); ++i) {
+        s.kv[i] = rad_f32_to_bf16(nrm());
+        s.kvf[i] = rad_bf16_to_f32(s.kv[i]);
+    }
+    s.bt.resize(s.nblk);
+    for (int b = 0; b < s.nblk; ++b) s.bt[b] = b;
+    s.su = {ctx};
+    return s;
+}
+
+/* The decompressed chain end to end (the note's 1.5): the causal chunk launch seeds the running
+ * state, two non-causal history-block launches merge into it one at a time, and the final
+ * combine normalises to bf16. Checked against one f64 softmax over all three segments: each row
+ * sees its own chunk keys causally and every history key. At one head the cache is a flat
+ * [blk][token] row; at four heads it is [blk][head], the selftest check's layout. */
+static int run_chain_case(int qh) {
+    constexpr int HD = 256, ROWS = 256;
+    constexpr int CTX_A = ROWS;    /* the chunk: one key a row, the causal form */
+    constexpr int CTX_B = 256;     /* history block 1, non-causal */
+    constexpr int CTX_C = 128;     /* history block 2, non-causal */
+    const size_t slot = 2 * HD;
+    const double scale = 1.0 / std::sqrt((double)HD) * 1.3;
+    ChainSeg A = make_seg(CTX_A, qh), B = make_seg(CTX_B, qh), C = make_seg(CTX_C, qh);
+    std::vector<uint16_t> qb((size_t)ROWS * qh * HD);
+    std::vector<float> qf(qb.size());
+    for (size_t i = 0; i < qb.size(); ++i) {
+        qb[i] = rad_f32_to_bf16(nrm());
+        qf[i] = rad_bf16_to_f32(qb[i]);
+    }
+    auto args_for = [&](const ChainSeg& s, void* scratch, void* out, int causal) {
+        R4DArgs a{};
+        a.q = qb.data();
+        a.kv = s.kv.data();
+        a.block_table = s.bt.data();
+        a.seqused_k = s.su.data();
+        a.out = out;
+        a.scratch = scratch;
+        a.num_seqs = 1;
+        a.q_len = ROWS;
+        a.total_q = ROWS;
+        a.q_heads = qh;
+        a.kv_heads = qh;
+        a.head_dim = HD;
+        a.block_size = 16;
+        a.max_blocks = s.nblk;
+        a.kv_block_stride = (long)qh * 16 * slot; /* the cache is [blk][head] */
+        a.kv_head_stride = 16 * slot;
+        a.scale = (float)scale;
+        a.splits = 1;
+        a.max_ctx = s.ctx;
+        a.causal = causal;
+        return a;
+    };
+    const size_t tbl = (size_t)ROWS * qh * (HD + 2);
+    std::vector<float> run(tbl), blk(tbl), dummy(tbl);
+    std::fill(run.begin(), run.end(), 0.0f);
+    std::vector<uint16_t> out((size_t)ROWS * qh * HD, 0xffff);
+    R4DArgs a_run = args_for(A, run.data(), dummy.data(), 1);
+    R4DArgs a_blk_b = args_for(B, blk.data(), dummy.data(), 0);
+    R4DArgs a_blk_c = args_for(C, blk.data(), dummy.data(), 0);
+    R4DArgs a_out = args_for(A, run.data(), out.data(), 1);
+    const int rc1 = r4d_attn_prefill_h256_gqa1_partial(&a_run, nullptr);
+    const int rc2 = r4d_attn_prefill_h256_gqa1_partial(&a_blk_b, nullptr);
+    const int rc3 = r4d_attn_prefill_h256_gqa1_partial_merge(&a_run, blk.data(), nullptr);
+    const int rc4 = r4d_attn_prefill_h256_gqa1_partial(&a_blk_c, nullptr);
+    const int rc5 = r4d_attn_prefill_h256_gqa1_partial_merge(&a_run, blk.data(), nullptr);
+    const int rc6 = r4d_attn_prefill_h256_gqa1_combine(&a_out, nullptr);
+    if (rc1 || rc2 || rc3 || rc4 || rc5 || rc6) {
+        std::printf("three-segment chain qh%d: launch returned %d %d %d %d %d %d\n", qh,
+                    rc1, rc2, rc3, rc4, rc5, rc6);
+        return 1;
+    }
+    double max_err = 0, max_ref = 0, se = 0, sr = 0;
+    long bad = 0, nan_out = 0;
+    for (int i = 0; i < ROWS; ++i)
+        for (int h = 0; h < qh; ++h) {
+            struct Item { double s; const float* v; };
+            std::vector<Item> items;
+            double mx = -INFINITY;
+            auto add = [&](const ChainSeg& s, int j) {
+                const size_t kb = (((size_t)(j / 16) * qh + (size_t)h) * 16 + (size_t)(j % 16)) * slot;
+                double dot = 0;
+                for (int d = 0; d < HD; ++d)
+                    dot += (double)qf[((size_t)i * qh + (size_t)h) * HD + d] * s.kvf[kb + d];
+                items.push_back({dot * scale, s.kvf.data() + kb + HD});
+                mx = std::max(mx, dot * scale);
+            };
+            for (int j = 0; j <= i; ++j) add(A, j);          /* the chunk, causal */
+            for (int j = 0; j < CTX_B; ++j) add(B, j);       /* history block 1, all of it */
+            for (int j = 0; j < CTX_C; ++j) add(C, j);       /* history block 2, all of it */
+            double sum = 0;
+            std::vector<double> acc(HD, 0.0);
+            for (const Item& it : items) {
+                const double w = std::exp(it.s - mx);
+                sum += w;
+                for (int d = 0; d < HD; ++d) acc[d] += w * it.v[d];
+            }
+            for (int d = 0; d < HD; ++d) {
+                const double ref = sum > 0 ? acc[d] / sum : 0.0;
+                const float got = rad_bf16_to_f32(out[((size_t)i * qh + (size_t)h) * HD + d]);
+                if (std::isnan(got)) { ++nan_out; continue; }
+                const double e = std::fabs(got - ref);
+                max_err = std::max(max_err, e);
+                max_ref = std::max(max_ref, std::fabs(ref));
+                se += e * e;
+                sr += ref * ref;
+                if (e > 1e-2 * std::max(1.0, std::fabs(ref)) + 4e-3 * std::fabs(ref)) ++bad;
+            }
+        }
+    const double rel = std::sqrt(se / std::max(sr, 1e-30));
+    const bool ok = bad == 0 && nan_out == 0 && rel < 5e-3;
+    std::printf("%-44s rows %4d x qh%2d rel_l2 %.2e  max_abs %.2e  bad %ld  nan %ld  %s\n",
+                "three-segment chain (f64 softmax)", ROWS, qh, rel, max_err, bad, nan_out,
+                ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+/* The decompressed chain with two sequences of different lengths (the multi-sequence path):
+ * each sequence's rows (cu_seqlens) sit in its own block-table row and its own key region, the
+ * chunk launch is causal within a sequence, the two history launches non-causal per sequence,
+ * and the combine reads every row. Sequence 0 ends before the last block: its extent there is 0,
+ * the launch stores the empty partial (O = 0, m = -3e38, l = 0), and the merge keeps its
+ * running state. Checked against one f64 softmax per row over its own sequence's segments.
+ * Each launch takes its own table (key position to its segment's blocks). */
+static int run_chain_ragged(int qh) {
+    constexpr int HD = 256, BS = 16;
+    constexpr int R0 = 128, R1 = 160;  /* the two chunks */
+    constexpr int CB0 = 256, CB1 = 192;  /* history block 1, per sequence */
+    constexpr int CC0 = 0, CC1 = 64;     /* history block 2: sequence 0 ends before it */
+    constexpr int RQ = R0 + R1;
+    const size_t slot = 2 * HD;
+    const double scale = 1.0 / std::sqrt((double)HD) * 1.3;
+    const int cu[3] = {0, R0, RQ};
+    const int ctx[2][3] = {{R0, CB0, CC0}, {R1, CB1, CC1}};
+    const int nblk[2][3] = {{R0 / BS, CB0 / BS, CC0 / BS}, {R1 / BS, CB1 / BS, CC1 / BS}};
+    const int tot0 = nblk[0][0] + nblk[0][1] + nblk[0][2];
+    /* The segments' keys, sequence first, each sequence's own block region. */
+    const int base[2][3] = {{0, nblk[0][0], nblk[0][0] + nblk[0][1]},
+                            {tot0, tot0 + nblk[1][0], tot0 + nblk[1][0] + nblk[1][1]}};
+    const int total_blk = tot0 + nblk[1][0] + nblk[1][1] + nblk[1][2];
+    const int nblk_max = total_blk;
+    std::vector<uint16_t> kv((size_t)total_blk * qh * BS * slot);
+    std::vector<float> kvf(kv.size());
+    for (size_t i = 0; i < kv.size(); ++i) {
+        kv[i] = rad_f32_to_bf16(nrm());
+        kvf[i] = rad_bf16_to_f32(kv[i]);
+    }
+    /* Each launch takes its own table, as the chain's scratch does: the table maps the key's
+     * position to the launch's own segment's blocks, the rows pitch by the total block count,
+     * as the scratch's identity table does. */
+    std::vector<int> bt[3];
+    for (int seg = 0; seg < 3; ++seg) {
+        bt[seg].assign((size_t)2 * nblk_max, -1);
+        for (int s = 0; s < 2; ++s)
+            for (int b = 0; b < nblk[s][seg]; ++b) bt[seg][(size_t)s * nblk_max + b] = base[s][seg] + b;
+    }
+    std::vector<uint16_t> qb((size_t)RQ * qh * HD);
+    std::vector<float> qf(qb.size());
+    for (size_t i = 0; i < qb.size(); ++i) {
+        qb[i] = rad_f32_to_bf16(nrm());
+        qf[i] = rad_bf16_to_f32(qb[i]);
+    }
+    auto args_for = [&](const int* seg_bt, const int* seg_su, void* scratch, void* out,
+                        int causal, int ctx_sel) {
+        R4DArgs a{};
+        a.q = qb.data();
+        a.kv = kv.data();
+        a.block_table = seg_bt;
+        a.seqused_k = seg_su;
+        a.cu_q = cu;
+        a.out = out;
+        a.scratch = scratch;
+        a.num_seqs = 2;
+        a.q_len = R1;  /* the batch maximum: grid.x, a shorter sequence exits inside */
+        a.total_q = RQ;
+        a.q_heads = qh;
+        a.kv_heads = qh;
+        a.head_dim = HD;
+        a.block_size = BS;
+        a.max_blocks = nblk_max;
+        a.kv_block_stride = (long)qh * BS * slot; /* the cache is [blk][head] */
+        a.kv_head_stride = BS * slot;
+        a.scale = (float)scale;
+        a.splits = 1;
+        a.max_ctx = std::max(ctx[0][ctx_sel], ctx[1][ctx_sel]);
+        a.causal = causal;
+        return a;
+    };
+    const size_t tbl = (size_t)RQ * qh * (HD + 2);
+    std::vector<float> run(tbl), blk(tbl), dummy(tbl);
+    std::fill(run.begin(), run.end(), 0.0f);
+    std::vector<uint16_t> out((size_t)RQ * qh * HD, 0xffff);
+    const int su_chunk[2] = {R0, R1};
+    const int su_b[2] = {CB0, CB1};
+    const int su_c[2] = {CC0, CC1};
+    R4DArgs a_run  = args_for(bt[0].data(), su_chunk, run.data(), dummy.data(), 1, 0);
+    R4DArgs a_blk_b = args_for(bt[1].data(), su_b, blk.data(), dummy.data(), 0, 1);
+    R4DArgs a_blk_c = args_for(bt[2].data(), su_c, blk.data(), dummy.data(), 0, 2);
+    R4DArgs a_out  = args_for(bt[0].data(), su_chunk, run.data(), out.data(), 1, 0);
+    const int rc1 = r4d_attn_prefill_h256_gqa1_partial(&a_run, nullptr);
+    const int rc2 = r4d_attn_prefill_h256_gqa1_partial(&a_blk_b, nullptr);
+    const int rc3 = r4d_attn_prefill_h256_gqa1_partial_merge(&a_run, blk.data(), nullptr);
+    const int rc4 = r4d_attn_prefill_h256_gqa1_partial(&a_blk_c, nullptr);
+    const int rc5 = r4d_attn_prefill_h256_gqa1_partial_merge(&a_run, blk.data(), nullptr);
+    const int rc6 = r4d_attn_prefill_h256_gqa1_combine(&a_out, nullptr);
+    if (rc1 || rc2 || rc3 || rc4 || rc5 || rc6) {
+        std::printf("ragged two-sequence chain qh%d: launch returned %d %d %d %d %d %d\n", qh,
+                    rc1, rc2, rc3, rc4, rc5, rc6);
+        return 1;
+    }
+    double max_err = 0, max_ref = 0, se = 0, sr = 0;
+    long bad = 0, nan_out = 0;
+    for (int g = 0; g < RQ; ++g)
+        for (int h = 0; h < qh; ++h) {
+            const int s = g < R0 ? 0 : 1, i = g - cu[s];
+            struct Item { double s; const float* v; };
+            std::vector<Item> items;
+            double mx = -INFINITY;
+            auto add = [&](int seg, int j) {
+                const int k = base[s][seg] * qh * BS * slot + (j / BS) * qh * BS * slot + h * BS * slot
+                              + (j % BS) * slot;
+                double dot = 0;
+                for (int d = 0; d < HD; ++d)
+                    dot += (double)qf[((size_t)g * qh + (size_t)h) * HD + d] * kvf[k + d];
+                items.push_back({dot * scale, kvf.data() + k + HD});
+                mx = std::max(mx, dot * scale);
+            };
+            for (int j = 0; j <= i; ++j) add(0, j);          /* the chunk, causal, own sequence */
+            for (int j = 0; j < ctx[s][1]; ++j) add(1, j);    /* history block 1 */
+            for (int j = 0; j < ctx[s][2]; ++j) add(2, j);    /* history block 2 */
+            double sum = 0;
+            std::vector<double> acc(HD, 0.0);
+            for (const Item& it : items) {
+                const double w = std::exp(it.s - mx);
+                sum += w;
+                for (int d = 0; d < HD; ++d) acc[d] += w * it.v[d];
+            }
+            for (int d = 0; d < HD; ++d) {
+                const double ref = sum > 0 ? acc[d] / sum : 0.0;
+                const float got = rad_bf16_to_f32(out[((size_t)g * qh + (size_t)h) * HD + d]);
+                if (std::isnan(got)) { ++nan_out; continue; }
+                const double e = std::fabs(got - ref);
+                max_err = std::max(max_err, e);
+                max_ref = std::max(max_ref, std::fabs(ref));
+                se += e * e;
+                sr += ref * ref;
+                if (e > 1e-2 * std::max(1.0, std::fabs(ref)) + 4e-3 * std::fabs(ref)) ++bad;
+            }
+        }
+    const double rel = std::sqrt(se / std::max(sr, 1e-30));
+    const bool ok = bad == 0 && nan_out == 0 && rel < 5e-3;
+    std::printf("%-44s rows %4d x qh%2d rel_l2 %.2e  max_abs %.2e  bad %ld  nan %ld  %s\n",
+                "ragged two-sequence chain (f64 softmax)", RQ, qh, rel, max_err, bad, nan_out,
+                ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+/* Exercises the RadArgs entry points (r4d_rad_attn_partial, r4d_rad_attn_partial_merge,
+ * r4d_rad_attn_combine) with Ling's 1/sqrt(192) scale over 256-padded queries and a two-sequence
+ * ragged batch, checking against an f64 softmax reference. */
+static int run_rad_chain_case(int qh) {
+    constexpr int HD = 256, BS = 16, slot = 2 * HD;
+    constexpr int R0 = 32, R1 = 48, RQ = R0 + R1;
+    constexpr int H0 = 32, H1 = 64;
+    const int nblk_slot = 4;
+    const int total_blks = 2 * nblk_slot;
+    const double scale = 1.0 / std::sqrt(192.0);
+    std::mt19937 rng(0x52414443u + (unsigned)qh);
+    auto nrm = [&] { return std::normal_distribution<float>(0.0f, 0.3f)(rng); };
+
+    std::vector<uint16_t> qb((size_t)RQ * qh * HD, 0);
+    std::vector<float> qf(qb.size(), 0.0f);
+    for (int r = 0; r < RQ; ++r)
+        for (int h = 0; h < qh; ++h)
+            for (int d = 0; d < 192; ++d) {
+                const size_t idx = ((size_t)r * qh + (size_t)h) * HD + d;
+                qb[idx] = rad_f32_to_bf16(nrm());
+                qf[idx] = rad_bf16_to_f32(qb[idx]);
+            }
+
+    auto fill_kv = [&](std::vector<uint16_t>& kv, std::vector<float>& kvf) {
+        kv.assign((size_t)total_blks * qh * BS * slot, 0);
+        kvf.assign(kv.size(), 0.0f);
+        for (int p = 0; p < total_blks; ++p)
+            for (int h = 0; h < qh; ++h)
+                for (int t = 0; t < BS; ++t) {
+                    const size_t base = (((size_t)p * qh + (size_t)h) * BS + t) * slot;
+                    for (int d = 0; d < 192; ++d) {
+                        kv[base + d] = rad_f32_to_bf16(nrm());
+                        kvf[base + d] = rad_bf16_to_f32(kv[base + d]);
+                    }
+                    for (int d = 0; d < 128; ++d) {
+                        kv[base + HD + d] = rad_f32_to_bf16(nrm());
+                        kvf[base + HD + d] = rad_bf16_to_f32(kv[base + HD + d]);
+                    }
+                }
+    };
+    std::vector<uint16_t> kv_c, kv_h;
+    std::vector<float> kvf_c, kvf_h;
+    fill_kv(kv_c, kvf_c);
+    fill_kv(kv_h, kvf_h);
+
+    /* Identity page table with -1 past each slot's pages (matching pages_fill). */
+    std::vector<int> pages((size_t)2 * total_blks, -1);
+    for (int s = 0; s < 2; ++s)
+        for (int p = 0; p < nblk_slot; ++p) pages[(size_t)s * total_blks + p] = s * nblk_slot + p;
+    const int cu[3] = {0, R0, RQ};
+    const int su_c[2] = {R0, R1};
+    const int su_h[2] = {H0, H1};
+    const size_t tbl = (size_t)RQ * qh * (HD + 2);
+    std::vector<float> run(tbl, 0.0f), blk(tbl, 0.0f);
+    std::vector<uint16_t> out((size_t)RQ * qh * HD, 0xffff);
+
+    auto mk = [](void* ptr, uint32_t dt, std::initializer_list<int64_t> sh) {
+        RadTensor t{};
+        t.data = ptr;
+        t.dtype = dt;
+        t.rank = (int)sh.size();
+        int i = 0;
+        for (int64_t v : sh) t.shape[i++] = v;
+        int64_t st = 1;
+        for (int k = t.rank - 1; k >= 0; --k) { t.stride[k] = st; st *= t.shape[k]; }
+        return t;
+    };
+    auto pi = [](const char* k, int64_t v) { RadParam p{}; p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; };
+    auto pf = [](const char* k, double v)  { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; };
+    auto ps = [](const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = RAD_P_STR; p.sval = v; return p; };
+
+    RadTensor t_q = mk(qb.data(), RAD_BF16, {RQ, qh, HD});
+    RadTensor t_bt = mk(pages.data(), RAD_I32, {2, total_blks});
+    RadTensor t_cu = mk((void*)cu, RAD_I32, {3});
+    RadTensor t_run = mk(run.data(), RAD_F32, {RQ, qh, HD + 2});
+    RadTensor t_blk = mk(blk.data(), RAD_F32, {RQ, qh, HD + 2});
+    RadTensor t_out = mk(out.data(), RAD_BF16, {RQ, qh, HD});
+
+    auto call_partial = [&](std::vector<uint16_t>& kv, const int* su, RadTensor dst, int causal) {
+        RadTensor ts[6] = {t_q, mk(kv.data(), RAD_BF16, {total_blks, qh, BS, slot}),
+                           t_bt, mk((void*)su, RAD_I32, {2}), t_cu, dst};
+        RadParam ps_[8] = {pi("M", RQ), pi("heads", qh), pi("head_dim", HD),
+                           pi("block_size", BS), pi("n_seq", 2), pi("causal", causal),
+                           pf("scale", scale), ps("dtype", "bf16")};
+        RadArgs a{}; a.t = ts; a.n_t = 6; a.p = ps_; a.n_p = 8;
+        return r4d_rad_attn_partial(&a, nullptr);
+    };
+    const int rc1 = call_partial(kv_c, su_c, t_run, 1);
+    const int rc2 = call_partial(kv_h, su_h, t_blk, 0);
+    /* The engine's issue passes the M band's high in the param, not the row count (rad_abi.h:
+     * the ranges collapsed); the launch takes the row count from the tensor. */
+    RadTensor tm[2] = {t_run, t_blk};
+    RadParam pm[4] = {pi("M", 8192), pi("heads", qh), pi("head_dim", HD), ps("dtype", "f32")};
+    RadArgs am{}; am.t = tm; am.n_t = 2; am.p = pm; am.n_p = 4;
+    const int rc3 = r4d_rad_attn_partial_merge(&am, nullptr);
+    RadTensor tc[2] = {t_run, t_out};
+    RadParam pc[4] = {pi("M", 8192), pi("heads", qh), pi("head_dim", HD), ps("dtype", "bf16")};
+    RadArgs ac{}; ac.t = tc; ac.n_t = 2; ac.p = pc; ac.n_p = 4;
+    const int rc4 = r4d_rad_attn_combine(&ac, nullptr);
+    if (rc1 || rc2 || rc3 || rc4) {
+        std::printf("rad chain qh%d: launch returned %d %d %d %d  FAIL\n", qh, rc1, rc2, rc3, rc4);
+        return 1;
+    }
+
+    double max_err = 0, se = 0, sr = 0;
+    long bad = 0, nan_out = 0;
+    for (int g = 0; g < RQ; ++g)
+        for (int h = 0; h < qh; ++h) {
+            const int s = g < R0 ? 0 : 1, i = g - cu[s];
+            const int hist = s == 0 ? H0 : H1;
+            struct Item { double sc; const float* v; };
+            std::vector<Item> items;
+            double mx = -INFINITY;
+            auto add = [&](const std::vector<float>& kf, int j) {
+                const int pg = s * nblk_slot + j / BS;
+                const size_t k = ((((size_t)pg * qh + (size_t)h) * BS + (j % BS)) * slot);
+                double dot = 0;
+                for (int d = 0; d < HD; ++d)
+                    dot += (double)qf[((size_t)g * qh + (size_t)h) * HD + d] * kf[k + d];
+                items.push_back({dot * scale, kf.data() + k + HD});
+                mx = std::max(mx, dot * scale);
+            };
+            for (int j = 0; j <= i; ++j) add(kvf_c, j);
+            for (int j = 0; j < hist; ++j) add(kvf_h, j);
+            double sum = 0;
+            std::vector<double> acc(HD, 0.0);
+            for (const Item& it : items) {
+                const double w = std::exp(it.sc - mx);
+                sum += w;
+                for (int d = 0; d < HD; ++d) acc[d] += w * it.v[d];
+            }
+            for (int d = 0; d < HD; ++d) {
+                const double ref = sum > 0 ? acc[d] / sum : 0.0;
+                const float got = rad_bf16_to_f32(out[((size_t)g * qh + (size_t)h) * HD + d]);
+                if (std::isnan(got)) { ++nan_out; continue; }
+                const double e = std::fabs(got - ref);
+                max_err = std::max(max_err, e);
+                se += e * e;
+                sr += ref * ref;
+                if (e > 1e-2 * std::max(1.0, std::fabs(ref)) + 4e-3 * std::fabs(ref)) ++bad;
+            }
+        }
+    const double rel = std::sqrt(se / std::max(sr, 1e-30));
+    const bool ok = bad == 0 && nan_out == 0 && rel < 5e-3;
+    std::printf("%-44s rows %4d x qh%2d rel_l2 %.2e  max_abs %.2e  bad %ld  nan %ld  %s\n",
+                "rad_args two-seq chain (scale 1/sqrt(192))", RQ, qh, rel, max_err, bad, nan_out,
+                ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif
+
+
 int main(int argc, char** argv) {
+#if !defined(RAD_EMU_BACKEND_HALO)
+    const int64_t s64  = EMU_RAD(attn_window_h64_scratch)(nullptr);
+#endif
     const int64_t s128 = EMU_RAD(attn_window_h128_scratch)(nullptr);
     const int64_t s256 = EMU_RAD(attn_window_h256_scratch)(nullptr);
     const int64_t s512 = EMU_RAD(attn_window_h512_scratch)(nullptr);
@@ -208,10 +712,52 @@ int main(int argc, char** argv) {
          {1, 1}, {1300, 40}, -1, 262144, s128, 0, -1, false, true},
         {"sink h128 gqa8 kvh4 causal full decode split", 128, 8, 4, B, true, true, false, 0,
          {1, 1}, {1300, 40}, -1, 262144, s128, 0, -1, false, true},
+        /* OpenAI GPT-OSS (arch/gptoss): 64 query heads over 8 KV heads at h64 (gqa 8), causal,
+         * learned sink on every layer, alternating 128-token sliding window and full attention. */
+        {"sink h64 gqa8 kvh2 causal w128 decode split", 64, 8, 2, B, true, true, false, 128,
+         {1, 1}, {600, 40}, -1, 131072, s64, 0, 0, false, true},
+        {"sink h64 gqa8 kvh2 causal w128 decode split i8", 64, 8, 2, Q, true, true, false, 128,
+         {1, 1}, {600, 40}, -1, 131072, s64, 0, 0, false, true},
+        {"sink h64 gqa8 kvh2 causal full decode split", 64, 8, 2, B, true, true, false, 0,
+         {1, 1}, {600, 40}, -1, 131072, s64, 0, 0, false, true},
+        {"sink h64 gqa8 kvh2 causal w128 prefill 200 of 600", 64, 8, 2, B, true, false, false,
+         128, {200}, {600}, -1, 0, 0, 0, 1, false, true},
+        {"sink h64 gqa8 kvh2 causal w128 prefill 200 of 600 i8", 64, 8, 2, Q, true, false, false,
+         128, {200}, {600}, -1, 0, 0, 0, 1, false, true},
+        {"sink h64 gqa8 kvh2 causal full prefill 200 of 600", 64, 8, 2, B, true, false, false,
+         0, {200}, {600}, -1, 0, 0, 0, 1, false, true},
+        {"sink h64 gqa8 kvh2 causal full ragged + decode", 64, 8, 2, B, true, true, false,
+         0, {150, 1, 70}, {300, 50, 70}, -1, 0, 0, 0, 1, false, true},
+        {"sink h64 gqa8 kvh2 causal w128 missing-block i8", 64, 8, 2, Q, true, true, false,
+         128, {130, 70}, {400, 70}, 3, 0, 0, 0, 1, false, true},
 #endif
         /* and what must stay scalar: a verify batch, many sequences, a few rows each */
         {"scalar: 8 x verify16, ragged", 512, 4, 1, B, true, true, false, 0, {16, 16, 16, 16, 16, 16, 16, 16},
          {40, 50, 60, 70, 80, 90, 100, 110}, -1, 262144, s512, 0, 0},
+#if !defined(RAD_EMU_BACKEND_HALO)
+        /* The decompressed prefill row (attn_prefill_h256_gqa1_bf16kv): causal at depth, the
+         * split-KV merge, ragged, a missing page, and the non-causal segment. */
+        {"prefill h256 gqa1 96 of 4096", 256, 1, 1, B, true, false, false, 0, {96}, {4096},
+         -1, 0, 0, 0, -1, false, false, 0, false, 1.0, 1},
+        {"prefill h256 gqa1 split 96 of 4096", 256, 1, 1, B, true, false, false, 0, {96}, {4096},
+         -1, 0, 8388608, 0, -1, false, false, 0, false, 1.0, 1},
+        {"prefill h256 gqa1 ragged 64+40 of 1500/40", 256, 1, 1, B, true, true, false, 0,
+         {64, 40}, {1500, 40}, -1, 0, 0, 0, -1, false, false, 0, false, 1.0, 1},
+        {"prefill h256 gqa1 missing page", 256, 1, 1, B, true, false, false, 0, {64}, {400},
+         2, 0, 0, 0, -1, false, false, 0, false, 1.0, 1},
+        {"prefill h256 gqa1 non-causal 96 of 900", 256, 1, 1, B, false, false, false, 0,
+         {96}, {900}, -1, 0, 0, 0, -1, false, false, 0, false, 1.0, 1},
+        {"prefill h256 gqa1 non-causal missing page", 256, 1, 1, B, false, false, false, 0,
+         {96}, {900}, 5, 0, 0, 0, -1, false, false, 0, false, 1.0, 1},
+        {"prefill h256 gqa1 split ragged 104 of 1500/40", 256, 1, 1, B, true, true, false, 0,
+         {64, 40}, {1500, 40}, -1, 0, 8388608, 0, -1, false, false, 0, false, 1.0, 1},
+        {"prefill h256 gqa1 kvh4 causal 128+128 of 8192/4096 missing", 256, 1, 4, B, true, false,
+         false, 0, {128, 128}, {8192, 4096}, 200, 0, 0, 0, -1, false, false, 0, false, 1.0, 1, 1},
+        {"prefill h256 gqa1 kvh4 non-causal 64 of 2048 missing", 256, 1, 4, B, false, false, false,
+         0, {64}, {2048}, 126, 0, 0, 0, -1, false, false, 0, false, 1.0, 1, 1},
+        {"prefill h256 gqa1 kvh4 causal 7 of 249", 256, 1, 4, B, true, false, false,
+         0, {7}, {249}, -1, 0, 0, 0, -1, false, false, 0, false, 1.0, 1, 1},
+#endif
     };
     if (argc > 1 && std::string(argv[1]) == "sweep") {
         const int n = argc > 2 ? std::atoi(argv[2]) : 200;
@@ -264,6 +810,13 @@ int main(int argc, char** argv) {
         }
     }
     int fails = 0;
+#if !defined(RAD_EMU_BACKEND_HALO)
+    /* The two-partial merge and the three-segment chain run once, outside the shard loop: direct
+     * checks of the entry points, not row-table cases. */
+    fails += run_merge_case() + run_chain_case(1) + run_chain_case(4)
+             + run_chain_ragged(1) + run_chain_ragged(4)
+             + run_rad_chain_case(2) + run_rad_chain_case(4);
+#endif
     for (size_t i = 0; i < cases.size(); ++i) {
         const Case& c = cases[i];
         if ((int)(i % (size_t)shards) != shard) continue;

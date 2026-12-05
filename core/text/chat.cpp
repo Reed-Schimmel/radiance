@@ -398,7 +398,8 @@ static std::string bad_arguments(const ojson& messages) {
  * block of its own (an empty side none) and the marker gets `<header>MARKER<|end_message|>`, whose
  * <|content_image|> the processor's run supplies (llama.cpp's inkling_split_media, the same cut).
  * The marker's spelling is the server's RAD_MEDIA_MARKER. Returns whether anything moved. */
-static bool split_inkling_media(std::string* prompt) {
+static bool split_inkling_media(std::string* prompt,
+                                std::vector<std::pair<size_t, size_t>>* spans = nullptr) {
     static const std::string kText = "<|content_text|>", kEnd = "<|end_message|>",
                              kHead = "<|message_", kMarker = "<__media__>";
     bool moved = false;
@@ -417,19 +418,50 @@ static bool split_inkling_media(std::string* prompt) {
             pos = m + kMarker.size();
             continue;
         }
+        const size_t old_end = e + kEnd.size();
         const std::string header = prompt->substr(h, t - h);
         const std::string body = prompt->substr(t + kText.size(), e - t - kText.size());
         std::string out;
+        std::vector<std::pair<size_t, size_t>> piece_spans;
         size_t b = 0;
         for (;;) {
             const size_t k = body.find(kMarker, b);
             const std::string text = body.substr(b, k == std::string::npos ? std::string::npos : k - b);
-            if (!text.empty()) out += header + kText + text + kEnd;
+            if (!text.empty()) {
+                out += header + kText;
+                const size_t lo = h + out.size();
+                out += text;
+                piece_spans.emplace_back(lo, h + out.size());
+                out += kEnd;
+            }
             if (k == std::string::npos) break;
             out += header + kMarker + kEnd;
             b = k + kMarker.size();
         }
-        prompt->replace(h, e + kEnd.size() - h, out);
+        prompt->replace(h, old_end - h, out);
+        if (spans && !spans->empty()) {
+            const std::ptrdiff_t delta = (std::ptrdiff_t)out.size() - (std::ptrdiff_t)(old_end - h);
+            std::vector<std::pair<size_t, size_t>> next;
+            next.reserve(spans->size() + piece_spans.size());
+            bool inserted = false;
+            for (const auto& s : *spans) {
+                if (s.second <= h) {
+                    next.push_back(s);
+                } else if (s.first >= old_end) {
+                    if (!inserted) {
+                        next.insert(next.end(), piece_spans.begin(), piece_spans.end());
+                        inserted = true;
+                    }
+                    next.emplace_back((size_t)((std::ptrdiff_t)s.first + delta),
+                                      (size_t)((std::ptrdiff_t)s.second + delta));
+                } else if (!inserted) {
+                    next.insert(next.end(), piece_spans.begin(), piece_spans.end());
+                    inserted = true;
+                }
+            }
+            if (!inserted) next.insert(next.end(), piece_spans.begin(), piece_spans.end());
+            *spans = std::move(next);
+        }
         pos = h + out.size();
         moved = true;
     }
@@ -536,9 +568,10 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     }
 
     out->prompt            = std::move(p.prompt);
+    out->input_spans       = std::move(p.input_spans);
     if (impl_->src.find("<|message_user|>") != std::string::npos &&
         impl_->src.find("<|content_image|>") != std::string::npos)
-        split_inkling_media(&out->prompt);
+        split_inkling_media(&out->prompt, &out->input_spans);
     out->generation_prompt = std::move(p.generation_prompt);
     out->grammar           = std::move(p.grammar);
     out->grammar_lazy      = p.grammar_lazy;

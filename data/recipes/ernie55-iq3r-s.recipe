@@ -1,0 +1,152 @@
+# ERNIE-5.5-Flash-Preview IQ3R-S (calibrated IQ8R trunk + ~3.156 bpw u3/u4 trellis experts +
+# RTN IQ8R lm_head, attn_comp_proj and router; BF16 router correction/scale).
+#
+# Band split across the 45 routed-expert layers (trunk 1..42 + DSpark drafter 43..45, 512 experts each):
+# Each layer holds gate_up (4096x2048 = 2 units of 2048x2048) and down (2048x2048 = 1 unit),
+# for 45 * 3 = 135 equal-sized weight units across all routed experts:
+#   Layer  1         (1 layer):   gate_up=u3 (2),  down=u4 (1)   -- entry MoE down precision
+#   Layers 2..32    (31 layers):  gate_up=u3 (62), down=u3 (31)  -- bulk trunk at 3 bpw
+#   Layers 33..37    (5 layers):  gate_up=u3 (10), down=u4 (5)   -- upper trunk down transition
+#   Layers 38..42    (5 layers):  gate_up=u4 (10), down=u4 (5)   -- final trunk layers at 4 bpw
+#   Layers 43..45    (3 layers):  gate_up=u3 (6),  down=u3 (3)   -- bundled DSpark drafter at 3 bpw
+#
+# Mean expert code width: (114 * 3 + 21 * 4) / 135 = 426 / 135 = 3.1556 bits/weight
+# (plus 32 / 2048 = 0.0156 bpw f32 row scales => 3.1712 effective bpw over routed experts).
+# u4 layers share the exact rule parameters of data/recipes/ernie55-iqr-v4.recipe so rad-convert
+# can --reuse them directly from a calibrated IQR-V4 container.
+#
+# Usage:
+#   CALIB=/path/to/trunk_gram EXPCALIB=/path/to/exp_gram \
+#       rad-convert /path/to/ERNIE-5.5-Flash-Preview-BF16 \
+#       --recipe data/recipes/ernie55-iq3r-s.recipe --max-spec 7 -o ernie55-iq3rs-dspark.rad
+
+*attn_kv_a_rope.weight             cast dtype=bf16
+*attn_kv_b.weight                   cast dtype=bf16
+*.hc_attn.fn                        cast dtype=f32
+*.hc_ffn.fn                         cast dtype=f32
+output_hc.fn                        cast dtype=f32
+dspark.output_hc.fn                 cast dtype=f32
+dspark.markov_w1                    cast dtype=bf16
+
+# Layer 1: gate_up u3, down u4
+blk.1.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.1.ffn_down_exps.*.weight        gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+
+# Layers 2..32: gate_up u3, down u3
+blk.2.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.2.ffn_down_exps.*.weight        gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.3.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.3.ffn_down_exps.*.weight        gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.4.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.4.ffn_down_exps.*.weight        gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.5.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.5.ffn_down_exps.*.weight        gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.6.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.6.ffn_down_exps.*.weight        gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.7.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.7.ffn_down_exps.*.weight        gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.8.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.8.ffn_down_exps.*.weight        gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.9.ffn_gate_up_exps.*.weight     gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.9.ffn_down_exps.*.weight        gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.10.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.10.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.11.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.11.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.12.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.12.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.13.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.13.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.14.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.14.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.15.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.15.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.16.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.16.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.17.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.17.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.18.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.18.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.19.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.19.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.20.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.20.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.21.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.21.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.22.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.22.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.23.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.23.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.24.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.24.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.25.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.25.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.26.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.26.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.27.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.27.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.28.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.28.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.29.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.29.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.30.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.30.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.31.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.31.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.32.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.32.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+
+# Layers 33..37: gate_up u3, down u4
+blk.33.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.33.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.34.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.34.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.35.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.35.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.36.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.36.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.37.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.37.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+
+# Layers 38..42: gate_up u4, down u4
+blk.38.ffn_gate_up_exps.*.weight    gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.38.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.39.ffn_gate_up_exps.*.weight    gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.39.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.40.ffn_gate_up_exps.*.weight    gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.40.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.41.ffn_gate_up_exps.*.weight    gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.41.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.42.ffn_gate_up_exps.*.weight    gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.42.ffn_down_exps.*.weight       gptq  codes=u4 tcq=16 tcq_code=mad tcq_rows=1024 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 tcq_order=1 calib=$EXPCALIB
+
+# Layers 43..45 (DSpark drafter stages 0..2): gate_up u3, down u3
+blk.43.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.43.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.44.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.44.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.45.ffn_gate_up_exps.*.weight    gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+blk.45.ffn_down_exps.*.weight       gptq  codes=u3 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.08 damp=0.01 tcq_order=1 calib=$EXPCALIB
+
+blk.*.attn_q_a.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_q_up.weight              gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_q_b.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_kv.weight                gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_kv_a_lat.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_gate.weight              gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_idx_wq_b.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_wo_a.*.weight            gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.attn_output.weight            gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up.weight            gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down.weight               gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_gate_up_shexp.weight      gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_down_shexp.weight         gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_latent_in.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+blk.*.ffn_latent_out.weight         gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+dspark.feature_proj.weight          gptq  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search calib=$CALIB
+
+# lm_head, the HCA compressor and the router have no trunk Hessian (iq8r/gram has neither
+# output.weight, attn_comp_proj nor ernie_router), so they are RTN in the trunk's IQ8R form.
+output.weight                        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_comp_proj.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ernie_router.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search

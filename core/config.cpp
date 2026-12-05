@@ -36,6 +36,10 @@ namespace {
 
 /* ------------------------------------------------------------------ parsing & display helpers */
 
+/* The long name is the point: nobody types it by accident (see Config::keyless_remote_access). */
+const char* const g_keyless_remote_flag =
+    "--DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey";
+
 /* The four names exactly, lower case; anything else is refused rather than mapped to a tier. */
 bool parse_table_placement(const char* v, TablePlacement* out) {
     if      (!std::strcmp(v, "auto")) *out = TablePlacement::Auto;
@@ -598,6 +602,28 @@ const std::vector<ConfigOpt>& config_opts() {
                 "and 4, none at 8", &Config::tp_wire_exact, "wht6", "exact", "exact"),
         opt_int("--tp-wire-min-kb", "N", "smallest all-reduce, in KiB, the lossy wire is used for",
                 &Config::tp_wire_min_kb, 0, INT64_MAX),
+        opt_custom("--shard-trunk", "MODE",
+                "auto (default) | on | off -- shard replicated shared expert\n"
+                "across ranks (auto weighs bytes saved vs collectives; off when drafting)",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if      (!std::strcmp(v, "auto")) c->shard_trunk = 0;
+                    else if (!std::strcmp(v, "on"))   c->shard_trunk = 1;
+                    else if (!std::strcmp(v, "off"))  c->shard_trunk = -1;
+                    else { RAD_ERR("--shard-trunk takes auto, on or off, not '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) { return std::string(c.shard_trunk > 0 ? "on" : c.shard_trunk < 0 ? "off" : "auto"); }),
+        opt_custom("--shard-attn", "MODE",
+                "auto (default) | on | off -- shard attention heads across\n"
+                "attn_world (auto weighs bytes saved vs collectives; off when drafting)",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if      (!std::strcmp(v, "auto")) c->shard_attn = 0;
+                    else if (!std::strcmp(v, "on"))   c->shard_attn = 1;
+                    else if (!std::strcmp(v, "off"))  c->shard_attn = -1;
+                    else { RAD_ERR("--shard-attn takes auto, on or off, not '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) { return std::string(c.shard_attn > 0 ? "on" : c.shard_attn < 0 ? "off" : "auto"); }),
         opt_bin("--tp-attn-split", "MODE",
                 "heads (default) | rows -- how a prefill-sized step's\n"
                 "attention splits over the ranks: rows gives each rank all\n"
@@ -665,6 +691,25 @@ const std::vector<ConfigOpt>& config_opts() {
                 "recompute gate before reclaiming cache blocks and\n"
                 "preempting the lowest-priority running request; 0\n"
                 "(default 5000) falls back on the next step", &Config::preempt_wait_ms, 0, INT64_MAX),
+        opt_custom("--sched-policy", "MODE",
+                "latency (default): waiting requests are admitted in arrival\n"
+                "order; throughput: the one with the least prefill left after\n"
+                "its prefix-cache hit first, so cached sessions keep decoding.\n"
+                "Request priority still comes first in both",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if      (!std::strcmp(v, "latency"))    c->sched_policy = Config::SchedPolicy::Latency;
+                    else if (!std::strcmp(v, "throughput")) c->sched_policy = Config::SchedPolicy::Throughput;
+                    else { RAD_ERR("--sched-policy takes latency or throughput -- got '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) {
+                    return c.sched_policy == Config::SchedPolicy::Throughput ? std::string("throughput")
+                                                                            : std::string("latency");
+                }),
+        opt_int("--sched-max-wait-ms", "N",
+                "throughput: a request waiting this long goes ahead of\n"
+                "every request of its priority (default 120000)",
+                &Config::sched_max_wait_ms, 1, INT64_MAX),
         opt_int("--max-num-seqs", "N", "the largest number of sequences one step may carry",
                 &Config::max_seqs, 1, INT64_MAX),
         opt_int_z("--max-model-len", "N", "context bound; 0 takes the model's training context",
@@ -693,10 +738,10 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_custom("--kv-cache-dtype", "T",
                 "bf16 (default) | i8 | i6r | i4r | fp8 -- i8 halves what a\n"
                 "token of context costs: K and V as int8 with one scale each per\n"
-                "token and head. i4r halves i8's: K and V rotated (Hadamard) to\n"
-                "int4, one scale each; i6r the same at int6 (3/4 of i8's);\n"
-                "Qwen3.8-Flash-Next only. fp8 (E4M3): GLM-5.3's latent cache;\n"
-                "DeepSeek-V4.1's compressed latent and index keys, exact",
+                "token and head. i6r/i4r: the rotated caches at 6/4-bit codes,\n"
+                "3/4 and half of i8's bytes, where a plugin serves them. fp8\n"
+                "(E4M3): GLM-5.3's latent cache; DeepSeek-V4.1's compressed\n"
+                "latent and index keys, exact (the bf16 cache's bits)",
                 parse_kv_cache_dtype, [](const Config& c) { return c.kv_cache_dtype; }),
         opt_str_enum("--state-cache-dtype", "T",
                 "f32 (default) | f16 -- the recurrent state cache (delta net):\n"
@@ -784,6 +829,40 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"
                 "                                    is wanted",
                 &Config::prefix_cache_ttl, 0, INT32_MAX, "0 (never)"),
+        opt_str("--prefix-cache-save", "FILE",
+                "keep the prefix cache across a graceful restart: on SIGTERM\n"
+                "                                    or an unload, write the host tier and the checkpoint slots\n"
+                "                                    to FILE; at start, load it if the model, build and KV\n"
+                "                                    layout match, then delete it. Nothing is written while\n"
+                "                                    serving. Needs --prefix-cache-mib",
+                &Config::prefix_cache_save, "off"),
+        opt_str("--prefill-model", "NAME",
+                "disaggregated prefill: prompts of this model are computed by\n"
+                "                                    the model NAME (the same container on other cards) and\n"
+                "                                    generated from here, so a long prompt never holds up\n"
+                "                                    the sequences decoding. Needs --prefix-cache-mib here\n"
+                "                                    and there, and --handoff-pool-mib there",
+                &Config::prefill_model, "(none)"),
+        opt_int_z("--handoff-pool-mib", "N",
+                "disaggregated prefill, the prefill end: N MiB of pinned host\n"
+                "                                    memory for computed prompts on their way to the model\n"
+                "                                    that generates from them. 0 is off",
+                &Config::handoff_pool_mib, 0, INT32_MAX, "0 (off)"),
+        opt_int_z("--handoff-p2p-mib", "N",
+                "disaggregated prefill, the decode end: N MiB per decode card\n"
+                "                                    of VRAM staging for direct GPU-to-GPU P2P KV handoff\n"
+                "                                    (posted writes from prefill into decode VRAM). 0 is off",
+                &Config::handoff_p2p_mib, 0, INT32_MAX, "0 (off)"),
+        opt_int("--handoff-min-tokens", "N",
+                "disaggregated prefill: the shortest prefix handed over\n"
+                "                                    (default 1024); a shorter prompt is computed where it\n"
+                "                                    is generated",
+                &Config::handoff_min_tokens, 1, INT32_MAX),
+        opt_flag("--handoff-mixed-quant",
+                "disaggregated quantization: allow --prefill-model to serve\n"
+                "                                    a different container of the same architecture, vocabulary\n"
+                "                                    and KV/state layout (default off)",
+                &Config::handoff_mixed_quant),
 
         opt_custom("--lora", "ADAPTER",
                 "NAME=PATH: serve a LoRA adapter beside the base model\n"
@@ -877,6 +956,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    already order-independent and needs no pinning; note that\n"
                 "                                    this does NOT make the engine bit-reproducible across\n"
                 "                                    batch positions -- see spec §19", &Config::deterministic),
+        opt_flag("--copyless-residents",
+                "keep a host copy of every movable expert for life (seeded\n"
+                "                                    at load), so a demotion is a copyless drop with no device-\n"
+                "                                    to-host traffic. The host pool must hold the whole expert\n"
+                "                                    plane. Off by default (classic overflow pool)", &Config::copyless_residents),
         opt_int("--checkpoint-interval", "N", "linear-attention state checkpoint interval, in tokens",
                 &Config::checkpoint_interval, 0, INT64_MAX),
         opt_int("--prefill-span", "N",
@@ -933,6 +1017,32 @@ const std::vector<ConfigOpt>& config_opts() {
                     return parse_int(f, v, 0, INT64_MAX, &c->checkpoint_slots);
                 },
                 [](const Config& c) { return c.checkpoint_slots < 0 ? std::string("auto") : num_s(c.checkpoint_slots); }),
+        opt_custom("--checkpoint-dtype", "T",
+                "f32 (default) | bf16 | f16 -- the precision a snapshot\n"
+                "                                    stores an f32 recurrent state in. bf16 and f16 about\n"
+                "                                    halve a slot, so the same memory holds about twice the\n"
+                "                                    snapshots; a resume then rounds the state once. The live\n"
+                "                                    state is not narrowed",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (std::strcmp(v, "f32") && std::strcmp(v, "bf16") && std::strcmp(v, "f16")) {
+                        RAD_ERR("--checkpoint-dtype takes f32, bf16 or f16, not '%s'", v);
+                        return false;
+                    }
+                    c->checkpoint_dtype = v;
+                    return true;
+                },
+                [](const Config& c) { return c.checkpoint_dtype; }),
+        opt_str("--checkpoint-dir", "DIR",
+                "back checkpoint slots with a named sparse file\n"
+                "                                    radiance-ckpt-PID-N.bin in DIR instead of holding every\n"
+                "                                    slot in pinned host RAM. Only a 2-slot pinned staging ring\n"
+                "                                    uses host RAM; empty (default) keeps all slots in pinned\n"
+                "                                    host RAM",
+                &Config::checkpoint_dir, "none: pinned host RAM"),
+        opt_str_enum("--checkpoint-io", "MODE",
+                "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
+                "                                    or buffered (Linux page cache)",
+                &Config::checkpoint_io, { "direct", "buffered" }, "direct or buffered"),
         opt_flag("--no-prefix-cache", "disable prefix caching", &Config::prefix_cache, false,
                 [](const Config& c) { return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); }),
         opt_flag("--checkpoint-draft-window",
@@ -1158,6 +1268,17 @@ const std::vector<ConfigOpt>& config_opts() {
                     c->allow_hosts.emplace_back(v); return true;
                 },
                 [](const Config& c) { return joined_vec(c.allow_hosts, "the loopback names only"); }),
+        opt_flag(g_keyless_remote_flag,
+                "with no --api-key, open every keyless loopback-only route\n"
+                "                                    (/diagnostics, /admin/control-vector, the LoRA and session admin,\n"
+                "                                    /reset_prefix_cache) to any client that can reach the port, a browser\n"
+                "                                    page on another origin excepted. DO NOT USE UNLESS YOU KNOW WHAT YOU\n"
+                "                                    ARE DOING; refused together with --api-key; warns at every start",
+                &Config::keyless_remote_access, true,
+                [](const Config& c) {
+                    return std::string(c.keyless_remote_access
+                        ? "ON: the keyless loopback-only routes answer any client without an Origin"
+                        : "not given: those routes answer the machine itself only"); }),
         opt_custom("--trusted-proxy", "CIDR",
                 "a network whose sockets may name the client behind them via\n"
                 "                                    X-Forwarded-For, for the log; vouching changes attribution,\n"
@@ -1441,6 +1562,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 "an earlier diagnose.json of the same workload: compare every request's\n"
                 "                                    tokens with it and fail the run on any difference (parity)",
                 &Config::diagnose_baseline, "none"),
+        opt_flag("--autodiagnose",
+                 "run automated correctness checks (greedy determinism, op-repeat, op-oracle\n"
+                 "                                    against libref, prefix-cache consistency) and exit",
+                 &Config::autodiagnose),
 
         opt_custom("--debug-graph", nullptr, "print the entire declared graph and exit-quality detail",
                 [](const char*, const char*, Config* c, ParseCtx*) { c->debug_graph = true; c->debug_selection = true; return true; },
@@ -1558,7 +1683,7 @@ void config_usage(const char* argv0) {
     fprintf(stderr, "usage: %s --model FILE [options]\n\n", argv0);
     /* Align help continuation lines under the first, whatever indentation the string carries. */
     for (const ConfigOpt& f : config_opts()) {
-        char left[64];
+        char left[128];
         snprintf(left, sizeof left, "%s%s%s", f.name, f.arg ? " " : "", f.arg ? f.arg : "");
         std::string help;
         for (const char* p = f.help; *p; ++p) {
@@ -1629,6 +1754,15 @@ int config_parse(int argc, char** argv, Config* c) {
     if (c->given.count("--gpu-memory-mib") && c->given.count("--gpu-headroom-mib")) {
         RAD_ERR("--gpu-memory-mib claims the card and --gpu-headroom-mib leaves it unclaimed; "
                 "give one");
+        return RAD_E_INVAL;
+    }
+
+    /* The keyless remote switch exists for a server with no key; with one, the guards it relaxes
+     * are not in play and the combination is a misunderstanding, so say so and stop. */
+    if (c->keyless_remote_access && !c->api_key.empty()) {
+        RAD_ERR("%s and --api-key (server.api-key / server.api-key-env) are both set: the "
+                "first opens every keyless loopback-only route to remote clients and only makes "
+                "sense with no API key; remove one of them", g_keyless_remote_flag);
         return RAD_E_INVAL;
     }
 
@@ -1717,9 +1851,14 @@ int config_parse(int argc, char** argv, Config* c) {
                 "--diagnose DIR as well");
         return RAD_E_INVAL;
     }
-    if (c->diagnose_mode() && (c->kld() || c->calib() || c->debug_graph)) {
-        RAD_ERR("--diagnose runs its own workload; it cannot be combined with --kld-record, --kld-ref, "
-                "--calib-corpus or --debug-graph");
+    if (c->diagnose_mode() && (c->kld() || c->calib() || c->debug_graph || c->autodiagnose_mode())) {
+        RAD_ERR("--diagnose runs its own workload; it cannot be combined with --autodiagnose, "
+                "--kld-record, --kld-ref, --calib-corpus or --debug-graph");
+        return RAD_E_INVAL;
+    }
+    if (c->autodiagnose_mode() && (c->kld() || c->calib() || c->debug_graph)) {
+        RAD_ERR("--autodiagnose runs its own checks; it cannot be combined with --kld-record, "
+                "--kld-ref, --calib-corpus or --debug-graph");
         return RAD_E_INVAL;
     }
 

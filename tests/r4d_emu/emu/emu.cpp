@@ -367,9 +367,22 @@ int emu_permlanex16(int, int src, unsigned sel_lo, unsigned sel_hi, bool, bool) 
     const unsigned sel = (r < 8 ? sel_lo >> (4 * r) : sel_hi >> (4 * (r - 8))) & 15u;
     return s[(16 - (l & 16)) | (int)sel];
 }
-emu_v8s emu_load_tr_b128(const void*) {
-    std::fprintf(stderr, "emu: global_load_tr_b128 is not emulated\n");
-    std::abort();
+/* global_load_tr_b128: each lane of the wave loads eight 16-bit elements from its own pointer
+ * (arbitrarily strided); lane j of each 8-lane group receives element j of all eight members'
+ * blocks (r4d_common.h's load_tr_b128). The whole wave must join - one posted block a lane, read
+ * back over the group, as the WMMAs do. */
+static short g_tra[64][2][32][8];
+emu_v8s emu_load_tr_b128(const void* p) {
+    uint16_t in[8];
+    std::memcpy(in, p, 16);
+    const int t = (int)S.f[S.cur].tid.x, w = t >> 5, l = t & 31;
+    const unsigned par = S.xparity[t]++ & 1u;
+    for (int e = 0; e < 8; ++e) g_tra[w][par][l][e] = (short)in[e];
+    wmma_whole_wave(w);
+    wave_barrier(w);
+    emu_v8s d;
+    for (int e = 0; e < 8; ++e) d[e] = g_tra[w][par][(l & 24) + e][l & 7];
+    return d;
 }
 
 /* Dynamic LDS: a mapping whose last page is inaccessible, the buffer placed against it with its

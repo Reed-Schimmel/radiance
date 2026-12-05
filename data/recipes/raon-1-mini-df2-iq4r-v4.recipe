@@ -1,0 +1,80 @@
+# raon-1-mini-df2-iq4r-v4.recipe -- KRAFTON Raon-1-mini fully rotated-int8 (IQ8_R) trunk AND
+# KRAFTON's DFlash2 drafter (Raon-1-mini-DFlash2), with the routed experts at IQR-V4 (the computed
+# trellis of the same rotated-int8 grid, four bits a weight) instead of the IQ8_R affine int8.
+# The trunk and the drafter are exactly raon-1-mini-df2-i8.recipe's; only the two routed-expert
+# projections change grid. Served by arch/raon1mini (the drafter: arch/raon1mini/dflash2.h; the
+# trellis experts: rad_block_moe_q.h's format 11).
+#
+#   python3 tools/pad_tp.py <Raon-1-mini MXFP8 checkpoint> <padded> --moe-ffn 1152
+#   python3 tools/pad_verify.py <Raon-1-mini MXFP8 checkpoint> <padded>
+#   CALIB=<calib dir> rad-convert <padded> --draft-model <Raon-1-mini-DFlash2> \
+#       --recipe data/recipes/raon-1-mini-df2-iq4r-v4.recipe --max-spec 7 \
+#       -o raon-1-mini-df2-iq4r-v4.rad
+#
+#   served with `model: raon-1-mini-df2-iq4r-v4.rad` and `num-speculative-tokens: auto` (the
+#   plugin's probe names the drafter's fixed depth 7)
+#
+# THE TRUNK is the full-iq8r recipe's, rule for rule: every quantisable trunk linear in 128-wide
+# Hadamard-domain int8 against a rotated int8 activation (transform=fwht128, group=128), round to
+# nearest with a scale search, the same bf16 keep-list. The checkpoint is padded to 1152 as
+# full-iq8r pads it.
+#
+# THE ROUTED EXPERTS take the IQR-V4 grid instead of IQ8_R affine int8. The IQR grid is value =
+# int8 code x scale in the 128-wide Hadamard domain (`transform=fwht128`), served at i8a8h against
+# rotated int8 activations. IQ8_R (the V1 grid) stores it as plain affine int8 at a bf16 scale per
+# (row, 128 of K). IQR-V4 is the same grid's computed-state trellis coding: each column is a
+# tail-biting trellis whose 2^16 states' values are computed from the state (`tcq=16
+# tcq_code=mad`), four bits a weight, under one f32 scale a row and one a 128-K block (the
+# `trellis.mad` constants plane, rad_block_moe_q.h's format 11). Equal bits, a lower KL than the
+# V1 grid. arch/raon1mini decodes the trellis where the grouped GEMM reads it (moe_gemm_q, libr4d's
+# moe_gemm_iqr), at the codes' stored width, over the same rotated int8 activations the IQ8_R
+# container uses. The experts' down projection reads K in the GEMM's activation scale groups, so
+# the 1152 pad (tools/pad_tp.py --moe-ffn 1152) is the one this container keeps: 1152 is nine
+# 128-K groups, a whole number of them; gate_up's 2304 rows split into gate and up of 1152 and
+# down's 2560 rows are 20 runs, so both projections take runs of 128 rows (`tcq_rows=128`).
+#
+#   calib=$CALIB is expanded from the environment at convert (never hardcode a path). GPTQ fits
+#   the release's own weights (the release's MXFP8 experts are dequantised exactly first). Setting
+#   CALIB=/dev/null forces GPTQ to fall back to simple round-to-nearest: with no calibration
+#   Hessians to fit against, the trellis coder still writes the u4 IQR-V4 codes but picks each by
+#   nearest value rather than the GPTQ error-feedback pass. The tell is in the convert log: a
+#   resolved tensor logs "libquant: GPTQ quantises '<name>' against <N> calibration file(s)" and a
+#   miss logs "no calibration for '<name>'"; with CALIB=/dev/null every expert logs the miss and
+#   takes the RTN fallback.
+#
+# THE DRAFTER is KRAFTON's DFlash2: five sliding-window Qwen3-shaped layers at 2560, an fc over
+# the trunk's four mHC streams at five tapped layers (target_feature_size 51200 = 5 x 4 x 2560),
+# a grouped dynamic convolution around each sublayer and a candidate selector. Its seven linears
+# take the same rotated int8 the trunk does (i8a8h against the rotated int8 activation), one bf16
+# scale per (row, 128 of K). The draft head is a copy of the trunk's bf16 table under the block's
+# own name, int8 with an f16 scale per (row, 128 of K), read at w8a8; candidates are still rescored
+# against the trunk's own bf16 head (logit_rerank_bf16).
+
+# ---- trunk (as raon-1-mini-full-iq8r) ----
+blk.*.attn_qkv.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_forget_a.weight         rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_gate.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_gate_up.weight           rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.0.ffn_down.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight     rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# ---- the routed experts (IQR-V4 computed trellis, u4; rad_block_moe_q.h format 11) ----
+*blk.*.ffn_gate_up_exps.*.weight   gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+*blk.*.ffn_down_exps.*.weight      gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+
+*blk.*.hc_attn.fn                  cast dtype=bf16
+*blk.*.hc_ffn.fn                   cast dtype=bf16
+
+# ---- the drafter (rad_block_dflash2.h) ----
+dflash.fc.weight                 rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight     rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+
+# The draft head (rad_block_dflash2.h, head_i8); the trunk's own head stays bf16 and is the head
+# the candidates are rescored against.
+dflash.draft_head.weight         rtn codes=i8 group=128 scale=f16 clamp=sym

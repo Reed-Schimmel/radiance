@@ -138,6 +138,13 @@ int  halo_attn_prefill_h128_gqa2w_bf16kv(const HaloArgs* a, hipStream_t stream);
 int  halo_attn_decode_h128_gqa2w_fp8kv  (const HaloArgs* a, hipStream_t stream);
 int  halo_attn_decode_h128_gqa2w_bf16kv (const HaloArgs* a, hipStream_t stream);
 long halo_attn_decode_h128_gqa2w_scratch_bytes(const HaloArgs* a);
+/* A DFlash2 drafter's sliding window (halo_attn_paged_h128_gqa8w.hip): head_dim 128, gqa 8,
+ * window >= 1 (RadixArk/Qwen4-35B-A3B-Dflash2). */
+int  halo_attn_prefill_h128_gqa8w_bf16kv(const HaloArgs* a, hipStream_t stream);
+int  halo_attn_prefill_h128_gqa8w_i8kv  (const HaloArgs* a, hipStream_t stream);
+int  halo_attn_decode_h128_gqa8w_bf16kv (const HaloArgs* a, hipStream_t stream);
+int  halo_attn_decode_h128_gqa8w_i8kv   (const HaloArgs* a, hipStream_t stream);
+long halo_attn_decode_h128_gqa8w_scratch_bytes(const HaloArgs* a);
 // ...with q at HaloArgs::q_ld (attn_paged_qrow).
 int  halo_attn_decode_h256_gqa2_qld_fp8kv  (const HaloArgs* a, hipStream_t stream);
 int  halo_attn_decode_h256_gqa2_qld_bf16kv (const HaloArgs* a, hipStream_t stream);

@@ -15,6 +15,7 @@
 #include "gen/shape_driver.h"
 
 #include "build/startup.h"
+#include "format/tunecache.h"
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "device/directio.h"
@@ -38,6 +39,7 @@
 
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -160,18 +162,24 @@ static MissReport miss_report(const Program& p, bool host_backend) {
 }
 
 /* ================================================================== 1. devices */
-/* Choose the devices. An integrated GPU appears as its own HIP device with system RAM as VRAM, and
- * a rank placed on one runs slowly and wrongly. So the engine uses the discrete cards if any
- * (integrated only on an APU-only machine), restricted to one arch, and reports only what it
- * skipped. The arch is `prefer`'s when that names a device the first rule keeps (the first card a
- * configuration lists: models.NAME.cards, the fleet's cards:), else the first kept device's, so a
- * machine with an RDNA3 card at index 0 serves on its RDNA4 cards when they are the ones listed.
- * ROCR_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES control what the runtime exposes.
+/* Enumerate usable devices for an engine or fleet.
+ *
+ * When `all_arches` is true (fleet discovery), every readable device across architectures —
+ * including integrated GPUs on APU+dGPU machines — is returned so the fleet can allow explicit
+ * pinning (`models.NAME.cards`) onto an iGPU while keeping automatic placement on discrete cards
+ * whenever discrete cards exist.
+ *
+ * When `all_arches` is false (one engine), all ranks of an engine must share one architecture.
+ * Integrated GPUs are skipped beside discrete cards unless `prefer` explicitly names an iGPU
+ * (pinned via `models.NAME.cards` or `ROCR_VISIBLE_DEVICES`). Otherwise `prefer` selects its architecture when
+ * listed, else the first kept discrete card's architecture. ROCR_VISIBLE_DEVICES /
+ * HIP_VISIBLE_DEVICES control what the runtime exposes.
  *
  * `names` receives every device's product name by index ("" if unreadable), for
  * Engine::identify_devices, so the properties are read only once. */
 static int usable_devices(std::vector<int>* out, std::string* inventory, std::string* note,
-                          std::vector<std::string>* names, int prefer = -1) {
+                          std::vector<std::string>* names, int prefer = -1,
+                          bool all_arches = false) {
     const int n = rad_dev_count();
     if (n <= 0) return RAD_E_DEVICE;
     names->assign((size_t)n, std::string());
@@ -190,13 +198,22 @@ static int usable_devices(std::vector<int>* out, std::string* inventory, std::st
         any_discrete |= !igpu;
     }
 
-    std::string want;              /* the arch every taken device has; all ranks must match */
-    for (const D& d : all)
-        if (d.i == prefer && (!any_discrete || !d.igpu)) want = d.arch;
+    std::string want;              /* the arch every taken device has when !all_arches */
+    bool allow_igpu = all_arches || !any_discrete;
+    if (!all_arches && prefer >= 0) {
+        for (const D& d : all) {
+            if (d.i == prefer) {
+                want = d.arch;
+                if (d.igpu) allow_igpu = true;
+                break;
+            }
+        }
+    }
     std::string use, skip;
     for (const D& d : all) {
-        const bool take = (!any_discrete || !d.igpu) && (want.empty() || want == d.arch);
-        if (take && want.empty()) want = d.arch;
+        const bool take = (allow_igpu || !d.igpu) &&
+                          (all_arches || want.empty() || want == d.arch);
+        if (take && !all_arches && want.empty()) want = d.arch;
         std::string& into = take ? use : skip;
         into += fmt("%s%d:%s", into.empty() ? "" : " ", d.i, d.arch.c_str());
         if (take) out->push_back(d.i);
@@ -205,22 +222,26 @@ static int usable_devices(std::vector<int>* out, std::string* inventory, std::st
 
     /* The backend already printed the inventory (core/device/dispatch.cpp); note only devices
      * skipped by the filter. */
-    *note = skip.empty()
-          ? std::string()
-          : fmt("using %zu of %d [%s], ignoring [%s]: integrated graphics beside a discrete card, "
-                "or a different architecture from the %s, and a rank placed on one runs slowly "
-                "and wrongly. A process serves one architecture; the first card `cards` lists "
-                "chooses it, and ROCR_VISIBLE_DEVICES chooses the devices explicitly",
-                out->size(), n, use.c_str(), skip.c_str(),
-                prefer >= 0 ? "first card listed" : "first card used");
+    if (skip.empty()) {
+        *note = std::string();
+    } else {
+        *note = fmt("using %zu of %d [%s], ignoring [%s]: %s; each engine serves one architecture "
+                    "(pin a card explicitly via `cards:` or ROCR_VISIBLE_DEVICES)",
+                    out->size(), n, use.c_str(), skip.c_str(),
+                    allow_igpu ? "a different architecture from the card selected"
+                               : (prefer >= 0 ? "integrated graphics beside a discrete card, or a "
+                                                "different architecture from the first card listed"
+                                              : "integrated graphics beside a discrete card, or a "
+                                                "different architecture from the first card used"));
+    }
     return out->empty() ? RAD_E_DEVICE : RAD_OK;
 }
 
-int Engine::usable_cards(std::vector<int>* out, int prefer) {
+int Engine::usable_cards(std::vector<int>* out, int prefer, bool all_arches) {
     std::string inventory, note;
     std::vector<std::string> names;
     out->clear();
-    return usable_devices(out, &inventory, &note, &names, prefer);
+    return usable_devices(out, &inventory, &note, &names, prefer, all_arches);
 }
 
 /* A /proc/meminfo field ("MemTotal", "MemAvailable") in bytes, or -1 when absent. */
@@ -1055,7 +1076,8 @@ int Engine::apply_rope_scaling() {
 int Engine::load_plugins() {
     int s = rad_tools_load_plugins(cfg_.radiance_home, cfg_.kernel_hierarchy,
                                    meta_.arch_id, meta_.quant ? meta_.quant : "", &plugins_,
-                                   ckpt_ && ckpt_->imports() != Checkpoint::Import::None);
+                                   ckpt_ && ckpt_->imports() != Checkpoint::Import::None,
+                                   /*load_tune=*/device_is_host());
     if (s < 0) {
         /* rad_tools_load_plugins already logged why. A checkpoint whose quantisation the import
          * refused keeps the tool's descriptor, which no plugin claims; the refusal is the reason. */
@@ -1074,6 +1096,18 @@ int Engine::load_plugins() {
         slot_base_ = base;
         reg_->set_tp_group(base);
     }
+    /* Whether this engine serves bounded all-reduce scratch is the model's answer, not a key: the
+     * block that builds the rows knows whether its pool is worth bounding
+     * (RadArchProbe::ar_slots_bounded), and a model that says nothing - every model whose rows have
+     * no window loop, and every plugin predating the field - is served the whole-message slots it has
+     * always been served. Per engine, like the group above: two models on one box answer differently,
+     * and a row that cannot window still declines on its own whatever its model asked for. */
+    RadArchProbe probe{};
+    (void)rad_tools_probe(plugins_, meta_, &probe, cfg_.image_gen_max_pixels,
+                          cfg_.image_gen_max_refs);
+    reg_->set_ar_windowed(probe.ar_slots_bounded ? 1 : 0);
+    if (probe.ar_slots_bounded)
+        RAD_INFO("ar scratch: bounded slots, a wider message through them in windows (this model asks)");
     /* The kernel library's card-to-card count, where it keeps one (Ctx::LinkTraffic). */
     Ctx::set_traffic_source(nullptr);
     for (const Plugin& pl : reg_->plugins()) {
@@ -1099,6 +1133,8 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.expert_split = cfg_.expert_split.empty() ? nullptr : cfg_.expert_split.c_str();
     bc.dspark_walk = cfg_.dspark_walk ? 1 : 0;
     bc.draft_tree = draft_tree_ ? 1 : 0;
+    bc.trunk_shard = trunk_shard_;
+    bc.attn_shard = attn_shard_;
     bc.tp_wire_lossy = cfg_.tp_wire_exact ? 0 : 1;
     /* The engine always states the KV dtype. RAD_DT_INVALID (zero) remains valid in the ABI for
      * other callers and means the plugin's default. */
@@ -1129,7 +1165,7 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.max_mixed_tok = cfg_.prefill_span > 1 ? std::min(max_tok, prefill_shared_tok(cfg_)) : 0;
     /* --prefill-span-pass step: the routed block's pass is the whole spanned step where the plugin
      * runs such a step serially. */
-    bc.span_pass_step = cfg_.prefill_span > 1 && cfg_.prefill_span_step ? 1 : 0;
+    bc.span_pass_step = cfg_.prefill_span_step ? 1 : 0;
     /* --kv-resident in tokens, raised to kStreamFloorTokens as kvstream_ring_shape raises it: the
      * arch declares kv_resolve's ring depth from this, and the kernel refuses a carve deeper than
      * the declared table. */
@@ -1207,6 +1243,78 @@ int Engine::cvec_slots_bringup(const std::string& file, const std::string& tried
     cvec_ = std::move(table);
     cvec_slots_ = std::move(slots);
     return RAD_OK;
+}
+
+/* Timed 256 MiB D2D copy for load-time sharding decisions (driver clock reads idle). */
+static int64_t measure_mem_bw(int device) {
+    const int64_t bytes = 256LL << 20;
+    if (rad_dev_set(device) < 0) return 0;
+    void* src = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+    void* dst = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
+    RadStream s = 0;
+    RadEvent e0 = 0, e1 = 0;
+    int64_t bw = 0;
+    if (src && dst && rad_stream_create(&s, 0) >= 0 && rad_event_create(&e0) >= 0 &&
+        rad_event_create(&e1) >= 0) {
+        rad_memcpy_async(dst, src, bytes, s);       /* fault the pages in before timing them */
+        if (rad_stream_sync(s) >= 0) {
+            rad_event_record(e0, s);
+            rad_memcpy_async(dst, src, bytes, s);
+            rad_event_record(e1, s);
+            float ms = 0.f;
+            if (rad_event_sync(e1) >= 0 && rad_event_elapsed_ms(e0, e1, &ms) >= 0 && ms > 0.f)
+                bw = (int64_t)(2.0 * (double)bytes * 1000.0 / (double)ms);
+        }
+    }
+    if (e1) rad_event_destroy(e1);
+    if (e0) rad_event_destroy(e0);
+    if (s) rad_stream_destroy(s);
+    if (dst) rad_dev_free(dst, RAD_MEM_DEVICE);
+    if (src) rad_dev_free(src, RAD_MEM_DEVICE);
+    return bw;
+}
+ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, int mode,
+                                  int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
+                                  int64_t mem_bw, const char* bw_src, bool peer, int n_spec) {
+    const int64_t wire = (peer ? 40LL : 7LL) * 1000000000LL; /* bytes a second */
+    const int64_t hop_ns = peer ? 4000LL : 29000LL;
+    const int64_t rows = n_spec > 0 ? 1LL + n_spec : 1LL;
+    const int64_t saved =
+        ok && sh_world > 1 && mem_bw > 0 && bytes > 0
+            ? (int64_t)((double)bytes * (double)(sh_world - 1) / (double)sh_world * 1e9 /
+                        (double)mem_bw)
+            : 0;
+    const int64_t cost =
+        ok && sh_world > 1
+            ? (int64_t)((double)ar_hops * (double)hop_ns +
+                        (double)rows * (double)ar_bytes * 1e9 / (double)wire)
+            : 0;
+    /* Pinned host-bounce speculation measured slower with sharding due to verify barriers and
+     * 7 GB/s host copies; over P2P (4 us/hop, 40 GB/s), weigh verify collectives against saved
+     * step reads directly. */
+    const bool drafter_veto = !peer && n_spec > 0;
+    const bool on = ok && sh_world > 1 &&
+                    (mode > 0 || (mode == 0 && !drafter_veto && saved > 0 && saved >= cost));
+    const std::string why =
+        !ok            ? fmt("this model's plugin declares no %s", flag + 2)
+        : sh_world < 2 ? "one rank: there is nothing to shard across"
+        : mode > 0     ? fmt("%s on", flag)
+        : mode < 0     ? fmt("%s off", flag)
+        : drafter_veto
+                       ? "the deployment drafts a step over pinned host memory: the shard saves "
+                         "weight reads once a step whatever a step verifies, and pays a "
+                         "collective per layer whose payload grows with the rows it verifies and "
+                         "whose handshake is one more point where the ranks wait for the busiest "
+                         "of them -- measured as a loss with a drafter loaded"
+        : mem_bw <= 0  ? "the backend reports no memory bandwidth for these cards, so "
+                         "the saving cannot be weighed against the collective"
+        : fmt("the shard leaves this rank %lld ns of weight reads a step against the %lld ns "
+              "of all-reduce it adds: %d collective%s a step (%lld row%s) over %s, on cards of "
+              "%.0f GB/s local bandwidth (%s)",
+              (long long)saved, (long long)cost, (int)ar_hops, ar_hops > 1 ? "s" : "",
+              (long long)rows, rows > 1 ? "s" : "", peer ? "peer access" : "pinned host memory",
+              mem_bw / 1000000000.0, bw_src);
+    return { on ? 1 : 0, why };
 }
 
 int Engine::declare() {
@@ -1450,7 +1558,8 @@ int Engine::declare() {
          * queue's packets are not told apart by library. */
         bool fenced = pays;
         for (const KernelRow& row : reg_->rows())
-            if (row.chain && !row.chain_fenced) fenced = false;
+            if (row.info && reg_->row_runs_on_device(row) && row.chain && !row.chain_fenced)
+                fenced = false;
         rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
         const bool on = rad_dev_chain_enabled() != 0;
         const char* why = on     ? (always ? "the model's plugin measured a gain with them"
@@ -1466,6 +1575,52 @@ int Engine::declare() {
                                               "(a row that chains does not acquire for its scalar "
                                               "loads itself)");
         decide("chained launches", on ? "on" : "off", why);
+    }
+    /* --shard-trunk / --shard-attn auto trade: weigh saved weight reads against added collectives. */
+    {
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels,
+                              cfg_.image_gen_max_refs);
+        const int world = cfg_.tp > 1 ? cfg_.tp : 1;
+        int attn_world = world;
+        if (pb.attn_shard_groups > 0)
+            while (attn_world > 1 && pb.attn_shard_groups % attn_world) --attn_world;
+        const bool peer = p2p_measured_ >= 0 ? p2p_measured_ == 1 : cfg_.p2p != RAD_P2P_OFF;
+        const bool weigh = (peer || cfg_.n_spec == 0) &&
+                           ((pb.trunk_shard_ok && world > 1 && cfg_.shard_trunk == 0) ||
+                            (pb.attn_shard_ok && attn_world > 1 && cfg_.shard_attn == 0));
+        const std::vector<int> cards = rank_devices();
+        int64_t mem_bw = 0;                 /* the slowest card in the group's local bandwidth */
+        const char* bw_src = "";
+        for (int r : cards) {
+            /* Measured first: the driver's rated clock is what the memory is clocked at when it
+             * is idle, which on the cards this was tried on reads some six times under what a
+             * decode step gets out of them. */
+            const int64_t measured = weigh ? measure_mem_bw(r) : 0;
+            RadDeviceProps p{};
+            const int64_t rated = rad_dev_props(r, &p) < 0 ? 0 : p.mem_bw_bytes_per_s;
+            const int64_t bw = measured > 0 ? measured : rated;
+            if (bw <= 0) continue;
+            if (mem_bw == 0 || bw < mem_bw) {
+                mem_bw = bw;
+                bw_src = measured > 0 ? "measured by a copy"
+                                      : "rated from the driver's memory clock";
+            }
+        }
+        /* measure_mem_bw selects each card in turn; leave the thread on the first rank's. */
+        if (!cards.empty()) (void)rad_dev_set(cards[0]);
+        auto eval_shard = [&](const char* flag, int32_t ok, int sh_world, int mode,
+                              int64_t bytes, int64_t ar_bytes, int32_t ar_hops) {
+            const ShardDecision d = eval_shard_decision(flag, ok, sh_world, mode, bytes, ar_bytes,
+                                                        ar_hops, mem_bw, bw_src, peer, cfg_.n_spec);
+            decide(flag, d.on ? "on" : "off", d.why.c_str());
+            return d.on;
+        };
+        trunk_shard_ = eval_shard("--shard-trunk", pb.trunk_shard_ok, world, cfg_.shard_trunk,
+                                  pb.shard_bytes, pb.shard_ar_bytes, pb.shard_ar_hops);
+        attn_shard_  = eval_shard("--shard-attn", pb.attn_shard_ok, attn_world, cfg_.shard_attn,
+                                  pb.attn_shard_bytes, pb.attn_shard_ar_bytes,
+                                  pb.attn_shard_ar_hops);
     }
     /* Trees: a block drafter's proposals verified as a tree, where the model's plugin measured a
      * gain with one (RadArchProbe::tree_pays; the Gemma 4 31B with DFlash2: +7% single-stream
@@ -1688,6 +1843,7 @@ int Engine::declare() {
         Rank* r = rp.get();
         th.emplace_back([this, r, &st] {
             EngineScope es(owner_, cfg_.served_model_name.c_str());
+            rad_deterministic_set(cfg_.deterministic ? 1 : 0);
             const int ri = r->index;
             LogRank lr(ri);
             if (rad_dev_set(r->device) < 0) {
@@ -1974,6 +2130,7 @@ void Engine::probe_arena_levels() {
             for (size_t i = 0; i < nr; ++i)
                 th.emplace_back([this, &want, &got, &why, &ok, l, i, nr] {
                     EngineScope es(owner_, cfg_.served_model_name.c_str());
+                    rad_deterministic_set(cfg_.deterministic ? 1 : 0);
                     Rank& r = *ranks_[i];
                     LogRank lr(r.index);
                     const size_t k = l * nr + i;
@@ -2202,9 +2359,18 @@ int Engine::plan() {
                     entry += p->bytes_per_block * (bs / p->block_size);
                     ng += (int)(bs / p->block_size);
                 }
-                const int64_t tier = TierExec::device_bytes(entry, ng, TierExec::sizes(entry, ctx, bs));
+                const int64_t tier = TierExec::device_bytes(
+                    entry, ng, TierExec::sizes(entry, ctx, bs, cfg_.handoff_pool_mib > 0));
                 f.staging += tier;
                 lazy += tier;
+                if (!cfg_.prefill_model.empty() && cfg_.handoff_p2p_mib > 0) {
+                    f.staging += cfg_.handoff_p2p_mib << 20;
+                    if (cfg_.handoff_p2p_mib >= 16 && probe.checkpoint_bytes() > 0) {
+                        const int64_t sb = probe.checkpoint_bytes();
+                        const int64_t nsnap = std::min<int64_t>(4, std::max<int64_t>(2, (128LL << 20) / sb));
+                        f.staging += nsnap * sb;
+                    }
+                }
             }
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
             facts.push_back(f);
@@ -2229,8 +2395,18 @@ int Engine::plan() {
         const int64_t ck_n =
             cfg_.checkpoint_slots < 0 ? kCheckpointSlotsFloor : cfg_.checkpoint_slots;
         const int64_t ck_cap = INT64_MAX / 8;
-        const int64_t ck_store = !cfg_.prefix_cache || ck_slot <= 0 ? 0
-                                 : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
+        const int64_t ck_store =
+            !cfg_.prefix_cache || ck_slot <= 0 || ck_n == 0 ? 0
+            : !cfg_.checkpoint_dir.empty()
+                ? std::min(CheckpointStore::staging_bytes_for(ck_slot), ck_cap)
+            : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
+        /* A prefill end's handoff pool is pinned in configure_kv too: its blocks, and a snapshot
+         * for each parcel it may have out (docs/DISAGG.md). */
+        const int64_t handoff_host =
+            cfg_.handoff_pool_mib > 0 && cfg_.prefix_cache && cfg_.prefix_cache_mib > 0
+                ? (cfg_.handoff_pool_mib << 20) +
+                      ParcelPool::parcels_for(cfg_.max_seqs) * std::min(ck_slot, ck_cap / 4096)
+                : 0;
         /* The direction table was allocated in declare(); it is not part of the program, and
          * claiming its bytes back keeps a deployment that offers a vector planning against the
          * same card as one that does not (VramFacts::held_out). */
@@ -2245,7 +2421,8 @@ int Engine::plan() {
              * VRAM, perhaps for minutes, and a table moved to the card after the grant would come
              * out of the cache's floor. An embedding left to its default goes to the card when the
              * host cannot hold it; a placement asked for is refused. */
-            const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas;
+            const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas +
+                                 handoff_host;
             const TablePlacement emb_first = cfg_.embedding_placement;
             auto pin_for = [&](bool emb) {
                 const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
@@ -2334,7 +2511,8 @@ int Engine::plan() {
             }
         }
         RAD_TRY(resolve_table_placement(facts, emb_bytes, wfs, kv_floor, ngram_bytes,
-                                        ngram_device, ngram_host, ck_store + host_arenas));
+                                        ngram_device, ngram_host,
+                                        ck_store + host_arenas + handoff_host));
         /* --draft-expert-placement host: the drafter's experts are pinned in the host pool before
          * the strategy runs, so they leave the elastic plane the card must hold and the pool must
          * have room for them on top of the trunk's spill. The pool grows here, before the split,
@@ -2504,8 +2682,17 @@ int Engine::plan() {
         auto overflow_mib = [&]() {
             std::vector<int64_t> over(ranks_.size(), 0);
             for (size_t i = 0; i < ranks_.size(); ++i) {
-                const int64_t cap = facts[i].statics + expert_vram_floor(wfs[i], 0);
-                int64_t diff = std::max<int64_t>(0, cap - rank_cfg_[i].vram_weights_mib * kMiB);
+                /* Copyless-resident model: every MOVABLE expert keeps a host copy for life,
+                 * so the rank's host demand is the WHOLE expert plane. Statics stay resident
+                 * in VRAM (not copied), and the host copy is IN ADDITION to the VRAM working
+                 * set -- so unlike the classic overflow we must NOT subtract vram_weights
+                 * here. Subtracting it caps `over` at (plane - vram) forever, which is why a
+                 * larger --host-pool-mib never helped: the per-rank share is min(over, pool)
+                 * and over was pinned below the plane. */
+                const int64_t host_need = cfg_.copyless_residents
+                                              ? wfs[i].experts
+                                              : facts[i].statics + expert_vram_floor(wfs[i], 0);
+                int64_t diff = std::max<int64_t>(0, host_need - (cfg_.copyless_residents ? 0 : rank_cfg_[i].vram_weights_mib * kMiB));
                 if (diff > 0 && cfg_.weights_disk_tier)
                     diff += file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
                 over[i] = (diff + kMiB - 1) / kMiB;
@@ -2583,19 +2770,31 @@ int Engine::plan() {
         }
         /* Overflow-proportional host-pool re-split: when ranks hold unequal expert counts or
          * per-card VRAM, move host-pool room from ranks whose weights fit in VRAM to peers that
-         * overflow. */
+         * overflow. Any leftover budget inside --host-pool-mib funds spare donor pool slots so
+         * initial-VRAM experts can demote while loans occupy VRAM without starving the pool. */
         if (ranks_.size() > 1 && cfg_.host_pool_mib > 0 && cfg_.placement == "expert_tiered") {
             const std::vector<int64_t> over = overflow_mib();
+            const int64_t total_host = cfg_.host_pool_mib * (int64_t)ranks_.size();
             std::vector<int64_t> split;
-            if (vram_budget_host_pool_split(over, cfg_.host_pool_mib * (int64_t)ranks_.size(),
-                                            &split)) {
+            if (vram_budget_host_pool_split(over, total_host, &split)) {
+                std::vector<int64_t> donor_cap(ranks_.size(), 0);
+                for (size_t i = 0; i < ranks_.size(); ++i) {
+                    if (over[i] <= 0) continue;
+                    const int64_t stat_mib = (facts[i].statics + kMiB - 1) / kMiB;
+                    donor_cap[i] = std::max<int64_t>(0, rank_cfg_[i].vram_weights_mib - stat_mib);
+                }
+                const int64_t spare_added =
+                    vram_budget_host_pool_headroom(over, donor_cap, total_host, &split);
                 std::string msg;
                 for (size_t i = 0; i < ranks_.size(); ++i) {
                     rank_cfg_[i].host_pool_mib = split[i];
                     if (split[i] == 0 && over[i] == 0) rank_cfg_[i].weights_disk_tier = false;
                     msg += fmt("%srank %zu %lld MiB", i ? ", " : "", i, (long long)split[i]);
                 }
-                RAD_INFO("host pool: re-split by per-rank overflow (%s)", msg.c_str());
+                RAD_INFO("host pool: re-split by per-rank overflow (%s%s)", msg.c_str(),
+                         spare_added > 0 ? fmt(", +%lld MiB donor headroom",
+                                               (long long)spare_added).c_str()
+                                         : "");
             }
         }
         /* Each rank's own ring, above every planned buffer, as the common one is placed above. */
@@ -2662,6 +2861,7 @@ int Engine::plan() {
             }
         }
         in.container = file_ != nullptr;
+        in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
         Planner planner(in);
         s = planner.plan(&r->plan);
@@ -2843,6 +3043,16 @@ void sweep_buffers_keep(bool on) {
         std::lock_guard<std::mutex> lk(g_sweep_mu);
         g_sweep_keep = on;
         if (!on) drop.swap(g_sweep_kept);
+    }
+    for (auto& [bytes, v] : drop)
+        for (void* p : v) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+}
+
+void sweep_buffers_trim() {
+    std::map<int64_t, std::vector<void*>> drop;
+    {
+        std::lock_guard<std::mutex> lk(g_sweep_mu);
+        drop.swap(g_sweep_kept);
     }
     for (auto& [bytes, v] : drop)
         for (void* p : v) rad_dev_free(p, RAD_MEM_HOST_PINNED);
@@ -4387,6 +4597,9 @@ int Engine::load_weights() {
         /* The lent slots kept free for swaps follow the swaps asked for (mover.h): a rank that
          * holds nearly all its experts gets the idle ones back as residents. */
         mc.turnover_adaptive = true;
+        /* Copyless-resident experts: keep a host copy of every movable expert for life, so a
+         * demotion is a copyless drop (no D2H). --copyless-residents. */
+        mc.copyless_residents = cfg_.copyless_residents;
         RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
         /* What the mover took, before the first copy. Its slabs are allocated in init, so the pool
          * is as full as it will get; a load stopping with zero free is a placement failure, not
@@ -4420,6 +4633,7 @@ int Engine::load_weights() {
 
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             WeightInfo& w = r->program.weights[i];
+            if (w.alias_of > 0) continue;
             /* The planes' source: a container entry or the checkpoint tensors declare resolved,
              * giving the encoding and logical shape the share is cut in. With --weight-sidecar, a weight
              * sidecar's entry stands in for the container's of the same name (open_weight_sidecar);
@@ -4464,8 +4678,14 @@ int Engine::load_weights() {
             w.tier        = r->plan.weight[i].tier;
             w.site        = r->plan.weight[i].site;
             w.slab_slot   = r->plan.weight[i].slab_slot;
-            w.file_offset = e ? file_->plane(*e, w.sel[0]).offset : 0;
+            for (int k = 0; k < RAD_ENC_MAX_PLANES; ++k) w.file_plane_offset[k] = 0;
+            if (e) {
+                for (int k = 0; k < w.n_sel && k < RAD_ENC_MAX_PLANES; ++k)
+                    w.file_plane_offset[k] = file_->plane(*e, w.sel[k]).offset;
+            }
+            w.file_offset = w.file_plane_offset[0];
             const bool direct = weight_file_direct(w, cfg_.tp);
+            const bool relaid = e && !se && weight_file_relaid(r->program, w, cfg_.tp);
             if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
                 RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
@@ -4473,7 +4693,8 @@ int Engine::load_weights() {
                         tier_name(w.tier));
                 return RAD_E_STATE;
             }
-            if ((w.tier == Tier::Mapped || w.tier == Tier::SSD) && (!direct || !e)) {
+            if ((w.tier == Tier::Mapped && (!direct || !e)) ||
+                (w.tier == Tier::SSD && ((!direct && !relaid) || !e))) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
                         w.name.c_str(), tier_name(w.tier),
@@ -4482,6 +4703,19 @@ int Engine::load_weights() {
                                            : w.identity ? "a shard of it"
                                                         : w.layout_tag.c_str());
                 return RAD_E_STATE;
+            }
+            if (relaid) {
+                for (int k = 0; k < w.n_sel; ++k) {
+                    const RadFilePlane& pk = file_->plane(*e, w.sel[k]);
+                    const int64_t want = weight_plane_bytes(w, k);
+                    if (want <= 0 || (int64_t)pk.bytes != want) {
+                        RAD_ERR("rank %d: '%s' plane %d ('%s') in container has %llu bytes, "
+                                "expected %lld", r->index, w.name.c_str(), k,
+                                file_->encoding(*e).plane[w.sel[k]].role,
+                                (unsigned long long)pk.bytes, (long long)want);
+                        return RAD_E_FORMAT;
+                    }
+                }
             }
 
             /* The mapped tier is published, not loaded: the container stays mmapped for the
@@ -4645,6 +4879,17 @@ int Engine::load_weights() {
                                           (uint8_t*)slot->ptr, dev, runs, staged, &total));
             ++n_loaded;
         }
+        for (size_t i = 1; i < r->program.weights.size(); ++i) {
+            WeightInfo& w = r->program.weights[i];
+            if (w.alias_of == 0 || w.alias_of >= r->program.weights.size()) continue;
+            const WeightInfo& bw = r->program.weights[w.alias_of];
+            w.tier = bw.tier;
+            w.site = bw.site;
+            w.slab_slot = bw.slab_slot;
+            w.ptr = bw.ptr ? (uint8_t*)bw.ptr + w.alias_byte_off : nullptr;
+            w.host_ptr = bw.host_ptr ? (uint8_t*)bw.host_ptr + w.alias_byte_off : nullptr;
+            r->mover.publish_mapped((rad_weight)i, w.ptr);
+        }
     }
 
     if (n_missing) {
@@ -4754,7 +4999,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
         };
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             const WeightInfo& w = r->program.weights[i];
-            if (w.tier == Tier::Mapped) continue;
+            if (w.tier == Tier::Mapped || w.alias_of > 0) continue;
             /* Where the weight is now: its residency, which follows the expert slab's moves (the
              * load gave every weight one). Never WeightInfo::ptr, which keeps the load's address:
              * a unit the park dropped from the slab no longer owns that slot. */
@@ -4937,7 +5182,7 @@ int64_t Engine::fill_host(int64_t max_bytes) {
  * mapped tables read through and to the host's other work. It is pinned before the host
  * activation arenas and the prefix cache's host tier, so their bytes count as still to come;
  * on a card the amdgpu pin cap bounds it too. */
-int Engine::size_checkpoint_store(int64_t slot, const char* what) {
+int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::string& stored) {
     if (slot <= 0 || !cfg_.prefix_cache) {
         cfg_.checkpoint_slots = 0;
         decide("--checkpoint-slots", "0",
@@ -4987,6 +5232,68 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what) {
         return r;
     };
     int64_t room = room_with(margin, &limit);
+    if (!cfg_.checkpoint_dir.empty()) {
+        /* Disk-backed checkpoint store: only the 2-slot pinned staging ring counts against
+         * lockable_bytes / amdgpu_pin_cap; the N slots themselves live in the sparse backing file
+         * on disk. */
+        const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot);
+        if (const int64_t keep = host_reserve_for_floor(stage_bytes, room, margin); keep < margin) {
+            const int64_t wider = room_with(keep, &limit);
+            gave_way = fmt("; the host reserve gave back %s of its %s for the %d-slot staging ring, "
+                           "holding %s", humanb(margin - keep).c_str(), humanb(asked).c_str(),
+                           CheckpointStore::kDefaultStagingSlots, humanb(keep).c_str());
+            room = wider;
+        }
+        if (room < stage_bytes) {
+            cfg_.checkpoint_slots = 0;
+            decide("--checkpoint-slots", "0",
+                   fmt("the host cannot pin the %s staging ring for --checkpoint-dir %s: %s%s",
+                       humanb(stage_bytes).c_str(), cfg_.checkpoint_dir.c_str(),
+                       limit.c_str(), gave_way.c_str()));
+            RAD_WARN("checkpoint slots: the host cannot pin the %s staging ring for "
+                     "--checkpoint-dir %s: %s%s. Every prefix hit on this model prefills from the "
+                     "start.", humanb(stage_bytes).c_str(), cfg_.checkpoint_dir.c_str(),
+                     limit.c_str(), gave_way.c_str());
+            return RAD_OK;
+        }
+        const int64_t want = checkpoint_slots_want(*pol, cfg_.max_seqs, ctx, interval);
+        const int64_t stride = align_up(slot, DirectFile::alignment());
+        int64_t chosen = want;
+        if (stride > 0 && chosen > INT64_MAX / stride) chosen = INT64_MAX / stride;
+        std::string bound;
+        struct statvfs stv{};
+        if (::statvfs(cfg_.checkpoint_dir.c_str(), &stv) == 0 && stv.f_frsize > 0) {
+            const uint64_t avail = (uint64_t)stv.f_bavail > UINT64_MAX / (uint64_t)stv.f_frsize
+                                       ? UINT64_MAX
+                                       : (uint64_t)stv.f_bavail * (uint64_t)stv.f_frsize;
+            const int64_t half_avail = (int64_t)std::min<uint64_t>(avail / 2, (uint64_t)INT64_MAX);
+            const int64_t disk_cap = stride > 0 ? half_avail / stride : 0;
+            if (disk_cap < chosen) {
+                chosen = disk_cap;
+                bound = fmt("; %lld wanted, held to half of free disk space in %s (%s)",
+                            (long long)want, cfg_.checkpoint_dir.c_str(),
+                            humanb(half_avail).c_str());
+            }
+        }
+        cfg_.checkpoint_slots = chosen;
+        const int64_t per_seq = pol->held(ctx, interval) + 1;
+        const std::string need =
+            fmt("%lld a sequence for --max-num-seqs %lld: %s keeps %lld for a %lld-token session "
+                "at a %lld-token interval, and one more for a running turn", (long long)per_seq,
+                (long long)cfg_.max_seqs, pol->name(), (long long)(per_seq - 1), (long long)ctx,
+                (long long)interval);
+        decide("--checkpoint-slots", std::to_string(chosen), need + bound + gave_way);
+        if (chosen == 0) {
+            RAD_WARN("checkpoint slots: --checkpoint-dir %s has no room for one %s snapshot of %s",
+                     cfg_.checkpoint_dir.c_str(), what, humanb(stride).c_str());
+            return RAD_OK;
+        }
+        RAD_INFO("checkpoint slots: auto: %lld %s snapshot(s) of %s in %s (%s on disk, %s pinned "
+                 "staging); %s%s%s", (long long)chosen, what, humanb(slot).c_str(),
+                 cfg_.checkpoint_dir.c_str(), humanb(stride * chosen).c_str(),
+                 humanb(stage_bytes).c_str(), need.c_str(), bound.c_str(), gave_way.c_str());
+        return RAD_OK;
+    }
     if (const int64_t keep = host_reserve_for_floor(floor_bytes, room, margin); keep < margin) {
         /* The host has the bytes, but the reserve stood between them and a store that works.
          * Take back exactly the shortfall and say so; a host that cannot pin the floor even
@@ -5025,8 +5332,9 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what) {
     }
     const std::string line =
         fmt("checkpoint slots: auto: %lld %s snapshot(s) of %s in pinned host memory (%s), none of "
-            "it on the card; %s%s%s", (long long)c.slots, what, humanb(slot).c_str(),
-            humanb(slot * c.slots).c_str(), need.c_str(), bound.c_str(), gave_way.c_str());
+            "it on the card%s; %s%s%s", (long long)c.slots, what, humanb(slot).c_str(),
+            humanb(slot * c.slots).c_str(), stored.c_str(), need.c_str(), bound.c_str(),
+            gave_way.c_str());
     if (c.slots < floor_slots || c.bound == CheckpointSlots::Bound::Room) RAD_WARN("%s", line.c_str());
     else RAD_INFO("%s", line.c_str());
     return RAD_OK;
@@ -5088,7 +5396,9 @@ int Engine::configure_kv() {
         if (cfg_.checkpoint_slots > 0) {
             int64_t slot = 0;
             for (auto& r : ranks_) slot += r->kv.checkpoint_bytes();
-            still += slot * cfg_.checkpoint_slots;
+            still += cfg_.checkpoint_dir.empty()
+                         ? slot * cfg_.checkpoint_slots
+                         : CheckpointStore::staging_bytes_for(slot);
         }
         RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
     }
@@ -5164,43 +5474,95 @@ int Engine::configure_kv() {
                          "window KV group of its own, speculation on, the prefix cache on and "
                          "--checkpoint-interval above 0");
         }
+        /* --checkpoint-dtype: what a slot stores narrower than the live state, and what the slot
+         * would take without it. Every rank plans from the same flag, so rank 0 speaks for all. */
+        std::string stored;
+        if (const uint32_t dt = ranks_[0]->kv.checkpoint_dtype()) {
+            int64_t live = 0;
+            for (const auto& r : ranks_) live += r->kv.checkpoint_live_bytes();
+            stored = fmt(", the f32 recurrent state stored as %s (--checkpoint-dtype; %s a "
+                         "snapshot at f32)", rad_dtype_name(dt), humanb(live).c_str());
+            decide("--checkpoint-dtype", cfg_.checkpoint_dtype,
+                   fmt("snapshots store the f32 recurrent state as %s: %s a slot instead of %s; "
+                       "the live state stays f32 and a resume rounds it once",
+                       rad_dtype_name(dt), humanb(slot).c_str(), humanb(live).c_str()));
+        } else if (cfg_.checkpoint_dtype != "f32" && slot > 0) {
+            decide("--checkpoint-dtype", "f32",
+                   fmt("%s asked, and this model's snapshots hold no f32 state to narrow; they "
+                       "are stored as the model keeps them", cfg_.checkpoint_dtype.c_str()));
+        }
         const bool sized_auto = cfg_.checkpoint_slots < 0;
-        if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what));
+        if (sized_auto) RAD_TRY(size_checkpoint_store(slot, what, stored));
         const int64_t n = cfg_.checkpoint_slots > 0 ? cfg_.checkpoint_slots : 0;
         if (slot > 0 && n > 0 && cfg_.prefix_cache) {
-            /* Pinned all at once and outside every pool. A store larger than the memory left would
-             * push the process into reclaim, which stalls it without a word; one that cannot be had
-             * would leave every prefix hit on this model prefilling from the start, which no counter
-             * makes visible. Either stops startup. */
-            const bool sized = n <= INT64_MAX / slot;
-            auto refuse = [&](const std::string& reason) {
-                RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
-                        "memory, which %s. Lower --checkpoint-slots (a larger "
-                        "--checkpoint-interval needs fewer for the same context), or pass "
-                        "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
-                        "this model then prefilling from the start", (long long)n, what,
-                        sized_auto ? " (auto)" : "",
-                        humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
-                        reason.c_str(), what);
-                return RAD_E_NOMEM;
-            };
-            if (!sized) return refuse("no host has");
-            std::string why;
-            /* The same reserve rule the sizing used, or a count that auto could fit by giving the
-             * reserve back would be refused a few lines after it was chosen. */
-            std::string guard_why;
-            const int64_t want_bytes = slot * n;
-            const int64_t marg = host_reserve_for_floor(
-                want_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
-                host_headroom_bytes());
-            if (!lockable_room(want_bytes, 0, marg, false, &why))
-                return refuse("does not fit: " + why);
-            if (ck_store_.open(slot, slot * n) != RAD_OK)
-                return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
-            if (!sized_auto)
-                RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in pinned host memory (%s), "
-                         "none of it on the card", (long long)n, what, humanb(slot).c_str(),
-                         humanb(ck_store_.cap_bytes()).c_str());
+            if (!cfg_.checkpoint_dir.empty()) {
+                const int64_t stride = align_up(slot, DirectFile::alignment());
+                const bool sized = n <= INT64_MAX / stride;
+                const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot);
+                auto refuse_disk = [&](const std::string& reason, int err = RAD_E_NOMEM) {
+                    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s in %s (%s on disk, "
+                            "%s pinned staging): %s", (long long)n, what,
+                            sized_auto ? " (auto)" : "", humanb(slot).c_str(),
+                            cfg_.checkpoint_dir.c_str(),
+                            sized ? humanb(stride * n).c_str() : "more than 8 EiB",
+                            humanb(stage_bytes).c_str(), reason.c_str());
+                    return err;
+                };
+                if (!sized) return refuse_disk("exceeds addressable file size");
+                std::string why, guard_why;
+                const int64_t marg = host_reserve_for_floor(
+                    stage_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
+                    host_headroom_bytes());
+                if (!lockable_room(stage_bytes, 0, marg, false, &why))
+                    return refuse_disk("staging ring does not fit in pinned host memory: " + why);
+                const bool force_buffered = cfg_.checkpoint_io == "buffered";
+                const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n,
+                                                    CheckpointStore::kDefaultStagingSlots,
+                                                    /*allow_buffered=*/true, force_buffered);
+                if (drc != RAD_OK)
+                    return refuse_disk(std::string("could not open disk checkpoint store: ") +
+                                       rad_strerror(drc), drc);
+                if (!sized_auto)
+                    RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in %s (%s on disk, "
+                             "%s pinned staging, %s)%s", (long long)n, what, humanb(slot).c_str(),
+                             cfg_.checkpoint_dir.c_str(), humanb(ck_store_.cap_bytes()).c_str(),
+                             humanb(ck_store_.pinned_bytes()).c_str(),
+                             ck_store_.direct() ? "O_DIRECT" : "buffered", stored.c_str());
+            } else {
+                /* Pinned all at once and outside every pool. A store larger than the memory left would
+                 * push the process into reclaim, which stalls it without a word; one that cannot be had
+                 * would leave every prefix hit on this model prefilling from the start, which no counter
+                 * makes visible. Either stops startup. */
+                const bool sized = n <= INT64_MAX / slot;
+                auto refuse = [&](const std::string& reason) {
+                    RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s are %s of pinned host "
+                            "memory, which %s. Lower --checkpoint-slots (a larger "
+                            "--checkpoint-interval needs fewer for the same context), or pass "
+                            "--checkpoint-slots 0 to serve with no %s snapshot, every prefix hit on "
+                            "this model then prefilling from the start", (long long)n, what,
+                            sized_auto ? " (auto)" : "",
+                            humanb(slot).c_str(), sized ? humanb(slot * n).c_str() : "more than 8 EiB",
+                            reason.c_str(), what);
+                    return RAD_E_NOMEM;
+                };
+                if (!sized) return refuse("no host has");
+                std::string why;
+                /* The same reserve rule the sizing used, or a count that auto could fit by giving the
+                 * reserve back would be refused a few lines after it was chosen. */
+                std::string guard_why;
+                const int64_t want_bytes = slot * n;
+                const int64_t marg = host_reserve_for_floor(
+                    want_bytes, lockable_bytes(0, host_headroom_bytes(), &guard_why),
+                    host_headroom_bytes());
+                if (!lockable_room(want_bytes, 0, marg, false, &why))
+                    return refuse("does not fit: " + why);
+                if (ck_store_.open(slot, slot * n) != RAD_OK)
+                    return refuse(std::string("the host did not pin: ") + rad_dev_last_error());
+                if (!sized_auto)
+                    RAD_INFO("checkpoint slots: %lld %s snapshot(s) of %s in pinned host memory (%s), "
+                             "none of it on the card%s", (long long)n, what, humanb(slot).c_str(),
+                             humanb(ck_store_.cap_bytes()).c_str(), stored.c_str());
+            }
         } else if (slot > 0 && cfg_.prefix_cache && !sized_auto) {
             RAD_INFO("checkpoint slots: --checkpoint-slots 0 keeps no %s snapshot, so every "
                      "prefix hit on this model prefills from the start", what);
@@ -5300,7 +5662,7 @@ int Engine::configure_kv() {
                  * context. TierExec::sizes holds the arithmetic, which the VRAM budget uses. */
                 const TierExec::Sizes tz = TierExec::sizes(
                     entry_bytes, cfg_.max_ctx > 0 ? cfg_.max_ctx : meta_.n_ctx_train,
-                    ranks_[0]->prefix.block_size());
+                    ranks_[0]->prefix.block_size(), /*whole_copy=*/cfg_.handoff_pool_mib > 0);
                 const int max_batch = tz.max_batch;
                 const int64_t max_copy = tz.max_copy, max_chain = tz.max_chain;
                 bool all = true;
@@ -5337,12 +5699,424 @@ int Engine::configure_kv() {
                     });
                     /* A capacity plan drops up to 512 MiB of the oldest host-only entries. */
                     pump_ = std::make_unique<TierPump>();
-                    pump_->max_copy = max_copy;
+                    /* The tiers' own copies stay four batches whatever a handoff's may be. */
+                    pump_->max_copy = std::min<int64_t>(
+                        max_copy, TierExec::kBatchesPerCopy * (int64_t)max_batch);
                     pump_->slow_budget = (int)std::min<int64_t>(
                         1 << 20, std::max<int64_t>(64, (512ll << 20) / std::max<int64_t>(1, slot_bytes)));
                     RAD_INFO("%s", ranks_[0]->tierx.report().c_str());
+
+                    /* ---- disaggregated prefill (docs/DISAGG.md) ----
+                     * A parcel is this transfer's slots and the snapshot store's, so its layout
+                     * is theirs. `sig` folds in strict byte and model compatibility: architecture,
+                     * dimensions, vocabulary, resolved rotary scaling, each rank's window in a
+                     * slot, each cached group's fragment on each rank, both cache dtypes, and
+                     * the stateful/windowed checkpoint layout on each rank.
+                     * `container_sig` folds in the container path and name so different containers
+                     * (disaggregated quantization) only pair with --handoff-mixed-quant. */
+                    auto mix_into = [](uint64_t& h, const void* p, size_t n) {
+                        const uint8_t* b = static_cast<const uint8_t*>(p);
+                        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+                    };
+                    uint64_t sig = 1469598103934665603ull;
+                    auto mix_i = [&](int64_t v) { mix_into(sig, &v, sizeof v); };
+                    auto mix_d = [&](double v) { mix_into(sig, &v, sizeof v); };
+                    auto mix_s = [&](const std::string& v) {
+                        mix_into(sig, v.data(), v.size()); mix_i(-1);
+                    };
+                    mix_s(meta_.arch_id ? meta_.arch_id : "");
+                    mix_i(meta_.n_layers);
+                    mix_i(meta_.n_embd);
+                    mix_i(meta_.n_head);
+                    mix_i(meta_.n_head_kv);
+                    mix_i(meta_.head_dim);
+                    mix_i(meta_.n_vocab);
+                    if (vocab_ && vocab_->ready()) {
+                        mix_i(vocab_->n_tokens());
+                        mix_i(vocab_->bos());
+                        mix_i(vocab_->eos());
+                        for (int32_t tid = 0; tid < vocab_->n_tokens(); ++tid)
+                            mix_s(vocab_->text(tid));
+                    } else {
+                        mix_i(-2);
+                    }
+                    mix_s(cfg_.kv_cache_dtype);
+                    mix_s(cfg_.state_cache_dtype);
+                    const RopeResolved rope = rope_resolve(meta_kv_k_, meta_kv_v_, "");
+                    mix_s(rope.type);
+                    mix_d(rope.factor);
+                    mix_d(rope.orig);
+                    /* TP- and conv_slots-invariant base signature for asymmetric TP slicing
+                     * (TP=1 prefill -> TP=W decode) and prefill n_spec=0 -> decode n_spec>0. */
+                    uint64_t base_sig = sig;
+                    auto mix_bi = [&](int64_t v) { mix_into(base_sig, &v, sizeof v); };
+                    mix_bi(tc.block_tokens);
+                    mix_i((int64_t)ranks_.size());
+                    mix_i(layout.rep_bytes);
+                    for (size_t i = 0; i < ranks_.size(); ++i) {
+                        mix_i(layout.own_off[i]);
+                        mix_i(layout.own_bytes[i]);
+                        mix_i(ranks_[i]->kv.checkpoint_bytes());
+                        mix_i(ranks_[i]->kv.checkpoint_rank_off());
+                        for (const KVGroupPlan& p : ranks_[i]->kv.plans()) {
+                            if (!p.stateful() && !p.win_snap) continue;
+                            mix_i((int64_t)p.kind);
+                            mix_i(p.n_layers);
+                            mix_i(p.conv_slots);
+                            mix_i(p.bytes_per_state);
+                            mix_i(p.win_snap ? 1 : 0);
+                            mix_i(p.window_blocks);
+                            mix_i(p.bytes_per_block);
+                            mix_i(p.drafter ? 1 : 0);
+                        }
+                        for (int32_t g : cg) {
+                            const KVGroupPlan* gp = ranks_[i]->kv.plan(g);
+                            mix_i(gp ? gp->n_layers : -1);
+                            mix_i(gp ? gp->layer_bytes_per_block() : -1);
+                            mix_i(gp ? gp->block_size : -1);
+                            mix_i(gp ? (gp->zero ? 1 : 0) + (gp->replicated ? 2 : 0) : -1);
+                        }
+                    }
+
+                    /* Build structured per-group descriptors (parallel to TierExec::gi_ and
+                     * KVManager::checkpoint_copy_at) for TP=1 -> TP=W slicing. */
+                    parcel_layout_ = ParcelLayout{};
+                    parcel_layout_.tp = (int32_t)ranks_.size();
+                    parcel_layout_.devices.resize(ranks_.size());
+                    parcel_layout_.rank_ck_off.resize(ranks_.size());
+                    parcel_layout_.rank_ck_bytes.resize(ranks_.size());
+                    for (size_t i = 0; i < ranks_.size(); ++i) {
+                        parcel_layout_.devices[i]       = ranks_[i]->device;
+                        parcel_layout_.rank_ck_off[i]   = ranks_[i]->kv.checkpoint_rank_off();
+                        parcel_layout_.rank_ck_bytes[i] = ranks_[i]->kv.checkpoint_bytes();
+                    }
+                    /* 1. Cached paged groups (same filter & order as TierExec::configure). */
+                    std::vector<int32_t> paged_cg;
+                    for (int32_t g : cg) {
+                        const KVGroupPlan* p0 = ranks_[0]->kv.plan(g);
+                        if (!p0 || !p0->paged() || p0->streamed()) continue;
+                        paged_cg.push_back(g);
+                    }
+                    /* Pre-compute per-rank TierExec staging offsets (replicated first, then own). */
+                    std::vector<std::vector<int64_t>> rk_g_off(
+                        ranks_.size(), std::vector<int64_t>(paged_cg.size(), 0));
+                    for (size_t r = 0; r < ranks_.size(); ++r) {
+                        int64_t off = 0;
+                        for (size_t idx = 0; idx < paged_cg.size(); ++idx) {
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(paged_cg[idx]);
+                            if (pr && pr->replicated && !pr->zero) {
+                                rk_g_off[r][idx] = off;
+                                off += pr->n_layers * pr->layer_bytes_per_block();
+                            }
+                        }
+                        for (size_t idx = 0; idx < paged_cg.size(); ++idx) {
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(paged_cg[idx]);
+                            if (pr && !pr->replicated && !pr->zero) {
+                                rk_g_off[r][idx] = off;
+                                off += pr->n_layers * pr->layer_bytes_per_block();
+                            }
+                        }
+                    }
+                    /* Shared head-span resolution for PagedGroup, RAD_KV_LINEAR, and RAD_KV_WINDOW:
+                     * fills per-rank byte offsets and total_layer_bytes when every rank declares
+                     * rad_kv_group_head_span; returns false to fall back to contiguous/replicated. */
+                    auto resolve_head_span = [&](int32_t g, const std::vector<int64_t>& rlb,
+                                                 bool rep, std::vector<int64_t>* rlo,
+                                                 int64_t* per_h_out, int64_t* total_out) -> bool {
+                        bool all_span = true;
+                        int64_t per_h = 0, nh_all = -1;
+                        for (size_t r = 0; r < ranks_.size(); ++r) {
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
+                            if (!pr || pr->head_off < 0 || pr->n_head_all <= 0) all_span = false;
+                            else if (nh_all < 0) nh_all = pr->n_head_all;
+                            else if (nh_all != pr->n_head_all) all_span = false;
+                            if (per_h == 0 && rlb[r] > 0 &&
+                                (size_t)g < ranks_[r]->program.kv_groups.size()) {
+                                const int64_t nh = ranks_[r]->program.kv_groups[(size_t)g].decl.n_head_kv;
+                                if (nh > 0 && rlb[r] % nh == 0) per_h = rlb[r] / nh;
+                            }
+                        }
+                        if (per_h_out) *per_h_out = per_h;
+                        if (!all_span || per_h <= 0 || nh_all <= 0) return false;
+                        rlo->assign(ranks_.size(), 0);
+                        for (size_t r = 0; r < ranks_.size(); ++r)
+                            (*rlo)[r] = rep ? 0 : ranks_[r]->kv.plan(g)->head_off * per_h;
+                        *total_out = nh_all * per_h;
+                        return true;
+                    };
+                    for (size_t idx = 0; idx < paged_cg.size(); ++idx) {
+                        const int32_t g = paged_cg[idx];
+                        const KVGroupPlan* p0 = ranks_[0]->kv.plan(g);
+                        ParcelLayout::PagedGroup pg;
+                        pg.n_layers = p0->n_layers;
+                        pg.block_size = p0->block_size;
+                        bool rep = false;
+                        for (size_t r = 0; r < ranks_.size(); ++r) {
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
+                            if (pr && pr->replicated) rep = true;
+                        }
+                        pg.replicated = rep;
+                        pg.rank_group_off.resize(ranks_.size(), 0);
+                        pg.rank_host_off.resize(ranks_.size(), 0);
+                        pg.rank_layer_off.assign(ranks_.size(), 0);
+                        pg.rank_layer_bytes.assign(ranks_.size(), 0);
+                        for (size_t r = 0; r < ranks_.size(); ++r) {
+                            pg.rank_group_off[r] = rk_g_off[r][idx];
+                            pg.rank_host_off[r] = rep
+                                ? rk_g_off[0][idx]
+                                : layout.own_off[r] + (rk_g_off[r][idx] - layout.rep_bytes);
+                            const KVGroupPlan* pr = ranks_[r]->kv.plan(g);
+                            pg.rank_layer_bytes[r] = (pr && !pr->zero) ? pr->layer_bytes_per_block() : 0;
+                        }
+                        pg.pre_group_off = pg.rank_host_off[0];
+                        if (!resolve_head_span(g, pg.rank_layer_bytes, rep, &pg.rank_layer_off,
+                                               &pg.per_head_bytes, &pg.total_layer_bytes)) {
+                            int64_t run_off = 0;
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                pg.rank_layer_off[r] = rep ? 0 : run_off;
+                                if (!rep) run_off += pg.rank_layer_bytes[r];
+                            }
+                            pg.total_layer_bytes = rep ? pg.rank_layer_bytes[0] : run_off;
+                        }
+                        mix_bi(pg.n_layers);
+                        mix_bi(pg.block_size);
+                        mix_bi(pg.per_head_bytes);
+                        mix_bi(pg.total_layer_bytes);
+                        parcel_layout_.paged_groups.push_back(std::move(pg));
+                    }
+                    /* 2. Snapshot groups (stateful first, then win_snap; matches KVManager::checkpoint_copy_at). */
+                    if (ck_slot_bytes > 0) {
+                        std::vector<int64_t> rk_off(ranks_.size(), 0);
+                        const size_t np = ranks_[0]->kv.plans().size();
+                        for (size_t g = 1; g < np; ++g) {
+                            const KVGroupPlan& p0 = ranks_[0]->kv.plans()[g];
+                            if (!p0.stateful()) continue;
+                            ParcelLayout::SnapGroup sg;
+                            sg.kind = p0.kind;
+                            sg.n_layers = p0.n_layers;
+                            sg.conv_slots = p0.conv_slots;
+                            sg.drafter = p0.drafter;
+                            sg.rank_off.assign(ranks_.size(), 0);
+                            sg.rank_layer_bytes.assign(ranks_.size(), 0);
+                            int64_t sum_lb = 0;
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
+                                const int64_t lb = pr.layer_bytes_per_state();
+                                sg.rank_off[r] = rk_off[r];
+                                sg.rank_layer_bytes[r] = lb;
+                                rk_off[r] += pr.n_layers * lb;
+                                sum_lb += lb;
+                            }
+                            if (p0.kind == RAD_KV_CONV &&
+                                g < ranks_[0]->program.kv_groups.size()) {
+                                const KVGroupInfo& ki0 = ranks_[0]->program.kv_groups[g];
+                                sg.conv_width = ki0.decl.conv_width;
+                                sg.elem_bytes = rad_dtype_bytes(ki0.decl.dtype, 1);
+                                const int layer0 = ki0.layers.empty() ? -1 : ki0.layers[0];
+                                std::vector<std::vector<int64_t>> rk_parts(ranks_.size());
+                                bool all_parts_ok = (layer0 >= 0 && sg.conv_width > 0);
+                                for (size_t r = 0; r < ranks_.size() && all_parts_ok; ++r) {
+                                    if (g >= ranks_[r]->program.kv_groups.size()) {
+                                        all_parts_ok = false;
+                                        break;
+                                    }
+                                    const KVGroupInfo& kir = ranks_[r]->program.kv_groups[g];
+                                    const int64_t r_ch = kir.decl.n_head_kv * kir.decl.head_dim;
+                                    bool found = false;
+                                    for (size_t wi = 1; wi < ranks_[r]->program.weights.size(); ++wi) {
+                                        const WeightInfo& w = ranks_[r]->program.weights[wi];
+                                        if (w.decl.group.layer != layer0 ||
+                                            w.decl.group.expert >= 0 ||
+                                            w.decl.rank != 2 ||
+                                            w.decl.shape[0] != r_ch ||
+                                            w.decl.shape[1] != sg.conv_width)
+                                            continue;
+                                        found = true;
+                                        if (w.decl.shard == RAD_SHARD_NONE) {
+                                            sg.replicated = true;
+                                        } else if (w.decl.shard == RAD_SHARD_ROW) {
+                                            std::vector<int64_t> parts;
+                                            if (w.decl.n_row_parts > 0) {
+                                                for (int pi = 0; pi < w.decl.n_row_parts; ++pi)
+                                                    parts.push_back(w.decl.row_parts[pi]);
+                                            } else {
+                                                parts.push_back(r_ch);
+                                            }
+                                            int64_t psum = 0;
+                                            for (int64_t c : parts) psum += c;
+                                            if (psum == r_ch) rk_parts[r] = std::move(parts);
+                                            else all_parts_ok = false;
+                                        } else {
+                                            all_parts_ok = false;
+                                        }
+                                        break;
+                                    }
+                                    if (!found) all_parts_ok = false;
+                                }
+                                if (all_parts_ok && !sg.replicated && !rk_parts[0].empty()) {
+                                    sg.rank_conv_parts = rk_parts;
+                                    bool all_eq = true;
+                                    for (size_t r = 1; r < ranks_.size(); ++r)
+                                        if (rk_parts[r] != rk_parts[0]) all_eq = false;
+                                    if (all_eq) sg.conv_parts = rk_parts[0];
+                                }
+                                sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
+                            } else {
+                                if (!resolve_head_span((int32_t)g, sg.rank_layer_bytes, false,
+                                                       &sg.rank_layer_off, nullptr,
+                                                       &sg.total_layer_bytes))
+                                    sg.total_layer_bytes = sum_lb;
+                            }
+                            mix_bi((int64_t)sg.kind);
+                            mix_bi(sg.n_layers);
+                            mix_bi(sg.conv_width);
+                            mix_bi(sg.elem_bytes);
+                            mix_bi(sg.drafter ? 1 : 0);
+                            parcel_layout_.snap_groups.push_back(std::move(sg));
+                        }
+                        for (size_t g = 1; g < np; ++g) {
+                            const KVGroupPlan& p0 = ranks_[0]->kv.plans()[g];
+                            bool any_win = false;
+                            bool rep = false;
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
+                                if (pr.win_snap && !pr.zero && pr.n_layers > 0) any_win = true;
+                                if (pr.replicated) rep = true;
+                            }
+                            if (!any_win) continue;
+                            ParcelLayout::SnapGroup sg;
+                            sg.kind = RAD_KV_WINDOW;
+                            sg.group_idx = (int32_t)g;
+                            sg.n_layers = p0.n_layers;
+                            sg.window_blocks = p0.window_blocks;
+                            sg.drafter = p0.drafter;
+                            sg.replicated = rep;
+                            sg.rank_off.assign(ranks_.size(), 0);
+                            sg.rank_layer_bytes.assign(ranks_.size(), 0);
+                            int64_t sum_lb = 0;
+                            for (size_t r = 0; r < ranks_.size(); ++r) {
+                                const KVGroupPlan& pr = ranks_[r]->kv.plans()[g];
+                                const int64_t lb = (pr.win_snap && !pr.zero) ? pr.layer_bytes_per_block() : 0;
+                                sg.rank_off[r] = rk_off[r];
+                                sg.rank_layer_bytes[r] = lb;
+                                rk_off[r] += pr.window_blocks * pr.n_layers * lb;
+                                sum_lb += lb;
+                            }
+                            if (!resolve_head_span((int32_t)g, sg.rank_layer_bytes, rep,
+                                                   &sg.rank_layer_off, nullptr,
+                                                   &sg.total_layer_bytes))
+                                sg.total_layer_bytes = sg.replicated ? sg.rank_layer_bytes[0] : sum_lb;
+                            mix_bi((int64_t)sg.kind);
+                            mix_bi(sg.n_layers);
+                            mix_bi(sg.window_blocks);
+                            mix_bi(sg.total_layer_bytes);
+                            mix_bi(sg.drafter ? 1 : 0);
+                            parcel_layout_.snap_groups.push_back(std::move(sg));
+                        }
+                    }
+
+                    uint64_t c_sig = 1469598103934665603ull;
+                    auto mix_cs = [&](const std::string& v) {
+                        mix_into(c_sig, v.data(), v.size());
+                        const int64_t sep = -1;
+                        mix_into(c_sig, &sep, sizeof sep);
+                    };
+                    mix_cs(cfg_.model);
+                    mix_cs(meta_.name ? meta_.name : "");
+                    parcel_layout_.slot_bytes    = slot_bytes;
+                    parcel_layout_.block_tokens  = tc.block_tokens;
+                    parcel_layout_.snap_bytes    = ck_slot_bytes;
+                    parcel_layout_.sig           = sig;
+                    parcel_layout_.base_sig      = base_sig;
+                    parcel_layout_.container_sig = c_sig;
+                    parcel_layout_.mixed_quant   = cfg_.handoff_mixed_quant;
+                    if (cfg_.handoff_pool_mib > 0) {
+                        auto pool = std::make_shared<ParcelPool>();
+                        const int64_t parcels = ParcelPool::parcels_for(cfg_.max_seqs);
+                        const int ps = pool->open(parcel_layout_, cfg_.handoff_pool_mib << 20, parcels);
+                        if (ps != RAD_OK) {
+                            RAD_ERR("--handoff-pool-mib %lld: the host did not pin %s for computed "
+                                    "prompts on their way out (%s)", (long long)cfg_.handoff_pool_mib,
+                                    humanb(cfg_.handoff_pool_mib << 20).c_str(), rad_strerror(ps));
+                            return ps;
+                        }
+                        parcel_pool_ = std::move(pool);
+                        handoff_host_bytes_ = parcel_pool_->stats().cap_bytes;
+                        RAD_INFO("handoff: this engine prefills for another -- %s of pinned host "
+                                 "memory holds computed prompts on their way out (%lld tokens of "
+                                 "%s a %lld-token block, and %lld snapshot(s) of %s)",
+                                 humanb(parcel_pool_->stats().cap_bytes).c_str(),
+                                 (long long)(parcel_pool_->blocks().capacity() * tc.block_tokens),
+                                 humanb(slot_bytes).c_str(), (long long)tc.block_tokens,
+                                 (long long)(ck_slot_bytes > 0 ? parcels : 0),
+                                 humanb(ck_slot_bytes).c_str());
+                    }
+                    if (!cfg_.prefill_model.empty() && cfg_.handoff_p2p_mib > 0) {
+                        std::vector<int64_t> rk_eb(ranks_.size(), 0);
+                        for (size_t i = 0; i < ranks_.size(); ++i)
+                            rk_eb[i] = ranks_[i]->tierx.entry_bytes();
+                        auto p2p = std::make_shared<P2PParcelArena>();
+                        const int ps = p2p->open(parcel_layout_.devices, rk_eb,
+                                                 cfg_.handoff_p2p_mib << 20);
+                        if (ps != RAD_OK) {
+                            RAD_WARN("--handoff-p2p-mib %lld: could not open P2P VRAM staging "
+                                     "(%s); falling back to pinned host parcels",
+                                     (long long)cfg_.handoff_p2p_mib, rad_strerror(ps));
+                        } else {
+                            p2p_parcel_arena_ = p2p;
+                            const bool stream_ok = p2p->capacity_slots() >= 2;
+                            if (stream_ok)
+                                p2p_stream_sink_ = std::make_shared<P2PStreamSink>([this] { sched_.wake(); });
+                            if (cfg_.handoff_p2p_mib >= 16 && parcel_layout_.snap_bytes > 0) {
+                                std::vector<int64_t> rk_ck(ranks_.size(), 0);
+                                std::vector<RadStream> rk_st(ranks_.size(), nullptr);
+                                int64_t max_ck = 0;
+                                for (size_t i = 0; i < ranks_.size(); ++i) {
+                                    rk_ck[i] = ranks_[i]->kv.checkpoint_bytes();
+                                    rk_st[i] = ranks_[i]->ctx.stream();
+                                    if (rk_ck[i] > max_ck) max_ck = rk_ck[i];
+                                }
+                                if (max_ck > 0) {
+                                    int64_t want_snaps = std::min<int64_t>(
+                                        4, std::max<int64_t>(2, (128LL << 20) / max_ck));
+                                    int ss = p2p->open_snaps(rk_ck, want_snaps, rk_st);
+                                    if (ss == RAD_E_NOMEM && want_snaps > 1)
+                                        ss = p2p->open_snaps(rk_ck, 1, rk_st);
+                                    if (ss == RAD_OK) {
+                                        RAD_INFO("handoff: P2P VRAM snapshot staging opened on "
+                                                 "decode card(s) -- %s a card (%lld slot(s) of %s "
+                                                 "a rank; direct GPU-to-GPU GDN/window handoff)",
+                                                 humanb(p2p->snap_bytes_per_card()).c_str(),
+                                                 (long long)p2p->capacity_snaps(),
+                                                 humanb(rk_ck[0]).c_str());
+                                    } else {
+                                        RAD_WARN("handoff: could not open P2P VRAM snapshot "
+                                                 "staging (%s); snapshots will cross via host RAM",
+                                                 rad_strerror(ss));
+                                    }
+                                }
+                            }
+                            parcel_layout_.p2p_arena = p2p;
+                            parcel_layout_.p2p_stream_sink = p2p_stream_sink_;
+                            RAD_INFO("handoff: P2P VRAM staging opened on decode card(s) -- %s a "
+                                     "card (%lld tokens in %lld slots of %s a rank; %s)",
+                                     humanb(p2p->cap_bytes_per_card()).c_str(),
+                                     (long long)(p2p->capacity_slots() * tc.block_tokens),
+                                     (long long)p2p->capacity_slots(),
+                                     humanb(rk_eb.empty() ? 0 : rk_eb[0]).c_str(),
+                                     stream_ok ? "chunk streaming enabled"
+                                               : "non-streaming, <2 slots");
+                        }
+                    }
                 }
             }
+            if ((cfg_.handoff_pool_mib > 0 || !cfg_.prefill_model.empty()) &&
+                !parcel_layout_.valid())
+                RAD_WARN("handoff: %s needs the host tier's transfer, which is off here "
+                         "(--prefix-cache-mib sizes it): a handoff is its gather on the prefill "
+                         "end and its scatter on the decode end. Prompts are computed where they "
+                         "are generated.",
+                         cfg_.handoff_pool_mib > 0 ? "--handoff-pool-mib" : "--prefill-model");
             /* Attached even when nothing moves: a null `tiers_` would also disable the session
              * record. With zero caps every call is bookkeeping only. */
             ranks_[0]->prefix.set_tiers(&T);
@@ -5493,11 +6267,10 @@ int Engine::start() {
     } catch (const std::system_error&) {
         vocab_st = load_vocab();
     }
-    /* Check kernel libraries' device code against the cards the ranks use, not device 0. The set
-     * is loaded once per process; an engine after the first finds it loaded and serves cards of
-     * the same architecture (usable_devices), so the first engine's check holds for it. */
+    /* The plugin set is loaded once per process; on the host backend no GPU code runs at all.
+     * On a GPU backend, every engine binds its own shared Registry to its first card below so
+     * engines on different GPU architectures filter device rows independently. */
     if (rad_tools_registry().plugins().empty()) {
-        rad_tools_registry().set_code_device(devs[0]);
         rad_tools_registry().set_no_device_code(device_is_host());
     }
     int plugins_st = RAD_OK;
@@ -5511,6 +6284,16 @@ int Engine::start() {
     if (vocab_ex) std::rethrow_exception(vocab_ex);
     if (vocab_st < 0) return vocab_st;
     if (plugins_st < 0) return plugins_st;
+    if (!device_is_host()) {
+        reg_->set_code_device(devs[0]);
+        const std::string key = rad_machine_key_for(devs[0]);
+        const std::string rel = TuneCache::rel_path(key);
+        const std::string tune = rad_home_file(cfg_.radiance_home, rel);
+        const std::string tune_home = tune.substr(0, tune.size() - rel.size() - 1);
+        const int n_tuned = reg_->load_tune(tune_home, key);
+        if (n_tuned > 0)
+            RAD_INFO("tune cache (card %d): %d row(s) from %s", devs[0], n_tuned, tune.c_str());
+    }
     RAD_TRY(demote_call_delimiters());
     {
         /* The loaded libraries in selection order: as --kernels named them, or every library in
@@ -5649,7 +6432,7 @@ int Engine::start() {
         if (const auto* rows = reg_->rows_for("logits_gemm"))
             for (const KernelRow* r : *rows)
                 if (r->info && !used.count(r) && !bands_s.empty() &&
-                    r->info->domain == RAD_DOMAIN_DEVICE) {
+                    r->info->domain == RAD_DOMAIN_DEVICE && reg_->row_runs_on_device(*r)) {
                     /* Only flag the opt-in as inactive where it lost on priority to a scalar row. */
                     bool wmma = false;
                     if (std::strstr(r->info->name, "wmma"))
@@ -5694,6 +6477,11 @@ int Engine::start() {
          * compute stream (Mover::record_gate), which exists only after Ctx::init. Bound even for a
          * static plan, which may still stage file-tier weights on demand. */
         RAD_TRY(r->mover.bind_compute_stream(r->ctx.stream()));
+
+        /* Seed every resident movable unit's host copy from its slab, so its first demotion is a
+         * copyless drop rather than a D2H (all movable experts have a pool slot). After load and
+         * after the compute stream is bound, since the copy is ordered on a stream. */
+        RAD_TRY(r->mover.seed_host_copies());
 
         /* The prefill stager, where the budget made room. Only a step larger than every smaller
          * arena level finds the region unlent, so that is the smallest pass it arms for. */
@@ -5742,13 +6530,22 @@ int Engine::start() {
                                "while the card computes the one before",
                                (long long)r->fstager.whole_rows()).c_str()
                          : "");
-        if (r->stager.enabled() && r->fstager.enabled()) {
-            r->stagers.set(&r->stager, &r->fstager);
-            r->ctx.set_stager(&r->stagers);
-        } else if (r->stager.enabled()) {
-            r->ctx.set_stager(&r->stager);
-        } else if (r->fstager.enabled()) {
-            r->ctx.set_stager(&r->fstager);
+        RAD_TRY(r->lstager.init(r->program, r->plan, &r->mover));
+        if (r->lstager.enabled() && r->index == 0)
+            RAD_INFO("layer stager: it stages %zu dense layer(s) through the two-slot VRAM ring",
+                     r->lstager.n_layers());
+        {
+            OpStager* active[StagerChain::kMax] = {};
+            int n_active = 0;
+            if (r->stager.enabled())  active[n_active++] = &r->stager;
+            if (r->fstager.enabled()) active[n_active++] = &r->fstager;
+            if (r->lstager.enabled()) active[n_active++] = &r->lstager;
+            if (n_active == 1) {
+                r->ctx.set_stager(active[0]);
+            } else if (n_active > 1) {
+                r->stagers.set(active[0], active[1], active[2]);
+                r->ctx.set_stager(&r->stagers);
+            }
         }
 
     }
@@ -5795,6 +6592,21 @@ int Engine::start() {
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
             if (n > 0) r->ctx.xp_open(lo, hi, st, n);
         }
+    /* The CPU tail (core/runtime/cputail.h): off unless RADIANCE_CPU_TAIL=1, and under
+     * --deterministic, since its sums run in another order than the card's and which experts it
+     * takes follows the residency. */
+    if (const char* ct = getenv("RADIANCE_CPU_TAIL"); ct && atoi(ct) > 0) {
+        if (cfg_.deterministic)
+            RAD_WARN("RADIANCE_CPU_TAIL is ignored under --deterministic: the CPU tail's rows are "
+                     "not bit-identical to the card's");
+        else
+            for (auto& r : ranks_) {
+                RAD_TRY(rad_dev_set(r->device));
+                uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
+                const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
+                if (n > 0) r->ctx.ct_open(lo, hi, n);
+            }
+    }
     (void)rad_dev_set(ranks_[0]->device);
 
     /* The most the cache can hold: the whole carve, including lent blocks (a request reclaims them
@@ -6085,7 +6897,7 @@ int Engine::start() {
                      "budget does not count, and %s is left for first launches",
                      r->device, humanb(got).c_str(), asked.c_str(), humanb(want - got).c_str(),
                      humanb(room).c_str());
-        } else if (got > want + 256 * MiB) {
+        } else if (!broker_ && got > want + 256 * MiB) {
             /* Not a fault: neither pool could use more (e.g. a small dense model at its largest
              * context), reported on vram_budget.cpp's `unusable` line, or a re-split rank's
              * unusable remainder (the `kv: rank N ...` line). */

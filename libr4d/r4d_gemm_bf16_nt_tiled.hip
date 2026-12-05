@@ -25,6 +25,7 @@
 #include "r4d_gdn_wmma.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
+#include <type_traits>
 
 #define BT_BK 64                // K per staged tile: four WMMA k steps
 // LDS row pitch in elements (144 bytes). A fragment read is sixteen lanes on sixteen rows, 8 bytes
@@ -35,10 +36,12 @@
 #define BT_WN 4                 // waves over N
 
 // TM x TN WMMA tiles a wave; BM = 2*TM*16, BN = 4*TN*16. SPLIT carries the slice sum.
-template <int TM, int TN, bool SPLIT>
+// CT = float when the op's `y` is an f32 plane (the Raon RDA decay plane at M > 64); the store
+// must match or it fills only the first half of the buffer.
+template <int TM, int TN, bool SPLIT, typename CT = __hip_bfloat16>
 __global__ __launch_bounds__(256) void r4d_gemm_bf16_nt_tiled_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int spk, int LDA, int LDC) {
+    CT* __restrict__ C, int M, int K, int N, int spk, int LDA, int LDC) {
   constexpr int BM = BT_WM * TM * 16, BN = BT_WN * TN * 16;
   constexpr int CPR = BT_BK / 8;                  // 16-byte chunks a staged row
   constexpr int AL = BM * CPR / 256, WL = BN * CPR / 256;
@@ -162,7 +165,10 @@ __global__ __launch_bounds__(256) void r4d_gemm_bf16_nt_tiled_kernel(
         if constexpr (SPLIT) v = tot[i][j][e];
         else v += acc[i][j][e];
         const int m = mb + e;
-        if (n < N && m < M) C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
+        if (n < N && m < M) {
+          if constexpr (std::is_same<CT, float>::value) C[(size_t)m * LDC + n] = v;
+          else C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
+        }
       }
     }
 }
@@ -180,15 +186,15 @@ int r4d_gemm_bf16_nt_tiled_arm(int M, int N) {
 
 // `tile`: 1 = 128 x 128, 2 = 64 x 64 (M x N).
 static int gemm_bf16_tiled_p(long a, long w, long c, int M, int K, int N, int SK, int tile,
-                             long stream, long long lda, long long ldc);
+                             long stream, long long lda, long long ldc, bool f32_c);
 int r4d_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, int tile,
                            long stream) {
-  return gemm_bf16_tiled_p(a, w, c, M, K, N, SK, tile, stream, K, N);
+  return gemm_bf16_tiled_p(a, w, c, M, K, N, SK, tile, stream, K, N, false);
 }
 /* `lda` / `ldc`: the rows' pitches in elements. A is staged in 16-byte chunks, so its pitch is a
- * multiple of 8. */
+ * multiple of 8. `f32_c`: the op's `y` is an f32 plane, so the kernel store is an f32 store. */
 static int gemm_bf16_tiled_p(long a, long w, long c, int M, int K, int N, int SK, int tile,
-                             long stream, long long lda, long long ldc) {
+                             long stream, long long lda, long long ldc, bool f32_c) {
   if (M < 1 || N < 1 || K < BT_BK || K % BT_BK) return -1;
   if (lda < K || ldc < N || lda % 8 || ldc > INT32_MAX) return -1;
   if (SK < 1 || K % ((int64_t)SK * 16)) return -1;
@@ -203,14 +209,21 @@ static int gemm_bf16_tiled_p(long a, long w, long c, int M, int K, int N, int SK
   auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
 #define LAUNCH(TM, TN, S)                                                                          \
-  hipLaunchKernelGGL((r4d_gemm_bf16_nt_tiled_kernel<TM, TN, S>), grid, block, 0, st, Ap, Wp, Cp,   \
-                     mm, K, N, spk, (int)lda, (int)ldc)
+  do {                                                                                             \
+    if (f32_c)                                                                                     \
+      hipLaunchKernelGGL((r4d_gemm_bf16_nt_tiled_kernel<TM, TN, S, float>), grid, block, 0, st,    \
+                         Ap, Wp, Cf, mm, K, N, spk, (int)lda, (int)ldc);                          \
+    else                                                                                           \
+      hipLaunchKernelGGL((r4d_gemm_bf16_nt_tiled_kernel<TM, TN, S>), grid, block, 0, st, Ap, Wp,   \
+                         Cb, mm, K, N, spk, (int)lda, (int)ldc);                                  \
+  } while (0)
   const bool split = SK > 1;
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
     const int mm = (int)std::min<int64_t>(chunk, M - m0);
     dim3 grid((N + bt - 1) / bt, (mm + bt - 1) / bt);
     auto Ap = (const unsigned short*)a + m0 * lda;
-    auto Cp = (__hip_bfloat16*)c + m0 * ldc;
+    auto Cb = (__hip_bfloat16*)c + m0 * ldc;
+    auto Cf = (float*)c + m0 * ldc;
     if (tile == 1) {
       if (split)
         LAUNCH(4, 2, true);
@@ -234,6 +247,11 @@ extern "C" int r4d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
   GemmOps g;
   int rc = gemm_ops(a, &g, 0, 0, /*pitched=*/1);
   if (rc != RAD_OK) return rc;
+  /* Same contract as the skinny row (see r4d_gemm_bf16_nt_m64.hip): operands are read in their
+   * declared dtypes, never reinterpreted. */
+  if (g.a->dtype != RAD_BF16 || g.b->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+  if (g.y->dtype != RAD_BF16 && g.y->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+  const bool f32_c = g.y->dtype == RAD_F32;
   if (!r4d_bf16_gemm_chunk_rows(g.M, g.N, g.K, 64, 64)) return R4D_NO(RAD_E_SHAPE);
   if (g.lda % 8) return R4D_NO(RAD_E_STRIDE);
   // The skinny row's split rule with the same arguments keeps the two rows' outputs identical.
@@ -243,6 +261,7 @@ extern "C" int r4d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
   int tile = (int)r4d_geti_or(a, "tile", 0);
   if (tile == 0) tile = r4d_gemm_bf16_nt_tiled_arm((int)g.M, (int)g.N);
   const int e = gemm_bf16_tiled_p(r4d_addr(g.a), r4d_addr(g.b), r4d_addr(g.y), (int)g.M,
-                                  (int)g.K, (int)g.N, c.sk, tile, (long)(uintptr_t)s, g.lda, g.ldc);
+                                  (int)g.K, (int)g.N, c.sk, tile, (long)(uintptr_t)s, g.lda, g.ldc,
+                                  f32_c);
   return e == 0 ? RAD_OK : R4D_NO(e < 0 ? RAD_E_SHAPE : RAD_E_DEVICE);
 }

@@ -380,23 +380,26 @@ __global__ __launch_bounds__(kThreads) void point_fourier_kernel(
 // ---------------------------------------------------------------------------- unary casts & activations
 enum { U_WIDEN, U_F16, U_BF16, U_RELU, U_SILU, U_GELU };
 
-template <int OP, typename TX, typename TY>
+template <int OP, typename TX, typename TY, class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void unary_row_kernel(
     const TX* __restrict__ x, TY* __restrict__ y, uint32_t n, uint32_t x_ld, uint32_t y_ld,
     uint32_t M) {
+    if (CH::on) gen_chain_wait_vec();
     const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
-    if (i >= n) return;
-    for (uint32_t m = blockIdx.y; m < M; m += gridDim.y) {
-        const TX raw = x[(size_t)m * x_ld + i];
-        TY out;
-        if constexpr (OP == U_WIDEN)     out = bf2f(raw);
-        else if constexpr (OP == U_F16)  out = __builtin_bit_cast(uint16_t, (_Float16)bf2f(raw));
-        else if constexpr (OP == U_BF16) out = f32_to_bf16(raw);
-        else if constexpr (OP == U_RELU) { const float v = bf2f(raw); out = f32_to_bf16(v > 0.0f ? v : 0.0f); }
-        else if constexpr (OP == U_SILU) { const float v = bf2f(raw); out = f32_to_bf16(v * (1.0f / (1.0f + expf(-v)))); }
-        else                             { const float v = bf2f(raw); out = f32_to_bf16(0.5f * v * (1.0f + erff(v * 0.70710678118654752f))); }
-        y[(size_t)m * y_ld + i] = out;
+    if (i < n) {
+        for (uint32_t m = blockIdx.y; m < M; m += gridDim.y) {
+            const TX raw = x[(size_t)m * x_ld + i];
+            TY out;
+            if constexpr (OP == U_WIDEN)     out = bf2f(raw);
+            else if constexpr (OP == U_F16)  out = __builtin_bit_cast(uint16_t, (_Float16)bf2f(raw));
+            else if constexpr (OP == U_BF16) out = f32_to_bf16(raw);
+            else if constexpr (OP == U_RELU) { const float v = bf2f(raw); out = f32_to_bf16(v > 0.0f ? v : 0.0f); }
+            else if constexpr (OP == U_SILU) { const float v = bf2f(raw); out = f32_to_bf16(v * (1.0f / (1.0f + expf(-v)))); }
+            else                             { const float v = bf2f(raw); out = f32_to_bf16(0.5f * v * (1.0f + erff(v * 0.70710678118654752f))); }
+            y[(size_t)m * y_ld + i] = out;
+        }
     }
+    if (CH::on) gen_chain_done();
 }
 
 // The f32 form: f32 in, f32 out or bf16 rounded once. Flat over the extent.
@@ -699,10 +702,13 @@ static inline dim3 row_grid(int cols, int rows) {
 }
 
 template <int OP, typename TX, typename TY>
-static int launch_unary_row(long x, long y, int M, int n, int x_ld, int y_ld, long stream) {
+static int launch_unary_row(long x, long y, int M, int n, int x_ld, int y_ld, long stream,
+                            bool chain = false) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
-    const int rc = gen_emit((RadStream)(uintptr_t)stream, unary_row_kernel<OP, TX, TY>,
+    const int rc = gen_emit((RadStream)(uintptr_t)stream,
+                            (chain ? unary_row_kernel<OP, TX, TY, r4dchain>
+                                   : unary_row_kernel<OP, TX, TY, GenUnchained>),
                             row_grid(n, M), dim3(kThreads), 0, (const TX*)x, (TY*)y, (uint32_t)n,
                             (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)M);
     return rc != RAD_OK ? -4 : hip_rc();
@@ -1299,7 +1305,20 @@ extern "C" int gen_rad_cast_f16(const RadArgs* a, RadStream s) {
 }
 
 extern "C" int gen_rad_cast_bf16(const RadArgs* a, RadStream s) {
-    return rad_unary_dispatch(a, s, RAD_F32, RAD_BF16, gen_narrow_f32_bf16);
+    const RadTensor* x = gen_opt(a, 0);
+    const RadTensor* y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    if (x->dtype != RAD_F32 || y->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    if (n <= 0) return GEN_NO(RAD_E_SHAPE);
+    long long M = 0, Mx = 0;
+    const long long y_ld = gen_rows_pitch(y, n, &M);
+    const long long x_ld = gen_rows_pitch(x, n, &Mx);
+    if (y_ld < 0 || x_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mx < M) return GEN_NO(RAD_E_SHAPE);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    return enc_status(launch_unary_row<U_BF16, float, uint16_t>(
+        gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld, (long)(uintptr_t)s, chain));
 }
 
 extern "C" int gen_rad_relu(const RadArgs* a, RadStream s) {

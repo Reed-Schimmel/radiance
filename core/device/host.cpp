@@ -13,6 +13,7 @@
  * std::function, which would heap-allocate inside rad_memcpy_async.
  */
 #include "device.h"
+#include "cvt.h"
 #include "../rad_internal.h"
 
 #include <atomic>
@@ -76,7 +77,7 @@ void event_release(HostEvent* e) {
 /* ------------------------------------------------------------------ tasks */
 
 struct Task {
-    enum Kind : uint8_t { Copy, Copy2D, Ranges, Memset, Record, Wait, Stop };
+    enum Kind : uint8_t { Copy, Copy2D, Cvt2D, Ranges, Memset, Record, Wait, Stop };
     Kind        kind = Stop;
     void*       dst  = nullptr;
     const void* src  = nullptr;
@@ -148,6 +149,27 @@ static Task stream_pop_locked(HostStream* s, bool* wake_room) {
     return t;
 }
 
+/* rad_memcpy_2d_cvt_async's rows, element by element through cvt.h, as the card's kernel converts
+ * them. The pair was checked when the task was queued. */
+void cvt_rows(const Task& t) {
+    const int dt = (int)(t.seq >> 32), st = (int)(t.seq & 0xffffffffu);
+    for (int64_t r = 0; r < t.d; ++r) {
+        uint8_t* d = (uint8_t*)t.dst + r * t.a;
+        const uint8_t* s = (const uint8_t*)t.src + r * t.b;
+        if (st == RAD_F32) {
+            const float* x = (const float*)s;
+            uint16_t* y = (uint16_t*)d;
+            for (int64_t i = 0; i < t.c; ++i)
+                y[i] = dt == RAD_BF16 ? rad_cvt::f32_to_bf16(x[i]) : rad_cvt::f32_to_f16_sat(x[i]);
+        } else {
+            const uint16_t* x = (const uint16_t*)s;
+            float* y = (float*)d;
+            for (int64_t i = 0; i < t.c; ++i)
+                y[i] = st == RAD_BF16 ? rad_cvt::bf16_to_f32(x[i]) : rad_cvt::f16_to_f32(x[i]);
+        }
+    }
+}
+
 void stream_run(HostStream* s) {
     Task t;
     bool have = false;   /* t holds a task popped under the previous task's retire lock */
@@ -174,6 +196,11 @@ void stream_run(HostStream* s) {
                 for (int64_t r = 0; r < t.d; ++r)
                     std::memcpy((uint8_t*)t.dst + r * t.a, (const uint8_t*)t.src + r * t.b,
                                 (size_t)t.c);
+                break;
+
+            case Task::Cvt2D:
+                /* a = dpitch, b = spitch, c = elements a row, d = rows; seq = the dtype pair. */
+                cvt_rows(t);
                 break;
 
             case Task::Ranges: {
@@ -633,6 +660,35 @@ int h_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     return stream_push((HostStream*)st, t);
 }
 
+int h_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                          int64_t spitch, int src_dtype, int64_t n, int64_t height, RadStream st) {
+    RAD_TRY(check_stream(st, "rad_memcpy_2d_cvt_async"));
+    if (!rad_cvt::pair_ok(dst_dtype, src_dtype)) {
+        device_set_error("rad_memcpy_2d_cvt_async: no conversion from dtype %d to %d (f32 to "
+                         "bf16 or f16 and back)", src_dtype, dst_dtype);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (n == 0 || height == 0) return RAD_OK;
+    const int64_t dw = rad_dtype_bytes((uint32_t)dst_dtype, n);
+    const int64_t sw = rad_dtype_bytes((uint32_t)src_dtype, n);
+    if (!dst || !src || n < 0 || height < 0 || dpitch < dw || spitch < sw) {
+        device_set_error("rad_memcpy_2d_cvt_async: n=%lld h=%lld dpitch=%lld spitch=%lld -- a "
+                         "pitch shorter than the row is a caller bug", (long long)n,
+                         (long long)height, (long long)dpitch, (long long)spitch);
+        return RAD_E_INVAL;
+    }
+    Task t;
+    t.kind = Task::Cvt2D;
+    t.dst = dst;
+    t.src = src;
+    t.a = dpitch;
+    t.b = spitch;
+    t.c = n;
+    t.d = height;
+    t.seq = (uint64_t)(uint32_t)dst_dtype << 32 | (uint32_t)src_dtype;
+    return stream_push((HostStream*)st, t);
+}
+
 int h_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadCopyRange* ranges,
                           int n, RadStream st) {
     RAD_TRY(check_stream(st, "rad_memcpy_ranges_async"));
@@ -936,6 +992,10 @@ const DeviceBackend g_host = {
     nullptr,                     /* stuck_ms */
     h_vmem_commit_host, h_vmem_swap,
     h_vmem_commit_units,
+    nullptr,                     /* vmem_trim: keeps nothing */
+    nullptr, nullptr,            /* peer_launch, cards_claim */
+    nullptr, nullptr,            /* stream_counts, stream_trim */
+    h_memcpy_2d_cvt_async,
 };
 
 }  /* namespace */

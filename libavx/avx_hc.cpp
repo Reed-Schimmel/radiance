@@ -35,6 +35,8 @@
 #include "avx_common.h"
 #include "avx_planes.h"
 
+#include <vector>
+
 using namespace avx;
 
 #include "avx_had.h"
@@ -554,6 +556,232 @@ AVX_KERNEL(mtp_enter) {
             for (int64_t c = 0; c < hc; ++c)
                 stt(x, xb + (c * n + i) * xs, dotf(fh, nh + r * hn + c * n, n) + fev);
         }
+    }
+    return RAD_OK;
+}
+
+/* ================================================================== raon_mhc
+ *
+ * Raon-1's multi-stream residual (libref/ref_raon_mhc.cpp): one rsqrt over the whole packed
+ * row scales the selector GEMM (rounded to the model dtype before the scale, training
+ * parity), the sigmoid gates read the first 2*streams columns, and the Helmert chart over
+ * the remaining (streams-1)^2 columns gives the row's mixing matrix.
+ *
+ * Scalar on purpose: libref's sequential f32 sums are the contract, so every accumulation
+ * below keeps libref's order and splits each product and add into its own statement (no
+ * contractable pattern), and the transcendentals are sc_exp -- the same double call libref
+ * rounds once to float. All three ops agree with libref to the bit, which is what the
+ * checker's zero rel_l2 reports.
+ */
+namespace {
+
+/* libref's act_sigmoid, in libref's order: the double exp rounded once to float. */
+inline float sig_raon(float x) { return 1.0f / (1.0f + sc_exp(-x)); }
+
+/* The Helmert chart's constants (ref_raon_mhc.cpp's MhcChart), built in the same float
+ * order: column k of q has k ones, then -k, over sqrt(k(k+1)); b is (I + 11^T/s)/2. */
+struct RaonChart {
+    int s;
+    std::vector<float> q;    /* s * (s-1), row-major */
+    std::vector<float> b;    /* s * s */
+    explicit RaonChart(int s) : s(s), q((size_t)s * (s - 1), 0.0f), b((size_t)s * s) {
+        for (int k = 1; k < s; ++k) {
+            for (int i = 0; i < k; ++i) q[(size_t)i * (s - 1) + (k - 1)] = 1.0f;
+            q[(size_t)k * (s - 1) + (k - 1)] = -(float)k;
+            const float sc = 1.0f / std::sqrt((float)k * (float)(k + 1));
+            for (int i = 0; i < s; ++i) q[(size_t)i * (s - 1) + (k - 1)] *= sc;
+        }
+        const float inv = 1.0f / (float)s;
+        for (int i = 0; i < s; ++i)
+            for (int j = 0; j < s; ++j)
+                b[(size_t)i * s + j] = 0.5f * ((i == j) ? 1.0f + inv : inv);
+    }
+};
+}
+
+/* raon_mhc_route: the selector GEMM, the gates and the chart point of one packed row.
+ * See libref/ref_raon_mhc.cpp for the contract. */
+AVX_KERNEL(raon_mhc_route) {
+    if (!rad_args_have(a, 7)) return RAD_E_INVAL;
+    const RadTensor* stm = &a->t[0];
+    const RadTensor* fn     = &a->t[1];
+    const RadTensor* scale  = &a->t[2];
+    const RadTensor* base   = &a->t[3];
+    const RadTensor* h_pre  = &a->t[4];
+    const RadTensor* h_post = &a->t[5];
+    const RadTensor* h_res  = &a->t[6];
+
+    const int64_t n = p_int(a, "n", 0), s = p_int(a, "streams", 0);
+    const float eps = p_f32(a, "eps", 1e-5f);
+    const float pf  = p_f32(a, "post_factor", 2.0f);
+    if (n <= 0 || s < 2) return RAD_E_SHAPE;
+    const int64_t hn = s * n, nm = s - 1, m = nm * nm, sel = 2 * s + m;
+    const int64_t rows = rows_of(stm, hn);
+    if (rows <= 0 || numel(fn) < sel * hn || numel(scale) < 4 || numel(base) < sel ||
+        numel(h_pre) < rows * s || numel(h_post) < rows * s || numel(h_res) < rows * s * s)
+        return RAD_E_SHAPE;
+
+    const float gam = sig_raon(ldt(scale, 3));
+    const RaonChart ch((int)s);
+
+    AVX_PARALLEL_FOR_IF(rows * sel >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t sb = rowoff(stm, r, hn);
+        float* sbuf = scratch_f32((size_t)hn);
+        const float* row = in_row(stm, sb, hn, sbuf);
+        float* fbuf = scratch_f32_b((size_t)hn);
+
+        /* The RMS scale of the wide row, applied after the selector GEMM. */
+        double sq = 0.0;
+        for (int64_t i = 0; i < hn; ++i) {
+            const double v = row[i];
+            sq += v * v;
+        }
+        const float inv = 1.0f / std::sqrt((float)(sq / (double)hn) + eps);
+
+        /* z: model-dtype GEMM against the fused selector matrix, scaled in f32. */
+        std::vector<float> z((size_t)sel);
+        for (int64_t k = 0; k < sel; ++k) {
+            const float* wrow = in_row(fn, rowoff(fn, k, hn), hn, fbuf);
+            float acc = 0.0f;
+            for (int64_t i = 0; i < hn; ++i) {
+                const float p = row[i] * wrow[i];
+                acc = acc + p;
+            }
+            z[(size_t)k] = narrow1(stm->dtype, acc) * inv;
+        }
+
+        /* The read/write gates. */
+        const float alp = ldt(scale, 0), app = ldt(scale, 1), az = ldt(scale, 2);
+        std::vector<float> hp(s), ho(s);
+        for (int64_t c = 0; c < s; ++c) {
+            const float t = alp * z[(size_t)c];
+            const float u = t + ldt(base, c);
+            hp[(size_t)c] = sig_raon(u);
+            const float v = app * z[(size_t)(s + c)];
+            const float w = v + ldt(base, s + c);
+            ho[(size_t)c] = pf * sig_raon(w);
+        }
+        out_row(h_pre, rowoff(h_pre, r, s), s, hp.data());
+        out_row(h_post, rowoff(h_post, r, s), s, ho.data());
+
+        /* t_z -> chart: E = Q t_z Q^T, then the rho correction onto B. */
+        std::vector<float> tz((size_t)m);
+        for (int64_t k = 0; k < nm; ++k)
+            for (int64_t b = 0; b < nm; ++b) {
+                const float t = az * z[(size_t)(2 * s + k * nm + b)];
+                tz[(size_t)k * nm + b] = t + ldt(base, 2 * s + k * nm + b);
+            }
+        std::vector<float> mq((size_t)s * nm);
+        for (int64_t i = 0; i < s; ++i)
+            for (int64_t b = 0; b < nm; ++b) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < nm; ++k) {
+                    const float p = ch.q[(size_t)i * nm + k] * tz[(size_t)k * nm + b];
+                    acc = acc + p;
+                }
+                mq[(size_t)i * nm + b] = acc;
+            }
+        std::vector<float> e((size_t)s * s);
+        for (int64_t i = 0; i < s; ++i)
+            for (int64_t j = 0; j < s; ++j) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < nm; ++k) {
+                    const float p = mq[(size_t)i * nm + k] * ch.q[(size_t)j * nm + k];
+                    acc = acc + p;
+                }
+                e[(size_t)i * s + j] = acc;
+            }
+        float rho = 0.0f;
+        for (int64_t k = 0; k < s * s; ++k) {
+            const float v = -e[(size_t)k] / ch.b[(size_t)k];
+            if (v > rho) rho = v;
+        }
+        const float esc = 1.0f / (1.0f + rho);
+        std::vector<float> hrow((size_t)s * s);
+        for (int64_t i = 0; i < s; ++i)
+            for (int64_t j = 0; j < s; ++j) {
+                const float phi = ch.b[(size_t)i * s + j] + esc * e[(size_t)i * s + j];
+                const float t = (1.0f - gam) * (i == j ? 1.0f : 0.0f);
+                const float u = gam * phi;
+                hrow[(size_t)i * s + j] = t + u;
+            }
+        out_row(h_res, rowoff(h_res, r, s * s), s * s, hrow.data());
+    }
+    return RAD_OK;
+}
+
+/* raon_mhc_agg: x = sum_c h_pre[c] * stream[c], one rounding at the store. */
+AVX_KERNEL(raon_mhc_agg) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const RadTensor* stm = &a->t[0];
+    const RadTensor* h_pre  = &a->t[1];
+    const RadTensor* y      = &a->t[2];
+    const int64_t n = p_int(a, "n", 0), s = p_int(a, "streams", 0);
+    if (n <= 0 || s < 2) return RAD_E_SHAPE;
+    const int64_t hn = s * n;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || numel(stm) < rows * hn || numel(h_pre) < rows * s) return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t sb = rowoff(stm, r, hn);
+        float* sbuf = scratch_f32((size_t)hn);
+        const float* row = in_row(stm, sb, hn, sbuf);
+        const int64_t hb = rowoff(h_pre, r, s), hs = laststride(h_pre);
+        float* yrow = scratch_f32_b((size_t)n);
+        for (int64_t i = 0; i < n; ++i) {
+            float acc = 0.0f;
+            for (int64_t c = 0; c < s; ++c) {
+                const float p = ldt(h_pre, hb + c * hs) * row[c * n + i];
+                acc = acc + p;
+            }
+            yrow[i] = acc;
+        }
+        out_row(y, rowoff(y, r, n), n, yrow);
+    }
+    return RAD_OK;
+}
+
+/* raon_mhc_mix: stream' = h_res @ stream + h_post (*) branch, one rounding at the store. */
+AVX_KERNEL(raon_mhc_mix) {
+    if (!rad_args_have(a, 5)) return RAD_E_INVAL;
+    const RadTensor* stm = &a->t[0];
+    const RadTensor* branch = &a->t[1];
+    const RadTensor* h_post = &a->t[2];
+    const RadTensor* h_res  = &a->t[3];
+    const RadTensor* out    = &a->t[4];
+    const int64_t n = p_int(a, "n", 0), s = p_int(a, "streams", 0);
+    if (n <= 0 || s < 2) return RAD_E_SHAPE;
+    const int64_t hn = s * n;
+    const int64_t rows = rows_of(out, hn);
+    if (rows <= 0 || numel(stm) < rows * hn || numel(branch) < rows * n ||
+        numel(h_post) < rows * s || numel(h_res) < rows * s * s)
+        return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(rows * hn >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t sb = rowoff(stm, r, hn);
+        float* sbuf = scratch_f32((size_t)hn);
+        const float* row = in_row(stm, sb, hn, sbuf);
+        float* bbuf = scratch_f32_b((size_t)n);
+        const float* br = in_row(branch, rowoff(branch, r, n), n, bbuf);
+        const int64_t pb = rowoff(h_post, r, s), ps = laststride(h_post);
+        const int64_t rb = rowoff(h_res, r, s * s), rs = laststride(h_res);
+        float* orow = scratch_f32_c((size_t)hn);
+        for (int64_t i = 0; i < s; ++i) {
+            const float gain = ldt(h_post, pb + i * ps);
+            for (int64_t k = 0; k < n; ++k) {
+                const float p0 = gain * br[k];
+                float acc = p0;
+                for (int64_t j = 0; j < s; ++j) {
+                    const float p = ldt(h_res, rb + ((size_t)i * s + j) * rs) * row[j * n + k];
+                    acc = acc + p;
+                }
+                orow[i * n + k] = acc;
+            }
+        }
+        out_row(out, rowoff(out, r, hn), hn, orow);
     }
     return RAD_OK;
 }

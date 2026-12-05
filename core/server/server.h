@@ -13,6 +13,8 @@
  * KV blocks immediately.
  */
 #pragma once
+#include "mem/parcel.h"
+
 #include <functional>
 #include "cvec.h"
 #include "http.h"
@@ -66,6 +68,22 @@ struct Deps {
      * whose every request would fail. Absent, the device never counts as stuck. */
     std::function<int64_t()> stuck_ms;
 
+    /* On-demand prefix-cache dump (`POST /admin/prefix-cache/save`, #655). `path` is optional:
+     * empty saves to the configured `--prefix-cache-save` path. Returns RAD_OK on success (filling
+     * `out`), RAD_E_UNSUPPORTED without a host prefix tier or `.rad` container, RAD_E_INVAL when
+     * neither `path` nor `--prefix-cache-save` is set, or RAD_E_IO on write failure (reason in
+     * `why`). */
+    struct PrefixCacheSaveResult {
+        std::string path;
+        int64_t     entries   = 0;
+        int64_t     tokens    = 0;
+        int64_t     snapshots = 0;
+        int64_t     sessions  = 0;
+        int64_t     bytes     = 0;
+    };
+    std::function<int(const std::string& path, PrefixCacheSaveResult* out, std::string* why)>
+        save_prefix_cache;
+
     /* The control vector (core/cvec.h), as the server sees it: whether the engine found one for
      * this container, the runtime default for requests that name no choice, and the switch the
      * admin endpoint flips. Absent (the function members null) means the feature does not exist on
@@ -94,6 +112,26 @@ struct Deps {
         std::function<int(const std::string&, std::string*)> remove;
     };
     ControlVectorSwitch control_vector;
+
+    /* Disaggregated prefill (docs/DISAGG.md), as the server sees its engine's part in it. A
+     * decode end names the model that computes its prompts and says what it wants brought for a
+     * prompt (`range`: the blocks of [from, to), false for "not this one"); a prefill end hands
+     * out parcels (`take`); `layout` is what a parcel must be to be this engine's blocks, which
+     * the decode end passes to the prefill end's `take` so a mismatch is refused before anything
+     * is computed. All null or empty on a model that takes no part. */
+    struct Handoff {
+        std::string prefill_model;
+        std::function<bool(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to)> range;
+        std::function<ParcelLayout()> layout;
+        std::function<std::shared_ptr<KVParcel>(int64_t from, int64_t to,
+                                                const ParcelLayout& want)> take;
+        /* Optional prefill-side prefix-cache hit probe (tokens matched) used by DP prefill pool
+         * routing to send multi-turn follow-ups to the replica that already caches the prefix. */
+        std::function<int64_t(const std::vector<int32_t>& prompt)> probe_prefix;
+        /* For /metrics, either end. */
+        std::function<HandoffCounters()> stats;
+    };
+    Handoff handoff;
 };
 
 struct ServerOptions {
@@ -227,6 +265,8 @@ struct ServerOptions {
     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
      * operator reaches the box by that the loopback IP check cannot know. Case-insensitive. */
     std::vector<std::string> local_hosts;
+    /* Config::keyless_remote_access: local_operator drops its loopback socket and Host legs. */
+    bool        keyless_remote_access = false;
     /* --trusted-proxy: CIDRs whose sockets may name the client behind them via X-Forwarded-For.
      * Attribution for the log; no guard reads it. See TransportOptions::trusted_proxies. */
     std::vector<std::string> trusted_proxies;
@@ -257,6 +297,9 @@ public:
 
     /* Every endpoint. Tests drive this directly: same handlers, no socket. */
     const Router& router() const { return router_; }
+    /* What this server was built on, for the one call a model's server makes of another's: a
+     * decode end's prompt on its prefill end (handoff_prefill). */
+    const Deps& deps() const { return deps_; }
 
     int  run();            /* binds, serves, blocks. RAD_OK or negative. */
 
@@ -337,7 +380,10 @@ private:
     HttpResponse handle_infill(const HttpRequest& req);
     HttpResponse handle_embeddings(const HttpRequest& req);
     HttpResponse handle_rerank(const HttpRequest& req);
-    HttpResponse serve_pooled(const HttpRequest& req, bool rerank);
+    HttpResponse handle_classify(const HttpRequest& req);
+    /* What a pooled row answers: an embedding, a rerank score, or a classifier's label logits. */
+    enum class Pooled { Embed, Rerank, Classify };
+    HttpResponse serve_pooled(const HttpRequest& req, Pooled kind);
     HttpResponse handle_systemone(const HttpRequest& req);
     HttpResponse handle_clef(const HttpRequest& req);
     HttpResponse handle_laya(const HttpRequest& req);
@@ -445,6 +491,7 @@ private:
     static void video_caps(json& caps, const IVideoGen* gen);
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);
+    HttpResponse handle_prefix_cache_save(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ dashboard.cpp */
     HttpResponse handle_dashboard(const HttpRequest& req);
@@ -474,6 +521,19 @@ private:
      * More places than the queue has can never be admitted, so that is a 400 under `field` (the
      * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
      * graveyard first. */
+    /* Disaggregated prefill, the decode end (docs/DISAGG.md): prompt `p` of `r` up to its handoff
+     * point is computed by the prefill model while this thread waits, and comes back as a parcel
+     * for Request::parcel_in. Null when the prompt is not handed over (too short, media, no room
+     * in the prefill end's pool, the prefill model not there) or the prefill failed: the prompt is
+     * then computed here, as without the feature. `gone` is the request's HttpRequest::closed,
+     * polled while this thread waits: a client that left cancels the prefill, as it cancels a
+     * prompt computed here. */
+    std::shared_ptr<KVParcel> handoff_prefill(const OaiRequest& r, size_t p,
+                                              const std::function<bool()>* gone);
+    int64_t handoff_inflight() const { return handoff_inflight_.load(std::memory_order_acquire); }
+    std::atomic<uint64_t> handoff_rr_{0};
+    std::atomic<int64_t>  handoff_inflight_{0};
+    std::mutex            handoff_pick_mu_;
     std::optional<HttpResponse> admit(int64_t n, const std::string& peer,
                                       ApiShape shape = ApiShape::OpenAI, const char* field = "n");
     void  release(int64_t n);
@@ -493,7 +553,8 @@ private:
     void  drain_graveyard(int timeout_ms);
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
-    int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err);
+    int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
+                     const std::function<bool()>* gone = nullptr);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is

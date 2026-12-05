@@ -29,6 +29,16 @@ __device__ __forceinline__ const RadChainRec* rad_chain_rec() {
     return r;
 }
 
+__device__ __forceinline__ void rad_chain_wait_vec() {
+    const RadChainRec* r = rad_chain_rec();
+    if (!r) return;
+    if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
+        while (__hip_atomic_load(r->ctr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < r->target)
+            __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+}
+
 __device__ __forceinline__ void rad_chain_wait() {
     const RadChainRec* r = rad_chain_rec();
     if (!r) return;

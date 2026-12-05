@@ -23,6 +23,7 @@ struct R4dGgMrCall {
     void* y;
     long long y_ld;
     int M, N, K;
+    bool chain = false;   /* the row's `chain` parameter: the chained form (r4d_chain.h) */
 };
 
 /* r4d_gg_mr_gemm's answer for a call the form does not take (a block type other than q5_K / q6_K / q8_0,

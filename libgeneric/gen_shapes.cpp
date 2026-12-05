@@ -316,12 +316,39 @@ extern "C" int gen_shape_kda_update(const RadParam* p, int n_p, int operand, Rad
     if (!std::strcmp(PS("state_form", ""), "anchor")) return RAD_E_UNSUPPORTED;
     const int64_t M = PI("M"), H = PI("heads"), K = PI("head_k"), V = PI("head_v");
     const uint32_t D = DT("dtype");
+    const uint32_t S = PI("state_fp16") ? (uint32_t)RAD_F16 : kF32;
     const int64_t history = !std::strcmp(PS("mode", ""), "verify") ? M : 1;
     GEN_RET(opd(D, M, H, K), opd(D, M, H, K), opd(D, M, H, V), opd(D, M, H, K), opd(D, M, H),
-            opd(kF32, H), opd(kF32, H * K), opd(kF32, history + 1, H, V, K),
+            opd(kF32, H), opd(kF32, H * K), opd(S, history + 1, H, V, K),
             opd_idx(1, history, history + 1, -1, RAD_OPD_F_IDX_UNIQUE),
             opd_idx(2, 0, M, -1, RAD_OPD_F_IDX_CU),
             opd_idx(1, 0, 0, 1), opd_idx(1, 0, 0, 1), opd(D, M, H, V));
+}
+
+extern "C" int gen_shape_raon_mhc_route(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n"), s = PI("streams");
+    const uint32_t D = DT("dtype");
+    const int64_t sel = 2 * s + (s - 1) * (s - 1);
+    GEN_RET(opd(D, M, n * s), opd(D, sel, n * s), opd(kF32, 4), opd(kF32, sel),
+            opd(kF32, M, s), opd(kF32, M, s), opd(kF32, M, s * s));
+}
+
+extern "C" int gen_shape_raon_mhc_agg(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n"), s = PI("streams");
+    const uint32_t D = DT("dtype");
+    GEN_RET(opd(D, M, n * s), opd(kF32, M, s), opd(D, M, n));
+}
+
+extern "C" int gen_shape_raon_mhc_mix(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n"), s = PI("streams");
+    const uint32_t D = DT("dtype");
+    GEN_RET(opd(D, M, n * s), opd(D, M, n), opd(kF32, M, s), opd(kF32, M, s * s), opd(D, M, n * s));
+}
+
+extern "C" int gen_shape_rda_v_scale(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), H = PI("heads"), D = PI("head_v");
+    const uint32_t V = DT("dtype");
+    GEN_RET(opd(V, M, H * D), opd(kF32, M, H), opd(kF32, M, H), opd(V, M, H * D));
 }
 
 extern "C" int gen_shape_mhc_pre(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -329,6 +356,16 @@ extern "C" int gen_shape_mhc_pre(const RadParam* p, int n_p, int operand, RadOpd
     const uint32_t D = DT("dtype");
     GEN_RET(opd(D, M, hc * n), opd(kF32, hc * (hc + 2), hc * n), opd(kF32, 3),
             opd(kF32, hc * (hc + 2)), opd(D, M, n), opd(kF32, M, hc), opd(kF32, M, hc * hc));
+}
+
+extern "C" int gen_shape_mhc_pre_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                       RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n"), hc = PI("hc"), g = PID("group", 256);
+    const uint32_t D = DT("dtype");
+    if (n != 4096 || hc != 4 || (g != 128 && g != 256)) return RAD_E_UNSUPPORTED;
+    GEN_RET(opd(D, M, hc * n), opd(kF32, hc * (hc + 2), hc * n), opd(kF32, 3),
+            opd(kF32, hc * (hc + 2)), opd(kF32, n), opd(D, M, n), opd(kF32, M, hc),
+            opd(kF32, M, hc * hc), opd(kI8, M, n), opd(kF32, M, n / g), opd(D, M, n));
 }
 
 extern "C" int gen_shape_mhc_pre_partial(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
@@ -846,6 +883,16 @@ extern "C" int gen_shape_router_sigmoid_topk_scatter(const RadParam* p, int n_p,
             opd(kI32, nl + 1), opd(kI32, nl), opd(kBF16, M, 1), opd(kI32, M * k));
 }
 
+extern "C" int gen_shape_router_ernie_topk_scatter(const RadParam* p, int n_p, int operand,
+                                                   RadOpdDesc* out) {
+    const int64_t M = PI("M"), ne = PI("n_expert"), k = PI("top_k"), nl = PID("n_local", ne);
+    if (ne <= 0 || ne > 512 || k <= 0 || k > ne || nl <= 0 || nl > ne || M * k > 1024)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = DT("dtype");
+    GEN_RET(opd(D, M, 2 * ne), opd(kF32, ne), opd(kF32, ne), opd_idx(M, k, ne), opd(D, M, k),
+            opd(kI32, M * k), opd(kI32, nl + 1), opd(kI32, nl), opd(kI32, M * k));
+}
+
 extern "C" int gen_shape_router_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), ne = PI("n_expert"), k = PI("top_k");
     if (ne <= 0 || ne > 256 || k <= 0 || k > ne) return RAD_E_UNSUPPORTED;
@@ -899,4 +946,11 @@ extern "C" int gen_shape_join_add_scale(const RadParam* p, int n_p, int operand,
     const int64_t M = PI("M"), n = PI("n");
     GEN_RET(opd(D, M, n), opd(F, n), opd(D, M, n), opd(F, n), opd(F, n), opd(D, M, n),
             opd(kBF16, 1), opd(F, n), opd(D, M, n));
+}
+
+extern "C" int gen_shape_moe_bias_add(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), N = PI("N"), ne = PI("n_expert"), k = PI("top_k");
+    if (M <= 0 || N <= 0 || ne <= 0 || k <= 0) return RAD_E_UNSUPPORTED;
+    GEN_RET(opd(DT("dtype"), M * k, N), opd(kF32, ne, N),
+            opd_idx(ne + 1, 0, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX));
 }

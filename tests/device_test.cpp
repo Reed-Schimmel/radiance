@@ -9,6 +9,7 @@
 #include "host_kargs_main.h"
 
 #include "rad_internal.h"
+#include "rad_plugin.h"
 #include "device/aql.h"
 #include "device/device.h"
 #include "device/directio.h"
@@ -16,11 +17,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <functional>
 #include <random>
 #include <vector>
@@ -755,6 +758,128 @@ TEST(memcpy_2d_respects_the_pitch) {
 
     /* A pitch shorter than the row is a caller bug and is refused, not clamped. */
     CHECK(rad_memcpy_2d_async(d, W - 1, s, SP, W, H, st.s) < 0);
+}
+
+/* ------------------------------------------------------------------ the converting copy */
+
+/* f32 values that exercise every branch of the conversions: signed zeros, infinities, a NaN,
+ * values either side of f16's largest finite value and of its least normal, ties that round to
+ * even in bf16 and f16, subnormals of both, and then random bit patterns across the whole range. */
+static std::vector<float> cvt_values(int64_t n) {
+    const uint32_t edges[] = {
+        0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00001u, 0xffa00000u,
+        0x477fe000u, 0x477fefffu, 0x477ff000u, 0x477ff001u, 0x47800000u, 0xc77ff000u,
+        0x7f7fffffu, 0x38800000u, 0x387fffffu, 0x33800000u, 0x33000000u, 0x33000001u,
+        0x32ffffffu, 0x00000001u, 0x3f808000u, 0x3f818000u, 0x3f800fffu, 0x3f801000u,
+        0x3f803000u, 0x7f7f8000u, 0x3dcccccdu, 0xbdcccccdu, 0x3a83126fu, 0xb8d1b717u };
+    std::vector<float> v;
+    for (uint32_t u : edges) v.push_back(__builtin_bit_cast(float, u));
+    uint32_t x = 0x1234567u;
+    while ((int64_t)v.size() < n) {
+        x = x * 1664525u + 1013904223u;
+        /* Half arbitrary bit patterns, half O(0.01..10) values like a recurrent state's. */
+        const float f = (v.size() & 1) ? __builtin_bit_cast(float, x)
+                                       : ((float)(int32_t)x / 2147483648.0f) * 10.0f;
+        v.push_back(f);
+    }
+    return v;
+}
+
+static uint16_t want_narrow(float f, int dt) {
+    if (dt == RAD_BF16) return rad_f32_to_bf16(f);
+    /* rad_f32_to_f16 rounds past 65504 to an infinity; the converting copy saturates instead. */
+    const uint16_t h = rad_f32_to_f16(f);
+    return std::isfinite(f) && (h & 0x7fffu) == 0x7c00u ? (uint16_t)((h & 0x8000u) | 0x7bffu) : h;
+}
+
+static float want_widen(uint16_t h, int dt) {
+    return dt == RAD_BF16 ? rad_bf16_to_f32(h) : rad_f16_to_f32(h);
+}
+
+/* f32 rows out to a narrow form and back, through device memory, each row at its own pitch, against
+ * abi/rad_plugin.h's conversions bit for bit: what the card's kernel stores must be what the host
+ * backend stores, since a snapshot is written on one and read back by the same arithmetic. A row of
+ * a multiple of 8 elements on 16-byte pitches takes the card's vector form; 13 elements on odd
+ * pitches its element form. The bytes between rows are someone else's and survive. */
+TEST(a_converting_copy_rounds_as_the_abi_conversions_do) {
+    Stream st;
+    for (const int dt : { (int)RAD_BF16, (int)RAD_F16 }) {
+        /* n, rows, the f32 pitch and the narrow pitch */
+        using Shape = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+        for (const auto& [n, h, sp, np] :
+             std::vector<Shape>{ { 256, 9, 256 * 4 + 32, 256 * 2 + 16 },
+                                 { 13, 7, 13 * 4 + 12, 13 * 2 + 6 } }) {
+            const std::vector<float> v = cvt_values(n * h);
+            DevBuf<uint8_t> src(sp * h, RAD_MEM_HOST_PINNED);
+            DevBuf<uint8_t> mid(np * h, RAD_MEM_DEVICE);
+            DevBuf<uint8_t> narrow(np * h, RAD_MEM_HOST_PINNED);
+            DevBuf<uint8_t> back(sp * h, RAD_MEM_HOST_PINNED);
+            CHECK(src && mid && narrow && back);
+            if (!src || !mid || !narrow || !back) return;
+            std::memset(src, 0x5A, (size_t)(sp * h));
+            for (int64_t r = 0; r < h; ++r)
+                std::memcpy(src + r * sp, v.data() + r * n, (size_t)(n * 4));
+            CHECK_OK(rad_memset_async(mid, 0xCC, np * h, st.s));
+            CHECK_OK(rad_memset_async(back, 0xCC, sp * h, st.s));
+            CHECK_OK(rad_memcpy_2d_cvt_async(mid, np, dt, src, sp, RAD_F32, n, h, st.s));
+            CHECK_OK(rad_memcpy_async(narrow, mid, np * h, st.s));
+            CHECK_OK(rad_memcpy_2d_cvt_async(back, sp, RAD_F32, mid, np, dt, n, h, st.s));
+            CHECK_OK(rad_stream_sync(st.s));
+            int64_t bad_n = 0, bad_w = 0, pad = 0;
+            for (int64_t r = 0; r < h; ++r) {
+                const uint16_t* q = (const uint16_t*)(narrow + r * np);
+                const uint32_t* w = (const uint32_t*)(back + r * sp);
+                for (int64_t i = 0; i < n; ++i) {
+                    const uint16_t e = want_narrow(v[(size_t)(r * n + i)], dt);
+                    if (q[i] != e) {
+                        if (bad_n++ < 4)
+                            fprintf(stderr, "    %s: %08x stored as %04x, want %04x\n",
+                                    rad_dtype_name((uint32_t)dt),
+                                    __builtin_bit_cast(uint32_t, v[(size_t)(r * n + i)]),
+                                    q[i], e);
+                    }
+                    if (w[i] != __builtin_bit_cast(uint32_t, want_widen(e, dt))) ++bad_w;
+                }
+                for (int64_t b = n * 2; b < np; ++b) pad += narrow[r * np + b] != 0xCC;
+                for (int64_t b = n * 4; b < sp; ++b) pad += back[r * sp + b] != 0xCC;
+            }
+            CHECK_EQ(bad_n, 0ll);
+            CHECK_EQ(bad_w, 0ll);
+            CHECK_EQ(pad, 0ll);
+        }
+    }
+}
+
+/* What the converting copy refuses, and the one pair it hands to the plain copy. */
+TEST(a_converting_copy_refuses_what_it_does_not_convert) {
+    Stream st;
+    DevBuf<uint8_t> a(4096, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> b(4096, RAD_MEM_HOST_PINNED);
+    CHECK(a && b);
+    if (!a || !b) return;
+    fill(a, 4096, 0xF00D);
+    std::memset(b, 0, 4096);
+    /* Equal dtypes: a pitched copy of the bytes, 64 elements of each 512-byte row. */
+    CHECK_OK(rad_memcpy_2d_cvt_async(b, 512, RAD_F32, a, 512, RAD_F32, 64, 4, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    int64_t rows_wrong = 0, pad_wrong = 0;
+    for (int64_t r = 0; r < 4; ++r) {
+        rows_wrong += std::memcmp(a + r * 512, b + r * 512, 256) != 0;
+        for (int64_t c = 256; c < 512; ++c) pad_wrong += b[r * 512 + c] != 0;
+    }
+    CHECK_EQ(rows_wrong, 0ll);
+    CHECK_EQ(pad_wrong, 0ll);
+    /* No conversion between the two 16-bit forms, nor from an integer. */
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 512, RAD_F16, a, 512, RAD_BF16, 64, 4, st.s),
+             RAD_E_UNSUPPORTED);
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 512, RAD_BF16, a, 512, RAD_I32, 64, 4, st.s),
+             RAD_E_UNSUPPORTED);
+    /* A pitch shorter than its side's row. */
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 127, RAD_BF16, a, 512, RAD_F32, 64, 4, st.s),
+             RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 512, RAD_BF16, a, 255, RAD_F32, 64, 4, st.s),
+             RAD_E_INVAL);
+    CHECK_OK(rad_stream_sync(st.s));
 }
 
 /* Three laps of the kernel argument ring with no host wait. A backend that keeps kernel arguments
@@ -2449,6 +2574,66 @@ TEST(granules_remapped_at_random_never_share_a_page) {
     rad_dev_free(stage, RAD_MEM_HOST_PINNED);
     rad_dev_free(back, RAD_MEM_HOST_PINNED);
     rad_stream_destroy(s);
+}
+
+/* dev_page_trim_scratch drops idle pinned staging and pageable scratch buffers (#718). */
+TEST(dev_page_trim_scratch_releases_idle_buffers) {
+    (void)rad::dev_page_trim_scratch();
+    CHECK_EQ(rad::dev_page_trim_scratch(), 0);
+}
+
+/* Played stretches interspersed with live dispatches (publish()) across ring laps, as a recorded
+ * decode pass interleaves tape_play with live table refreshes. Ordering must hold across every
+ * PlayRun::ring() <-> publish() handoff without stalling or staling arguments. */
+TEST(interleaved_tape_play_and_live_copies_stay_ordered_past_ring_laps) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) {
+        radtest::skip("tapes run on the AQL backend only");
+        return;
+    }
+    constexpr int64_t kWords = 64, kBytes = kWords * (int64_t)sizeof(uint32_t);
+    constexpr int kRounds = 1200;
+    Stream st;
+    REQUIRE(st.s);
+
+    DevBuf<uint32_t> src(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> tmp(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> dst(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> stage(kWords, RAD_MEM_HOST_PINNED);
+    DevBuf<uint32_t> back(kWords, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && tmp && dst && stage && back);
+
+    for (int64_t i = 0; i < kWords; ++i) stage[i] = (uint32_t)(0x4000u + i);
+    CHECK_OK(rad_memcpy_async(src, stage, kBytes, st.s));
+    CHECK_OK(rad_memset_async(tmp, 0, kBytes, st.s));
+    CHECK_OK(rad_memset_async(dst, 0, kBytes, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+
+    rad_dev_chain_infer(2);
+    CHECK_OK(rad::tape_begin());
+    for (int k = 0; k < 4; ++k) CHECK_OK(rad_memcpy_async(tmp, src, kBytes, st.s));
+    rad::RadTape t = rad::tape_end(true);
+    CHECK_OK(rad_stream_sync(st.s));
+    REQUIRE(t != nullptr);
+    const int nrec = rad::tape_len(t);
+    CHECK(nrec >= 4);
+    for (int i = 1; i < nrec; ++i)
+        if ((i & 1) == 0) rad::tape_set_overlap(t, i, true);
+
+    /* Alternate short played stretches with live dispatches (>5k packets, past one 4096-entry lap). */
+    for (int r = 0; r < kRounds; ++r) {
+        CHECK_OK(rad::tape_play(t, 0, nrec / 2));
+        CHECK_OK(rad_memcpy_async(dst, tmp, kBytes, st.s));
+        CHECK_OK(rad::tape_play(t, nrec / 2, nrec));
+        CHECK_OK(rad_memcpy_async(dst, tmp, kBytes, st.s));
+    }
+    CHECK_OK(rad_memcpy_async(back, dst, kBytes, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    rad::tape_destroy(t);
+    rad_dev_chain_infer(0);
+
+    int bad = 0;
+    for (int64_t i = 0; i < kWords; ++i) bad += (back[i] != stage[i]);
+    CHECK_EQ(bad, 0);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

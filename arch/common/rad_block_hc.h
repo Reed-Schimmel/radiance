@@ -116,6 +116,14 @@ struct HyperConn {
      * `mix`), read from their encoding at declare. */
     bool       mix_e4m3 = false;
     rad_op     op_read = 0, op_write = 0;
+    /* hc_write_read: the previous connection's write folded into this read (declare_wread), over
+     * rows [1, wread_rows]; 0 when not declared or not served. `inj_prev` is the previous
+     * connection's gains, which must not be this connection's own `inj`. */
+    rad_op     op_wread = 0;
+    rad_buf    inj_prev = 0;
+    int64_t    wread_rows = 0;
+    rad_buf    wr_[6] = { 0, 0, 0, 0, 0, 0 };
+    int        n_wr_ = 0;
     /* The block input's own int8 pair is the rotated one (ActQ::q8_rot, a trunk stored rotated):
      * the read writes its rotated codes there and its plain ones into `pq` / `ps`, a pair of this
      * connection's that nothing reads. */
@@ -162,6 +170,15 @@ struct HyperConn {
                 const Config& cfg, const Wire& wire, const Src& src);
 
     int  declare_gather(RadBuilder* b, const GatherSrc& src);
+    int  declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t rows);
+    /* Whether `prev`'s write can ride this connection's read of the whole step [0, T): one piece,
+     * no checkpoint cut, and `prev` the connection whose gains and output this read consumes. */
+    bool wread_takes(const HyperConn& prev, int64_t T, int64_t cut) const {
+        return op_wread && T >= 1 && T <= wread_rows && prev.op_write && !prev.takes_ar(T)
+               && prev.w.inj == inj_prev && prev.w.x.x == w.x.x && prev.w.h == w.h
+               && (c.read_rows <= 0 || T <= c.read_rows) && (cut <= 0 || cut >= T);
+    }
+    void wread(RadCtx* c_, int64_t T) const;
 
     void read (RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
     void write(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const;
@@ -243,12 +260,22 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
     /* The mixing matrices are bf16 or E4M3 rows with a per-group scale (lowrank 320 is 2.5 scale
      * blocks, so 128x128 tiles do not fit). Each is declared over all its planes at the codes'
      * dtype; both must share one format for the read kernel. */
-    const uint32_t mdt = weight_codes_dtype(b, dn, RAD_BF16);
+    uint32_t mdt = weight_codes_dtype(b, dn, RAD_BF16);
     if (weight_codes_dtype(b, un, RAD_BF16) != mdt || (mdt != RAD_BF16 && mdt != RAD_F8E4M3)) {
         fprintf(stderr, "radiance: %s: the mixing matrices are %s and %s; a connection reads both "
                         "as bf16 or both as E4M3 rows\n", name,
                 rad_dtype_name(mdt), rad_dtype_name(weight_codes_dtype(b, un, RAD_BF16)));
         return RAD_E_DTYPE;
+    }
+    /* Optional load-time BF16 -> E4M3 quantisation of the HC mixing matrices: halves the
+     * 640 MiB/step HC weight stream (to 320 MiB/step) and unlocks WMMA Form G + Kernel B3. */
+    static const bool hc_quant_e4m3 = [] {
+        const char* e = std::getenv("RADIANCE_HC_QUANT_E4M3");
+        return e && e[0] == '1' && !e[1];
+    }();
+    if (hc_quant_e4m3 && mdt == RAD_BF16 && c.hc >= 2 && c.hc <= 4
+        && (g.n_embd % 512) == 0 && (c.lowrank % 64) == 0 && c.lowrank <= 512) {
+        mdt = RAD_F8E4M3;
     }
     mix_e4m3 = mdt == RAD_F8E4M3;
 
@@ -304,6 +331,8 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
         rad_op_reads (b, op_read, rd, 1);
         rad_op_writes(b, op_read, wr, n_wr);
     }
+    for (int i = 0; i < 6; ++i) wr_[i] = wr[i];
+    n_wr_ = n_wr;
 
     if (c.inject) {
         op_write = rw(b, RAD_OP(b, "hc_write",
@@ -384,6 +413,55 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
         }
     }
     return RAD_OK;
+}
+
+/* Declared right after this connection's read, so the previous connection's gains stay live up to
+ * it in declaration order. A connection without a write half, or an unresolved op, leaves
+ * op_wread 0 and the pair runs unfused. */
+inline int HyperConn::declare_wread(RadBuilder* b, rad_buf inj_prev_, int64_t rows) {
+    if (!c.inject || !mix_e4m3 || !inj_prev_ || inj_prev_ == w.inj || rows < 1) return RAD_OK;
+    if (rows > g.max_tok) rows = g.max_tok;
+    if (c.read_rows > 0 && rows > c.read_rows) rows = c.read_rows;
+    const rad_weight wts[4] = { w_norm, w_down, w_up, w_inj };
+    op_wread = RAD_OP(b, "hc_write_read",
+                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
+                                 RAD_INT("hc", c.hc), RAD_INT("lowrank", c.lowrank),
+                                 RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                                 RAD_F64("wadd", g.wadd), RAD_INT("inject", 1),
+                                 RAD_INT("group", c.quant ? RAD_SCALE_GROUP : 0),
+                                 RAD_INT("rotate", (c.rotate || xrot) ? 1 : 0),
+                                 RAD_STR("mix", "e4m3")),
+                      wts, 4);
+    if (!op_wread) return RAD_OK;
+    const rad_buf rd[3] = { w.h, w.x.x, inj_prev_ };
+    rad_buf wr[7];
+    for (int i = 0; i < n_wr_; ++i) wr[i] = wr_[i];
+    wr[n_wr_] = w.h;
+    RAD_ARCH_TRY(rad_op_reads (b, op_wread, rd, 3));
+    RAD_ARCH_TRY(rad_op_writes(b, op_wread, wr, n_wr_ + 1));
+    inj_prev   = inj_prev_;
+    wread_rows = rows;
+    return RAD_OK;
+}
+
+/* The previous connection's write and this read over rows [0, T) in one op; `x` holds the previous
+ * block's output on entry (the buffer both connections share). */
+inline void HyperConn::wread(RadCtx* c_, int64_t T) const {
+    const int64_t HN = hn();
+    RAD_ISSUE_N(c_, op_wread, T,
+                brow_slice(w.h, 0, T, HN), RAD_W(w_norm), RAD_W(w_down), RAD_W(w_up),
+                RAD_W(w_inj),
+                brow_slice(w.x.x, 0, T, g.n_embd),
+                brow_slice(w.inj, 0, T, c.hc),
+                c.quant  ? brow_slice(xrot ? pq : c.codes_i8 ? w.x.q8 : w.x.q, 0, T,
+                                      g.n_embd) : RAD_NONE,
+                c.quant  ? brow_slice(xrot ? ps : c.codes_i8 ? w.x.s8 : w.x.s, 0, T,
+                                      scale_groups(g.n_embd)) : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(xrot ? w.x.q8 : w.rq, 0, T, g.n_embd)
+                                   : RAD_NONE,
+                (c.rotate || xrot) ? brow_slice(xrot ? w.x.s8 : w.rs, 0, T,
+                                                scale_groups(g.n_embd)) : RAD_NONE,
+                brow_slice(inj_prev, 0, T, c.hc));
 }
 
 inline void HyperConn::read(RadCtx* c_, int64_t T, int64_t r0, int64_t rows) const {

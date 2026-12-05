@@ -21,7 +21,7 @@
  */
 #pragma once
 #include "kvstream/mirror.h"
-#include "mem/hostarena.h"
+#include "mem/ckpt_store.h"
 #include "mem/pools.h"
 #include "mem/seqwindow.h"
 #include "rad_core.h"
@@ -32,6 +32,9 @@
 #include <vector>
 
 namespace rad {
+
+struct ParcelLayout;
+class P2PParcelArena;
 
 /* ------------------------------------------------------------------ group sizing */
 /* Layer bundling compared with vLLM. vLLM splits a hybrid model's layers into equal-sized groups
@@ -99,6 +102,11 @@ struct KVGroupPlan {
     int         kind = RAD_KV_FULL;
     int64_t     n_layers = 0;
 
+    uint32_t    dtype = 0;             /* the declared element dtype (RadKVGroupDecl::dtype) */
+    /* LINEAR/CONV: the dtype a checkpoint stores this group's state in. The declared dtype, or a
+     * narrower one where --checkpoint-dtype narrows an f32 state (KVManager::checkpoint_dtype);
+     * the live state is never narrowed. */
+    uint32_t    ck_dtype = 0;
     int64_t     block_size = 0;        /* tokens per block, from the resolved kernel */
     int64_t     bytes_per_block = 0;   /* covers every layer bound to the group */
     int64_t     bytes_per_state = 0;   /* LINEAR/CONV: per sequence, every layer */
@@ -147,6 +155,8 @@ struct KVGroupPlan {
      * group once, in a window at its front that rank 0 writes and every rank reads
      * (TierExec::slot_layout). The pool is carved as for any group. */
     bool        replicated = false;
+    int64_t     head_off = -1;         /* rad_kv_group_head_span; -1 when unset */
+    int64_t     n_head_all = -1;       /* global head count across all ranks; -1 when unset */
     int64_t     n_states = 0;          /* LINEAR/CONV: n_seq_states * state_copies */
     /* Physical slots per logical state: 1, or 2 under speculation. A verify runs 1 + n_spec
      * tokens through the recurrence before acceptance is known; libr4d keeps the committed state
@@ -182,6 +192,13 @@ struct KVGroupPlan {
     }
     int64_t layer_bytes_per_state() const {
         return n_layers > 0 ? bytes_per_state / n_layers : bytes_per_state;
+    }
+    /* One layer's state as a checkpoint stores it (ck_dtype). */
+    int64_t ck_layer_bytes_per_state() const {
+        const int64_t lb = layer_bytes_per_state();
+        if (ck_dtype == dtype || ck_dtype == 0) return lb;
+        const int64_t we = rad_dtype_bytes(dtype, 1), ne = rad_dtype_bytes(ck_dtype, 1);
+        return we > 0 && ne > 0 ? lb / we * ne : lb;
     }
     int64_t layer_stride() const {
         return paged() ? pool_blocks() * layer_bytes_per_block()
@@ -607,8 +624,16 @@ public:
      * at its own offset (`rank_off`). Rank 0 hands out slot ids and the other ranks use them.
      * Without a store no slot is handed out and a hybrid model's prefix hits replay their linear
      * layers from zero. `checkpoint_bytes()` is this rank's shard. */
-    void    set_checkpoint_store(HostArena* store, int64_t rank_off);
+    void    set_checkpoint_store(CheckpointStore* store, int64_t rank_off);
     int64_t checkpoint_bytes() const { return checkpoint_bytes_; }
+    int64_t checkpoint_rank_off() const { return ck_rank_off_; }
+    /* The dtype --checkpoint-dtype narrows this rank's f32 state groups to in a snapshot (RAD_BF16
+     * or RAD_F16), or 0 where no group is narrowed (f32, the default, or no f32 state). The
+     * conversion is the copy's (rad_memcpy_2d_cvt_async): narrowed on the way out, widened on the
+     * way back, so one rounding per resume. `checkpoint_bytes()` counts the stored bytes. */
+    uint32_t checkpoint_dtype() const { return ck_narrow_; }
+    /* The bytes this rank's snapshot would take with every group at its declared dtype. */
+    int64_t checkpoint_live_bytes() const { return checkpoint_live_bytes_; }
     int64_t checkpoint_slots() const { return ck_store_ ? ck_store_->capacity() : 0; }
     int64_t free_checkpoint_slots() const { return ck_store_ ? ck_store_->free_slots() : 0; }
     int  alloc_checkpoint(int32_t* slot_out);
@@ -623,27 +648,51 @@ public:
      * text.
      *
      * The pool is layer-major, so the blob is a gather: for each stateful group in `plans()`
-     * order, for each layer, `layer_bytes_per_state()` bytes. Both directions walk it the same
-     * way; a checkpoint is only read back by the same build. Only copy 0 (the committed state) is
-     * saved; the other copies hold replay factors for unaccepted tokens.
+     * order, for each layer, `ck_layer_bytes_per_state()` bytes, the layer's state in the group's
+     * `ck_dtype`. Both directions walk it the same way; a checkpoint is only read back by the same
+     * build and configuration. Only copy 0 (the committed state) is saved; the other copies hold
+     * replay factors for unaccepted tokens.
      *
      * Enqueued on `s`, so stream order puts a save after the step that produced the state and a
-     * restore before the step that reads it. One pitched copy per stateful group. RAD_E_INVAL on
-     * a bad slot or an unknown sequence. */
+     * restore before the step that reads it. One pitched copy per stateful group, converting where
+     * the group is narrowed (checkpoint_dtype). RAD_E_INVAL on a bad slot or an unknown sequence.
+     * When `host_buf` is non-null (disk-backed staging), the rank reads/writes
+     * `host_buf + ck_rank_off_` instead of `ck_store_->at(ck_slot)`. */
     int checkpoint_save(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
-                        const std::vector<int32_t>* win = nullptr);
+                        const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr);
     int checkpoint_restore(const int32_t* state_slots, int n_slots, int32_t ck_slot, RadStream s,
+                           const std::vector<int32_t>* win = nullptr, void* host_buf = nullptr);
+    /* checkpoint_save into memory the store does not own: a handoff's parcel (core/mem/parcel.h),
+     * whose snapshot is laid out as a store slot is. `slot_base` is the whole slot's first byte
+     * (pinned host memory, at least every rank's shard long); this rank writes its shard where it
+     * would in the store, checkpoint_rank_off() in. The consumer copies the slot into its own
+     * store whole, so the bytes need no second form. */
+    int checkpoint_save_to(const int32_t* state_slots, int n_slots, void* slot_base, RadStream s,
                            const std::vector<int32_t>* win = nullptr);
+    /* Direct raw save/restore for a single rank's checkpoint shard (no ck_rank_off_ added), used
+     * for direct GPU-to-GPU P2P VRAM snapshot handoff and local HBM restore. */
+    int checkpoint_save_to_raw(const int32_t* state_slots, int n_slots, void* dst, RadStream s,
+                               const std::vector<int32_t>* win = nullptr);
+    int checkpoint_restore_from_raw(const int32_t* state_slots, int n_slots, const void* src,
+                                    RadStream s, const std::vector<int32_t>* win = nullptr);
+    /* Push this prefill rank's recurrent/conv/window state directly into decode VRAM P2P snapshot
+     * slab(s), handling both same-TP (including wider decode conv lookahead slots) and TP=1 -> TP=W
+     * asymmetric slicing with zero host RAM bounce. */
+    int checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_slots, int32_t pre_rank,
+                                      const ParcelLayout& pre, const ParcelLayout& dec,
+                                      const P2PParcelArena& p2p, int32_t p2p_snap_slot,
+                                      RadStream s, const std::vector<int32_t>* win = nullptr);
 
     /* ---------------- the checkpoint stage ----------------
      *
      * One snapshot of the linear state on the card, laid out as a checkpoint slot's linear section
-     * (checkpoint_copy's walk: group by group in plans() order, a layer after another), carved
-     * from the KV pool as a fixed cost. A checkpoint inside a step (RadBatch::ckpt_cut): the
-     * plugin copies each layer's state there between the recurrence's two pieces (rad_ckpt_snap,
-     * Ctx::set_ckpt_snap), since the live slot has moved on by the step's end; the engine then
-     * copies the layers the step left alone in (checkpoint_stage_rest) and the stage to the host
-     * slot in one copy (checkpoint_stage_out, Engine::save_checkpoints).
+     * at the declared dtypes (checkpoint_copy's walk: group by group in plans() order, a layer
+     * after another), carved from the KV pool as a fixed cost. A checkpoint inside a step
+     * (RadBatch::ckpt_cut): the plugin copies each layer's state there between the recurrence's
+     * two pieces (rad_ckpt_snap, Ctx::set_ckpt_snap), since the live slot has moved on by the
+     * step's end; the engine then copies the layers the step left alone in (checkpoint_stage_rest)
+     * and the stage to the host slot in one copy, a group's where checkpoint_dtype narrows it
+     * (checkpoint_stage_out, Engine::save_checkpoints).
      *
      * Planned (plan_groups) where the engine snapshots linear state into a prefix cache and the
      * slot has no window section, under Config::ckpt_stage (the plugin cuts its step at a tail
@@ -658,8 +707,9 @@ public:
      * on `s`: the layers a step with a checkpoint inside it left alone. */
     int     checkpoint_stage_rest(const int32_t* state_slots, int n_slots, RadStream s,
                                   const std::function<bool(size_t, int64_t)>& skip);
-    /* The stage into checkpoint slot `ck`, as one copy on `s`. */
-    int     checkpoint_stage_out(int32_t ck, RadStream s);
+    /* The stage into checkpoint slot `ck` (or `host_buf + ck_rank_off_` when staged for disk), as
+     * one copy on `s`. */
+    int     checkpoint_stage_out(int32_t ck, RadStream s, void* host_buf = nullptr);
 
     /* ---------------- window snapshots (the sliding-window half of a prefix hit) ----------------
      * A WINDOW group keeps only the blocks its window can still read, so the prefix cache's block
@@ -710,9 +760,12 @@ private:
      * group that is not windowed. */
     bool apply_runtime_window(KVGroupPlan& p) const;
 
-    /* One traversal serving both checkpoint directions; see checkpoint_save. */
+    /* One traversal serving both checkpoint directions; see checkpoint_save. `ck` is this rank's
+     * shard of the slot; `ck_slot` only names it in messages (-1 for memory outside the store). */
     int checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t ck_slot, bool save,
-                        RadStream s, const std::vector<int32_t>* win);
+                        RadStream s, const std::vector<int32_t>* win, void* host_buf);
+    int checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_slots, int32_t ck_slot,
+                           bool save, RadStream s, const std::vector<int32_t>* win);
 
     struct Seq {
         uint64_t id = 0;
@@ -753,10 +806,13 @@ private:
     std::unordered_map<uint64_t, Seq> seqs_;
     std::vector<BlockCopy> pending_;
 
-    HostArena* ck_store_ = nullptr;                   /* set_checkpoint_store */
+    CheckpointStore* ck_store_ = nullptr;             /* set_checkpoint_store */
     int64_t   ck_rank_off_ = 0;
     int64_t   checkpoint_bytes_ = 0;
+    int64_t   checkpoint_live_bytes_ = 0;   /* checkpoint_live_bytes */
+    uint32_t  ck_narrow_ = 0;               /* checkpoint_dtype */
     int64_t   window_ck_bytes_ = 0;   /* the window section of checkpoint_bytes_ */
+    std::vector<RadCopySeg> ck_segs_; /* C-05: reusable copy list for checkpoint_copy() */
     int64_t   stage_bytes_ = 0;       /* ckpt_stage_bytes */
     void*     stage_ = nullptr;
     int64_t   stage_off_ = 0;         /* in the pool */

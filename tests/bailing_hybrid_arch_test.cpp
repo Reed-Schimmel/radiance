@@ -151,6 +151,14 @@ uint64_t graph_hash_maps_by_name(const RadBuilder& b0) {
     return graph_hash(b);
 }
 
+/* The MLA prefill's scratch holds four sequence slots; the tests declare the largest servable
+ * deployment. */
+RadBuildCtx ling_ctx(int rank = 0, int world = 1) {
+    RadBuildCtx c = build_ctx(rank, world);
+    c.max_seqs = 4;
+    return c;
+}
+
 /* A decode step, a prefill of two prompts and a mixed step, each pass clean. */
 void steps_lint_clean(RadBuilder& b, int rank, int world) {
     const auto dc = kit(b, { 1, 1, 1 }, {});
@@ -175,7 +183,7 @@ TEST(iq8r_container_declares_the_rotated_int8_trunk) {
             MetaKV mk = tiny_meta();
             RadBuilder b;
             iq8r_encs(&b);
-            RadBuildCtx ctx = build_ctx(rank, world);
+            RadBuildCtx ctx = ling_ctx(rank, world);
             REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
             const bailing_hybrid::Model& m = bailing_hybrid::g_model[rank];
             CHECK(m.trunk_rot);
@@ -336,7 +344,7 @@ TEST(iq8r_container_follows_the_plugins_sharding) {
         RadBuilder q, f;
         iq8r_encs(&q);
         bf16_encs(&f);
-        RadBuildCtx cq = build_ctx(0, world), cf = build_ctx(0, world);
+        RadBuildCtx cq = ling_ctx(0, world), cf = ling_ctx(0, world);
         cf.slot_base = 4;
         REQUIRE_EQ(bailing_hybrid::declare(&q, mk.meta(), &cq), RAD_OK);
         REQUIRE_EQ(bailing_hybrid::declare(&f, mk.meta(), &cf), RAD_OK);
@@ -367,7 +375,7 @@ TEST(iq8r_container_without_the_rotating_norm_quantises_each_input) {
         RadBuilder b;
         b.undeclared.insert("rmsnorm_had_quant_i8g");
         iq8r_encs(&b);
-        RadBuildCtx ctx = build_ctx(0, world);
+        RadBuildCtx ctx = ling_ctx(0, world);
         REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
         CHECK(bailing_hybrid::g_model[0].trunk_rot);
         CHECK(!bailing_hybrid::g_model[0].norm_fed);
@@ -399,7 +407,7 @@ TEST(iq8r_shared_down_sets_its_inputs_group) {
     RadBuilder b;
     iq8r_encs(&b);
     b.encs.insert(b.encs.begin(), { "ffn_down_shexp", iq8r() });
-    RadBuildCtx ctx = build_ctx();
+    RadBuildCtx ctx = ling_ctx();
     REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
     const rad_buf sq = buf(b, "shared_ff.q8");
     int n = 0;
@@ -418,24 +426,24 @@ TEST(iq8r_shared_down_sets_its_inputs_group) {
 TEST(bf16_and_four_bit_containers_keep_their_graphs) {
     struct Case { bool flash, w4; int world, rank; uint64_t hash; };
     const Case cases[] = {
-        { false, false, 1, 0, 0x86ab7d6c2a6c7d9aull },
-        { false, false, 2, 0, 0x08a9d5eac89cbfdcull },
-        { false, false, 2, 1, 0x6bbc016892e93dacull },
-        { false, true,  1, 0, 0xcdcf0243f2a0c792ull },
-        { false, true,  2, 0, 0xda4c82105c0feb47ull },
-        { false, true,  2, 1, 0xd94daa2c5c90352bull },
-        { true,  false, 1, 0, 0x21f7c41f985de35eull },
-        { true,  false, 2, 0, 0x0420376396574defull },
-        { true,  false, 2, 1, 0xb7df9b2e13bc4ae6ull },
-        { true,  true,  1, 0, 0xf9dec754da195628ull },
-        { true,  true,  2, 0, 0x7da4ef872c9304e9ull },
-        { true,  true,  2, 1, 0xcc97ada7f98fca85ull },
+        { false, false, 1, 0, 0x9ea3bb9e26062fdfull },
+        { false, false, 2, 0, 0x3ca5a59d73262c6dull },
+        { false, false, 2, 1, 0x7794afc624d4cb21ull },
+        { false, true,  1, 0, 0x6ca393a24d4229e3ull },
+        { false, true,  2, 0, 0xfb5d23f2fb632b6aull },
+        { false, true,  2, 1, 0xedd3a528ae6f1d26ull },
+        { true,  false, 1, 0, 0xaf398040e1e4a5dcull },
+        { true,  false, 2, 0, 0xfff13970beb7e5ebull },
+        { true,  false, 2, 1, 0x19329b7ce7dae494ull },
+        { true,  true,  1, 0, 0xff943e3aa14735d6ull },
+        { true,  true,  2, 0, 0xc7505425760a3ac9ull },
+        { true,  true,  2, 1, 0x3a75a03b431bfc2dull },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
         RadBuilder b;
         if (c.w4) w4_encs(&b); else bf16_encs(&b);
-        RadBuildCtx ctx = build_ctx(c.rank, c.world);
+        RadBuildCtx ctx = ling_ctx(c.rank, c.world);
         if (c.flash) ctx.max_spec = 3;
         REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
         const bailing_hybrid::Model& m = bailing_hybrid::g_model[c.rank];
@@ -471,7 +479,7 @@ TEST(refuses_mismatched_forms) {
         iq8r_encs(&b);
         for (auto& e : b.encs)
             if (e.first == "ffn_gate_up_exps" || e.first == "ffn_down_exps") e.second = kI4;
-        RadBuildCtx ctx = build_ctx();
+        RadBuildCtx ctx = ling_ctx();
         CHECK_EQ(stderr_of_rc([&] { return bailing_hybrid::declare(&b, mk.meta(), &ctx); }),
                  RAD_E_UNSUPPORTED);
     }
@@ -481,7 +489,7 @@ TEST(refuses_mismatched_forms) {
         w4_encs(&b);
         for (auto& e : b.encs)
             if (e.first == "ffn_gate_up_exps" || e.first == "ffn_down_exps") e.second = i8h();
-        RadBuildCtx ctx = build_ctx();
+        RadBuildCtx ctx = ling_ctx();
         CHECK_EQ(stderr_of_rc([&] { return bailing_hybrid::declare(&b, mk.meta(), &ctx); }),
                  RAD_E_UNSUPPORTED);
     }
@@ -489,9 +497,125 @@ TEST(refuses_mismatched_forms) {
         MetaKV mk = tiny_meta();
         RadBuilder b;
         iq8r_encs(&b);
-        RadBuildCtx ctx = build_ctx(0, 4);
+        RadBuildCtx ctx = ling_ctx(0, 4);
         CHECK_EQ(stderr_of_rc([&] { return bailing_hybrid::declare(&b, mk.meta(), &ctx); }),
                  RAD_E_UNSUPPORTED);
+    }
+}
+
+/* Decompressed MLA prefill enables when max-num-seqs <= 4 and all decomp ops are declared,
+ * passing scale = 1/sqrt(192) to attn_partial and in_dim = 256 to mla_gate_slice. Above 4
+ * sequences or when a backend lacks decomp ops (libr3d, libhalo, libref), the plugin falls back
+ * cleanly to absorbed mla_attn_paged without declaring decomp ops. */
+TEST(decomp_prefill_gating_and_fallback) {
+    {
+        MetaKV mk = tiny_meta();
+        RadBuilder b;
+        iq8r_encs(&b);
+        RadBuildCtx ctx = ling_ctx();
+        ctx.max_seqs = 5;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        for (const auto& lay : bailing_hybrid::g_model[0].layers)
+            if (lay.mla) CHECK(!lay.attn.prefill_decomp);
+        CHECK_EQ(count_op(b, "mla_q_pack"), 0);
+        CHECK_EQ(count_op(b, "attn_partial"), 0);
+        steps_lint_clean(b, 0, 1);
+    }
+    {
+        MetaKV mk = tiny_meta();
+        RadBuilder b;
+        iq8r_encs(&b);
+        RadBuildCtx ctx = ling_ctx();
+        ctx.max_tok = 8193;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        for (const auto& lay : bailing_hybrid::g_model[0].layers)
+            if (lay.mla) CHECK(!lay.attn.prefill_decomp);
+        CHECK_EQ(count_op(b, "mla_q_pack"), 0);
+        CHECK_EQ(count_op(b, "attn_partial"), 0);
+        steps_lint_clean(b, 0, 1);
+    }
+    {
+        MetaKV mk = tiny_meta();
+        RadBuilder b;
+        b.undeclared.insert("mla_q_pack");
+        iq8r_encs(&b);
+        RadBuildCtx ctx = ling_ctx();
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        for (const auto& lay : bailing_hybrid::g_model[0].layers)
+            if (lay.mla) CHECK(!lay.attn.prefill_decomp);
+        CHECK_EQ(count_op(b, "mla_q_pack"), 0);
+        CHECK_EQ(count_op(b, "attn_partial"), 0);
+        steps_lint_clean(b, 0, 1);
+    }
+    for (int world : { 1, 2, 4 }) {
+        MetaKV mk = flash_meta();
+        RadBuilder b;
+        w4_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, world);
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int mla_layers = 0;
+        for (const auto& lay : bailing_hybrid::g_model[0].layers)
+            if (lay.mla) {
+                CHECK(lay.attn.prefill_decomp);
+                ++mla_layers;
+            }
+        CHECK_EQ(mla_layers, 7);
+        CHECK_EQ(count_op(b, "mla_q_pack"), 7);
+        CHECK_EQ(count_op(b, "attn_partial"), 14);
+        CHECK_EQ(count_op(b, "mla_gate_slice"), 7);
+        const double want_scale = 1.0 / std::sqrt(192.0);
+        for (const auto& o : b.ops) {
+            if (o.op == "attn_partial") {
+                const RecParam* sc = param(&o, "scale");
+                REQUIRE(sc != nullptr);
+                CHECK(std::fabs(sc->dval - want_scale) < 1e-12);
+            }
+            if (o.op == "mla_gate_slice") {
+                const RecParam* id = param(&o, "in_dim");
+                REQUIRE(id != nullptr);
+                CHECK_EQ(id->ival, 256LL);
+            }
+        }
+        steps_lint_clean(b, 0, world);
+        /* A pure decode/verify pass with T >= 64 must stay on absorbed mla_attn_paged, while a
+         * mixed pass with history uses decompressed prefill and passes a 2-element [offset, rows]
+         * host pair to mla_expand_paged. */
+        {
+            MetaKV mk_v = flash_meta();
+            mk_v.drop("num_nextn_predict_layers");
+            RadBuilder bv;
+            w4_encs(&bv);
+            RadBuildCtx ctx_v = ling_ctx(0, world);
+            ctx_v.max_spec = 15;
+            REQUIRE_EQ(bailing_hybrid::declare(&bv, mk_v.meta(), &ctx_v), RAD_OK);
+            const auto dc64 = kit(bv, { 16, 16, 16, 16 }, {});
+            auto vd = run_passes(bv, bailing_hybrid::step, { dc64.get() }, 0, world);
+            CHECK_PASSES(bv, vd);
+            int dc_qpack = 0;
+            for (const auto& is : vd[0]->issues)
+                if (is.op > 0 && bv.ops[is.op - 1].op == "mla_q_pack") ++dc_qpack;
+            CHECK_EQ(dc_qpack, 0);
+        }
+
+        const auto mx = kit(b, { 1, 1 }, { 120 }, 300);
+        auto vm = run_passes(b, bailing_hybrid::step, { mx.get() }, 0, world);
+        CHECK_PASSES(b, vm);
+        int mx_qpack = 0, mx_exp = 0;
+        for (const auto& is : vm[0]->issues) {
+            if (is.op <= 0) continue;
+            const std::string& opname = b.ops[is.op - 1].op;
+            if (opname == "mla_q_pack") ++mx_qpack;
+            if (opname == "mla_expand_paged") {
+                ++mx_exp;
+                REQUIRE(is.opd.size() >= 6);
+                CHECK_EQ(is.opd[5].kind, (uint8_t)RAD_OPK_RAW);
+                CHECK_EQ(is.opd[5].dtype, (uint32_t)RAD_I32);
+                CHECK_EQ(is.opd[5].rows, 2LL);
+                CHECK_EQ(is.opd[5].cols, 0LL);
+            }
+        }
+        CHECK_EQ(mx_qpack, 7);
+        CHECK_EQ(mx_exp, 7);
     }
 }
 
@@ -503,7 +627,7 @@ TEST(flash_iq8r_without_clamps_declares_its_drafter_on_the_int8_trunk) {
         mk.drop("expert_swiglu_limit_list").drop("share_expert_swiglu_limit_list");
         RadBuilder b;
         iq8r_encs(&b);
-        RadBuildCtx ctx = build_ctx(0, world);
+        RadBuildCtx ctx = ling_ctx(0, world);
         ctx.max_spec = 3;
         REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
         const bailing_hybrid::Model& m = bailing_hybrid::g_model[0];
@@ -531,12 +655,12 @@ TEST(flash_iq8r_clamps_its_gated_products_then_quantises_them_rotated) {
             plain.drop("expert_swiglu_limit_list").drop("share_expert_swiglu_limit_list");
             RadBuilder b0;
             iq8r_encs(&b0);
-            RadBuildCtx c0 = build_ctx(rank, world);
+            RadBuildCtx c0 = ling_ctx(rank, world);
             REQUIRE_EQ(bailing_hybrid::declare(&b0, plain.meta(), &c0), RAD_OK);
             MetaKV mk = flash_meta();
             RadBuilder b;
             iq8r_encs(&b);
-            RadBuildCtx ctx = build_ctx(rank, world);
+            RadBuildCtx ctx = ling_ctx(rank, world);
             REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
             CHECK(bailing_hybrid::g_model[0].trunk_rot);
             CHECK_EQ(count_op(b, "swiglu_step"), 15);
@@ -573,7 +697,7 @@ TEST(flash_iq8r_with_w4nl64_experts_declares_with_its_clamps) {
             RadBuilder b;
             flash_w4nl64_encs(&b);
             REQUIRE(rad_enc_valid(&b.encs[0].second));
-            RadBuildCtx ctx = build_ctx(rank, world);
+            RadBuildCtx ctx = ling_ctx(rank, world);
             REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
             CHECK(bailing_hybrid::g_model[0].trunk_rot);
             int routed = 0;
@@ -603,8 +727,8 @@ TEST(declares_into_its_own_slot) {
     RadBuilder b0, b1;
     iq8r_encs(&b0);
     w4_encs(&b1);
-    RadBuildCtx c0 = build_ctx();
-    RadBuildCtx c1 = build_ctx();
+    RadBuildCtx c0 = ling_ctx();
+    RadBuildCtx c1 = ling_ctx();
     c1.slot_base = 4;
     REQUIRE_EQ(bailing_hybrid::declare(&b0, mk.meta(), &c0), RAD_OK);
     REQUIRE_EQ(bailing_hybrid::declare(&b1, mk.meta(), &c1), RAD_OK);

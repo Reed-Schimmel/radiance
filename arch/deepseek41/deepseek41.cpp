@@ -318,8 +318,11 @@ struct Layer {
      * norm_a, issued for that post_f (so before this layer's Engram-free tap and mix_a). */
     rad_op pcn_f = 0, pcn_a = 0;
     /* The four-rank fused form of pcn_a (ar_post_collapse_norm). Zero where the world is not
-     * four. Declared beside pcn_a; the step takes it only while the row count is inside its cap. */
+     * four (or three, opted in: ar_pcn_world). Declared beside pcn_a; the step takes it only
+     * while the row count is inside its cap. */
     rad_op ar_pcn_a = 0;
+    /* The same form for pcn_f at three ranks, opted in: the attention's all-reduce with it. */
+    rad_op ar_pcn_f = 0;
     rad_weight ffn_norm = 0;
     rad_op mix_f = 0, col_f = 0, norm_f = 0, post_f = 0;
     MoeQ moe{};
@@ -397,6 +400,9 @@ struct IqrQOp {
     int64_t K  = 0;
 };
 
+/* RADIANCE_DS41_STEP_TRIM's bits (Model::trim). */
+enum { kTrimShRouter = 1, kTrimRouteTable = 2, kTrimOnes = 4 };
+
 struct Model {
     Names nm{};
     Geom g{};
@@ -471,6 +477,16 @@ struct Model {
      * the tower keeps vision_config in its metadata but carries neither, and serves text. */
     bool vl = false;
     int n_stage = 0;
+    /* RADIANCE_DS41_AR_PCN3=1: the fused all-reduce + post + collapse at three ranks too
+     * (ar_pcn_world). Unset, the program at every world is the stock one.
+     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
+    bool ar_pcn3 = false;
+    /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
+     * which changes a byte of the output. Unset or 0, the program is the stock one.
+     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
+    int trim = 0;
+    /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
+    rad_op shared_one = 0;
 };
 static std::unique_ptr<Model> models[MAX_RANKS];
 /* A sizing declare's model (RadBuildCtx::shape_probe): the core declares again at smaller step sizes
@@ -808,17 +824,24 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
  * off share this bound, so a prefill wider than it keeps the separate all-reduce. */
 static constexpr int64_t kArPcnMaxRows = 32;
 
+/* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
+ * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */
+static bool ar_pcn_world(const Model& m) {
+    return m.g.world == 4 || (m.g.world == 3 && m.ar_pcn3 && m.g.wire_exact);
+}
+
 /* Four-rank all_reduce fused into mhc_post_collapse_rmsnorm (`in` is read and written): wire 0
- * is the exact sum, wire 6 the tiered int8 one. Zero where the world is not four, or the shape is
- * outside the kernel's. The plain post_collapse_norm stays declared beside it and is what runs
- * when this one is not taken. */
+ * is the exact sum, wire 6 the tiered int8 one. Zero where the world is not ar_pcn_world's, or the
+ * shape is outside the kernel's. The plain post_collapse_norm stays declared beside it and is what
+ * runs when this one is not taken. */
 static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, int wire,
                                     rad_weight w, rad_buf in, rad_buf h, rad_buf post, rad_buf comb,
                                     rad_buf out, rad_buf pre, rad_buf x, rad_buf y) {
-    if (m.g.world != 4 || rows < 1 || m.c.n_embd < 16 || m.c.n_embd > 16384 ||
+    if (!ar_pcn_world(m) || rows < 1 || m.c.n_embd < 16 || m.c.n_embd > 16384 ||
         (m.c.n_embd % 16) != 0 || m.c.hc < 2 || m.c.hc > 8)
         return 0;
-    if (wire == 6 && (m.g.wire_exact || m.c.n_embd < 128 || (m.c.n_embd % 32) != 0))
+    if (wire == 6 && (m.g.world != 4 || m.g.wire_exact || m.c.n_embd < 128 ||
+                      (m.c.n_embd % 32) != 0))
         return 0;
     if (wire == 0 && ar_wide_write_rows(m.g) < 1) return 0;
     const int64_t ar_rows = std::min<int64_t>(rows, kArPcnMaxRows);
@@ -1041,14 +1064,24 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, c.top_k });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, c.top_k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { c.n_expert + 1 });
-    /* Persistent, not transient: the routing counts are what the file stager reads at each routed
-     * layer's first expert op (Ctx::route_counts_device), and a transient buffer moves with the
-     * arena level and shares its bytes by liveness (no declared op reads it after the experts), so
-     * the core refuses it and the stager reads every routed layer's file-tier experts whole on
-     * every step -- on DeepSeek-V4.1 IQ3_XXS at tp 2 the whole 48.7 GiB a rank on disk per decode
-     * step instead of the experts the step routes. One buffer every layer's router rewrites, read
-     * at each layer's trigger in stream order, as glm5next shares its own. */
-    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
+    if ((m.trim & kTrimRouteTable) && !m.dsp.on) {
+        /* The model's routing table (rad_route_table): each layer's router writes its own row at
+         * the model's expert count, so its report copies nothing. Not with the drafter, whose
+         * stages report as layers past the trunk from a wire of their own. */
+        mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_layer, c.n_expert },
+                         RAD_BUF_PERSIST);
+        DS_TRY(rad_route_table(b, mw.ecnt));
+        mw.ecnt_pitch = c.n_expert;
+    } else {
+        /* Persistent, not transient: the routing counts are what the file stager reads at each routed
+         * layer's first expert op (Ctx::route_counts_device), and a transient buffer moves with the
+         * arena level and shares its bytes by liveness (no declared op reads it after the experts), so
+         * the core refuses it and the stager reads every routed layer's file-tier experts whole on
+         * every step -- on DeepSeek-V4.1 IQ3_XXS at tp 2 the whole 48.7 GiB a rank on disk per decode
+         * step instead of the experts the step routes. One buffer every layer's router rewrites, read
+         * at each layer's trigger in stream order, as glm5next shares its own. */
+        mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
+    }
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * c.top_k });
     mw.egu = bf("expert_gate_up", { T * c.top_k, 2 * c.n_ff });
     mw.eff.x = bf("expert_ff", { T * c.top_k, c.n_ff });
@@ -1272,10 +1305,18 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (l > 0 && !L.e_ids)
             L.pcn_a = post_collapse_norm(b, m, T, L.attn_norm, m.act.x, m.h1, m.h0, m.pre_f,
                                          m.xcol, m.xn);
-        if (l > 0 && !L.e_ids && m.g.world == 4)
+        if (l > 0 && !L.e_ids && ar_pcn_world(m))
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
         if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
+    } else if (l > 0 && !L.e_ids && m.g.world == 3 && ar_pcn_world(m)) {
+        /* The fused form is a collective: every rank launches that kernel or none does. So three
+         * ranks' attention-zero rank declares it too, with the attention norm's gain it otherwise
+         * never loads; nothing on this rank reads the xn it writes, and its collapse stands in
+         * for col_a on the steps that take it (col_a stays for the wider ones). */
+        L.attn_norm = w("blk.%d.attn_norm.weight", RAD_F32, { D });
+        L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post, m.comb,
+                                           m.h0, m.pre_f, m.xcol, m.xn);
     }
     if (!L.cn_a && !L.pcn_a) L.col_a = op(b, "mhc_collapse", hcp, {}, { m.h0, m.pre_f }, { m.xcol });
     if (m.zero) {
@@ -1525,6 +1566,12 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     L.ffn_norm = w("blk.%d.ffn_norm.weight", RAD_F32, { D });
     L.pcn_f = post_collapse_norm(b, m, T, L.ffn_norm, m.attn_out, m.h0, m.h1, m.pre_a, m.xcol,
                                  m.act.x);
+    /* Three ranks, opted in (ar_pcn_world), the attention's all-reduce goes into it as the MoE's
+     * goes into ar_pcn_a. Every rank declares pcn_f, so every rank declares this collective.
+     * Not at four ranks, whose program stays the stock one. */
+    if (L.pcn_f && L.ar_attn && g.world == 3)
+        L.ar_pcn_f = ar_post_collapse_norm(b, m, T, 0, L.ffn_norm, m.attn_out, m.h0, m.post,
+                                           m.comb, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f) L.cn_f = collapse_norm(b, m, T, L.ffn_norm, m.h1, m.pre_a, m.xcol, m.act.x);
     if (!L.pcn_f && !L.cn_f) {
         L.col_f = op(b, "mhc_collapse", hcp, {}, { m.h1, m.pre_a }, { m.xcol });
@@ -1549,9 +1596,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
+    s.cfg.shared_one_external = m.shared_one != 0;
     s.cfg.calib = (m.calib_hi > m.calib_lo && l >= m.calib_lo && l < m.calib_hi) ? 1 : 0;
     DS_TRY(MoeQ::probe(b, nm, l, s, &s.cfg));
     DS_TRY(L.moe.declare(b, nm, g, l, m.mw, s, false, false));
+    /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
+     * mix_f go under the router's projection instead (MoeQ::sh_router_rows). The fused collapse's
+     * row cap is the decode bound here too. */
+    if (m.trim & kTrimShRouter) L.moe.sh_router_rows = kArPcnMaxRows;
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
     return RAD_OK;
 }
@@ -2091,6 +2143,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
+    if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN3")) m.ar_pcn3 = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);
@@ -2174,6 +2228,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.pre1 = op(b, "fill", { RAD_RANGE("M", 1, T), RAD_INT("n", 1), RAD_STR("dtype", "f32"),
                              RAD_F64("value", 1.0) },
                 {}, {}, { m.pre_f });
+    /* Every layer's shared arm reads the same ones plane and nothing else writes it, so one
+     * fill serves the step (MoeQ::Config::shared_one_external). A rank without shared width has
+     * no arm. */
+    if ((m.trim & kTrimOnes) && g.n_ff > 0)
+        m.shared_one = op(b, "fill", { RAD_RANGE("M", 1, T), RAD_INT("n", 1),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("value", 1.0) },
+                          {}, {}, { m.mw.sgate });
     m.rope_a = op(b, "rope_table",
                   { RAD_RANGE("M", 1, T), RAD_INT("rot", c.rope), RAD_F64("theta", c.theta),
                     RAD_F64("scale", 1.0), RAD_STR("dtype", "f32") },
@@ -2250,11 +2311,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce only while the step is inside that form's row cap, so a wide
      * prefill still reduces on its own and the plain post_collapse_norm runs. */
-    if (m.g.world == 4) {
+    if (ar_pcn_world(m)) {
         for (size_t i = 0; i + 1 < m.layers.size(); ++i) {
             if (!m.layers[i + 1].ar_pcn_a) continue;
             m.layers[i].moe.ar_out = true;
             m.layers[i].moe.ar_out_take = kArOutExact;
+            /* Off four ranks no shared rule hands the sum over (ar_exact_write_takes), so the
+             * block is told the step's own bound. */
+            if (m.g.world != 4) m.layers[i].moe.ar_out_rows = kArPcnMaxRows;
         }
     }
     m.pcn_fin = post_collapse_norm(b, m, T, m.final_gain, m.act.x, m.h1, m.h0, m.pre_f, m.xcol,
@@ -2499,6 +2563,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         RAD_ISSUE_N(x, m.expand, T, brows(m.xcol, T), bcol(m.h0, i * D, D, T));
     RAD_ISSUE_N(x, m.pre0, T, brows(m.pre_f, T));
     RAD_ISSUE_N(x, m.pre1, T, bcol(m.pre_f, 0, 1, T));
+    if (m.shared_one) RAD_ISSUE_N(x, m.shared_one, T, brows(m.mw.sgate, T));
     RAD_ISSUE_N(x, m.rope_a, T, pos, brows(m.cs_a, g.max_ctx));
     RAD_ISSUE_N(x, m.rope_b_step, T, pos, brows(m.cs_b, g.max_ctx));
     if (m.tok_map)
@@ -2580,7 +2645,9 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (L.cn_a)
                 RAD_ISSUE_N(x, L.cn_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                             RAD_W(L.attn_norm), brows(m.xn, T));
-            else if (L.col_a)   /* 0 under pcn_a: issued for the previous post_f */
+            /* 0 under pcn_a: issued for the previous post_f. The attention-zero rank's fused
+             * form (three ranks, opted in) has collapsed already on the steps that took it. */
+            else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= kArPcnMaxRows))
                 RAD_ISSUE_N(x, L.col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         };
         col_a();
@@ -2802,8 +2869,14 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (late) mix_a();
             lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
         }
-        if (L.ar_attn) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
-        if (L.pcn_f)   /* post_a, col_f and norm_f in one */
+        /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows). */
+        const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows;
+        if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
+        if (ar_f)
+            RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                        brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                        RAD_W(L.ffn_norm), brows(m.act.x, T));
+        else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
             RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
                         RAD_W(L.ffn_norm), brows(m.act.x, T));
@@ -2884,6 +2957,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* declare() honours shape_probe (probe_model): the core sizes the activation arena again at
      * smaller steps and lends the rest to the expert slab while steps are that small. */
     out->shape_probe_ok = 1;
+    /* Chained launches: the decode step's kernels have chained forms, but the gain is measured on
+     * one box only so far (3x R9700, tp 3), so it is opt-in.
+     * shortcut: an environment variable, set chain_pays outright once more boxes confirm it. */
+    if (const char* s = std::getenv("RADIANCE_DS41_CHAIN"))
+        if (!std::strcmp(s, "1")) out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
 

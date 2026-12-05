@@ -1198,6 +1198,10 @@ extern "C" int halo_rad_gated_had_quant_fp8(const RadArgs* a, RadStream stream) 
 
 /* Its int8 twin, had_quant_act_i8g's codes: pairs only with a weight stored at dtype i8a8h. */
 extern "C" int halo_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    /* The schema carries SiTU's caps for kernel_schema_sync; this plugin has no SiTU form, so a
+     * call that sets either is refused rather than silently ignoring it. */
+    if (halo_getf(a, "gate_cap", 0.0) != 0.0 || halo_getf(a, "up_cap", 0.0) != 0.0)
+        return HALO_NO(RAD_E_UNSUPPORTED);
     return rad_gated_quant_fp8(a, stream, true, true);
 }
 
@@ -1222,6 +1226,9 @@ static long long tq_pitch(const RadTensor* t, long long width) {
  * gate a column view of the [q|gate] projection. The gate offset comes from the view, so there is
  * no `gate_offset` parameter. */
 static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
+    /* The schema carries x_groups for kernel_schema_sync (libr4d's multi-plane form); this kernel
+     * is single-plane, so any other value is refused rather than silently ignored. */
+    if (halo_geti_or(a, "x_groups", 1) != 1) return HALO_NO(RAD_E_UNSUPPORTED);
     const RadTensor* g  = halo_opt(a, TQ_G);
     const RadTensor* x  = halo_opt(a, TQ_X);
     const RadTensor* q  = halo_opt(a, TQ_Q);

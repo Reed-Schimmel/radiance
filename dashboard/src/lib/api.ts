@@ -80,6 +80,10 @@ export interface Stats {
   // The vision encoder: images and patches encoded and the time spent on them (counters since the
   // model loaded), and the images waiting for it now.
   encode_items?: number; encode_patches?: number; encode_ns?: number; encode_pending?: number
+  // KV given up since the model started, in tokens, by from (vram, vram_to_host, host, running,
+  // hit) and why, as radiance:kv_dropped_tokens_total; and snapshots given up, by why.
+  kv_dropped?: Record<string, Record<string, number>>
+  snapshots_dropped?: Record<string, number>
 }
 export interface Session { id: number | string; label?: string; tokens: number; bytes: number; idle_s: number; on_device: number; on_host: number; moving: boolean; snapshots: number; resume_tokens: number; lora?: string }
 export interface Sessions {

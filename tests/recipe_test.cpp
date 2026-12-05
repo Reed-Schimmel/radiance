@@ -754,4 +754,71 @@ TEST(the_qwen4_35b_a3b_recipes_decide_the_model_they_were_written_for) {
     }
 }
 
+/* The Raon-1-mini DFlash2 container (data/recipes/raon-1-mini-df2-i8.recipe): the trunk is the
+ * full-iq8r recipe's rotated int8, the drafter's linears the same rotated grid, with an int8 draft
+ * head. The trunk's head stays where the parent recipe keeps it, and the selector, the convolution
+ * kernels and the norms match no rule. */
+TEST(the_raon1mini_dflash2_recipes_decide_the_trunk_and_the_drafter) {
+    std::string dir = __FILE__;
+    dir = dir.substr(0, dir.find_last_of('/')) + "/../data/recipes";
+
+    auto load = [&](const char* file, Recipe& r) {
+        std::ifstream in(dir + "/" + file);
+        REQUIRE(in.good());
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string why;
+        REQUIRE_EQ(r.add_text(text, file, &why), RAD_OK);
+    };
+    const char* kept[] = { "dflash.hidden_norm.weight", "dflash.norm.weight",
+                           "dflash.blk.2.input_layernorm.weight",
+                           "dflash.blk.2.post_attention_layernorm.weight",
+                           "dflash.blk.2.attention_conv.base_kernel",
+                           "dflash.blk.2.attention_conv.kernel_projection.weight",
+                           "dflash.blk.2.mlp_conv.base_kernel",
+                           "dflash.blk.2.mlp_conv.kernel_projection.weight",
+                           "dflash.candidate_selector.hidden_projection.weight",
+                           "dflash.candidate_selector.predecessor_codebook",
+                           "dflash.candidate_selector.successor_codebook",
+                           "output.weight", "token_embd.weight" };
+
+    Recipe r;
+    load("raon-1-mini-df2-i8.recipe", r);
+    CHECK_EQ(r.rules().size(), (size_t)19);
+
+    const char* trunk[] = { "blk.0.attn_qkv.weight", "blk.3.attn_forget_a.weight",
+                            "blk.3.attn_gate.weight", "blk.3.attn_output.weight",
+                            "blk.0.ffn_gate_up.weight", "blk.0.ffn_down.weight",
+                            "blk.7.ffn_gate_up_shexp.weight",
+                            "blk.7.ffn_gate_up_exps.5.weight", "blk.7.ffn_down_exps.5.weight" };
+    for (const char* n : trunk) {
+        const RecipeRule* m = r.match(n);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->quantizer, std::string("rtn"));
+        CHECK(has_opt(m, "codes", "i8"));
+        CHECK(has_opt(m, "group", "128"));
+        CHECK(has_opt(m, "transform", "fwht128"));
+    }
+
+    const char* linears[] = { "dflash.fc.weight", "dflash.blk.0.attn_q.weight",
+                              "dflash.blk.4.attn_q.weight", "dflash.blk.4.attn_output.weight",
+                              "dflash.blk.0.ffn_gate_up.weight", "dflash.blk.4.ffn_gate_up.weight",
+                              "dflash.blk.0.attn_k.weight", "dflash.blk.4.attn_v.weight",
+                              "dflash.blk.2.ffn_down.weight" };
+    for (const char* n : linears) {
+        const RecipeRule* m = r.match(n);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->quantizer, std::string("rtn"));
+        CHECK(has_opt(m, "codes", "i8"));
+        CHECK(has_opt(m, "group", "128"));
+        CHECK(has_opt(m, "transform", "fwht128"));
+    }
+
+    const RecipeRule* dh = r.match("dflash.draft_head.weight");
+    REQUIRE(dh != nullptr);
+    CHECK_EQ(dh->quantizer, std::string("rtn"));
+    CHECK(has_opt(dh, "codes", "i8"));
+
+    for (const char* n : kept) CHECK(r.match(n) == nullptr);
+}
+
 RAD_TEST_MAIN()

@@ -1066,6 +1066,744 @@ int run_fp8kv(const Case& c, std::mt19937& rng) {
 }
 
 #endif
+#if !defined(RAD_EMU_BACKEND_HALO)
+/* The expand op (mla_expand_paged, the decompressed prefill's step 1,
+ * Decompressed MLA prefill expand: a block of the latent cache's rows through the
+ * sequence's table, expanded by kv_b into the scratch page. The two GEMM halves are checked
+ * against f64 in the family bound; the rope copy and the pads are checked bit for bit, over a
+ * scratch page that started stale. */
+struct ExpandCase {
+    std::string name;
+    int rows, heads, bs, offset, live;
+    int bad_block = -1; /* the block whose page the table misses */
+    int mband = 0; /* 0: the M param is the rows; else the band's high the engine collapses to */
+};
+
+int run_expand(const ExpandCase& c, std::mt19937& rng) {
+    const int M = c.mband ? c.mband : c.rows, H = c.heads, bs = c.bs, off = c.offset;
+    constexpr int RD = 64; /* the rope dim, as the paged test above */
+    const int W = D + RD, blocks = (off + c.rows + bs - 1) / bs, pages = blocks + 1;
+    const int P = (c.rows + bs - 1) / bs;  /* the scratch's pages for this block, one slot */
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<uint16_t> kvb((size_t)pages * bs * W), w((size_t)H * 256 * D),
+        out((size_t)P * H * bs * 512, 0x8000);
+    for (auto& v : kvb) v = rad_f32_to_bf16(nrm(rng));
+    for (auto& v : w) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    std::vector<int> page(pages);
+    for (int i = 0; i < pages; ++i) page[i] = i;
+    std::shuffle(page.begin(), page.end(), rng);
+    std::vector<int> bt(page.begin(), page.begin() + blocks), su = { c.live };
+    if (c.bad_block >= 0) bt[c.bad_block] = -1;
+    const RadTensor kv = tens(kvb.data(), RAD_BF16, { pages, 1, bs, W }),
+                    btt = tens(bt.data(), RAD_I32, { 1, blocks }),
+                    suu = tens(su.data(), RAD_I32, { 1 }),
+                    ww = tens(w.data(), RAD_BF16, { H * 256, D }),
+                    oo = tens(out.data(), RAD_BF16, { P, H, bs, 512 });
+    int offv[2] = { (int)off, c.rows };
+    int eov = 0;
+    const RadTensor offt = tens(offv, RAD_I32, { 2 }), eot = tens(&eov, RAD_I32, { 1 });
+    auto erc = [&](const RadTensor& kv_t, const RadTensor& bt_t, const RadTensor& o_t, int latent,
+                   int bss, long off_v, long slots_v) {
+        offv[0] = (int)off_v;  /* the body reads the offset from the operand */
+        RadTensor t[7] = { kv_t, bt_t, suu, ww, o_t, offt, eot };
+        RadParam p[8]{};
+        const char* keys[7] = { "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq",
+                                "slots" };
+        const long long vals[7] = { M, H, latent, RD, bss, 1, slots_v };
+        for (int i = 0; i < 7; ++i) {
+            p[i].key = keys[i];
+            p[i].kind = RAD_P_INT;
+            p[i].ival = vals[i];
+        }
+        p[7].key = "dtype";
+        p[7].kind = RAD_P_STR;
+        p[7].sval = "bf16";
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 7;
+        a.p = p;
+        a.n_p = 8;
+        return r4d_rad_mla_expand_paged(&a, nullptr);
+    };
+    const int rc = erc(kv, btt, oo, D, bs, off, 1);
+    if (rc != RAD_OK) {
+        std::printf("expand %-30s refused, rc %d  FAIL\n", c.name.c_str(), rc);
+        return 1;
+    }
+    /* The per-sequence block extent the kernel writes: the live rows of the block. */
+    const int want_extent = c.live > off ? (c.live - off < c.rows ? c.live - off : c.rows) : 0;
+    int fails = eov == want_extent ? 0 : 1;
+    /* The f64 GEMM reference, streamed row by row; the weights in f64 once. The scratch row is
+     * K = [K_nope 128 | rope 64 | 0 64], V = [V 128 | 0 128]. */
+    std::vector<double> wd(w.size());
+    for (size_t i = 0; i < w.size(); ++i) wd[i] = (double)rad_bf16_to_f32(w[i]);
+    std::vector<double> crd(D);
+    for (int r = 0; r < c.rows; ++r) {
+        const int srow = off + r, pg = bt[srow / bs];
+        const bool ok = srow < c.live && pg >= 0 && pg < pages;
+        const uint16_t* cr = ok ? &kvb[((size_t)pg * bs + srow % bs) * W] : nullptr;
+        if (ok)
+            for (int j = 0; j < D; ++j) crd[j] = (double)rad_bf16_to_f32(cr[j]);
+        for (int h = 0; h < H; ++h) {
+            uint16_t* o =
+                &out[((size_t)(r / bs) * H + (size_t)h) * bs * 512 + (size_t)(r % bs) * 512];
+            for (int col = 0; col < 128; ++col) {
+                double vk = 0, vv = 0;
+                if (ok)
+                    for (int j = 0; j < D; ++j) {
+                        vk += crd[j] * wd[((size_t)h * 256 + col) * D + j];
+                        vv += crd[j] * wd[((size_t)h * 256 + 128 + col) * D + j];
+                    }
+                const double wk = ok ? vk : 0.0, wv = ok ? vv : 0.0,
+                             gk = (double)rad_bf16_to_f32(o[col]),
+                             gv = (double)rad_bf16_to_f32(o[256 + col]);
+                if (std::fabs(gk - wk) > 1e-5 + 0.008 * std::fabs(wk)) ++fails;
+                if (std::fabs(gv - wv) > 1e-5 + 0.008 * std::fabs(wv)) ++fails;
+            }
+            for (int t = 0; t < RD; ++t)
+                if (o[128 + t] != (ok ? cr[D + t] : (uint16_t)0)) ++fails;
+            for (int t = 0; t < RD; ++t)
+                if (o[192 + t] != (uint16_t)0) ++fails;
+            for (int t = 0; t < 128; ++t)
+                if (o[384 + t] != (uint16_t)0) ++fails;
+        }
+    }
+    const bool ok = !fails;
+    std::printf("expand %-30s rc %d, %d element(s) off  %s\n", c.name.c_str(), rc, fails,
+                ok ? "PASS" : "FAIL");
+    fails = ok ? 0 : 1;
+    /* The refusals, by name: the dtype, the shape, the block size, the short table, the slots. */
+    {
+        std::vector<float> kvf(kvb.size());
+        std::vector<int> bt_short(blocks - 1);
+        for (int i = 0; i < (int)bt_short.size(); ++i) bt_short[i] = i;
+        const RadTensor bt_cover =
+            blocks > 1 ? tens(bt_short.data(), RAD_I32, { 1, (int)bt_short.size() }) : btt;
+        const struct {
+            const char* name;
+            int rc, want;
+        } r[] = {
+            { "refuse the f32 cache",
+              erc(tens(kvf.data(), RAD_F32, { pages, 1, bs, W }), btt, oo, D, bs, off, 1),
+              RAD_E_DTYPE },
+            { "refuse the latent_dim 256", erc(kv, btt, oo, 256, bs, off, 1), RAD_E_SHAPE },
+            { "refuse the block size 512", erc(kv, btt, oo, D, 512, off, 1), RAD_E_SHAPE },
+            { blocks > 1 ? "refuse the short table" : "accept the full table",
+              erc(kv, bt_cover, oo, D, bs, off, 1), blocks > 1 ? RAD_E_SHAPE : RAD_OK },
+            { "refuse the out width 511",
+              erc(kv, btt, tens(out.data(), RAD_BF16, { P, H, bs, 511 }), D, bs, off, 1),
+              RAD_E_SHAPE },
+            { "refuse the slots past the pages", erc(kv, btt, oo, D, bs, off, P + 1),
+              RAD_E_SHAPE },
+            { "refuse the negative offset", erc(kv, btt, oo, D, bs, -1, 1), RAD_E_SHAPE },
+        };
+        for (const auto& x : r) {
+            const bool rok = x.rc == x.want;
+            std::printf("expand %-30s %-24s rc %d  %s\n", c.name.c_str(), x.name, x.rc,
+                        rok ? "PASS" : "FAIL");
+            fails += !rok;
+        }
+    }
+    return fails;
+}
+
+/* The gate + slice op (mla_gate_slice, the decompressed prefill's step 3): the paged_store
+ * rounding chain on the prefill row's output, bit for bit against the chain reproduced in f32
+ * with the two explicit bf16 roundings. Rank-3 and rank-2 operands, with and without the gate. */
+int run_gate_slice(std::mt19937& rng) {
+    const int M = 48, H = 16, in_dim = 256;
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<uint16_t> x((size_t)M * H * in_dim), g((size_t)M * H);
+    for (auto& v : x) v = rad_f32_to_bf16(nrm(rng));
+    for (auto& v : g) v = rad_f32_to_bf16(nrm(rng));
+    std::vector<uint16_t> out((size_t)M * H * 128);
+    auto launch = [&](bool rank2, bool with_gate) {
+        const RadTensor xt = rank2 ? tens(x.data(), RAD_BF16, { M, H * in_dim })
+                                   : tens(x.data(), RAD_BF16, { M, H, in_dim }),
+                        ot = rank2 ? tens(out.data(), RAD_BF16, { M, H * 128 })
+                                   : tens(out.data(), RAD_BF16, { M, H, 128 }),
+                        gt = with_gate ? tens(g.data(), RAD_BF16, { M, H }) : RadTensor{};
+        RadTensor t[3] = { xt, gt, ot };
+        RadParam p[4]{};
+        const char* keys[3] = { "M", "heads", "in_dim" };
+        const long long vals[3] = { M, H, in_dim };
+        for (int i = 0; i < 3; ++i) {
+            p[i].key = keys[i];
+            p[i].kind = RAD_P_INT;
+            p[i].ival = vals[i];
+        }
+        p[3].key = "dtype";
+        p[3].kind = RAD_P_STR;
+        p[3].sval = "bf16";
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 3;
+        a.p = p;
+        a.n_p = 4;
+        return r4d_rad_mla_gate_slice(&a, nullptr);
+    };
+    int fails = 0;
+    for (bool rank2 : { false, true })
+        for (bool with_gate : { true, false }) {
+            std::fill(out.begin(), out.end(), 0x8000);
+            const int rc = launch(rank2, with_gate);
+            size_t differ = 0;
+            for (int r = 0; r < M; ++r)
+                for (int h = 0; h < H; ++h)
+                    for (int c = 0; c < 128; ++c) {
+                        float want = rad_bf16_to_f32(x[(size_t)r * H * in_dim + h * in_dim + c]);
+                        if (with_gate) {
+                            const float s =
+                                1.0f / (1.0f + expf(-rad_bf16_to_f32(g[(size_t)r * H + h])));
+                            want *= rad_bf16_to_f32(rad_f32_to_bf16(s));
+                        }
+                        if (out[(size_t)r * H * 128 + h * 128 + c] != rad_f32_to_bf16(want))
+                            ++differ;
+                    }
+            const bool ok = rc == RAD_OK && !differ;
+            std::printf("gate slice: %s, %s: rc %d, %zu differ  %s\n", rank2 ? "rank 2" : "rank 3",
+                        with_gate ? "gated" : "slice alone", rc, differ, ok ? "PASS" : "FAIL");
+            fails += !ok;
+        }
+    /* The refusals, by name: the dtype, the in_dim, the gate shape. */
+    {
+        std::vector<float> xf(x.size()), gf(g.size());
+        std::vector<uint16_t> gshort((size_t)(M - 1) * H);
+        for (auto& v : gshort) v = rad_f32_to_bf16(nrm(rng));
+        const RadTensor x3 = tens(x.data(), RAD_BF16, { M, H, in_dim }),
+                        g3 = tens(g.data(), RAD_BF16, { M, H }),
+                        o3 = tens(out.data(), RAD_BF16, { M, H, 128 });
+        auto grc = [&](const RadTensor& xt, const RadTensor& gt, int in) {
+            RadTensor t[3] = { xt, gt, o3 };
+            RadParam p[4]{};
+            const char* keys[3] = { "M", "heads", "in_dim" };
+            const long long vals[3] = { M, H, in };
+            for (int i = 0; i < 3; ++i) {
+                p[i].key = keys[i];
+                p[i].kind = RAD_P_INT;
+                p[i].ival = vals[i];
+            }
+            p[3].key = "dtype";
+            p[3].kind = RAD_P_STR;
+            p[3].sval = "bf16";
+            RadArgs a{};
+            a.t = t;
+            a.n_t = 3;
+            a.p = p;
+            a.n_p = 4;
+            return r4d_rad_mla_gate_slice(&a, nullptr);
+        };
+        const struct {
+            const char* name;
+            int rc, want;
+        } r[] = {
+            { "refuse the in_dim 127", grc(x3, g3, 127), RAD_E_SHAPE },
+            { "refuse the f32 input", grc(tens(xf.data(), RAD_F32, { M, H, in_dim }), g3, in_dim),
+              RAD_E_DTYPE },
+            { "refuse the short gate", grc(x3, tens(gshort.data(), RAD_BF16, { M - 1, H }), in_dim),
+              RAD_E_SHAPE },
+            { "refuse the f32 gate", grc(x3, tens(gf.data(), RAD_F32, { M, H }), in_dim),
+              RAD_E_DTYPE },
+        };
+        for (const auto& x : r) {
+            const bool rok = x.rc == x.want;
+            std::printf("gate slice: %-24s rc %d  %s\n", x.name, x.rc, rok ? "PASS" : "FAIL");
+            fails += !rok;
+        }
+    }
+    return fails;
+}
+
+/* The card geometry of the two ops, as the selftest feeds it: the selftest's shapes and pitches,
+ * every row stride padded, each operand's buffer with a 128-byte poisoned (0xa5) margin on both
+ * sides, and a guard requiring every byte outside the op's written region to keep the poison.
+ * The host gate must catch what the card found, so this mirrors the card case, not the dense
+ * case above. */
+struct ExpandPitched {
+    const char* name;
+    int heads, bs, M, off, live, bad;
+};
+
+int run_expand_pitched(const ExpandPitched& c, std::mt19937& rng) {
+    const int M = c.M, H = c.heads, bs = c.bs, off = c.off;
+    constexpr int RD = 64;
+    const int W = D + RD;
+    const int blocks = (off + M + bs - 1) / bs, pages = blocks + 2;
+    const int P = (M + bs - 1) / bs;  /* the scratch's pages, one slot */
+    const int krow = W + 5, kpage = bs * krow + 11, wrow = D + 7, orow = 512 + 7,
+              opage = H * bs * orow + 3;
+    const size_t nkv = (size_t)pages * kpage, nw = (size_t)H * 256 * wrow, no = (size_t)P * opage;
+    std::vector<uint8_t> kvb(nkv * 2 + 256, 0xa5), wb(nw * 2 + 256, 0xa5), ob(no * 2 + 256, 0xa5);
+    uint16_t* kv = (uint16_t*)(kvb.data() + 128);
+    uint16_t* w = (uint16_t*)(wb.data() + 128);
+    uint16_t* o = (uint16_t*)(ob.data() + 128);
+    std::normal_distribution<float> nrm(0.f, 0.125f);
+    for (size_t i = 0; i < nkv; ++i) kv[i] = rad_f32_to_bf16(nrm(rng));
+    for (size_t i = 0; i < nw; ++i) w[i] = rad_f32_to_bf16(nrm(rng));
+    std::vector<int> page(pages);
+    for (int i = 0; i < pages; ++i) page[i] = i;
+    std::shuffle(page.begin(), page.end(), rng);
+    std::vector<int> bt(blocks);
+    for (int b = 0; b < blocks; ++b) bt[b] = page[b + 1];
+    if (c.bad >= 0) bt[c.bad] = -1;
+    std::vector<int> su = { c.live };
+    RadTensor kv_t = tens(kv, RAD_BF16, { pages, 1, bs, W }),
+                bt_t = tens(bt.data(), RAD_I32, { 1, blocks }),
+                su_t = tens(su.data(), RAD_I32, { 1 }),
+                w_t = tens(w, RAD_BF16, { H * 256, D }),
+                o_t = tens(o, RAD_BF16, { P, H, bs, 512 });
+    int offv[2] = { (int)off, c.M };
+    int eov = 0;
+    RadTensor off_t = tens(offv, RAD_I32, { 2 }), eo_t = tens(&eov, RAD_I32, { 1 });
+    kv_t.stride[2] = krow;
+    kv_t.stride[0] = kpage;
+    w_t.stride[0] = wrow;
+    o_t.stride[2] = orow;
+    o_t.stride[1] = bs * orow;
+    o_t.stride[0] = opage;
+    RadTensor t[7] = { kv_t, bt_t, su_t, w_t, o_t, off_t, eo_t };
+    RadParam p[8]{};
+    const char* keys[7] = { "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq",
+                            "slots" };
+    const long long vals[7] = { M, H, D, RD, bs, 1, 1 };
+    for (int i = 0; i < 7; ++i) {
+        p[i].key = keys[i];
+        p[i].kind = RAD_P_INT;
+        p[i].ival = vals[i];
+    }
+    p[7].key = "dtype";
+    p[7].kind = RAD_P_STR;
+    p[7].sval = "bf16";
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 7;
+    a.p = p;
+    a.n_p = 8;
+    const int rc = r4d_rad_mla_expand_paged(&a, nullptr);
+    std::vector<double> wd((size_t)H * 256 * D);
+    for (size_t i = 0; i < (size_t)H * 256; ++i)
+        for (int j = 0; j < D; ++j) wd[i * D + j] = (double)rad_bf16_to_f32(w[i * wrow + j]);
+    std::vector<double> crd(D);
+    const int want_extent = c.live > off ? (c.live - off < M ? c.live - off : M) : 0;
+    int fails = eov == want_extent ? 0 : 1, guards = 0;
+    std::vector<bool> written(ob.size(), false);
+    for (int r = 0; r < M; ++r) {
+        const int srow = off + r, pg = bt[srow / bs];
+        const bool ok = srow < c.live && pg >= 0 && pg < pages;
+        const uint16_t* cr = ok ? &kv[(size_t)pg * kpage + (srow % bs) * krow] : nullptr;
+        if (ok)
+            for (int j = 0; j < D; ++j) crd[j] = (double)rad_bf16_to_f32(cr[j]);
+        for (int h = 0; h < H; ++h) {
+            uint16_t* orow_ = &o[(size_t)(r / bs) * opage + (size_t)h * bs * orow
+                                  + (size_t)(r % bs) * orow];
+            for (int col = 0; col < 512; ++col)
+                written[128 + ((size_t)(r / bs) * opage + (size_t)h * bs * orow
+                                + (size_t)(r % bs) * orow + col) * 2] =
+                    written[129 + ((size_t)(r / bs) * opage + (size_t)h * bs * orow
+                                   + (size_t)(r % bs) * orow + col) * 2] = true;
+            for (int col = 0; col < 128; ++col) {
+                double vk = 0, vv = 0;
+                if (ok)
+                    for (int j = 0; j < D; ++j) {
+                        vk += crd[j] * wd[((size_t)h * 256 + col) * D + j];
+                        vv += crd[j] * wd[((size_t)h * 256 + 128 + col) * D + j];
+                    }
+                const double wk = ok ? vk : 0.0, wv = ok ? vv : 0.0,
+                             gk = (double)rad_bf16_to_f32(orow_[col]),
+                             gv = (double)rad_bf16_to_f32(orow_[256 + col]);
+                if (std::fabs(gk - wk) > 1e-5 + 0.008 * std::fabs(wk)) ++fails;
+                if (std::fabs(gv - wv) > 1e-5 + 0.008 * std::fabs(wv)) ++fails;
+            }
+            for (int t2 = 0; t2 < RD; ++t2)
+                if (orow_[128 + t2] != (ok ? cr[D + t2] : (uint16_t)0)) ++fails;
+            for (int t2 = 0; t2 < RD; ++t2)
+                if (orow_[192 + t2] != (uint16_t)0) ++fails;
+            for (int t2 = 0; t2 < 128; ++t2)
+                if (orow_[384 + t2] != (uint16_t)0) ++fails;
+        }
+    }
+    for (size_t j = 0; j < ob.size(); ++j)
+        if (!written[j] && ob[j] != 0xa5) ++guards;
+    const bool ok = rc == RAD_OK && !fails && !guards;
+    std::printf("expand card %-26s rc %d, %d element(s) off, %d guard byte(s)  %s\n", c.name,
+                rc, fails, guards, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+/* Multi-sequence pitched block table test for mla_expand_paged: seq 0 and seq 1 have distinct
+ * page tables separated by bt.stride[0] > bt.shape[1], verifying bt.stride[0] indexing. */
+int run_expand_multiseq(std::mt19937& rng) {
+    constexpr int M = 32, H = 4, RD = 64, W = D + RD, bs = 16;
+    constexpr int S = 2, blocks = 4, bt_pitch = 7, pages = 10, pps = M / bs, P = S * pps;
+    std::normal_distribution<float> nrm(0.f, 0.5f);
+    std::vector<uint16_t> kvb((size_t)pages * bs * W), w((size_t)H * 256 * D),
+        out((size_t)P * H * bs * 512, 0x8000);
+    for (auto& v : kvb) v = rad_f32_to_bf16(nrm(rng));
+    for (auto& v : w) v = rad_f32_to_bf16(nrm(rng));
+    std::vector<int> bt((size_t)S * bt_pitch, -1);
+    /* Sequence 0 uses pages 1, 3, 5, 7; sequence 1 uses pages 8, 6, 4, 2. */
+    const int p0[blocks] = { 1, 3, 5, 7 };
+    const int p1[blocks] = { 8, 6, 4, 2 };
+    for (int b = 0; b < blocks; ++b) {
+        bt[b] = p0[b];
+        bt[bt_pitch + b] = p1[b];
+    }
+    const int su[S] = { 48, 25 };
+    int32_t offv[2] = { 16, M };
+    int32_t eo[S] = { -1, -1 };
+    RadTensor btt{};
+    btt.data = bt.data();
+    btt.dtype = RAD_I32;
+    btt.rank = 2;
+    btt.shape[0] = S;
+    btt.shape[1] = blocks;
+    btt.stride[0] = bt_pitch;
+    btt.stride[1] = 1;
+    RadTensor t[7] = { tens(kvb.data(), RAD_BF16, { pages, 1, bs, W }), btt,
+                       tens((void*)su, RAD_I32, { S }), tens(w.data(), RAD_BF16, { H * 256, D }),
+                       tens(out.data(), RAD_BF16, { P, H, bs, 512 }),
+                       tens(offv, RAD_I32, { 2 }), tens(eo, RAD_I32, { S }) };
+    RadParam p[8]{};
+    const char* keys[] = { "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq", "slots" };
+    const int vals[] = { M, H, D, RD, bs, S, S };
+    for (int i = 0; i < 7; ++i) { p[i].key = keys[i]; p[i].kind = RAD_P_INT; p[i].ival = vals[i]; }
+    p[7].key = "dtype"; p[7].kind = RAD_P_STR; p[7].sval = "bf16";
+    RadArgs a{}; a.t = t; a.n_t = 7; a.p = p; a.n_p = 8;
+    const int rc = r4d_rad_mla_expand_paged(&a, nullptr);
+    int fails = (rc == RAD_OK && eo[0] == 32 && eo[1] == 9) ? 0 : 1;
+    /* Rank-2 offset pair must be refused (off must be contiguous rank-1 [2]). */
+    t[5] = tens(offv, RAD_I32, { 2, 1 });
+    if (r4d_rad_mla_expand_paged(&a, nullptr) != RAD_E_SHAPE) ++fails;
+    t[5] = tens(offv, RAD_I32, { 2 });
+    std::vector<double> wd(w.size());
+    for (size_t i = 0; i < w.size(); ++i) wd[i] = (double)rad_bf16_to_f32(w[i]);
+    std::vector<double> crd(D);
+    for (int s = 0; s < S; ++s) {
+        for (int r = 0; r < M; ++r) {
+            const int srow = offv[0] + r, pg = bt[s * bt_pitch + srow / bs];
+            const bool ok = srow < su[s] && pg >= 0 && pg < pages;
+            const uint16_t* cr = ok ? &kvb[((size_t)pg * bs + srow % bs) * W] : nullptr;
+            if (ok) for (int j = 0; j < D; ++j) crd[j] = (double)rad_bf16_to_f32(cr[j]);
+            for (int h = 0; h < H; ++h) {
+                uint16_t* o = &out[((size_t)(s * pps + r / bs) * H + (size_t)h) * bs * 512
+                                   + (size_t)(r % bs) * 512];
+                for (int col = 0; col < 128; ++col) {
+                    double vk = 0, vv = 0;
+                    if (ok)
+                        for (int j = 0; j < D; ++j) {
+                            vk += crd[j] * wd[((size_t)h * 256 + col) * D + j];
+                            vv += crd[j] * wd[((size_t)h * 256 + 128 + col) * D + j];
+                        }
+                    if (std::fabs((double)rad_bf16_to_f32(o[col]) - vk) > 1e-5 + 0.008 * std::fabs(vk)) ++fails;
+                    if (std::fabs((double)rad_bf16_to_f32(o[256 + col]) - vv) > 1e-5 + 0.008 * std::fabs(vv)) ++fails;
+                }
+                for (int t2 = 0; t2 < RD; ++t2)
+                    if (o[128 + t2] != (ok ? cr[D + t2] : (uint16_t)0)) ++fails;
+            }
+        }
+    }
+    std::printf("expand multiseq pitched bt             rc %d, eo {%d,%d}, %d off  %s\n", rc, eo[0],
+                eo[1], fails, !fails ? "PASS" : "FAIL");
+    return fails ? 1 : 0;
+}
+
+struct GatePitched {
+    const char* name;
+    int M, heads, in_dim;
+    int kind;   /* 0 absent, 1 zero, 2 random */
+};
+
+int run_gate_pitched(const GatePitched& c, std::mt19937& rng) {
+    const int M = c.M, H = c.heads, idm = c.in_dim;
+    const int xh = idm + 5, xrow = H * xh + 7, grow = H + 3, oh = 133, orow = H * oh + 7;
+    const size_t nx = (size_t)M * xrow, ng = (size_t)M * grow, no = (size_t)M * orow;
+    std::vector<uint8_t> xb_(nx * 2 + 256, 0xa5), gb_(ng * 2 + 256, 0xa5),
+        ob(no * 2 + 256, 0xa5);
+    uint16_t* x = (uint16_t*)(xb_.data() + 128);
+    uint16_t* g = (uint16_t*)(gb_.data() + 128);
+    uint16_t* o = (uint16_t*)(ob.data() + 128);
+    std::normal_distribution<float> nrm(0.f, 0.125f);
+    for (size_t i = 0; i < nx; ++i) x[i] = rad_f32_to_bf16(nrm(rng));
+    for (size_t i = 0; i < ng; ++i)
+        g[i] = c.kind == 2 ? rad_f32_to_bf16(2.0f * nrm(rng)) : (uint16_t)0;
+    RadTensor xt = tens(x, RAD_BF16, { M, H, idm }),
+                  gt = tens(g, RAD_BF16, { M, H }),
+                  ot = tens(o, RAD_BF16, { M, H, 128 });
+    xt.stride[1] = xh;
+    xt.stride[0] = xrow;
+    gt.stride[0] = grow;
+    ot.stride[1] = oh;
+    ot.stride[0] = orow;
+    RadTensor t[3] = { xt, c.kind == 0 ? RadTensor{} : gt, ot };
+    RadParam p[4]{};
+    const char* keys[3] = { "M", "heads", "in_dim" };
+    const long long vals[3] = { M, H, idm };
+    for (int i = 0; i < 3; ++i) {
+        p[i].key = keys[i];
+        p[i].kind = RAD_P_INT;
+        p[i].ival = vals[i];
+    }
+    p[3].key = "dtype";
+    p[3].kind = RAD_P_STR;
+    p[3].sval = "bf16";
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 3;
+    a.p = p;
+    a.n_p = 4;
+    const int rc = r4d_rad_mla_gate_slice(&a, nullptr);
+    std::vector<bool> written(ob.size(), false);
+    int exact = 0, checked = 0, guards = 0;
+    for (int r = 0; r < M; ++r)
+        for (int h = 0; h < H; ++h) {
+            const uint16_t* orow_ = &o[(size_t)r * orow + (size_t)h * oh];
+            for (int cc = 0; cc < 128; ++cc)
+                written[128 + ((size_t)r * orow + (size_t)h * oh + cc) * 2] =
+                    written[129 + ((size_t)r * orow + (size_t)h * oh + cc) * 2] = true;
+            for (int cc = 0; cc < 128; ++cc) {
+                const float xv = rad_bf16_to_f32(x[(size_t)r * xrow + (size_t)h * xh + cc]);
+                float want2 = xv;
+                if (c.kind != 0) {
+                    const float sig = 1.0f / (1.0f + expf(-rad_bf16_to_f32(g[r * grow + h])));
+                    want2 *= rad_bf16_to_f32(rad_f32_to_bf16(sig));
+                }
+                if (orow_[cc] == rad_f32_to_bf16(want2)) ++exact;
+                ++checked;
+            }
+        }
+    for (size_t j = 0; j < ob.size(); ++j)
+        if (!written[j] && ob[j] != 0xa5) ++guards;
+    const bool ok = rc == RAD_OK && exact == checked && !guards;
+    std::printf("gate slice card %-26s rc %d, %d of %d bit for bit, %d guard byte(s)  %s\n",
+                c.name, rc, exact, checked, guards, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+/* The query pack op (mla_q_pack, step 2 of the decompressed prefill): the arch's two query
+ * projections into the padded head layout, bit for bit, the pad columns zero over a stale out. */
+int run_q_pack(std::mt19937& rng) {
+    constexpr int M = 9, H = 16, NR = H * 128, RR = H * 64, OW = H * 256;
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<uint16_t> nope((size_t)M * NR), rope((size_t)M * RR), out((size_t)M * OW, 0x8000);
+    for (auto& v : nope) v = rad_f32_to_bf16(nrm(rng));
+    for (auto& v : rope) v = rad_f32_to_bf16(nrm(rng));
+    const RadTensor tn = tens(nope.data(), RAD_BF16, { M, NR }),
+                    tr = tens(rope.data(), RAD_BF16, { M, RR }),
+                    to = tens(out.data(), RAD_BF16, { M, OW });
+    auto qrc = [&](const RadTensor& n_t, const RadTensor& r_t, const RadTensor& o_t, int heads_v) {
+        RadTensor t[3] = { n_t, r_t, o_t };
+        RadParam p[3]{};
+        p[0].key = "M";
+        p[0].kind = RAD_P_INT;
+        p[0].ival = M;
+        p[1].key = "heads";
+        p[1].kind = RAD_P_INT;
+        p[1].ival = heads_v;
+        p[2].key = "dtype";
+        p[2].kind = RAD_P_STR;
+        p[2].sval = "bf16";
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 3;
+        a.p = p;
+        a.n_p = 3;
+        return r4d_rad_mla_q_pack(&a, nullptr);
+    };
+    const int rc = qrc(tn, tr, to, H);
+    int off = 0;
+    if (rc == RAD_OK)
+        for (int r = 0; r < M; ++r)
+            for (int h = 0; h < H; ++h)
+                for (int c = 0; c < 256; ++c) {
+                    const uint16_t want = c < 128
+                                              ? nope[(size_t)r * NR + (size_t)h * 128 + c]
+                                              : c < 192
+                                                    ? rope[(size_t)r * RR + (size_t)h * 64 + (c - 128)]
+                                                    : (uint16_t)0;
+                    if (out[(size_t)r * OW + (size_t)h * 256 + c] != want) ++off;
+                }
+    std::printf("q pack rc %d, %d element(s) off  %s\n", rc, off, rc == RAD_OK && !off ? "PASS"
+                                                                                         : "FAIL");
+    int fails = rc == RAD_OK ? off : 1;
+    {
+        /* Rank-3 output [M, heads, 256] matching bailing_hybrid's mla_q_padded buffer. */
+        std::vector<uint16_t> out3((size_t)M * OW, 0x8000);
+        const RadTensor to3 = tens(out3.data(), RAD_BF16, { M, H, 256 });
+        const int rc3 = qrc(tn, tr, to3, H);
+        int off3 = 0;
+        if (rc3 == RAD_OK)
+            for (size_t i = 0; i < out3.size(); ++i)
+                if (out3[i] != out[i]) ++off3;
+        std::printf("q pack rank3 [M,H,256] rc %d, %d off  %s\n", rc3, off3,
+                    rc3 == RAD_OK && !off3 ? "PASS" : "FAIL");
+        fails += (rc3 == RAD_OK && !off3) ? 0 : 1;
+    }
+    {
+        std::vector<float> nf(nope.size());
+        std::vector<uint16_t> rshort((size_t)M * (H * 63));
+        for (size_t i = 0; i < nf.size(); ++i) nf[i] = rad_bf16_to_f32(nope[i]);
+        for (size_t i = 0; i < rshort.size(); ++i) rshort[i] = rope[i];
+        const struct {
+            const char* name;
+            int rc, want;
+        } r[] = {
+            { "refuse the f32 nope", qrc(tens(nf.data(), RAD_F32, { M, NR }), tr, to, H),
+              RAD_E_DTYPE },
+            { "refuse the short rope",
+              qrc(tn, tens(rshort.data(), RAD_BF16, { M, H * 63 }), to, H), RAD_E_SHAPE },
+            { "refuse the out width 255",
+              qrc(tn, tr, tens(out.data(), RAD_BF16, { M, H * 255 }), H), RAD_E_SHAPE },
+            { "refuse the heads 0", qrc(tn, tr, to, 0), RAD_E_SHAPE },
+        };
+        for (const auto& x : r) {
+            const bool rok = x.rc == x.want;
+            std::printf("q pack %-26s rc %d  %s\n", x.name, x.rc, rok ? "PASS" : "FAIL");
+            fails += !rok;
+        }
+    }
+    return fails;
+}
+
+/* The dense expand op (mla_expand_rows, step 3 of the decompressed prefill): the arch's row
+ * buffer (normed latent | rotated key) through kv_b into the scratch page, page first, each
+ * sequence's rows (cu_seqlens) into its own slot, against an f64 GEMM in the family bound; the
+ * rope copy and the pads bit for bit; the pages table checked entry for entry; a larger page's
+ * rest untouched. */
+struct ExpandRowsCase {
+    std::string name;
+    int rows, heads, page;
+};
+
+int run_expand_rows(const ExpandRowsCase& c, std::mt19937& rng) {
+    const int M = c.rows, H = c.heads, PR = c.page;
+    constexpr int RD = 64, W = D + RD, bs = 16;
+    const int P = PR / bs;  /* the scratch's pages, one slot */
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<uint16_t> x((size_t)M * W), w((size_t)H * 256 * D),
+        out((size_t)P * H * bs * 512, 0x8000);
+    std::vector<int> cu = {0, M}, tbl((size_t)P, 0x7fff);
+    for (auto& v : x) v = rad_f32_to_bf16(nrm(rng));
+    for (auto& v : w) v = rad_f32_to_bf16(0.25f * nrm(rng));
+    const RadTensor ww = tens(w.data(), RAD_BF16, { H * 256, D }),
+                    tx = tens(x.data(), RAD_BF16, { M, W }),
+                    tc = tens(cu.data(), RAD_I32, { 2 }),
+                    to = tens(out.data(), RAD_BF16, { P, H, bs, 512 }),
+                    tt = tens(tbl.data(), RAD_I32, { 1, P });
+    auto erc = [&](const RadTensor& x_t, const RadTensor& o_t, const RadTensor& c_t, int latent,
+                   int rope_d, long slots_v, long Mv = 0) {
+        RadTensor t[5] = { x_t, ww, c_t, o_t, tt };
+        RadParam p[8]{};
+        const char* keys[7] = { "M", "heads", "latent_dim", "rope_dim", "block_size", "n_seq",
+                                "slots" };
+        const long long vals[7] = { Mv > 0 ? Mv : M, H, latent, rope_d, bs, 1, slots_v };
+        for (int i = 0; i < 7; ++i) {
+            p[i].key = keys[i];
+            p[i].kind = RAD_P_INT;
+            p[i].ival = vals[i];
+        }
+        p[7].key = "dtype";
+        p[7].kind = RAD_P_STR;
+        p[7].sval = "bf16";
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 5;
+        a.p = p;
+        a.n_p = 8;
+        return r4d_rad_mla_expand_rows(&a, nullptr);
+    };
+    /* The engine's issue passes the M band's high in the param; the launch takes the row count
+     * from the row buffer. */
+    const int rc = erc(tx, to, tc, D, RD, 1, 8192);
+    int off = 0;
+    if (rc == RAD_OK) {
+        /* The identity page table the kernel writes, one slot: entry p is p. */
+        for (int p2 = 0; p2 < P; ++p2)
+            if (tbl[p2] != p2) ++off;
+        const int Pmin = (M + bs - 1) / bs;
+        std::vector<double> wd(w.size()), crd(D);
+        for (size_t i = 0; i < w.size(); ++i) wd[i] = (double)rad_bf16_to_f32(w[i]);
+        for (int r = 0; r < M; ++r) {
+            for (int j = 0; j < D; ++j) crd[j] = (double)rad_bf16_to_f32(x[(size_t)r * W + j]);
+            for (int h = 0; h < H; ++h) {
+                uint16_t* o =
+                    &out[((size_t)(r / bs) * H + (size_t)h) * bs * 512 + (size_t)(r % bs) * 512];
+                for (int col = 0; col < 128; ++col) {
+                    double v = 0;
+                    for (int j = 0; j < D; ++j) v += crd[j] * wd[((size_t)h * 256 + col) * D + j];
+                    if (std::fabs((double)rad_bf16_to_f32(o[col]) - v) >
+                        1e-5 + 0.008 * std::fabs(v))
+                        ++off;
+                }
+                for (int col = 0; col < 128; ++col) {
+                    double v = 0;
+                    for (int j = 0; j < D; ++j)
+                        v += crd[j] * wd[((size_t)h * 256 + 128 + col) * D + j];
+                    if (std::fabs((double)rad_bf16_to_f32(o[256 + col]) - v) >
+                        1e-5 + 0.008 * std::fabs(v))
+                        ++off;
+                }
+                for (int t = 0; t < RD; ++t)
+                    if (o[128 + t] != x[(size_t)r * W + D + t]) ++off;
+                for (int t = 0; t < RD; ++t)
+                    if (o[192 + t] != (uint16_t)0) ++off;
+                for (int t = 0; t < 128; ++t)
+                    if (o[384 + t] != (uint16_t)0) ++off;
+            }
+        }
+        /* The pages past the chunk's, and the chunk's last page's rest: untouched. */
+        for (int p2 = Pmin; p2 < P; ++p2)
+            for (size_t i = 0; i < (size_t)H * bs * 512; ++i)
+                if (out[(size_t)p2 * H * bs * 512 + i] != 0x8000) ++off;
+        if (M % bs)
+            for (int h = 0; h < H; ++h)
+                for (int r2 = M % bs; r2 < bs; ++r2)
+                    for (int col = 0; col < 512; ++col)
+                        if (out[(size_t)(Pmin - 1) * H * bs * 512
+                                 + ((size_t)h * bs + (size_t)r2) * 512 + (size_t)col] != 0x8000)
+                            ++off;
+    }
+    std::printf("expand rows %-26s rc %d, %d element(s) off  %s\n", c.name.c_str(), rc, off,
+                rc == RAD_OK && !off ? "PASS" : "FAIL");
+    int fails = rc == RAD_OK ? off : 1;
+    {
+        std::vector<float> xf(x.size());
+        std::vector<uint16_t> xshort((size_t)M * (W - 1));
+        std::vector<int> cu_short = {0};
+        for (size_t i = 0; i < xf.size(); ++i) xf[i] = rad_bf16_to_f32(x[i]);
+        for (size_t i = 0; i < xshort.size(); ++i) xshort[i] = x[i];
+        const int Pmin = (M + bs - 1) / bs;
+        const RadTensor c_short = tens(cu_short.data(), RAD_I32, { 1 });
+        const RadTensor o_short = tens(out.data(), RAD_BF16, { Pmin - 1, H, bs, 512 });
+        const RadTensor o_rank2 = tens(out.data(), RAD_BF16, { (long long)P * H * bs, 512 });
+        const RadTensor o_rdim = tens(out.data(), RAD_BF16, { P, H, 2 * bs, 512 });
+        const struct {
+            const char* name;
+            int rc, want;
+        } r[] = {
+            { "refuse the f32 rows", erc(tens(xf.data(), RAD_F32, { M, W }), to, tc, D, RD, 1),
+              RAD_E_DTYPE },
+            { "refuse the latent_dim 256", erc(tx, to, tc, 256, RD, 1), RAD_E_SHAPE },
+            { "refuse the short rows",
+              erc(tens(xshort.data(), RAD_BF16, { M, W - 1 }), to, tc, D, RD, 1), RAD_E_SHAPE },
+            { "refuse the one-entry cu", erc(tx, to, c_short, D, RD, 1), RAD_E_SHAPE },
+            { M > bs ? "refuse the short page" : "refuse the zero-row page",
+              M > bs ? erc(tx, o_short, tc, D, RD, 1)
+                     : erc(tx, tens(out.data(), RAD_BF16, { 0, H, bs, 512 }), tc, D, RD, 1),
+              RAD_E_SHAPE },
+            { "refuse the slots past the pages", erc(tx, to, tc, D, RD, P + 1), RAD_E_SHAPE },
+            { "refuse the rank-2 out", erc(tx, o_rank2, tc, D, RD, 1), RAD_E_SHAPE },
+            { "refuse the row dim 32", erc(tx, o_rdim, tc, D, RD, 1), RAD_E_SHAPE },
+        };
+        for (const auto& x2 : r) {
+            const bool rok = x2.rc == x2.want;
+            std::printf("expand rows %-26s %-22s rc %d  %s\n", c.name.c_str(), x2.name, x2.rc,
+                        rok ? "PASS" : "FAIL");
+            fails += !rok;
+        }
+    }
+    return fails;
+}
+#endif
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -1177,6 +1915,76 @@ int main(int argc, char** argv) {
             std::mt19937 rng(20261101u + (unsigned)i);
             fails += run_paged_tile(cases[i].name, cases[i].heads, cases[i].bs, cases[i].qlen,
                                     cases[i].used, cases[i].gated, cases[i].gap, rng);
+        }
+    }
+    /* The decompressed prefill's two ops (the note's steps 1 and 3): the expand against an f64
+     * GEMM, the gate + slice against its own chain. */
+    if (!filter || std::strstr("expand", filter)) {
+        std::vector<ExpandCase> e = {
+            { "full block 8192, 16 heads", 8192, 16, 16, 0, 8192 },
+            { "partial block, 300 rows", 300, 16, 16, 160, 400 },
+            { "missing page, block 2", 64, 8, 16, 0, 64, 2 },
+            { "odd rows 5", 5, 16, 16, 0, 5 },
+            { "two rows, offset 8", 2, 16, 16, 8, 10 },
+            { "one row, offset 8", 1, 16, 16, 8, 9 },
+            { "32 heads, one card", 32, 32, 16, 0, 32 },
+            { "history ends at the offset", 32, 8, 16, 8, 8 },
+            /* The engine's issue form: the M param collapsed to the band's high, the rows
+             * in the operand; the table covers the rows, not the band. */
+            { "band high 8192, rows 128", 128, 4, 16, 0, 128, -1, 8192 },
+        };
+        for (size_t i = 0; i < e.size(); ++i) {
+            std::mt19937 rng(20261127u + (unsigned)i);
+            fails += run_expand(e[i], rng);
+        }
+    }
+    if (!filter || std::strstr("gate slice", filter)) {
+        std::mt19937 rng(20261128u);
+        fails += run_gate_slice(rng);
+    }
+    /* The card geometry: the selftest's shapes, pitches and guard layout, so the host run
+     * catches what the card found. */
+    if (!filter || std::strstr("expand card", filter)) {
+        std::vector<ExpandPitched> e = {
+            { "32 heads, dead page", 32, 16, 37, 0, 33, 1 },
+            { "8 heads, offset 5", 8, 16, 17, 5, 11, -1 },
+        };
+        for (size_t i = 0; i < e.size(); ++i) {
+            std::mt19937 rng(20261129u + (unsigned)i);
+            fails += run_expand_pitched(e[i], rng);
+        }
+        std::mt19937 rng_ms(202611299u);
+        fails += run_expand_multiseq(rng_ms);
+    }
+    if (!filter || std::strstr("gate slice card", filter)) {
+        std::vector<GatePitched> g = {
+            { "gate absent, in_dim 256", 9, 32, 256, 0 },
+            { "zero gate, in_dim 256", 9, 32, 256, 1 },
+            { "random gate, in_dim 128", 17, 8, 128, 2 },
+        };
+        for (size_t i = 0; i < g.size(); ++i) {
+            std::mt19937 rng(20261130u + (unsigned)i);
+            fails += run_gate_pitched(g[i], rng);
+        }
+    }
+    /* The decompressed prefill's query pack and dense expand (the chain's steps 2 and 3): the
+     * pack bit for bit, the expand against an f64 GEMM in the family bound. */
+    if (!filter || std::strstr("q pack", filter)) {
+        std::mt19937 rng(20261201u);
+        fails += run_q_pack(rng);
+    }
+    if (!filter || std::strstr("expand rows", filter)) {
+        std::vector<ExpandRowsCase> e = {
+            { "8192 page, 16 heads", 256, 16, 8192 },
+            { "32 heads, 300 rows", 300, 32, 8192 },
+            { "8 rows, 32 page", 8, 8, 32 },
+            { "5 rows, 32 page", 5, 8, 32 },
+            { "3 rows, 32 page", 3, 8, 32 },
+            { "one row, 8192 page", 1, 16, 8192 },
+        };
+        for (size_t i = 0; i < e.size(); ++i) {
+            std::mt19937 rng(20261202u + (unsigned)i);
+            fails += run_expand_rows(e[i], rng);
         }
     }
 #endif

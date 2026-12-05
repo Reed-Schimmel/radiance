@@ -740,9 +740,196 @@ TEST(health_error_detail_is_gated_behind_operator_rule) {
     check_health({ { "Authorization", "Bearer k" } }, "internal detail");
     /* Keyless local_operator rule with cross-origin header hides detail too. */
     front.set_operator_rule([](const HttpRequest& q) {
-        return local_operator(q, "127.0.0.1", {});
+        return local_operator(q, "127.0.0.1", {}, false);
     });
     check_health({ { "Origin", "http://evil.test" } }, nullptr);
+}
+
+/* When a client disconnects while Server::handoff_prefill is waiting on the prefill model, the
+ * prefill-only request is cancelled on the prefill end and submit_all returns RAD_E_CANCELLED
+ * without ever submitting the abandoned prompt to the decode end (blocking and streaming alike). */
+TEST(a_client_that_leaves_during_handoff_prefill_cancels_it_and_never_submits_to_decode) {
+    ParcelLayout L;
+    L.slot_bytes = 64;
+    L.block_tokens = 16;
+    L.sig = 0x12345678ull;
+
+    Front front(TransportOptions{}, 0);
+    Fixture pre(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "pre";
+        d.handoff.layout = [L] { return L; };
+        d.handoff.take = [L](int64_t from, int64_t to, const ParcelLayout& want) {
+            if (want != L) return std::shared_ptr<KVParcel>{};
+            auto p = std::make_shared<KVParcel>();
+            p->layout = L;
+            p->first_token = from;
+            p->n_tokens = to;
+            return p;
+        };
+    }});
+    pre.sched.manual = true;
+
+    Fixture gen(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "gen";
+        d.front = &front;
+        d.handoff.prefill_model = "pre";
+        d.handoff.layout = [L] { return L; };
+        d.handoff.range = [](const std::vector<int32_t>& prompt, int64_t* from, int64_t* to) {
+            if (prompt.size() < 32) return false;
+            *from = 0;
+            *to = 16;
+            return true;
+        };
+    }});
+
+    front.add("pre", {}, 100, false);
+    front.attach("pre", {}, pre.srv.get());
+    front.add("gen", {}, 100, false);
+    front.attach("gen", {}, gen.srv.get());
+
+    const std::string long_text(40, 'a');
+    for (bool streaming : { false, true }) {
+        std::atomic<bool> gone{ false };
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/completions";
+        req.body = json({{"model", "gen"}, {"prompt", long_text}, {"max_tokens", 8},
+                         {"stream", streaming}}).dump();
+        req.closed = [&gone] { return gone.load(std::memory_order_acquire); };
+
+        const size_t pre_before = pre.sched.submitted.size();
+        HttpResponse res;
+        std::thread caller([&] { res = gen.srv->router().dispatch(req); });
+
+        /* Wait until the decode server has submitted the prefix to the prefill end, then hang up. */
+        REQUIRE(eventually([&] {
+            std::lock_guard<std::mutex> lk(pre.sched.mu);
+            return pre.sched.submitted.size() > pre_before;
+        }));
+        gone.store(true, std::memory_order_release);
+        caller.join();
+
+        CHECK_EQ(res.status, 499);
+        CHECK(pre.sched.saw_cancel());
+        CHECK(gen.sched.submitted.empty());
+        CHECK_EQ(gen.srv->in_flight(), 0);
+    }
+}
+
+TEST(dp_prefill_virtual_pool_routes_by_prefix_hit_least_busy_and_failover) {
+    Front front(TransportOptions{}, 0);
+    ParcelLayout L;
+    L.slot_bytes = 256;
+    L.block_tokens = 16;
+    L.sig = 0x99;
+    L.base_sig = 0x88;
+    L.container_sig = 0x77;
+
+    std::atomic<int64_t> hit0{0}, hit1{0};
+    std::atomic<bool> refuse0{false}, refuse1{false};
+    std::atomic<int> takes0{0}, takes1{0};
+
+    auto make_pre = [&](const std::string& name, std::atomic<int64_t>* hit,
+                        std::atomic<bool>* refuse, std::atomic<int>* takes) {
+        return std::make_unique<Fixture>(Fixture::Tweak{[&, name, hit, refuse, takes](ServerOptions& o, Deps& d) {
+            o.model_id = name;
+            d.front = &front;
+            d.handoff.layout = [L] { return L; };
+            d.handoff.probe_prefix = [hit](const std::vector<int32_t>&) {
+                return hit->load(std::memory_order_acquire);
+            };
+            d.handoff.take = [L, refuse, takes](int64_t from, int64_t to, const ParcelLayout&)
+                -> std::shared_ptr<KVParcel> {
+                if (refuse->load(std::memory_order_acquire)) return nullptr;
+                takes->fetch_add(1);
+                auto p = std::make_shared<KVParcel>();
+                p->layout = L;
+                p->first_token = from;
+                p->n_tokens = to;
+                p->state.store(KVParcel::Ready, std::memory_order_release);
+                return p;
+            };
+        }});
+    };
+
+    auto pre0 = make_pre("pre0", &hit0, &refuse0, &takes0);
+    auto pre1 = make_pre("pre1", &hit1, &refuse1, &takes1);
+    Fixture gen(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "gen";
+        d.front = &front;
+        d.handoff.prefill_model = "pre-pool";
+        d.handoff.layout = [L] { return L; };
+        d.handoff.range = [](const std::vector<int32_t>& prompt, int64_t* from, int64_t* to) {
+            if (prompt.size() < 32) return false;
+            *from = 0;
+            *to = 16;
+            return true;
+        };
+    }});
+
+    front.add("pre0", {}, 100, false);
+    front.attach("pre0", {}, pre0->srv.get());
+    front.add("pre1", {}, 100, false);
+    front.attach("pre1", {}, pre1->srv.get());
+    front.add("pre-pool", {}, 100, false, {"pre0", "pre1"});
+    front.add("gen", {}, 100, false);
+    front.attach("gen", {}, gen.srv.get());
+
+    /* Verify partner_candidates sees both open replicas. */
+    std::vector<Front::PartnerCandidate> cands;
+    front.partner_candidates("pre-pool", &cands);
+    REQUIRE_EQ(cands.size(), (size_t)2);
+    cands.clear();
+
+    const std::string long_text(40, 'a');
+    auto send_once = [&]() {
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/v1/completions";
+        req.body = json({{"model", "gen"}, {"prompt", long_text}, {"max_tokens", 2}}).dump();
+        return gen.srv->router().dispatch(req);
+    };
+
+    /* 1. Equal idle replicas with no prefix hit: round-robin distributes across pre0 and pre1. */
+    CHECK_EQ(send_once().status, 200);
+    CHECK_EQ(send_once().status, 200);
+    CHECK_EQ(takes0.load(), 1);
+    CHECK_EQ(takes1.load(), 1);
+
+    /* 2. Prefix affinity: when pre1 holds a prefix hit, requests route to pre1. */
+    hit0.store(0);
+    hit1.store(16);
+    CHECK_EQ(send_once().status, 200);
+    CHECK_EQ(send_once().status, 200);
+    CHECK_EQ(takes0.load(), 1);
+    CHECK_EQ(takes1.load(), 3);
+
+    /* 3. Pool failover: if preferred replica pre1's pool is full (refuse1), failover to pre0! */
+    refuse1.store(true);
+    CHECK_EQ(send_once().status, 200);
+    CHECK_EQ(takes0.load(), 2);
+    CHECK_EQ(takes1.load(), 3);
+
+    /* 4. Concurrent 4-thread arrival with no prefix hits must split exactly 2-2 across pre0/pre1
+     *    even while take() has latency (no quiet-lease pollution or thundering herd). */
+    refuse1.store(false);
+    hit0.store(0);
+    hit1.store(0);
+    const int base0 = takes0.load(), base1 = takes1.load();
+    std::vector<std::thread> workers;
+    std::atomic<int> ok_cnt{0};
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&]() {
+            if (send_once().status == 200) ok_cnt.fetch_add(1);
+        });
+    }
+    for (auto& w : workers) w.join();
+    CHECK_EQ(ok_cnt.load(), 4);
+    CHECK_EQ(takes0.load() - base0, 2);
+    CHECK_EQ(takes1.load() - base1, 2);
+    /* Active DP pool members must record uses/last_used_ns so idle-park sees handoff traffic. */
+    CHECK(front.activity("pre0").uses >= 2);
+    CHECK(front.activity("pre1").uses >= 2);
 }
 
 RAD_TEST_MAIN()

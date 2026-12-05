@@ -88,6 +88,31 @@ inline bool dbg_resid_on() {
     return on;
 }
 
+/* True when RADIANCE_DUMP_BUF explicitly asks for `name` (exact or trailing `.scope`, optional
+ * `:rows` stripped). Used by declare() to promote a handful of probe-target buffers to
+ * RAD_BUF_PERSIST only during dump capture (0 B overhead otherwise). Dynamic getenv so unit
+ * tests can toggle RADIANCE_DUMP_BUF without restart. */
+inline bool probe_buf_wants(const char* name) {
+    const char* names = std::getenv("RADIANCE_DUMP_BUF");
+    if (!names || !*names || !name || !*name) return false;
+    const std::string target(name);
+    for (const char* s = names; *s; ) {
+        const char* e = s;
+        while (*e && *e != ',') ++e;
+        std::string want(s, (size_t)(e - s));
+        s = *e ? e + 1 : e;
+        if (const size_t colon = want.find(':'); colon != std::string::npos) {
+            want.resize(colon);
+        }
+        if (want.empty() || target.size() < want.size()) continue;
+        if (target.compare(target.size() - want.size(), want.size(), want) == 0 &&
+            (target.size() == want.size() || target[target.size() - want.size() - 1] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* True the first time any rank thread reaches (layer, site), so a probe prints each once. */
 inline bool dbg_first(int layer, const char* site) {
     static std::mutex mu;
@@ -456,6 +481,15 @@ inline rad_weight decl_w(RadBuilder* b, const char* name, uint32_t dtype,
                     (int)row_parts.size());
 }
 
+/* Row-sliced zero-copy alias of `base` (rad_weight_alias), inheriting source/encoding while taking
+ * its own shard mode and row count at `row_off` along dim 0. */
+inline rad_weight decl_w_alias(RadBuilder* b, rad_weight base, const char* name, uint32_t dtype,
+                               std::initializer_list<int64_t> shape, int access, int shard,
+                               RadWeightGroup group, int64_t row_off) {
+    RadWeightDecl d = weight_decl(dtype, shape, access, shard, group, nullptr, 0);
+    return rad_weight_alias(b, base, name, &d, row_off);
+}
+
 /* A view: `planes` of the logical weight `source` (null: the weight named `name`), declared at
  * what they select: one plane's own dtype and extents, or for several planes the codes dtype and
  * the logical extents (RadWeightDecl::source, spec §4.3). A block-fp8 linear is one stored weight
@@ -608,6 +642,29 @@ inline rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t
                         std::initializer_list<int64_t> shape, int access, int group) {
     if (map_copy(b, dn, src) < 0) return 0;
     return decl_w(b, dn, dtype, shape, access, RAD_SHARD_NONE, grp_layer(group));
+}
+
+/* A plain checkpoint tensor zero-padded at the tail of `dim` up to `target` elements. */
+inline int map_pad(RadBuilder* b, const char* declared, const char* src, int dim, int64_t target) {
+    RadNameMap m = map_base(declared, RAD_MAP_PAD);
+    m.n_src       = 1;
+    m.src[0]      = src;
+    m.concat_dim  = dim;
+    m.src_rows[0] = target;
+    return rad_decl_name_map(b, &m);
+}
+
+/* A plain checkpoint tensor with an alternative source (first present wins), zero-padded at the
+ * tail of `dim` up to `target` elements. */
+inline int map_pad_alt(RadBuilder* b, const char* declared, const char* a, const char* c,
+                       int dim, int64_t target) {
+    RadNameMap m = map_base(declared, RAD_MAP_PAD);
+    m.n_src       = 2;
+    m.src[0]      = a;
+    m.src[1]      = c;
+    m.concat_dim  = dim;
+    m.src_rows[0] = target;
+    return rad_decl_name_map(b, &m);
 }
 
 /* A copy with an alternative source; the first one the container holds wins. Expresses a tied
@@ -900,6 +957,8 @@ struct Geom {
     /* 1 = exact all-reduce, 0 = a lossy wire is accepted. Passed to every `all_reduce` this
      * library emits; RadBuildCtx describes the trade-off. */
     int     wire_exact = 1;
+    int     trunk_shard = 0; /* RadBuildCtx::trunk_shard */
+    int     attn_shard = 0;  /* RadBuildCtx::attn_shard */
     /* Messages below this many bytes use the exact all-reduce even with a lossy wire. Passed as
      * `all_reduce`'s `min_bytes`; 0 leaves the default to the kernel plugin. */
     int64_t wire_min_bytes = 0;
@@ -1089,9 +1148,8 @@ static inline uint32_t rad_kv_cache_dtype(const RadBuildCtx* c, uint32_t dflt) {
     if (c && (c->kv_dtype == RAD_I4R || c->kv_dtype == RAD_I6R)) {
         const int six = c->kv_dtype == RAD_I6R;
         fprintf(stderr, "radiance: --kv-cache-dtype %s: this model's attention has no rotated "
-                        "int%d cache (Qwen3.8-Flash-Next, qwen4exp_fp8, and the dense Qwen3.5/3.8 at six "
-                        "queries a KV head, qwen35_fp8, serve it); i8 is the 8-bit cache every paged "
-                        "attention serves\n", six ? "i6r" : "i4r", six ? 6 : 4);
+                        "int%d cache; i8 is the 8-bit cache every paged attention serves\n",
+                six ? "i6r" : "i4r", six ? 6 : 4);
         return RAD_DT_INVALID;
     }
     return (c && c->kv_dtype != RAD_DT_INVALID) ? (uint32_t)c->kv_dtype : dflt;
@@ -1372,6 +1430,8 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     g.rank      = c->rank;
     g.world     = c->world_size ? c->world_size : 1;
     g.wire_exact= c->tp_wire_lossy ? 0 : 1;
+    g.trunk_shard = c->trunk_shard;
+    g.attn_shard  = c->attn_shard;
     g.wire_min_bytes = c->tp_wire_min_bytes;
     g.eps       = m->rms_eps;
     g.theta     = m->rope_theta;

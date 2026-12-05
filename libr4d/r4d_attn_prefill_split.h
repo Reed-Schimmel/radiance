@@ -156,3 +156,57 @@ static inline int r4d_prefill_combine(const R4DArgs* a, int splits, int tile, hi
     const hipError_t e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;
 }
+
+// The two-partial merge (the partial-out mode): the decompressed chain's running state plus one
+// block partial. Both tables hold the same (tok, qhead) rows in the same f32 O/m/l layout this
+// unit's O_PSPLIT store writes (idx = (tok * q_heads + qhead), nrow = q_total * q_heads, O at
+// idx * HEAD_DIM, m at nrow * HEAD_DIM + idx, l past it), at one segment a row. The merge
+// rescales both partials by 2^(m - max(m)) - the same zero-weight cut as the split merge - and
+// writes the merged O/m/l back to the running table. The O/m/l partial stays a partial: the
+// rescale-sum without the final normalise, so the running state keeps the precision the bf16
+// normalise would drop; the final combine (a.splits = 1 over the running table) applies it.
+// One wave per JPB rows, a lane per column group; the row's m/l is snapshotted behind one block
+// barrier, since the merge writes them back to the same region.
+template<int HEAD_DIM, int JPB>
+__global__ __launch_bounds__(32 * JPB)
+void r4d_attn_splitkv_partial_merge_vec_kernel(const R4DArgs a, const float* block) {
+    constexpr int DPL = HEAD_DIM / 32;
+    const int lane = threadIdx.x & 31;
+    const int job  = blockIdx.x * JPB + (int)(threadIdx.x >> 5);
+    const int q_total = r4d_q_total(a);
+    const int nrow = q_total * a.q_heads;
+    float* run = (float*)a.scratch;
+    const size_t base = (size_t)job * HEAD_DIM;
+    float m0 = 0.0f, m1 = 0.0f, l0 = 0.0f, l1 = 0.0f;
+    if (job < nrow) {
+        m0 = run[(size_t)nrow * HEAD_DIM + job];
+        m1 = block[(size_t)nrow * HEAD_DIM + job];
+        l0 = run[(size_t)nrow * HEAD_DIM + nrow + job];
+        l1 = block[(size_t)nrow * HEAD_DIM + nrow + job];
+    }
+    // The merged m/l goes back to the region just read: the barrier keeps every lane's read ahead
+    // of the write-back, in any execution order. A short last block's lanes read nothing.
+    __syncthreads();
+    if (job >= nrow) return;
+    const float mg = fmaxf(m0, m1);
+    const float w0 = (m0 <= -3.0e38f) ? 0.0f : ex2(m0 - mg);
+    const float w1 = (m1 <= -3.0e38f) ? 0.0f : ex2(m1 - mg);
+    const float l = w0 * l0 + w1 * l1;
+    #pragma unroll
+    for (int j = 0; j < DPL; ++j)
+        run[base + lane * DPL + j] = w0 * run[base + lane * DPL + j] + w1 * block[base + lane * DPL + j];
+    if (lane == 0) {
+        run[(size_t)nrow * HEAD_DIM + job]       = mg;
+        run[(size_t)nrow * HEAD_DIM + nrow + job] = l;
+    }
+}
+
+template<int HEAD_DIM, int JPB>
+static inline int r4d_prefill_partial_merge(const R4DArgs* a, const float* block, hipStream_t s) {
+    const int jobs3 = r4d_q_total(*a) * a->q_heads;
+    if (jobs3 <= 0) return 0;
+    hipLaunchKernelGGL((r4d_attn_splitkv_partial_merge_vec_kernel<HEAD_DIM, JPB>),
+                       dim3((jobs3 + JPB - 1) / JPB), dim3(32 * JPB), 0, s, *a, block);
+    const hipError_t e = hipGetLastError();
+    return e == hipSuccess ? 0 : -100 - (int)e;
+}

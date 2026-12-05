@@ -76,7 +76,10 @@ struct PleLayer {
     };
 
     struct Src {
-        /* The table's shards are named `<prefix><i><suffix>`; everything else is one tensor. */
+        /* The table's shards are named `<prefix><i><suffix>`; everything else is one tensor.
+         * `table` names a container that stores the whole table as one tensor instead (the GGUF
+         * release), and takes precedence over the shard naming. */
+        const char* table        = nullptr;
         const char* shard_prefix = nullptr;
         const char* shard_suffix = nullptr;
         const char* mult         = nullptr;
@@ -167,9 +170,9 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
         return RAD_E_INVAL;
     }
     if (!w.h) return RAD_E_INVAL;
-    if (!src.shard_prefix || !src.shard_suffix || !src.mult || !src.vocab_sizes ||
-        !src.offsets || !src.key_proj || !src.value_proj || !src.norm_key || !src.norm_query ||
-        !src.norm_conv || !src.conv1d) return RAD_E_INVAL;
+    if ((!src.table && (!src.shard_prefix || !src.shard_suffix)) || !src.mult ||
+        !src.vocab_sizes || !src.offsets || !src.key_proj || !src.value_proj ||
+        !src.norm_key || !src.norm_query || !src.norm_conv || !src.conv1d) return RAD_E_INVAL;
     /* ============================== REPLICATED UNDER TP ==============================
      *
      * The whole layer is replicated and has no collective. The table is addressed by a token hash
@@ -203,7 +206,9 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
      * joins the shards along rows and is declared first, since the encoding is looked up through
      * it. RAD_ACCESS_VOCAB: it is a vocabulary table, just not the token one. */
     const char* tn = nm.f("blk.%d.ple_ngram.weight", layer);
-    RAD_ARCH_TRY(map_concat_shards(b, tn, src.shard_prefix, src.shard_suffix, (int)c.shards, 0));
+    if (src.table) RAD_ARCH_TRY(map_copy(b, tn, src.table));
+    else RAD_ARCH_TRY(map_concat_shards(b, tn, src.shard_prefix, src.shard_suffix,
+                                        (int)c.shards, 0));
     /* Or the checkpoint's own bf16 table (102 GB) when the container holds it as shipped: the same
      * op with no scale (an absent scale means 1), still a host gather over the mapping. */
     RadEncoding te{};

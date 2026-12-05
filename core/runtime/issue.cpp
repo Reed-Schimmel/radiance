@@ -684,8 +684,11 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
         slot.rows = nc;
         RadOperand tv = RAD_B_N(t, 0, nc);
         if (rv < s.R) tv.cols = rv;
-        const RadOperand sh[5] = { x, a_s, slot, RAD_B(pool.a), tv };
-        int rc = issue_body((rad_op)sh_op, sh, 5, nc);
+        const RadOperand sh[6] = { x, a_s, slot, RAD_B(pool.a), tv,
+                                   pool.r_scale ? RAD_B(pool.r_scale) : RAD_NONE };
+        const int n_sh = (sh_op < program_->ops.size() && program_->ops[sh_op].schema &&
+                          program_->ops[sh_op].schema->n_operands >= 6) ? 6 : 5;
+        int rc = issue_body((rad_op)sh_op, sh, n_sh, nc);
         if (rc < 0) return rc;
         const RadOperand ex[5] = { tv, slot, RAD_B(pool.b), RAD_B(pool.scale), y };
         rc = issue_body((rad_op)ex_op, ex, 5, nc);
@@ -748,7 +751,10 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                 return abort_step_msg(h, js, "joining the second lane outside its window failed");
         }
     }
-    if (lane_ == 1 && names_buf) lane1_pending_ = true;
+    if (lane_ == 1) {
+        lane1_used_ = true;
+        if (names_buf) lane1_pending_ = true;
+    }
 
     /* The row's DIV on the ranged parameter held at the band's upper bound, maybe not here. */
     if (ip.ranged_div > 1 && n % ip.ranged_div != 0)
@@ -1645,6 +1651,15 @@ int rad_expert_prefetch_mark(RadCtx* c) {
 }
 int rad_expert_prefetch_step(RadCtx* c, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->xp_step(layer) : RAD_E_INVAL;
+}
+int rad_cpu_tail_on(RadCtx* c) {
+    return c && static_cast<rad::Ctx*>(c)->ct_on() ? 1 : 0;
+}
+int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) {
+    return c ? static_cast<rad::Ctx*>(c)->ct_post(d) : 0;
+}
+int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd) {
+    return c ? static_cast<rad::Ctx*>(c)->ct_merge(edn, n_embd) : RAD_E_INVAL;
 }
 
 void* rad_weight_ptr(RadCtx* c, rad_weight w) {

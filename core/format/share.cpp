@@ -41,13 +41,14 @@ int weight_share(const WeightInfo& w, const RadEncoding& enc, uint32_t rank, con
     const bool span  = w.shard_hi > 0 || w.n_part_spans > 0;
     if (whole && !w.row_order.empty()) {
         /* rad_weight_row_order: the entry's rows (a vector's elements) in the declared order, one
-         * rectangle a run of consecutive rows. */
+         * rectangle a run of consecutive rows. Multi-plane block-quantized matrices (e.g. i8 +
+         * row-wise scales) use enc_plane_rect below on every plane. */
         const bool vec = rank == 1;
         const int64_t n = vec ? VC : VR;
-        if (!single || (int64_t)w.row_order.size() != n || (vec && VR != 1))
+        if ((vec && !single) || (int64_t)w.row_order.size() != n || (vec && VR != 1))
             return refuse(fmt("a row order of %zu rows over an entry of %lld rows%s",
                               w.row_order.size(), (long long)n,
-                              single ? "" : " and several planes"));
+                              (vec && !single) ? " on a multi-plane vector" : ""));
         for (size_t i = 0; i < w.row_order.size();) {
             const int64_t r0 = w.row_order[i];
             size_t j = i + 1;

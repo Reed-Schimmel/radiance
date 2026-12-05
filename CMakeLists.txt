@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # VERSION is the server release that /version reports. The plugin ABI version is separate and is
 # read from abi/rad_abi.h below.
-project(radiance VERSION 2.5.0 LANGUAGES C CXX)
+project(radiance VERSION 2.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -339,6 +339,14 @@ endif()
 # (rad_plugin_open), so other RDNA3 cards get libr3d alone.
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libhalo/CMakeLists.txt)
   add_subdirectory(libhalo)
+endif()
+# libv20: Vega 20 / MI60 (gfx906, wave64) kernel library, built only when RAD_GPU_TARGETS names gfx906.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv20/CMakeLists.txt)
+  add_subdirectory(libv20)
+endif()
+# libcdna: the AMD CDNA (gfx908, Instinct MI100) Wave64 kernel library.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcdna/CMakeLists.txt)
+  add_subdirectory(libcdna)
 endif()
 # libavx: the production host kernels (x86 SIMD, dispatched by CPU feature), built on every x86-64.
 # Not optional: host-placed ops need a kernel other than the oracle (rad_gate_reference_kernels

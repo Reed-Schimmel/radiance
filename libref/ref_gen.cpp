@@ -213,6 +213,56 @@ int ref_rms_mod(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* Fused rms_mod + 128-wide Walsh-Hadamard rotation + grouped symmetric int8 quantisation (top
+ * 127), matching had_quant_act_i8g on the modulated norm output; `z` is optional and receives the
+ * unrotated bf16 chain when bound. */
+int ref_rms_mod_had_quant_i8g(const RadArgs* a, RadStream) {
+    if (a->n_t < 8) return RAD_E_INVAL;
+    const RadTensor *y = t_in(a, 0), *g = t_in(a, 1), *s = t_in(a, 2), *w = t_in(a, 3);
+    const RadTensor *cu = t_in(a, 4), *x = t_in(a, 5), *q = t_in(a, 6), *qs = t_in(a, 7);
+    const RadTensor *z = t_in(a, 8), *cm = t_in(a, 9);
+    if (!s || !cu || !x || !q || !qs) return RAD_E_INVAL;
+    if (q->dtype != RAD_I8) return RAD_E_DTYPE;
+    const int64_t n = p_int(a, "n", 0), grp = p_int(a, "group", 0);
+    const bool gated = p_int(a, "gated", 0) != 0;
+    const float eps = p_f32(a, "eps", 1e-6f);
+    const float wadd = p_f32(a, "wadd", 0.0f);
+    const bool once = p_int(a, "norm_once", 0) != 0;
+    const char* nk = p_str(a, "norm", "rms");
+    const bool layer = std::strcmp(nk, "layer") == 0, none = std::strcmp(nk, "none") == 0;
+    if (!layer && !none && std::strcmp(nk, "rms") != 0) return RAD_E_INVAL;
+    if (none && w) return RAD_E_INVAL;
+    if (n <= 0 || !pow2(grp) || n % grp != 0 || (gated && (!y || !g))) return RAD_E_SHAPE;
+    if (grp > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
+    const int64_t rows = rows_of(q, n), n_seq = numel(cu) - 1, ngrp = n / grp;
+    if (rows <= 0 || numel(qs) < rows * ngrp || (z && rows_of(z, n) < rows)) return RAD_E_SHAPE;
+    if (cm && (cm->dtype != RAD_I32 || numel(cm) < n_seq)) return RAD_E_SHAPE;
+    RAD_REF_TRY(rms_mod_check(y, g, s, w, x, n, n_seq, rows, gated, cm != nullptr));
+    const uint32_t dt = z ? z->dtype : x->dtype;
+    const int64_t rw = grp > 128 ? 128 : grp;
+    REF_PAR_FOR(rows * n * 8)
+    for (int64_t r = 0; r < rows; ++r) {
+        std::vector<float> o((size_t)n);
+        int64_t e = seq_of(cu, n_seq, r);
+        if (cm) e = (int64_t)ldt(cm, e);
+        rms_mod_row(y, g, s, w, x, r, e, n, eps, gated, dt, o.data(), wadd, once, layer, none);
+        if (z) {
+            const int64_t zb = rowoff(z, r, n), zs = laststride(z);
+            for (int64_t i = 0; i < n; ++i) stt(z, zb + i * zs, o[(size_t)i]);
+        }
+        const int64_t qb = rowoff(q, r, n), q_st = laststride(q);
+        const int64_t qsb = rowoff(qs, r, ngrp), qs_st = laststride(qs);
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            const int64_t k0 = gi * grp;
+            for (int64_t b = 0; b < grp; b += rw) fwht(o.data() + k0 + b, rw);
+            const float sc = q8_group([&](int64_t i) { return o[(size_t)(k0 + i)]; }, grp,
+                                      127.0f, q, qb + k0 * q_st, q_st);
+            stt(qs, qsb + gi * qs_st, sc);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ timestep_embed */
 /* y[m] = [cos(t' f_0) .. cos(t' f_{h-1}) | sin(t' f_0) .. sin(t' f_{h-1})], h = n / 2, where
  * f_i = exp(-ln(max_period) * i / h) in f32 and t' = scale * t -- or, with `round` 1, the value
@@ -392,6 +442,8 @@ int ref_flow_euler(const RadArgs* a, RadStream) {
     const RadTensor *st = t_in(a, 11);
     const RadTensor *pv = t_in(a, 12);
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
+    const int64_t renorm = p_int(a, "renorm", 0);
+    if (renorm != 0 && renorm != 1) return RAD_E_INVAL;
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, st_rows = rows_of(st, n);
     if (n_seq <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
@@ -418,11 +470,24 @@ int ref_flow_euler(const RadArgs* a, RadStream) {
             const int64_t vb = rowoff(v, b0 + k, n), vs = laststride(v);
             const int64_t nb = pr >= 0 ? rowoff(v, p0 + k, n) : 0;
             const int64_t sb = rowoff(st, L * stride + k, n), ss = laststride(st);
+            float scale = 1.0f;
+            if (renorm && pr >= 0) {
+                float nc2 = 0.0f, nm2 = 0.0f;
+                for (int64_t c = 0; c < n; ++c) {
+                    const float vc = ldt(v, vb + c * vs);
+                    const float vn = ldt(v, nb + c * vs);
+                    const float comb = round_dt(dt, vn + round_dt(dt, w * round_dt(dt, vc - vn)));
+                    nc2 += vc * vc;
+                    nm2 += comb * comb;
+                }
+                scale = std::sqrt(nc2) / std::fmax(std::sqrt(nm2), 1e-12f);
+            }
             for (int64_t c = 0; c < n; ++c) {
                 float vv = ldt(v, vb + c * vs);
                 if (pr >= 0) {
                     const float vn = ldt(v, nb + c * vs);
                     vv = round_dt(dt, vn + round_dt(dt, w * round_dt(dt, vv - vn)));
+                    if (renorm) vv = round_dt(dt, vv * scale);
                 }
                 const float x = ldt(st, sb + c * ss);
                 if (f & kPreview) {

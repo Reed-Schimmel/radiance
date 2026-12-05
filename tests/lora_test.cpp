@@ -18,6 +18,7 @@
 #include "lora_fixture.h"
 
 #include "build/rad_build.h"
+#include "format/safetensors.h"
 #include "lora/declare.h"
 #include "lora/lora.h"
 #include "lora/slots.h"
@@ -1072,6 +1073,52 @@ TEST(a_plain_gemm_over_a_transformed_weight_is_a_site) {
     CHECK_EQ(s.size(), (size_t)1);
 }
 
+/* Generator `gemm_nt_q` at `i8a8h` over an IQR trellis weight (e.g. `u4`/`u5` `fwht128`, as used
+ * by Qwen-Image-Edit-2511 IQR-V4) takes the exact same row-major `H128(x)` INT8 activation codes
+ * as `RAD_I8` `i8a8h` and must be accepted as an `fwht128_input` LoRA site. */
+TEST(generator_iqr_trellis_i8a8h_gemm_is_fwht128_lora_site) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    b.program().generator.layout = 1;
+    b.program().lora_roots.push_back({ "transformer.", { "" } });
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        if (name != "dit.blk.0.to_q.weight") return (int)RAD_E_NOTFOUND;
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_copy_str(e.transform, "fwht128");
+        e.n_planes = 2;
+        rad_enc_copy_str(e.plane[0].role, "codes");
+        e.plane[0].dtype = RAD_U4;
+        e.plane[0].kind = RAD_PLANE_TILED;
+        e.plane[0].block[0] = 1;
+        e.plane[0].block[1] = 1;
+        rad_enc_copy_str(e.plane[1].role, "scale");
+        e.plane[1].dtype = RAD_F32;
+        e.plane[1].kind = RAD_PLANE_TILED;
+        e.plane[1].block[0] = 1;
+        e.plane[1].block[1] = 0;
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    AR::map_copy(&b, "dit.blk.0.to_q.weight", "transformer.transformer_blocks.0.attn.to_q.weight");
+    RadWeightDecl d{};
+    d.dtype = RAD_U4; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+    d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+    const rad_weight wq = rad_decl_weight(&b, "dit.blk.0.to_q.weight", &d);
+    REQUIRE(wq);
+    REQUIRE(b.program().weights[wq].enc_known);
+    OpInfo op = gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wq }, { 2 }, true);
+    push_op(b, std::move(op));
+    const lora::TargetSet t{ "to_q" };
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)1);
+    CHECK(s[0].fwht128_input);
+}
+
 TEST(declare_refuses_a_model_that_does_not_generate_text) {
     const RadModelMeta meta = llama_meta();
     const RadBuildCtx ctx = ctx_for(0, 1);
@@ -1495,6 +1542,123 @@ TEST(a_matching_published_combination_wins_over_a_full_slot_table) {
     std::shared_ptr<void> missing;
     CHECK_EQ(table.acquire("different", &slot, &uid, &missing, &all_held), RAD_E_NOTFOUND);
     CHECK(all_held);
+}
+
+static lora::Site make_pack_site(int p, const std::string& mod_name, int max_rank,
+                                 int64_t K, int64_t N, bool fwht128 = false) {
+    lora::Site s;
+    s.pool = p;
+    s.weight = "blk." + std::to_string(p) + ".attn_q.weight";
+    s.max_rank = max_rank; s.R = max_rank; s.K_r = K; s.K_full = K; s.N_r = N;
+    s.fwht128_input = fwht128;
+    s.parts_resolved = true;
+    s.part_total = { N };
+    lora::SiteSource src;
+    src.module = mod_name; src.slot = 0; src.targeted = true; src.part_lo = 0; src.part_hi = 1;
+    s.sources.push_back(src);
+    lora::SitePart sp;
+    sp.module = mod_name; sp.y_col = 0; sp.src_lo = 0; sp.src_hi = N;
+    s.parts.push_back(sp);
+    return s;
+}
+
+static StTensor make_f32_st(const std::string& name, std::vector<int64_t> shape,
+                            const std::vector<float>& buf) {
+    StTensor t;
+    t.name = name; t.dtype = RAD_F32; t.dtype_str = "F32"; t.shape = std::move(shape);
+    t.bytes = buf.size() * sizeof(float);
+    t.data = reinterpret_cast<const uint8_t*>(buf.data());
+    return t;
+}
+
+TEST(parallel_pack_modules_bit_exact_across_many_sites_and_fwht128) {
+    constexpr int kPools = 64, kMaxRank = 8;
+    constexpr int64_t kK = 256, kN = 32, kRank = 4; /* 2 blocks of 128 for fwht128 */
+
+    std::vector<lora::Site> sites;
+    std::map<std::string, lora::AdModule> mods;
+    std::vector<std::vector<float>> a_bufs(kPools), b_bufs(kPools);
+    std::vector<StTensor> a_tensors(kPools), b_tensors(kPools);
+
+    for (int p = 0; p < kPools; ++p) {
+        const std::string mod_name = "model.layers." + std::to_string(p) + ".self_attn.q_proj";
+        sites.push_back(make_pack_site(p, mod_name, kMaxRank, kK, kN, p % 2 == 1));
+        if (p % 7 == 0) continue; /* exercise mixed empty/non-empty pools */
+
+        a_bufs[(size_t)p].resize((size_t)(kRank * kK));
+        for (size_t i = 0; i < a_bufs[(size_t)p].size(); ++i)
+            a_bufs[(size_t)p][i] = std::sin(0.013f * (float)(p * 97 + (int)i)) * 0.5f;
+        b_bufs[(size_t)p].resize((size_t)(kN * kRank));
+        for (size_t i = 0; i < b_bufs[(size_t)p].size(); ++i)
+            b_bufs[(size_t)p][i] = std::cos(0.017f * (float)(p * 53 + (int)i)) * 0.25f;
+
+        a_tensors[(size_t)p] = make_f32_st(mod_name + ".lora_A.weight", { kRank, kK }, a_bufs[(size_t)p]);
+        b_tensors[(size_t)p] = make_f32_st(mod_name + ".lora_B.weight", { kN, kRank }, b_bufs[(size_t)p]);
+        mods[mod_name] = { mod_name, &a_tensors[(size_t)p], &b_tensors[(size_t)p], kRank, 16.0, 1.5f + 0.01f * (float)p };
+    }
+
+    lora::AdapterInfo info;
+    std::vector<lora::PackedSite> packed;
+    std::string err;
+    REQUIRE_EQ(lora::pack_modules(sites, kMaxRank, mods, &info, &packed, &err, /*compact=*/true), RAD_OK);
+    REQUIRE_EQ(packed.size(), (size_t)kPools);
+    CHECK(info.absent.empty());
+    CHECK_EQ(info.modules.size(), mods.size());
+
+    /* Compare every pool bit-for-bit against single-site (single-threaded) packing. */
+    for (int p = 0; p < kPools; ++p) {
+        lora::Site single = sites[(size_t)p];
+        single.pool = 0;
+        std::map<std::string, lora::AdModule> one_mod;
+        auto it = mods.find(single.sources[0].module);
+        if (it != mods.end()) one_mod[it->first] = it->second;
+
+        lora::AdapterInfo one_info;
+        std::vector<lora::PackedSite> one_packed;
+        std::string one_err;
+        REQUIRE_EQ(lora::pack_modules({ single }, kMaxRank, one_mod, &one_info, &one_packed, &one_err,
+                                      /*compact=*/true),
+                   RAD_OK);
+        REQUIRE_EQ(one_packed.size(), (size_t)1);
+
+        CHECK_EQ(packed[(size_t)p].pool, p);
+        CHECK_EQ(packed[(size_t)p].empty, one_packed[0].empty);
+        CHECK_EQ(packed[(size_t)p].r_used, one_packed[0].r_used);
+        CHECK(packed[(size_t)p].a == one_packed[0].a);
+        CHECK(packed[(size_t)p].b == one_packed[0].b);
+        CHECK(packed[(size_t)p].scale == one_packed[0].scale);
+    }
+}
+
+TEST(parallel_pack_modules_reports_deterministic_first_error) {
+    constexpr int kPools = 32, kMaxRank = 8;
+    constexpr int64_t kK = 128, kN = 16, kRank = 4;
+
+    std::vector<lora::Site> sites;
+    std::map<std::string, lora::AdModule> mods;
+    std::vector<std::vector<float>> a_bufs(kPools), b_bufs(kPools);
+    std::vector<StTensor> a_tensors(kPools), b_tensors(kPools);
+
+    for (int p = 0; p < kPools; ++p) {
+        const std::string mod_name = "model.layers." + std::to_string(p) + ".self_attn.q_proj";
+        sites.push_back(make_pack_site(p, mod_name, kMaxRank, kK, kN));
+
+        /* Inject bad K on pools 5, 17, 29; deterministic first error must always be pool 5. */
+        const int64_t kc = (p == 5 || p == 17 || p == 29) ? (kK / 2) : kK;
+        a_bufs[(size_t)p].assign((size_t)(kRank * kc), 0.1f);
+        b_bufs[(size_t)p].assign((size_t)(kN * kRank), 0.1f);
+        a_tensors[(size_t)p] = make_f32_st(mod_name + ".lora_A.weight", { kRank, kc }, a_bufs[(size_t)p]);
+        b_tensors[(size_t)p] = make_f32_st(mod_name + ".lora_B.weight", { kN, kRank }, b_bufs[(size_t)p]);
+        mods[mod_name] = { mod_name, &a_tensors[(size_t)p], &b_tensors[(size_t)p], kRank, 8.0, 1.0f };
+    }
+
+    for (int iter = 0; iter < 16; ++iter) {
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        std::string err;
+        CHECK_EQ(lora::pack_modules(sites, kMaxRank, mods, &info, &packed, &err), RAD_E_SHAPE);
+        CHECK(has(err, "layers.5."));
+    }
 }
 
 RAD_TEST_MAIN()

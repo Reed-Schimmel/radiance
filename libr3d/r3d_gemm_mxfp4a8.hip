@@ -391,6 +391,188 @@ gemm_mxfp4a8_m16_kernel(const uint8_t* __restrict__ a, const float* __restrict__
     if (live && kl == 0 && m < M) y[(long long)m * y_pitch + n] = f32_to_bf16(acc);
 }
 
+/* ================================================================== the m16 row, weight-stationary */
+
+/*
+ * gemm_nt_q at mxfp4a8 for M <= 16, each weight decoded once for every activation row.
+ *
+ * A wave owns RW weight rows; its 32 lanes split K by OCP 32-block (lane l takes the chunk's blocks
+ * l, l + 32, ...). A lane loads a block's 16 code bytes and its e8 for each of its RW rows,
+ * unpacks them to f16 once, and dots them with every activation row's 32 values, so the decode
+ * is paid once a weight, not once a (weight, activation row) as in the one-row-a-lane form. The
+ * activation's chunk (kc of K for all MT rows) is decoded from E4M3 and scaled once a block, into
+ * LDS in a lane-major layout ([m][step][quad][lane], a quad eight f16), so a lane's four 16-byte
+ * reads of a block are consecutive across lanes. Each block partial is an f32 sum of f16
+ * products, scaled by its e8 and added to the lane's running sum; the lanes' sums meet in one
+ * butterfly at the end. This is a different summation order from the reference's ascending-k
+ * walk: the partials are the same 32-block terms, added per lane and then across lanes.
+ */
+constexpr int kMrowActQuads = 2048;   /* 32 KiB of LDS: MT * kc / 8 uint4 */
+
+/* Eight e2m1 codes (one dword, element 2j in the low nibble of byte j) straight to four f16 pairs
+ * in k order. Every e2m1 value is an f16 whose low byte is zero, so a code's f16 is its high byte:
+ * the magnitude's through one v_perm_b32 table, the code's bit 3 onto bit 7 as the sign, then two
+ * more v_perm_b32 per pair put the even and odd elements' bytes in the pair's high bytes. */
+#define R3D_MXFP4_F16HI_LO 0x3e3c3800u   /* 0, .5, 1, 1.5 */
+#define R3D_MXFP4_F16HI_HI 0x46444240u   /* 2, 3, 4, 6 */
+__device__ __forceinline__ void mxfp4_f16x8(uint32_t wv, uint32_t* o)
+{
+    const uint32_t ev = wv & 0x0F0F0F0Fu, od = (wv >> 4) & 0x0F0F0F0Fu;
+    const uint32_t be = __builtin_amdgcn_perm(R3D_MXFP4_F16HI_HI, R3D_MXFP4_F16HI_LO, ev & 0x07070707u)
+                        | ((ev & 0x08080808u) << 4);
+    const uint32_t bo = __builtin_amdgcn_perm(R3D_MXFP4_F16HI_HI, R3D_MXFP4_F16HI_LO, od & 0x07070707u)
+                        | ((od & 0x08080808u) << 4);
+    /* pair p = elements (2p, 2p+1): [0, be.byte p, 0, bo.byte p]; selector 0x0C is a zero byte */
+    o[0] = __builtin_amdgcn_perm(bo, be, 0x040C000Cu);
+    o[1] = __builtin_amdgcn_perm(bo, be, 0x050C010Cu);
+    o[2] = __builtin_amdgcn_perm(bo, be, 0x060C020Cu);
+    o[3] = __builtin_amdgcn_perm(bo, be, 0x070C030Cu);
+}
+
+template <int MT, int RW>
+__global__ void __launch_bounds__(kBlockThreads)
+gemm_mxfp4a8_mrow_kernel(const uint8_t* __restrict__ a, const float* __restrict__ sa, int sa_stride,
+                         const uint8_t* __restrict__ b, const uint8_t* __restrict__ e8, int e8_row,
+                         uint16_t* __restrict__ y, int M, int N, int K, int kc, int a_pitch,
+                         int y_pitch)
+{
+    __shared__ __align__(16) uint4 sAct[kMrowActQuads];
+
+    const int lane = (int)(threadIdx.x & (kWave - 1));
+    const int warp = (int)(threadIdx.x / kWave);
+    const int n0 = ((int)blockIdx.x * kWaves + warp) * RW;
+    const int steps = kc / (32 * kMX);                /* lane-steps a full chunk: kc / 1024 */
+
+    float acc[RW][MT];
+#pragma unroll
+    for (int r = 0; r < RW; ++r)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) acc[r][m] = 0.0f;
+
+    for (int k0 = 0; k0 < K; k0 += kc) {
+        const int len = (K - k0) < kc ? (K - k0) : kc;   /* a multiple of 32 */
+        const int nq = len >> 3;                          /* quads of eight a row */
+        __syncthreads();
+        for (int i = threadIdx.x; i < MT * nq; i += kBlockThreads) {
+            const int m = i / nq, c = i - m * nq;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (m < M) {
+                const int k = k0 + c * 8;
+                const uint8_t* ap = a + (long long)m * a_pitch + k;
+                const uint32_t d0 = *(const uint32_t*)ap, d1 = *(const uint32_t*)(ap + 4);
+                const float s = sa[(long long)m * sa_stride + k / kGroup];
+                uint32_t h[4];
+                r3d_e4m3x4_decode<1>(nullptr, d0, h);
+                r3d_e4m3x4_decode<1>(nullptr, d1, h + 2);
+                v = make_uint4(r3d_fold_pair(h[0], s), r3d_fold_pair(h[1], s),
+                               r3d_fold_pair(h[2], s), r3d_fold_pair(h[3], s));
+            }
+            const int bc = c >> 2, j = c & 3;             /* the block in the chunk, its quad */
+            const int st = bc >> 5, ln = bc & 31;
+            sAct[((m * steps + st) * 4 + j) * kWave + ln] = v;
+        }
+        __syncthreads();
+
+        const int nbc = len / kMX;
+        for (int st = 0; st * kWave < nbc; ++st) {
+            const int bc = st * kWave + lane;
+            if (bc >= nbc) break;
+            const int kb = k0 / kMX + bc;
+            uint32_t w[RW][16];
+            float sc[RW];
+#pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const int n = n0 + r;
+                uint4 q = make_uint4(0, 0, 0, 0);
+                sc[r] = 0.0f;
+                if (n < N) {
+                    q = *(const uint4*)(b + (long long)n * (K >> 1) + (long long)kb * 16);
+                    sc[r] = e8_scale(e8[(long long)n * e8_row + kb]);
+                }
+                const uint32_t qd[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+                for (int d = 0; d < 4; ++d) mxfp4_f16x8(qd[d], &w[r][4 * d]);
+            }
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (m >= M) break;
+                uint32_t av[16];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 t = sAct[((m * steps + st) * 4 + j) * kWave + lane];
+                    av[4 * j] = t.x; av[4 * j + 1] = t.y; av[4 * j + 2] = t.z; av[4 * j + 3] = t.w;
+                }
+#pragma unroll
+                for (int r = 0; r < RW; ++r) {
+                    float p = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e)
+                        p = dot4_f16x4(av[2 * e], av[2 * e + 1], w[r][2 * e], w[r][2 * e + 1], p);
+                    acc[r][m] = fmaf(p, sc[r], acc[r][m]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < RW; ++r)
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float v = acc[r][m];
+#pragma unroll
+            for (int o = kWave / 2; o > 0; o >>= 1) v += __shfl_xor(v, o);
+            acc[r][m] = v;
+        }
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const int n = n0 + r;
+            if (n >= N) continue;
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+                if (m < M) y[(long long)m * y_pitch + n] = f32_to_bf16(acc[r][m]);
+        }
+    }
+}
+
+/* The launch: kc the chunk of K whose MT activation rows fill the LDS (at most 4096), a multiple
+ * of 1024; RW four weight rows a wave where that still gives the card two blocks a WGP, else one. */
+static int mrow_launch(const uint8_t* a, const float* sa, int sa_stride, const uint8_t* b,
+                       const uint8_t* e8, int e8_row, uint16_t* y, int M, int N, int K, int mt,
+                       int a_pitch, int y_pitch, hipStream_t stream)
+{
+    int kc = kMrowActQuads * 8 / mt;
+    if (kc > 4096) kc = 4096;
+    int cus = 0;
+    {
+        static int s_cus = 0;
+        if (!s_cus) {
+            int dev = 0;
+            if (hipGetDevice(&dev) != hipSuccess ||
+                hipDeviceGetAttribute(&s_cus, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
+                s_cus < 1)
+                s_cus = 48;
+        }
+        cus = s_cus;
+    }
+    const bool four = mt < 16 && (N + kWaves * 4 - 1) / (kWaves * 4) >= 2 * cus;
+#define R3D_MROW(MT_, RW_)                                                                          \
+    R3D_KLAUNCH(R3D_KNAME((gemm_mxfp4a8_mrow_kernel<MT_, RW_>)),                                     \
+                dim3((N + kWaves * (RW_) - 1) / (kWaves * (RW_))), dim3(kBlockThreads), stream,      \
+                a, sa, sa_stride, b, e8, e8_row, y, M, N, K, kc, a_pitch, y_pitch)
+#define R3D_MROW_MT(MT_) do { if (four) R3D_MROW(MT_, 4); else R3D_MROW(MT_, 1); } while (0)
+    switch (mt) {
+        case 1:  R3D_MROW_MT(1);  break;
+        case 2:  R3D_MROW_MT(2);  break;
+        case 4:  R3D_MROW_MT(4);  break;
+        case 8:  R3D_MROW_MT(8);  break;
+        default: R3D_MROW(16, 1); break;
+    }
+#undef R3D_MROW_MT
+#undef R3D_MROW
+    return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
 /* ================================================================== the launchers */
 
 /* The tile's rows: the power of two that holds M, widened while its chunk (2048 / mt codes) does
@@ -424,6 +606,21 @@ extern "C" int r3d_gemm_nt_q_mxfp4a8_m16(long a, long a_scale, long b, long b_sc
     if (!e8_row) e8_row = K / kMX;
     if (e8_row < K / kMX) return -3;
     if (((uintptr_t)a & 3u) || ((uintptr_t)b & 15u)) return -5;
+
+    /* The weight-stationary row (gemm_mxfp4a8_mrow_kernel) decodes each weight once for all M
+     * activation rows; RADIANCE_R3D_MXFP4_M16_LEGACY=1 keeps the one-row-a-lane form for A/B. */
+    static const bool legacy = [] {
+        const char* e = std::getenv("RADIANCE_R3D_MXFP4_M16_LEGACY");
+        return e && e[0] == 0x31;
+    }();
+    if (!legacy)
+    {
+        int mtn = 1;
+        while (mtn < M) mtn *= 2;
+        return mrow_launch((const uint8_t*)a, (const float*)a_scale, K / kGroup, (const uint8_t*)b,
+                           (const uint8_t*)b_scale, (int)e8_row, (uint16_t*)y, M, N, K, mtn, a_ld,
+                           y_ld, (hipStream_t)stream);
+    }
 
     const dim3 grid((N + kWaves - 1) / kWaves), block(kBlockThreads);
  #define R3D_MXFP4A8_M16(MT)                                                                          \

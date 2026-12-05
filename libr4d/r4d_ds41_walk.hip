@@ -36,6 +36,7 @@
 #include <hip/hip_runtime.h>
 #include <climits>
 #include <cstdint>
+#include <type_traits>
 #include "r4d_gdn_args.h"
 #include "r4d_dflash_conv_body.h"   // r4d_bf2f, r4d_u16, r4d_u32x4, R4dV8
 #include "r4d_plugin.h"
@@ -84,17 +85,28 @@ constexpr int kStagePitch = kStageElems / 2 + 1;      // dwords a row in LDS (33
 constexpr int kStagePieces = kWalkThreads * kStageElems / 8 / kWalkThreads;   // 16-byte pieces a thread a chunk (8)
 constexpr int kStageMaxRank = 256;                    // form 1's predecessor rows in LDS (8 KB): more LDS, fewer waves
 
-template <bool STAGED>
+template <bool STAGED, bool HAS_MM>
 __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
     const float* __restrict__ logits, long lpitch, const int* __restrict__ anchor, long astride,
     const unsigned long long* __restrict__ prev, long ppitch, int world,
     const r4d_u16* __restrict__ pred, const r4d_u16* __restrict__ succ,
     unsigned long long* __restrict__ keys, long kpitch, int* __restrict__ tokens, long tpitch,
-    int S, int step, int steps, int R, int V, int N, int voff) {
+    int S, int step, int steps, int R, int V, int N, int voff, int succ_voff,
+    const void* __restrict__ mm_r, unsigned mm_r_dt, const void* __restrict__ mm_t, unsigned mm_t_dt) {
     __shared__ float su[kWalkSeqs * (STAGED ? kStageMaxRank : kWalkMaxRank)];
     __shared__ int sprev[kWalkSeqs];
     __shared__ unsigned long long sbest[kWalkSeqs * kWalkWaves];
     __shared__ unsigned sw[STAGED ? kWalkThreads * kStagePitch : 1];
+    float mr0 = 0, mr1 = 0, mr2 = 0, mr3 = 0, mt0 = 0, mt1 = 0, mt2 = 0, mt3 = 0;
+    if constexpr (HAS_MM) {
+        auto ld4 = [](const void* p, unsigned dt, int idx) -> float {
+            return dt == RAD_F32 ? ((const float*)p)[idx] : r4d_bf2f(((const r4d_u16*)p)[idx]);
+        };
+        mr0 = ld4(mm_r, mm_r_dt, 0); mr1 = ld4(mm_r, mm_r_dt, 1);
+        mr2 = ld4(mm_r, mm_r_dt, 2); mr3 = ld4(mm_r, mm_r_dt, 3);
+        mt0 = ld4(mm_t, mm_t_dt, 0); mt1 = ld4(mm_t, mm_t_dt, 1);
+        mt2 = ld4(mm_t, mm_t_dt, 2); mt3 = ld4(mm_t, mm_t_dt, 3);
+    }
     const int tid = threadIdx.x;
     const int lane = tid & 31, wave = tid >> 5;
     const int j = blockIdx.x * kWalkThreads + tid;
@@ -141,7 +153,7 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
                     const int q = p * kWalkThreads + tid, row = q >> 3, c4 = q & 7;
                     r4d_u32x4 z = { 0u, 0u, 0u, 0u };
                     if (row < nrows && c4 < n4)
-                        z = *(const r4d_u32x4*)(succ + (long)(voff + base + row) * R + c * kStageElems + c4 * 8);
+                        z = *(const r4d_u32x4*)(succ + (long)(succ_voff + base + row) * R + c * kStageElems + c4 * 8);
                     pre[p] = z;
                 }
             };
@@ -174,7 +186,7 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
                 }
             }
         } else if (live) {
-            const r4d_u16* __restrict__ w = succ + (long)(voff + j) * R;
+            const r4d_u16* __restrict__ w = succ + (long)(succ_voff + j) * R;
             /* R is a multiple of 32: four 16-byte pieces of the row in flight. */
 #pragma unroll 4
             for (int r0 = 0; r0 < R; r0 += 8) {
@@ -197,7 +209,17 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
         for (int sl = 0; sl < kWalkSeqs; ++sl) {
             if (sl < ng) {
                 unsigned long long k = 0ull;
-                if (live) k = walk_key(logits[(long)((g0 + sl) * steps + step) * lpitch + j] + acc[sl], voff + j);
+                if (live) {
+                    float v = logits[(long)((g0 + sl) * steps + step) * lpitch + j] + acc[sl];
+                    if constexpr (HAS_MM) {
+                        const float d0 = fmaxf(0.0f, mr0 - v);
+                        const float d1 = fmaxf(0.0f, v - mr1);
+                        const float d2 = fmaxf(0.0f, mr2 - v);
+                        const float d3 = fmaxf(0.0f, v - mr3);
+                        v = v + mt0 * d0 + mt1 * d1 + mt2 * d2 * d2 + mt3 * d3 * d3;
+                    }
+                    k = walk_key(v, voff + j);
+                }
                 k = walk_wave_max(k);
                 if (lane == 0) sbest[sl * kWalkWaves + wave] = k;
             }
@@ -215,7 +237,7 @@ __global__ __launch_bounds__(kWalkThreads) void dspark_walk_step_kernel(
 }  // namespace
 
 /* ------------------------------------------------------------------ plugin entry */
-enum { WK_LOGITS = 0, WK_ANCHOR, WK_PREV, WK_PRED, WK_SUCC, WK_KEYS, WK_TOKENS };
+enum { WK_LOGITS = 0, WK_ANCHOR, WK_PREV, WK_PRED, WK_SUCC, WK_KEYS, WK_TOKENS, WK_MM_R, WK_MM_T };
 
 /* An f32 [rows, 2 * width] plane read as [rows, width] u64 (a key slot is two of them): its row pitch in u64,
  * or -1. */
@@ -235,7 +257,16 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
     const RadTensor* succ = r4d_opt(a, WK_SUCC);
     const RadTensor* keys = r4d_opt(a, WK_KEYS);
     const RadTensor* tokens = r4d_opt(a, WK_TOKENS);
-    if (!logits || !anchor || !pred || !succ || !tokens) return R4D_NO(RAD_E_INVAL);
+    const RadTensor* mm_r = r4d_opt(a, WK_MM_R);
+    const RadTensor* mm_t = r4d_opt(a, WK_MM_T);
+    if (!logits || !anchor || !pred || !succ || !tokens || ((mm_r == nullptr) != (mm_t == nullptr)))
+        return R4D_NO(RAD_E_INVAL);
+    if (mm_r) {
+        auto mm_ok = [](const RadTensor* t) {
+            return (t->dtype == RAD_F32 || t->dtype == RAD_BF16) && r4d_contig(t) && r4d_numel(t) >= 4;
+        };
+        if (!mm_ok(mm_r) || !mm_ok(mm_t)) return R4D_NO(RAD_E_SHAPE);
+    }
 
     const long long step = r4d_geti_or(a, "step", -1), steps = r4d_geti_or(a, "steps", 0);
     const long long R = r4d_geti_or(a, "rank", 0), V = r4d_geti_or(a, "n_vocab", 0);
@@ -244,7 +275,8 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
     /* form 0: a thread reads its own succ row (16-byte pieces); 1: the block's rows staged through LDS as whole lines.
      * The same fma chain a id, the same bits. */
     const long long form = r4d_geti_or(a, "form", 0);
-    if (form < 0 || form > 1) return R4D_NO(RAD_E_INVAL);
+    const long long succ_sharded = r4d_geti_or(a, "succ_sharded", 0);
+    if (form < 0 || form > 1 || succ_sharded < 0 || succ_sharded > 1) return R4D_NO(RAD_E_INVAL);
     if (steps < 1 || steps > INT_MAX || step < 0 || step > steps || R < 32 || R > kWalkMaxRank || R % 32 ||
         V < 1 || V > INT_MAX - 1 || N < 0 || voff < 0 || voff + N > V || world < 1 || world > 64 || astride < 1)
         return R4D_NO(RAD_E_INVAL);
@@ -254,9 +286,11 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
     if (S < 1 || S > INT_MAX / steps || tpitch < steps) return R4D_NO(RAD_E_SHAPE);
     if (anchor->dtype != RAD_I32 || !r4d_contig(anchor) || r4d_numel(anchor) < (S - 1) * astride + 1)
         return R4D_NO(RAD_E_SHAPE);
+    const long long succ_rows = succ_sharded ? N : V;
     if (pred->dtype != RAD_BF16 || succ->dtype != RAD_BF16 || !r4d_contig(pred) || !r4d_contig(succ) ||
-        r4d_numel(pred) < V * R || r4d_numel(succ) < V * R || ((uintptr_t)succ->data & 15))
+        r4d_numel(pred) < V * R || r4d_numel(succ) < succ_rows * R || ((uintptr_t)succ->data & 15))
         return R4D_NO(RAD_E_SHAPE);
+    const int succ_voff = succ_sharded ? 0 : (int)voff;
     long long ppitch = 0, kpitch = 0, lpitch = 0;
     if (step > 0 && (ppitch = wk_u64_plane(prev, S, 2 * world)) < 0) return R4D_NO(RAD_E_SHAPE);
     if (step < steps) {
@@ -271,17 +305,24 @@ extern "C" int r4d_rad_dspark_walk_step(const RadArgs* a, RadStream stream) {
     const unsigned long long* pv = step > 0 ? (const unsigned long long*)prev->data : nullptr;
     unsigned long long* ks = step < steps ? (unsigned long long*)keys->data : nullptr;
     /* form 1 holds the predecessor rows of a rank up to 256 (DeepSeek-V4.1's); past it form 0 runs, the same bits */
-    if (form == 1 && R <= kStageMaxRank)
-        hipLaunchKernelGGL(dspark_walk_step_kernel<true>, dim3(blocks), dim3(kWalkThreads), 0, (hipStream_t)stream,
+    const bool staged = form == 1 && R <= kStageMaxRank;
+    const bool has_mm = mm_r != nullptr && step < steps;
+    auto launch = [&](auto st_tag, auto mm_tag) {
+        constexpr bool ST = decltype(st_tag)::value;
+        constexpr bool MM = decltype(mm_tag)::value;
+        hipLaunchKernelGGL((dspark_walk_step_kernel<ST, MM>), dim3(blocks), dim3(kWalkThreads), 0, (hipStream_t)stream,
                            lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world,
                            (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
                            (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,
-                           (int)voff);
-    else
-        hipLaunchKernelGGL(dspark_walk_step_kernel<false>, dim3(blocks), dim3(kWalkThreads), 0, (hipStream_t)stream,
-                           lg, (long)lpitch, (const int*)anchor->data, (long)astride, pv, (long)ppitch, (int)world,
-                           (const r4d_u16*)pred->data, (const r4d_u16*)succ->data, ks, (long)kpitch,
-                           (int*)tokens->data, (long)tpitch, (int)S, (int)step, (int)steps, (int)R, (int)V, (int)N,
-                           (int)voff);
+                           (int)voff, succ_voff, mm_r ? mm_r->data : nullptr, mm_r ? mm_r->dtype : 0u,
+                           mm_t ? mm_t->data : nullptr, mm_t ? mm_t->dtype : 0u);
+    };
+    if (staged) {
+        if (has_mm) launch(std::true_type{}, std::true_type{});
+        else        launch(std::true_type{}, std::false_type{});
+    } else {
+        if (has_mm) launch(std::false_type{}, std::true_type{});
+        else        launch(std::false_type{}, std::false_type{});
+    }
     return R4D_RAW((int)hipGetLastError());
 }

@@ -40,19 +40,21 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
             s.push_back((float)v);
         }
     }
-    if (d.dyn_shift) {
-        const double m = (d.max_shift - d.base_shift) / (double)(d.max_seq - d.base_seq);
-        const double b = d.base_shift - m * (double)d.base_seq;
-        const double mu = (double)tokens * m + b;
-        const float  e = d.shift_exp ? (float)std::exp(mu) : (float)mu;
-        for (float& t : s) t = e / (e + (1.0f / t - 1.0f));
-    } else {
-        const float sh = (float)d.shift;
-        for (float& t : s) t = sh * t / (1.0f + (sh - 1.0f) * t);
-    }
-    if (d.shift_terminal > 0 && !s.empty()) {
-        const float scale = (1.0f - s.back()) / (float)(1.0 - d.shift_terminal);
-        for (float& t : s) t = 1.0f - ((1.0f - t) / scale);
+    if (fixed.empty()) {
+        if (d.dyn_shift) {
+            const double m = (d.max_shift - d.base_shift) / (double)(d.max_seq - d.base_seq);
+            const double b = d.base_shift - m * (double)d.base_seq;
+            const double mu = (double)tokens * m + b;
+            const float  e = d.shift_exp ? (float)std::exp(mu) : (float)mu;
+            for (float& t : s) t = e / (e + (1.0f / t - 1.0f));
+        } else {
+            const float sh = (float)d.shift;
+            for (float& t : s) t = sh * t / (1.0f + (sh - 1.0f) * t);
+        }
+        if (d.shift_terminal > 0 && d.shift_terminal < 1.0 && !s.empty() && s.back() < 1.0f) {
+            const float scale = (1.0f - s.back()) / (float)(1.0 - d.shift_terminal);
+            for (float& t : s) t = 1.0f - ((1.0f - t) / scale);
+        }
     }
     s.push_back(0.0f);
     return s;
@@ -390,6 +392,8 @@ StagedMedia stage_media(const mm::PromptMedia& pm, int64_t patch_dim, uint16_t* 
             const int64_t a = it.patch_at(s), e = it.patch_at(s + 1);
             cu[st.n_seg + 1] = (int32_t)(st.n_patch + e);
             st.max_seg = std::max<int32_t>(st.max_seg, (int32_t)(e - a));
+            st.seg_h.push_back(it.seg_h(s));
+            st.seg_w.push_back(it.seg_w(s));
             ++st.n_seg;
         }
         st.n_patch += it.n_patch;

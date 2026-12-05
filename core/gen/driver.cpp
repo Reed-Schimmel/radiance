@@ -220,15 +220,30 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                         (int64_t)r->outfill.x + r->outfill.w > r->width ||
                         (int64_t)r->outfill.y + r->outfill.h > r->height))
         return no("the outfill reference does not fit its destination");
+    int64_t ref_tok_sum = 0;
+    int64_t px = 0;
+    for (const Pixels& p : r->refs) {
+        if (grounded_joint_ &&
+            (p.w <= 0 || p.h <= 0 || p.w % d.latent_scale || p.h % d.latent_scale ||
+             (d.vit_ref_area <= 0 && (p.w > r->width || p.h > r->height)) ||
+             (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels))
+            return no("the reference picture does not fit the latent grid");
+        px += (int64_t)p.w * p.h;
+        ref_tok_sum += (int64_t)(p.w / d.latent_scale) * (p.h / d.latent_scale);
+    }
     for (const Branch* b : { &r->pos, &r->neg }) {
         if (b == &r->neg && !r->has_neg) continue;
         if (d.aux_tokens && (b->aux.empty() || (int64_t)b->aux.size() > d.aux_max_tokens))
             return no("the prompt is " + std::to_string(b->aux.size()) + " tokens to the "
                       "model's second tokenizer, which reads 1.." +
                       std::to_string(d.aux_max_tokens));
-        if (grounded_joint_ && (int64_t)b->tokens.size() - b->n_drop >
-                                   decl_.cond_rows - decl_.max_refs * decl_.max_tokens)
-            return no("the prompt with its pictures exceeds the conditioning token limit");
+        if (grounded_joint_) {
+            const int64_t txt_tok = (int64_t)b->tokens.size() - b->n_drop;
+            const bool over = d.vit_ref_area > 0
+                                  ? (txt_tok + ref_tok_sum > decl_.cond_rows)
+                                  : (txt_tok > decl_.cond_rows - decl_.max_refs * decl_.max_tokens);
+            if (over) return no("the prompt with its pictures exceeds the conditioning token limit");
+        }
         if ((int64_t)b->tokens.size() > max_tok_)
             return no("the prompt is " + std::to_string(b->tokens.size()) + " tokens with its "
                       "pictures; a conditioning pass carries " + std::to_string(max_tok_));
@@ -239,14 +254,6 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
             return no("the pictures are " + std::to_string(np) + " patches together and a "
                       "conditioning pass encodes " + std::to_string(max_enc_) +
                       " (--mm-max-patches)");
-    }
-    int64_t px = 0;
-    for (const Pixels& p : r->refs) {
-        if (grounded_joint_ && (p.w <= 0 || p.h <= 0 || p.w % d.latent_scale ||
-                                p.h % d.latent_scale || p.w > r->width || p.h > r->height ||
-                                (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels))
-            return no("the reference picture does not fit the latent grid");
-        px += (int64_t)p.w * p.h;
     }
     if (r->inpaint) px += (int64_t)r->inp_src.w * r->inp_src.h;
     if (px > max_px_) return no("the pictures are larger than the staging holds");
@@ -447,6 +454,9 @@ void Driver::finish_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int ste
         B.enc_coord = nullptr;
         B.enc_n_seg = 0;
         B.enc_cu = nullptr;
+        B.enc_max_seg = 0;
+        B.enc_seg_h = nullptr;
+        B.enc_seg_w = nullptr;
         K.group = (rad_kvgroup)kv_group_;
         K.slot_mapping = reg_[R_SLOT].used > 0 ? dptr<int32_t>(ri, R_SLOT) : nullptr;
         K.block_table = dptr<int32_t>(ri, R_BT);
@@ -678,6 +688,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
      * for the life of the pass. */
     host_bidi_ = c.lay.bidi;
     host_px_ = pxh;
+    host_enc_seg_h_ = std::move(sm.seg_h);
+    host_enc_seg_w_ = std::move(sm.seg_w);
     /* The joint layout's conditioning goes to every lane of the request. */
     host_lanes_ = inp || joint() ? j.lanes : std::vector<int32_t>{};
     /* The lanes on the device too: an op copies the inpainting latent and mask into each. */
@@ -705,6 +717,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
         B.enc_n_seg = sm.n_seg;
         B.enc_cu = sm.n_seg ? dptr<int32_t>(ri, R_ENCCU) : nullptr;
         B.enc_max_seg = sm.max_seg;
+        B.enc_seg_h = sm.n_seg ? host_enc_seg_h_.data() : nullptr;
+        B.enc_seg_w = sm.n_seg ? host_enc_seg_w_.data() : nullptr;
         B.gen = RAD_GEN_PASS_COND;
         kout_[rr].block_table_pitch = (int64_t)bt.size();
         G = RadGenBatch{};

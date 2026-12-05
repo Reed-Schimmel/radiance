@@ -151,24 +151,30 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
     return RAD_OK;
 }
 
-int swiglu_clamped_impl(const RadArgs* a, bool post_clamp) {
+int swiglu_clamped_impl(const RadArgs* a, bool post_clamp, bool oss = false) {
     if (!have(a, 2)) return RAD_E_INVAL;
     const auto &gu = a->t[0], &y = a->t[1];
     const int64_t n = p_int(a, "n", 0);
     const float limit = p_f32(a, "limit", 0);
-    if (n < 1 || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 || y.rank != 2 || !gu.data ||
-        !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n ||
-        y.shape[1] != n)
+    const float alpha = oss ? p_f32(a, "alpha", 0) : 1.0f;
+    if (n < 1 || !std::isfinite(limit) || limit <= 0 || !std::isfinite(alpha) || alpha <= 0 ||
+        gu.rank != 2 || y.rank != 2 || !gu.data || !y.data || y.shape[0] < 1 ||
+        gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n || y.shape[1] != n)
         return RAD_E_SHAPE;
 #pragma omp parallel for schedule(static)
     for (int64_t r = 0; r < y.shape[0]; ++r)
         for (int64_t i = 0; i < n; ++i) {
             const int64_t b = rowoff(&gu, r, 2 * n), s = laststride(&gu);
             const float raw = ldt(&gu, b + i * s);
-            const float g = post_clamp ? std::min(act_silu(raw), limit)
-                                       : act_silu(std::min(raw, limit));
             const float u = std::clamp(ldt(&gu, b + (n + i) * s), -limit, limit);
-            stt(&y, rowoff(&y, r, n) + i * laststride(&y), g * u);
+            float g;
+            if (oss) {
+                const float cg = std::min(raw, limit);
+                g = cg / (1.0f + ref_exp(-alpha * cg));
+            } else {
+                g = post_clamp ? std::min(act_silu(raw), limit) : act_silu(std::min(raw, limit));
+            }
+            stt(&y, rowoff(&y, r, n) + i * laststride(&y), g * (oss ? u + 1.0f : u));
         }
     return RAD_OK;
 }
@@ -229,6 +235,41 @@ int ref_swiglu_step(const RadArgs* a, RadStream) { return swiglu_clamped_impl(a,
 
 /* GLM clamps the gate only above, but clamps the up branch on both sides. */
 int ref_swiglu_clamped(const RadArgs* a, RadStream) { return swiglu_clamped_impl(a, false); }
+
+/* GPT-OSS clamped SwiGLU: (clamp(up, -limit, limit) + 1) * min(gate, limit) * sigmoid(alpha * min(gate, limit)). */
+int ref_swiglu_oss(const RadArgs* a, RadStream) { return swiglu_clamped_impl(a, false, true); }
+
+/* Per-expert bias add over expert-sorted MoE rows: for each expert e in [0, n_expert), every row
+ * r in [expert_offset[e], expert_offset[e + 1]) adds bias[e, :] in f32 and rounds once to y. */
+int ref_moe_bias_add(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const auto &y = a->t[0], &bias = a->t[1], &off = a->t[2];
+    const int64_t N = p_int(a, "N", 0), ne = p_int(a, "n_expert", 0);
+    if (N < 1 || ne < 1 || !y.data || !bias.data || !off.data || y.rank != 2 || bias.rank != 2 ||
+        y.shape[0] < 1 || y.shape[1] != N || bias.shape[0] != ne || bias.shape[1] != N ||
+        numel(&off) < ne + 1)
+        return RAD_E_SHAPE;
+    const int64_t rows = y.shape[0];
+    int64_t prev = 0;
+    for (int64_t e = 0; e <= ne; ++e) {
+        const int64_t v = ld_int(off.dtype, off.data, offlin(&off, e));
+        if (v < prev || v > rows) return RAD_E_SHAPE;
+        prev = v;
+    }
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t r0 = ld_int(off.dtype, off.data, offlin(&off, e));
+        const int64_t r1 = ld_int(off.dtype, off.data, offlin(&off, e + 1));
+        if (r0 >= r1) continue;
+        const int64_t bb = rowoff(&bias, e, N), bs = laststride(&bias);
+#pragma omp parallel for schedule(static)
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t yb = rowoff(&y, r, N), ys = laststride(&y);
+            for (int64_t j = 0; j < N; ++j)
+                stt(&y, yb + j * ys, ldt(&y, yb + j * ys) + ldt(&bias, bb + j * bs));
+        }
+    }
+    return RAD_OK;
+}
 
 /* router_scored_topk_vl: router_scored_topk with a per-row bias swap. HF's MoE gate swaps its
  * correction bias for `bias_vl` on image-span tokens (image_mask in model.py's MoEGate.forward);

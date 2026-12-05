@@ -1021,6 +1021,24 @@ int rad_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spit
 int rad_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     return dev()->memset_async(dst, value, bytes, s);
 }
+int rad_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* src,
+                            int64_t spitch, int src_dtype, int64_t n, int64_t height,
+                            RadStream s) {
+    if (dst_dtype == src_dtype) {
+        const int64_t w = rad_dtype_bytes((uint32_t)src_dtype, n);
+        if (w <= 0 && n > 0) {
+            rad::device_set_error("rad_memcpy_2d_cvt_async: dtype %d has no element size",
+                                  src_dtype);
+            return RAD_E_INVAL;
+        }
+        return rad_memcpy_2d_async(dst, dpitch, src, spitch, w, height, s);
+    }
+    if (const auto f = dev()->memcpy_2d_cvt_async)
+        return f(dst, dpitch, dst_dtype, src, spitch, src_dtype, n, height, s);
+    rad::device_set_error("rad_memcpy_2d_cvt_async: the %s backend does not convert on a copy",
+                          dev()->name);
+    return RAD_E_UNSUPPORTED;
+}
 int rad_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
                             const RadCopyRange* ranges, int n, RadStream s) {
     return dev()->memcpy_ranges_async(dst, src, prefix, ranges, n, s);

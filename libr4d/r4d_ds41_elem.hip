@@ -18,6 +18,7 @@
 // which is the correctly rounded value glibc returns in all but near-tie cases.
 #include "r4d.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -30,6 +31,19 @@
 #include <type_traits>
 
 namespace {
+
+/* R4D_EMIT of a kernel template's chained instantiation (r4d_chain.h) when `chain`, else its
+ * plain one: the kernel is spelled with CH for its last parameter. */
+#define R4D_CH_EMIT(chain, ...)                                                                    \
+    ((chain) ? [&] { using CH = r4dchain; return R4D_EMIT(__VA_ARGS__); }()                        \
+             : [&] { using CH = R4dUnchained; return R4D_EMIT(__VA_ARGS__); }())
+
+/* The engine asked for a chained launch and the step is at a decode height. A kernel whose threads
+ * return early keeps its body in a *_run function, so every block reaches r4d_chain_done. The
+ * waits are r4d_chain_wait_vec where tests/chain_scalar_audit.py finds no scalar load behind it. */
+bool ds_chain(const RadArgs* a, long rows) {
+    return r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
+}
 
 /* ==================================================================== libref's scalar rules */
 
@@ -421,13 +435,16 @@ unsigned grid_rows(long rows) { return (unsigned)(rows < 65535 ? rows : 65535); 
 
 /* ==================================================================== token_map */
 
+template <class CH>
 __global__ __launch_bounds__(256) void token_map_kernel(const int32_t* ids, long is,
                                                         const int32_t* tab, long ts, int32_t* y,
                                                         long ys, long M, long nv) {
+    if (CH::on) r4d_chain_wait_vec();
     for (long m = (long)blockIdx.x * 256 + threadIdx.x; m < M; m += (long)gridDim.x * 256) {
         const long id = ids[m * is];
         y[m * ys] = id < 0 || id >= nv ? -1 : tab[id * ts];
     }
+    if (CH::on) r4d_chain_done();
 }
 
 int token_map_body(const RadArgs* a, RadStream stream) {
@@ -441,21 +458,24 @@ int token_map_body(const RadArgs* a, RadStream stream) {
     long is, ts, ys;
     if (!lin_step(x, &is) || !lin_step(tab, &ts) || !lin_step(y, &ys)) return R4D_NO(RAD_E_SHAPE);
     const long blocks = (M + 255) / 256;
-    return R4D_EMIT(stream, token_map_kernel, dim3((unsigned)(blocks < 65535 ? blocks : 65535)),
-                    dim3(256), 0, (const int32_t*)x.data, is, (const int32_t*)tab.data, ts,
-                    (int32_t*)y.data, ys, M, nv);
+    return R4D_CH_EMIT(ds_chain(a, M), stream, token_map_kernel<CH>,
+                       dim3((unsigned)(blocks < 65535 ? blocks : 65535)), dim3(256), 0,
+                       (const int32_t*)x.data, is, (const int32_t*)tab.data, ts, (int32_t*)y.data,
+                       ys, M, nv);
 }
 
 /* ==================================================================== stream_gate_add
  * One workgroup a (row, stream): the three sums over the stream's n values (a lane's strided
  * partial, the wave butterfly, the eight waves in order), the gate on one lane, then the write. */
 
+template <class CH>
 __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, long hp,
                                                           const uint16_t* k, long kp,
                                                           const uint16_t* v, long vp,
                                                           const float* w, long wst, uint16_t* out,
                                                           long op, int n, long rows, float eps,
                                                           float ge, const int32_t* mask) {
+    if (CH::on) r4d_chain_wait();
     __shared__ float red[3][8];
     __shared__ float gate_s;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, s = blockIdx.x;
@@ -506,6 +526,7 @@ __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, lon
         for (int i = tid; i < n; i += 256) orow[i] = ds_bf16(ds_bf(hr[i]) + g * ds_bf(vr[i]));
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
 int stream_gate_body(const RadArgs* a, RadStream stream) {
@@ -525,21 +546,21 @@ int stream_gate_body(const RadArgs* a, RadStream stream) {
         rad_tensor_numel(&w) != hc * n || !(w.rank == 1 || rad_tensor_is_contiguous(&w)))
         return R4D_NO(RAD_E_SHAPE);
     const int32_t* mask = a->n_t >= 6 && a->t[5].data ? (const int32_t*)a->t[5].data : nullptr;
-    return R4D_EMIT(stream, stream_gate_kernel, dim3((unsigned)hc, grid_rows(rows)), dim3(256), 0,
-                    (const uint16_t*)h.data, (long)h.stride[0], (const uint16_t*)k.data,
-                    (long)k.stride[0], (const uint16_t*)v.data, (long)v.stride[0],
-                    (const float*)w.data, last_stride(w), (uint16_t*)out.data, (long)out.stride[0],
-                    (int)n, rows, eps, ge, mask);
+    return R4D_CH_EMIT(ds_chain(a, rows), stream, stream_gate_kernel<CH>,
+                       dim3((unsigned)hc, grid_rows(rows)), dim3(256), 0, (const uint16_t*)h.data,
+                       (long)h.stride[0], (const uint16_t*)k.data, (long)k.stride[0],
+                       (const uint16_t*)v.data, (long)v.stride[0], (const float*)w.data,
+                       last_stride(w), (uint16_t*)out.data, (long)out.stride[0], (int)n, rows, eps,
+                       ge, mask);
 }
 
 /* ==================================================================== rope_rows
  * One thread a rotated pair of a row, rows over grid.y. */
 
-__global__ __launch_bounds__(256) void rope_rows_kernel(uint16_t* x, long xp, const float* cs,
-                                                        long cp, long cst, const int32_t* pos,
-                                                        long ps, long M, long tab_rows, int hd,
-                                                        int half, int off, int pairs, int gptj,
-                                                        float sign) {
+#define DS_ROPE_ROWS_PARAMS                                                                        \
+    uint16_t* x, long xp, const float* cs, long cp, long cst, const int32_t* pos, long ps, long M, \
+    long tab_rows, int hd, int half, int off, int pairs, int gptj, float sign
+__device__ __forceinline__ void rope_rows_run(DS_ROPE_ROWS_PARAMS) {
     const int q = blockIdx.x * 256 + threadIdx.x;
     if (q >= pairs) return;
     const int hh = q / half, i = q - hh * half;
@@ -554,6 +575,13 @@ __global__ __launch_bounds__(256) void rope_rows_kernel(uint16_t* x, long xp, co
         row[ib] = ds_bf16(va * s + vb * c);
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void rope_rows_kernel(DS_ROPE_ROWS_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    rope_rows_run(x, xp, cs, cp, cst, pos, ps, M, tab_rows, hd, half, off, pairs, gptj, sign);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_ROPE_ROWS_PARAMS
 
 int rope_rows_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
@@ -576,11 +604,12 @@ int rope_rows_body(const RadArgs* a, RadStream stream) {
         rad_tensor_numel(&pos) != M || !lin_step(pos, &ps))
         return R4D_NO(RAD_E_SHAPE);
     const long half = rot / 2, pairs = nh * half;
-    return R4D_EMIT(stream, rope_rows_kernel, dim3((unsigned)((pairs + 255) / 256), grid_rows(M)),
-                    dim3(256), 0, (uint16_t*)x.data, (long)x.stride[0], (const float*)cs.data,
-                    (long)cs.stride[0], (long)cs.stride[1], (const int32_t*)pos.data, ps, M,
-                    (long)cs.shape[0], (int)hd, (int)half, (int)off, (int)pairs, gptj ? 1 : 0,
-                    inv ? -1.0f : 1.0f);
+    return R4D_CH_EMIT(ds_chain(a, M), stream, rope_rows_kernel<CH>,
+                       dim3((unsigned)((pairs + 255) / 256), grid_rows(M)), dim3(256), 0,
+                       (uint16_t*)x.data, (long)x.stride[0], (const float*)cs.data,
+                       (long)cs.stride[0], (long)cs.stride[1], (const int32_t*)pos.data, ps, M,
+                       (long)cs.shape[0], (int)hd, (int)half, (int)off, (int)pairs, gptj ? 1 : 0,
+                       inv ? -1.0f : 1.0f);
 }
 
 /* ==================================================================== quant_roundtrip
@@ -634,9 +663,10 @@ __device__ __forceinline__ float roundtrip(float v, float scale, int fmt) {
     return ds_e2m1_rt(ds_clamp(v / scale, -6.0f, 6.0f)) * scale;
 }
 
-template <int B>
+template <int B, class CH>
 __global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, long xp, int n, long rows,
                                                           int fmt, int sc) {
+    if (CH::on) r4d_chain_wait_vec();
     const int col = blockIdx.x * 256 + threadIdx.x;
     const bool in = col < n;
     for (long r = blockIdx.y; r < rows; r += gridDim.y) {
@@ -647,10 +677,12 @@ __global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, long xp, 
         const float amax = r4d_xor_max<B>(a);
         if (in) row[col] = ds_bf16(roundtrip(v, block_scale(amax, fmt, sc), fmt));
     }
+    if (CH::on) r4d_chain_done();
 }
 
-__global__ __launch_bounds__(256) void quant_serial_kernel(uint16_t* x, long xp, int n, int block,
-                                                           long rows, int fmt, int sc) {
+#define DS_QUANT_SERIAL_PARAMS                                                                     \
+    uint16_t* x, long xp, int n, int block, long rows, int fmt, int sc
+__device__ __forceinline__ void quant_serial_run(DS_QUANT_SERIAL_PARAMS) {
     const int b = blockIdx.x * 256 + threadIdx.x;
     if (b >= n / block) return;
     for (long r = blockIdx.y; r < rows; r += gridDim.y) {
@@ -661,6 +693,13 @@ __global__ __launch_bounds__(256) void quant_serial_kernel(uint16_t* x, long xp,
         for (int i = 0; i < block; ++i) p[i] = ds_bf16(roundtrip(ds_bf(p[i]), s, fmt));
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void quant_serial_kernel(DS_QUANT_SERIAL_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    quant_serial_run(x, xp, n, block, rows, fmt, sc);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_QUANT_SERIAL_PARAMS
 
 int quant_rt_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 1 || !a->t[0].data) return RAD_E_INVAL;
@@ -686,10 +725,11 @@ int quant_rt_body(const RadArgs* a, RadStream stream) {
     uint16_t* xd = (uint16_t*)x.data;
     const long xp = (long)x.stride[0];
     const dim3 grid((unsigned)((n + 255) / 256), grid_rows(rows));
+    const bool chain = ds_chain(a, rows);
 #define QRT_GROUP(B)                                                                               \
     case B:                                                                                        \
-        return R4D_EMIT(stream, quant_group_kernel<B>, grid, dim3(256), 0, xd, xp, (int)n, rows,   \
-                        fmt, sc)
+        return R4D_CH_EMIT(chain, stream, (quant_group_kernel<B, CH>), grid, dim3(256), 0, xd, xp, \
+                           (int)n, rows, fmt, sc)
     switch (block) {
         QRT_GROUP(1);
         QRT_GROUP(2);
@@ -701,8 +741,9 @@ int quant_rt_body(const RadArgs* a, RadStream stream) {
     }
 #undef QRT_GROUP
     const long nb = n / block;
-    return R4D_EMIT(stream, quant_serial_kernel, dim3((unsigned)((nb + 255) / 256), grid_rows(rows)),
-                    dim3(256), 0, xd, xp, (int)n, (int)block, rows, fmt, sc);
+    return R4D_CH_EMIT(chain, stream, quant_serial_kernel<CH>,
+                       dim3((unsigned)((nb + 255) / 256), grid_rows(rows)), dim3(256), 0, xd, xp,
+                       (int)n, (int)block, rows, fmt, sc);
 }
 
 /* ==================================================================== mhc_mix
@@ -893,10 +934,11 @@ __device__ __forceinline__ void mix_finish(const float (&d)[(HC * (HC + 2) + 32)
 // the whole call.
 constexpr int kMixSteps = 8;
 
-template <int HC, int R, int WV, int TS>
+template <int HC, int R, int WV, int TS, class CH>
 __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, long hp,
                                                             const float* fn, long fp, float* part,
                                                             int width, int chunks, long rows) {
+    if (CH::on) r4d_chain_wait_vec();
     constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
     const int c0 = chunk * kMixCols;
@@ -969,11 +1011,13 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
             }
         }
     }
+    if (CH::on) r4d_chain_done();
 }
 
+#define DS_MIX_FINISH_PARAMS                                                                       \
+    const float* part, int chunks, MixOut o, long rows
 template <int HC>
-__global__ __launch_bounds__(128) void mix_finish_kernel(const float* part, int chunks, MixOut o,
-                                                         long rows) {
+__device__ __forceinline__ void mix_finish_run(DS_MIX_FINISH_PARAMS) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32, CU = 32;
     const int lane = threadIdx.x & 31;
     const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -1014,11 +1058,19 @@ __global__ __launch_bounds__(128) void mix_finish_kernel(const float* part, int 
     }
     mix_finish<HC>(d, lane, row, o, pr);
 }
+template <int HC, class CH>
+__global__ __launch_bounds__(128) void mix_finish_kernel(DS_MIX_FINISH_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    mix_finish_run<HC>(part, chunks, o, rows);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_MIX_FINISH_PARAMS
 
 // Without scratch: one wave a row, the chunks in order, the same partials and the same sums.
+#define DS_MIX_FUSED_PARAMS                                                                        \
+    const uint16_t* h, long hp, const float* fn, long fp, int chunks, MixOut o, long rows
 template <int HC>
-__global__ __launch_bounds__(128) void mix_fused_kernel(const uint16_t* h, long hp, const float* fn,
-                                                        long fp, int chunks, MixOut o, long rows) {
+__device__ __forceinline__ void mix_fused_run(DS_MIX_FUSED_PARAMS) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32;
     const int lane = threadIdx.x & 31;
     const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -1043,13 +1095,20 @@ __global__ __launch_bounds__(128) void mix_fused_kernel(const uint16_t* h, long 
     }
     mix_finish<HC>(d, lane, row, o, pr);
 }
+template <int HC, class CH>
+__global__ __launch_bounds__(128) void mix_fused_kernel(DS_MIX_FUSED_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    mix_fused_run<HC>(h, hp, fn, fp, chunks, o, rows);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_MIX_FUSED_PARAMS
 
 long mix_chunks(long width) { return (width + kMixCols - 1) / kMixCols; }
 
 
 template <int HC>
 int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const MixOut& o, long rows,
-             void* scratch, int64_t scratch_bytes) {
+             void* scratch, int64_t scratch_bytes, bool chain) {
     constexpr int MIX = HC * (HC + 2);
     const long chunks = mix_chunks(o.width);
     const int64_t need = (int64_t)rows * chunks * (MIX + 1) * (int64_t)sizeof(float);
@@ -1060,21 +1119,21 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight.
         constexpr int RB = HC <= 4 ? 8 : HC <= 6 ? 4 : 2, RM = RB < 4 ? RB : 4;
 #define MIX_SPLIT(RS, TS)                                                                          \
-    R4D_EMIT(stream, (mix_split_kernel<HC, RS, 8, TS>),                                            \
-             dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0,            \
-             (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                    \
-             (long)fn.stride[0], part, o.width, (int)chunks, rows)
+    R4D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                              \
+                dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0,         \
+                (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                 \
+                (long)fn.stride[0], part, o.width, (int)chunks, rows)
         const int rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
                        : rows <= 24 ? MIX_SPLIT(RM, 4)
                                     : MIX_SPLIT(RB, 4);
 #undef MIX_SPLIT
         if (rc < 0) return rc;
-        return R4D_EMIT(stream, mix_finish_kernel<HC>, dim3(fin), dim3(128), 0, (const float*)part,
-                        (int)chunks, o, rows);
+        return R4D_CH_EMIT(chain, stream, (mix_finish_kernel<HC, CH>), dim3(fin), dim3(128), 0,
+                           (const float*)part, (int)chunks, o, rows);
     }
-    return R4D_EMIT(stream, mix_fused_kernel<HC>, dim3(fin), dim3(128), 0, (const uint16_t*)h.data,
-                    (long)h.stride[0], (const float*)fn.data, (long)fn.stride[0], (int)chunks, o,
-                    rows);
+    return R4D_CH_EMIT(chain, stream, (mix_fused_kernel<HC, CH>), dim3(fin), dim3(128), 0,
+                       (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,
+                       (long)fn.stride[0], (int)chunks, o, rows);
 }
 
 bool mix_params(const RadArgs* a, long* n, long* hc, long* iters, float* eps, float* heps) {
@@ -1124,14 +1183,15 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
     o.iters = (int)iters;
     o.eps = eps;
     o.heps = heps;
+    const bool chain = ds_chain(a, rows);
     switch (hc) {
-        case 2: return mix_emit<2>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 3: return mix_emit<3>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 4: return mix_emit<4>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 5: return mix_emit<5>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 6: return mix_emit<6>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 7: return mix_emit<7>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
-        case 8: return mix_emit<8>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes);
+        case 2: return mix_emit<2>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, chain);
+        case 3: return mix_emit<3>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, chain);
+        case 4: return mix_emit<4>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, chain);
+        case 5: return mix_emit<5>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, chain);
+        case 6: return mix_emit<6>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, chain);
+        case 7: return mix_emit<7>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, chain);
+        case 8: return mix_emit<8>(stream, h, fn, o, rows, a->scratch, a->scratch_bytes, chain);
         default: return R4D_NO(RAD_E_SHAPE);
     }
 }
@@ -1139,9 +1199,10 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
 /* ==================================================================== mhc_collapse
  * One column a thread (eight with 16-byte rows), the streams summed from zero in order. */
 
-__global__ __launch_bounds__(256) void collapse_kernel(const uint16_t* h, long hp, const float* pre,
-                                                       long pp, long ps, uint16_t* x, long xp,
-                                                       int n, int hc, long rows) {
+#define DS_COLLAPSE_PARAMS                                                                         \
+    const uint16_t* h, long hp, const float* pre, long pp, long ps, uint16_t* x, long xp, int n,   \
+    int hc, long rows
+__device__ __forceinline__ void collapse_run(DS_COLLAPSE_PARAMS) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
     for (long r = blockIdx.y; r < rows; r += gridDim.y) {
@@ -1150,11 +1211,18 @@ __global__ __launch_bounds__(256) void collapse_kernel(const uint16_t* h, long h
         x[r * xp + i] = ds_bf16(v);
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void collapse_kernel(DS_COLLAPSE_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    collapse_run(h, hp, pre, pp, ps, x, xp, n, hc, rows);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_COLLAPSE_PARAMS
 
-__global__ __launch_bounds__(256) void collapse_vec_kernel(const uint16_t* h, long hp,
-                                                           const float* pre, long pp, long ps,
-                                                           uint16_t* x, long xp, int n, int hc,
-                                                           long rows) {
+#define DS_COLLAPSE_VEC_PARAMS                                                                     \
+    const uint16_t* h, long hp, const float* pre, long pp, long ps, uint16_t* x, long xp, int n,   \
+    int hc, long rows
+__device__ __forceinline__ void collapse_vec_run(DS_COLLAPSE_VEC_PARAMS) {
     const int i = (blockIdx.x * 256 + threadIdx.x) * 8;
     if (i >= n) return;
     for (long r = blockIdx.y; r < rows; r += gridDim.y) {
@@ -1173,6 +1241,13 @@ __global__ __launch_bounds__(256) void collapse_vec_kernel(const uint16_t* h, lo
         *reinterpret_cast<uint4*>(x + r * xp + i) = uint4{ o[0], o[1], o[2], o[3] };
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void collapse_vec_kernel(DS_COLLAPSE_VEC_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    collapse_vec_run(h, hp, pre, pp, ps, x, xp, n, hc, rows);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_COLLAPSE_VEC_PARAMS
 
 int mhc_collapse_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
@@ -1189,25 +1264,28 @@ int mhc_collapse_body(const RadArgs* a, RadStream stream) {
     const auto al16 = [](const RadTensor& t) {
         return ((uintptr_t)t.data & 15) == 0 && t.stride[0] % 8 == 0;
     };
+    const bool chain = ds_chain(a, rows);
     if (n % 8 == 0 && al16(h) && al16(x))
-        return R4D_EMIT(stream, collapse_vec_kernel,
-                        dim3((unsigned)((n / 8 + 255) / 256), grid_rows(rows)), dim3(256), 0,
-                        (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,
-                        (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,
-                        (long)x.stride[0], (int)n, (int)hc, rows);
-    return R4D_EMIT(stream, collapse_kernel, dim3((unsigned)((n + 255) / 256), grid_rows(rows)),
-                    dim3(256), 0, (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,
-                    (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data, (long)x.stride[0],
-                    (int)n, (int)hc, rows);
+        return R4D_CH_EMIT(chain, stream, collapse_vec_kernel<CH>,
+                           dim3((unsigned)((n / 8 + 255) / 256), grid_rows(rows)), dim3(256), 0,
+                           (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,
+                           (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,
+                           (long)x.stride[0], (int)n, (int)hc, rows);
+    return R4D_CH_EMIT(chain, stream, collapse_kernel<CH>,
+                       dim3((unsigned)((n + 255) / 256), grid_rows(rows)), dim3(256), 0,
+                       (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,
+                       (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,
+                       (long)x.stride[0], (int)n, (int)hc, rows);
 }
 
 /* ==================================================================== softmax_pool
  * One thread a (entry, channel): the max, the exp sum and the weighted sum over the entry's rows,
  * each in row order; the exp is recomputed for the third pass (the same value). */
 
-__global__ __launch_bounds__(256) void softmax_pool_kernel(const float* st, long sp, uint16_t* out,
-                                                           long op, const int32_t* page, long pgs,
-                                                           int n, int ratio, long W) {
+#define DS_SOFTMAX_POOL_PARAMS                                                                     \
+    const float* st, long sp, uint16_t* out, long op, const int32_t* page, long pgs, int n,        \
+    int ratio, long W
+__device__ __forceinline__ void softmax_pool_run(DS_SOFTMAX_POOL_PARAMS) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= n) return;
     for (long w = blockIdx.y; w < W; w += gridDim.y) {
@@ -1222,6 +1300,13 @@ __global__ __launch_bounds__(256) void softmax_pool_kernel(const float* st, long
         out[w * op + c] = ds_bf16(acc);
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void softmax_pool_kernel(DS_SOFTMAX_POOL_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    softmax_pool_run(st, sp, out, op, page, pgs, n, ratio, W);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_SOFTMAX_POOL_PARAMS
 
 int softmax_pool_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 2 || !a->t[0].data || !a->t[1].data) return RAD_E_INVAL;
@@ -1239,19 +1324,20 @@ int softmax_pool_body(const RadArgs* a, RadStream stream) {
     if (!mat(st, RAD_F32, W * ratio, 2 * n) || !mat(out, RAD_BF16, W, n) ||
         (page && !lin_step(*page, &pgs)))
         return R4D_NO(RAD_E_SHAPE);
-    return R4D_EMIT(stream, softmax_pool_kernel, dim3((unsigned)((n + 255) / 256), grid_rows(W)),
-                    dim3(256), 0, (const float*)st.data, (long)st.stride[0], (uint16_t*)out.data,
-                    (long)out.stride[0], page ? (const int32_t*)page->data : nullptr, pgs, (int)n,
-                    (int)ratio, W);
+    return R4D_CH_EMIT(ds_chain(a, W), stream, softmax_pool_kernel<CH>,
+                       dim3((unsigned)((n + 255) / 256), grid_rows(W)), dim3(256), 0,
+                       (const float*)st.data, (long)st.stride[0], (uint16_t*)out.data,
+                       (long)out.stride[0], page ? (const int32_t*)page->data : nullptr, pgs,
+                       (int)n, (int)ratio, W);
 }
 
 /* ==================================================================== entry_store
  * One thread an element; a block's n values land at pg * n as libref writes them. */
 
-__global__ __launch_bounds__(256) void entry_store_kernel(const uint16_t* x, long xp,
-                                                          const int32_t* page, long pgs,
-                                                          uint16_t* cache, long blocks, int n,
-                                                          long W) {
+#define DS_ENTRY_STORE_PARAMS                                                                      \
+    const uint16_t* x, long xp, const int32_t* page, long pgs, uint16_t* cache, long blocks,       \
+    int n, long W
+__device__ __forceinline__ void entry_store_run(DS_ENTRY_STORE_PARAMS) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
     for (long w = blockIdx.y; w < W; w += gridDim.y) {
@@ -1260,13 +1346,20 @@ __global__ __launch_bounds__(256) void entry_store_kernel(const uint16_t* x, lon
         cache[pg * n + i] = ds_bf16(ds_bf(x[w * xp + i]));
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void entry_store_kernel(DS_ENTRY_STORE_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    entry_store_run(x, xp, page, pgs, cache, blocks, n, W);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_ENTRY_STORE_PARAMS
 
 /* format e4m3_e4m3_16 / e4m3_ue8m0_32: one thread a block of an entry packs it with
  * rad_kv_fp8.h's own code (libref's bytes); the entry's last thread zeroes its padding. */
-__global__ __launch_bounds__(256) void entry_store_fp8_kernel(const uint16_t* x, long xp,
-                                                              const int32_t* page, long pgs,
-                                                              uint8_t* cache, long blocks, int n,
-                                                              long ne, int f, long W) {
+#define DS_ENTRY_STORE_FP8_PARAMS                                                                  \
+    const uint16_t* x, long xp, const int32_t* page, long pgs, uint8_t* cache, long blocks, int n, \
+    long ne, int f, long W
+__device__ __forceinline__ void entry_store_fp8_run(DS_ENTRY_STORE_FP8_PARAMS) {
     const int nb = (int)rad_kvf_block(f), nblk = n / nb;
     const int b = blockIdx.x * 256 + threadIdx.x;
     if (b >= nblk) return;
@@ -1284,6 +1377,13 @@ __global__ __launch_bounds__(256) void entry_store_fp8_kernel(const uint16_t* x,
             for (long i = n + nblk; i < ne; ++i) e[i] = 0;
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void entry_store_fp8_kernel(DS_ENTRY_STORE_FP8_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    entry_store_fp8_run(x, xp, page, pgs, cache, blocks, n, ne, f, W);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_ENTRY_STORE_FP8_PARAMS
 
 int entry_store_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
@@ -1301,18 +1401,19 @@ int entry_store_body(const RadArgs* a, RadStream stream) {
     const long W = x.shape[0];
     long pgs;
     if (!mat(x, RAD_BF16, W, n) || !lin_step(page, &pgs)) return R4D_NO(RAD_E_SHAPE);
+    const bool chain = ds_chain(a, W);
     if (f) {
         if (!rad_tensor_is_contiguous(&cache)) return R4D_NO(RAD_E_SHAPE);
         const long nblk = n / rad_kvf_block(f);
-        return R4D_EMIT(stream, entry_store_fp8_kernel, dim3((unsigned)((nblk + 255) / 256), grid_rows(W)),
-                        dim3(256), 0, (const uint16_t*)x.data, (long)x.stride[0],
-                        (const int32_t*)page.data, pgs, (uint8_t*)cache.data, (long)cache.shape[0],
-                        (int)n, ne, f, W);
+        return R4D_CH_EMIT(chain, stream, entry_store_fp8_kernel<CH>,
+                           dim3((unsigned)((nblk + 255) / 256), grid_rows(W)), dim3(256), 0,
+                           (const uint16_t*)x.data, (long)x.stride[0], (const int32_t*)page.data,
+                           pgs, (uint8_t*)cache.data, (long)cache.shape[0], (int)n, ne, f, W);
     }
-    return R4D_EMIT(stream, entry_store_kernel, dim3((unsigned)((n + 255) / 256), grid_rows(W)),
-                    dim3(256), 0, (const uint16_t*)x.data, (long)x.stride[0],
-                    (const int32_t*)page.data, pgs, (uint16_t*)cache.data, (long)cache.shape[0],
-                    (int)n, W);
+    return R4D_CH_EMIT(chain, stream, entry_store_kernel<CH>,
+                       dim3((unsigned)((n + 255) / 256), grid_rows(W)), dim3(256), 0,
+                       (const uint16_t*)x.data, (long)x.stride[0], (const int32_t*)page.data, pgs,
+                       (uint16_t*)cache.data, (long)cache.shape[0], (int)n, W);
 }
 
 /* ==================================================================== router_scored_topk
@@ -1345,11 +1446,12 @@ __device__ __forceinline__ unsigned long long ds_wave_max_u64(unsigned long long
     return b;
 }
 
-template <int OWN, int SCORE, bool VariableLen = false>
-__global__ __launch_bounds__(128) void router_scored_kernel(
-    const float* logits, long lp, const float* bias, long bp, const float* bias_vl, long bpv,
-    const int32_t* mask, long mp, int32_t* ids, long ip, float* weights, long wp, long m, int ne,
-    int k, int norm, float factor) {
+#define DS_ROUTER_SCORED_PARAMS                                                                    \
+    const float* logits, long lp, const float* bias, long bp, const float* bias_vl, long bpv,      \
+    const int32_t* mask, long mp, int32_t* ids, long ip, float* weights, long wp, long m, int ne,  \
+    int k, int norm, float factor
+template <int OWN, int SCORE, bool VariableLen>
+__device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
     const int lane = threadIdx.x & 31;
     const long r = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= m) return;
@@ -1435,18 +1537,29 @@ __global__ __launch_bounds__(128) void router_scored_kernel(
         weights[r * wp + lane] = chosen * mult;
     }
 }
+template <int OWN, int SCORE, bool VariableLen, class CH>
+__global__ __launch_bounds__(128) void router_scored_kernel(DS_ROUTER_SCORED_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    router_scored_run<OWN, SCORE, VariableLen>(logits, lp, bias, bp, bias_vl, bpv, mask, mp, ids, ip,
+                                               weights, wp, m, ne, k, norm, factor);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_ROUTER_SCORED_PARAMS
 
 template <int SCORE, bool VariableLen = false>
 int router_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias,
                 const float* bias_vl, long bpv, const int32_t* mask, long mp,
-                const RadTensor& ids, const RadTensor& w, int ne, int k, int norm, float factor) {
+                const RadTensor& ids, const RadTensor& w, int ne, int k, int norm, float factor,
+                bool asked) {
     const long m = lg.shape[0];
     const dim3 grid((unsigned)((m + 3) / 4));
+    const bool chain = asked && r4d_chain_rows_ok(m);
 #define ROUTER(OWN)                                                                                \
-    return R4D_EMIT(stream, (router_scored_kernel<OWN, SCORE, VariableLen>), grid, dim3(128), 0,   \
-                    (const float*)lg.data, (long)lg.stride[0], (const float*)bias.data,            \
-                    (long)bias.stride[0], bias_vl, bpv, mask, mp, (int32_t*)ids.data,              \
-                    (long)ids.stride[0], (float*)w.data, (long)w.stride[0], m, ne, k, norm, factor)
+    return R4D_CH_EMIT(chain, stream, (router_scored_kernel<OWN, SCORE, VariableLen, CH>), grid,     \
+                       dim3(128), 0, (const float*)lg.data, (long)lg.stride[0],                    \
+                       (const float*)bias.data, (long)bias.stride[0], bias_vl, bpv, mask, mp,      \
+                       (int32_t*)ids.data, (long)ids.stride[0], (float*)w.data, (long)w.stride[0], \
+                       m, ne, k, norm, factor)
     if (ne <= 128) ROUTER(4);
     if (ne <= 256) ROUTER(8);
     if (ne <= 384) ROUTER(12);
@@ -1476,16 +1589,17 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
     if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || ids.dtype != RAD_I32 || w.dtype != RAD_F32)
         return R4D_NO(RAD_E_DTYPE);
     if (lg.stride[1] != 1 || ids.stride[1] != 1 || w.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     switch (score) {
         case kSigmoid:
             return router_emit<kSigmoid>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w, (int)ne,
-                                         (int)k, norm, factor);
+                                         (int)k, norm, factor, ch);
         case kSqrtSoftplus:
             return router_emit<kSqrtSoftplus>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w,
-                                              (int)ne, (int)k, norm, factor);
+                                              (int)ne, (int)k, norm, factor, ch);
         default:
             return router_emit<kSoftmax>(stream, lg, bias, nullptr, 0, nullptr, 0, ids, w, (int)ne,
-                                         (int)k, norm, factor);
+                                         (int)k, norm, factor, ch);
     }
 }
 
@@ -1496,10 +1610,10 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
 template <int SCORE>
 int router_vl_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias,
                    const RadTensor& vl, const RadTensor& mask, const RadTensor& ids,
-                   const RadTensor& w, int ne, int k, int norm, float factor) {
+                   const RadTensor& w, int ne, int k, int norm, float factor, bool asked) {
     return router_emit<SCORE, true>(stream, lg, bias, (const float*)vl.data, (long)vl.stride[0],
                                     (const int32_t*)mask.data, (long)mask.stride[0], ids, w, ne, k,
-                                    norm, factor);
+                                    norm, factor, asked);
 }
 
 int router_scored_vl_body(const RadArgs* a, RadStream stream) {
@@ -1527,23 +1641,25 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
         ids.dtype != RAD_I32 || w.dtype != RAD_F32 || mask.dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
     if (lg.stride[1] != 1 || ids.stride[1] != 1 || w.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
     switch (score) {
         case kSigmoid:
             return router_vl_emit<kSigmoid>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k, norm,
-                                            factor);
+                                            factor, ch);
         case kSqrtSoftplus:
             return router_vl_emit<kSqrtSoftplus>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k,
-                                                 norm, factor);
+                                                 norm, factor, ch);
         default:
             return router_vl_emit<kSoftmax>(stream, lg, bias, vl, mask, ids, w, (int)ne, (int)k, norm,
-                                            factor);
+                                            factor, ch);
     }
 }
 
-__global__ __launch_bounds__(256) void embed_planes_kernel(
-    const int32_t* tok, long ts, const uint8_t* codes, long rb, uint32_t cdt, const void* scale,
-    uint32_t sdt, long sp, long ss, const void* table, uint32_t tdt, uint16_t* x, long xp, int E,
-    int G, long V, long voff, float mult, long M) {
+#define DS_EMBED_PLANES_PARAMS                                                                     \
+    const int32_t* tok, long ts, const uint8_t* codes, long rb, uint32_t cdt, const void* scale,   \
+    uint32_t sdt, long sp, long ss, const void* table, uint32_t tdt, uint16_t* x, long xp, int E,  \
+    int G, long V, long voff, float mult, long M
+__device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= E) return;
     for (long m = blockIdx.y; m < M; m += gridDim.y) {
@@ -1566,6 +1682,14 @@ __global__ __launch_bounds__(256) void embed_planes_kernel(
         x[m * xp + i] = ds_bf16(val);
     }
 }
+template <class CH>
+__global__ __launch_bounds__(256) void embed_planes_kernel(DS_EMBED_PLANES_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    embed_planes_run(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G, V, voff,
+        mult, M);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_EMBED_PLANES_PARAMS
 
 bool float_plane_dt(uint32_t dt) {
     return dt == RAD_F32 || dt == RAD_F16 || dt == RAD_BF16 || dt == RAD_F8E4M3 || dt == RAD_E8M0;
@@ -1610,11 +1734,12 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
     }
     long ts;
     if (rad_tensor_numel(&tok) < M || !lin_step(tok, &ts)) return R4D_NO(RAD_E_SHAPE);
-    return R4D_EMIT(stream, embed_planes_kernel, dim3((unsigned)((E + 255) / 256), grid_rows(M)),
-                    dim3(256), 0, (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb, cdt,
-                    (const void*)sc.data, sc.dtype, (long)sc.stride[0], (long)sc.stride[1],
-                    tab ? (const void*)tb.data : nullptr, tab ? tb.dtype : 0u, (uint16_t*)x.data,
-                    xp, (int)E, (int)G, V, voff, mult, M);
+    return R4D_CH_EMIT(ds_chain(a, M), stream, embed_planes_kernel<CH>,
+                       dim3((unsigned)((E + 255) / 256), grid_rows(M)), dim3(256), 0,
+                       (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb, cdt,
+                       (const void*)sc.data, sc.dtype, (long)sc.stride[0], (long)sc.stride[1],
+                       tab ? (const void*)tb.data : nullptr, tab ? tb.dtype : 0u,
+                       (uint16_t*)x.data, xp, (int)E, (int)G, V, voff, mult, M);
 }
 
 /* ==================================================================== fused chains
@@ -1686,11 +1811,12 @@ __device__ __forceinline__ void fz_quant_serial(const uint16_t* buf, uint16_t* y
 
 /* rmsnorm_rope_roundtrip: one workgroup a row (rmsnorm's grid and width); the row passes between
  * the steps through LDS as the bf16 each step stores. */
+#define DS_NORM_ROPE_RT_PARAMS                                                                     \
+    const uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w,                     \
+    uint16_t* __restrict__ y, uint32_t y_ld, uint32_t n, float eps, float wadd, float mult,        \
+    uint32_t M, FzRope r, int block, int fmt, int sc
 template <bool WF32, uint32_t THR>
-__global__ __launch_bounds__(THR) void norm_rope_rt_kernel(
-    const uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w,
-    uint16_t* __restrict__ y, uint32_t y_ld, uint32_t n, float eps, float wadd, float mult,
-    uint32_t M, FzRope r, int block, int fmt, int sc) {
+__device__ __forceinline__ void norm_rope_rt_run(DS_NORM_ROPE_RT_PARAMS) {
     extern __shared__ uint16_t fz_row[];
     __shared__ float lds[THR / kFzWave];
     const uint32_t m = blockIdx.x;
@@ -1758,13 +1884,21 @@ __global__ __launch_bounds__(THR) void norm_rope_rt_kernel(
         default: fz_quant_serial(fz_row, yr, (int)n, block, THR, fmt, sc); break;
     }
 }
+template <bool WF32, uint32_t THR, class CH>
+__global__ __launch_bounds__(THR) void norm_rope_rt_kernel(DS_NORM_ROPE_RT_PARAMS) {
+    if (CH::on) r4d_chain_wait_vec();
+    norm_rope_rt_run<WF32, THR>(x, x_ld, w, y, y_ld, n, eps, wadd, mult, M, r, block, fmt, sc);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_NORM_ROPE_RT_PARAMS
 
 /* rope_rows_roundtrip, in place: quant_group_kernel's grid (a thread a column, rows over grid.y);
  * a rotated column takes its gptj partner (the other lane of its even/odd pair, the same wave)
  * by a shuffle, forms its half of rope_rows' pair and rounds it as rope_rows stores it. */
-template <int B>
+template <int B, class CH>
 __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int n, long rows,
                                                       FzRope r, int fmt, int sc) {
+    if (CH::on) r4d_chain_wait_vec();
     const int col = blockIdx.x * 256 + threadIdx.x;
     const bool in = col < n;
     const int hh = col / r.hd, d = col - hh * r.hd - r.off;
@@ -1788,6 +1922,7 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int 
         const float amax = r4d_xor_max<B>(a);
         if (in) row[col] = ds_bf16(roundtrip(v, block_scale(amax, fmt, sc), fmt));
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* mhc_collapse_rmsnorm: rmsnorm's grid and width. A thread owns columns i = tid + k*THR (the norm's
@@ -1797,11 +1932,12 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int 
  * the row is one batch (n <= kFzCols * THR: DeepSeek-V4.1's decode rows) the collapsed values and
  * gains stay in registers across the barrier, else the second pass re-reads what this thread stored
  * (as add_rmsnorm_body), so no barrier between. HCM: streams loaded a column (4 or 8, hc <= HCM). */
+#define DS_COLLAPSE_NORM_PARAMS                                                                    \
+    const uint16_t* __restrict__ h, long hp, const float* __restrict__ pre, long pp, long pst,     \
+    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y, \
+    uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M
 template <bool WF32, uint32_t THR, int HCM>
-__global__ __launch_bounds__(THR) void collapse_norm_kernel(
-    const uint16_t* __restrict__ h, long hp, const float* __restrict__ pre, long pp, long pst,
-    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
-    uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M) {
+__device__ __forceinline__ void collapse_norm_run(DS_COLLAPSE_NORM_PARAMS) {
     __shared__ float lds[THR / kFzWave];
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
@@ -1866,18 +2002,27 @@ __global__ __launch_bounds__(THR) void collapse_norm_kernel(
         }
     }
 }
+template <bool WF32, uint32_t THR, int HCM, class CH>
+__global__ __launch_bounds__(THR) void collapse_norm_kernel(DS_COLLAPSE_NORM_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    collapse_norm_run<WF32, THR, HCM>(h, hp, pre, pp, pst, x, x_ld, w, y, y_ld, n, hc, eps, wadd,
+        mult, M);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_COLLAPSE_NORM_PARAMS
 
 /* mhc_post_collapse_rmsnorm: collapse_norm_kernel with mhc_post in front, column-local. For each of
  * its columns a thread forms every output stream k as mhc_post_kernel does (from zero, comb[j][k] *
  * h[j] over the source streams in order, then + post[k] * x, f32_to_bf16), stores it, and collapses
  * the stored values (collapse_kernel's sum over k, ds_bf16); the norm is collapse_norm_kernel's. */
+#define DS_POST_COLLAPSE_NORM_PARAMS                                                               \
+    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,            \
+    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,            \
+    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,         \
+    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y, \
+    uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M
 template <bool WF32, uint32_t THR, int HCM>
-__global__ __launch_bounds__(THR) void post_collapse_norm_kernel(
-    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,
-    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,
-    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,
-    uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
-    uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M) {
+__device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PARAMS) {
     __shared__ float lds[THR / kFzWave];
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
@@ -1960,6 +2105,14 @@ __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(
         }
     }
 }
+template <bool WF32, uint32_t THR, int HCM, class CH>
+__global__ __launch_bounds__(THR) void post_collapse_norm_kernel(DS_POST_COLLAPSE_NORM_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    post_collapse_norm_run<WF32, THR, HCM>(xin, xp, h, hp, post, ptp, comb, cbp, out, op, pre, pp,
+        pst, x, x_ld, w, y, y_ld, n, hc, eps, wadd, mult, M);
+    if (CH::on) r4d_chain_done();
+}
+#undef DS_POST_COLLAPSE_NORM_PARAMS
 
 // quant_rt_body's format and scale names.
 bool fz_quant_fmt(const RadArgs* a, int* fmt, int* sc) {
@@ -2038,11 +2191,13 @@ int norm_rope_rt_body(const RadArgs* a, RadStream stream) {
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     const int thr = r4d_act_threads((int)M, (int)n);
     const uint32_t lds = (uint32_t)(n * sizeof(uint16_t));
-#define FZ_NRQ(WF, T)                                                                             \
-    R4D_EMIT(stream, (norm_rope_rt_kernel<WF, T>), dim3(r4d_cliff_rows((uint32_t)M, 1, T / kFzWave)), \
-             dim3(T), lds, (const uint16_t*)x.data, (uint32_t)x_ld, (const void*)w.data,          \
-             (uint16_t*)y.data, (uint32_t)y.stride[0], (uint32_t)n, eps, wadd, mult, (uint32_t)M, \
-             r, (int)block, fmt, sc)
+    const bool chain = ds_chain(a, (long)M);
+#define FZ_NRQ(WF, T)                                                                              \
+    R4D_CH_EMIT(chain, stream, (norm_rope_rt_kernel<WF, T, CH>),                                   \
+                dim3(r4d_cliff_rows((uint32_t)M, 1, T / kFzWave)), dim3(T), lds,                   \
+                (const uint16_t*)x.data, (uint32_t)x_ld, (const void*)w.data, (uint16_t*)y.data,   \
+                (uint32_t)y.stride[0], (uint32_t)n, eps, wadd, mult, (uint32_t)M, r, (int)block,   \
+                fmt, sc)
 #define FZ_NRQ_W(WF)                                                                              \
     return thr == 1024 ? FZ_NRQ(WF, 1024) : thr == 512 ? FZ_NRQ(WF, 512) : FZ_NRQ(WF, 256)
     if (w.dtype == RAD_F32) FZ_NRQ_W(true);
@@ -2089,9 +2244,11 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
     const dim3 grid((unsigned)((n + 255) / 256), grid_rows(M));
     uint16_t* xd = (uint16_t*)x.data;
     const long xp = (long)x.stride[0];
+    const bool chain = ds_chain(a, M);
 #define FZ_RRT(B)                                                                                  \
     case B:                                                                                        \
-        return R4D_EMIT(stream, rope_rt_kernel<B>, grid, dim3(256), 0, xd, xp, (int)n, M, r, fmt, sc)
+        return R4D_CH_EMIT(chain, stream, (rope_rt_kernel<B, CH>), grid, dim3(256), 0, xd, xp,     \
+                           (int)n, M, r, fmt, sc)
     switch (block) {
         FZ_RRT(1);
         FZ_RRT(2);
@@ -2129,13 +2286,14 @@ int collapse_norm_body(const RadArgs* a, RadStream stream) {
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     const int thr = r4d_act_threads((int)rows, (int)n);
+    const bool chain = ds_chain(a, rows);
 #define FZ_CN(WF, T, HM)                                                                           \
-    R4D_EMIT(stream, (collapse_norm_kernel<WF, T, HM>),                                            \
-             dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                     \
-             (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,                   \
-             (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data, (uint32_t)x.stride[0],   \
-             (const void*)w.data, (uint16_t*)y.data, (uint32_t)y_ld, (uint32_t)n, (int)hc, eps,    \
-             wadd, mult, (uint32_t)rows)
+    R4D_CH_EMIT(chain, stream, (collapse_norm_kernel<WF, T, HM, CH>),                              \
+                dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                  \
+                (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,                \
+                (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,                       \
+                (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data, (uint32_t)y_ld,     \
+                (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
 #define FZ_CN_T(WF, HM)                                                                            \
     return thr == 1024 ? FZ_CN(WF, 1024, HM) : thr == 512 ? FZ_CN(WF, 512, HM) : FZ_CN(WF, 256, HM)
 #define FZ_CN_W(WF)                                                                                \
@@ -2176,15 +2334,16 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
     const float eps = (float)r4d_getf(a, "eps", 1e-6), wadd = (float)r4d_getf(a, "wadd", 0.0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     const int thr = r4d_act_threads((int)rows, (int)n);
+    const bool chain = ds_chain(a, rows);
 #define FZ_PCN(WF, T, HM)                                                                          \
-    R4D_EMIT(stream, (post_collapse_norm_kernel<WF, T, HM>),                                       \
-             dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                     \
-             (const uint16_t*)xi.data, (long)xi.stride[0], (const uint16_t*)h.data,                \
-             (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                         \
-             (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],      \
-             (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,  \
-             (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data, (uint32_t)y_ld,        \
-             (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
+    R4D_CH_EMIT(chain, stream, (post_collapse_norm_kernel<WF, T, HM, CH>),                         \
+                dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                  \
+                (const uint16_t*)xi.data, (long)xi.stride[0], (const uint16_t*)h.data,             \
+                (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                      \
+                (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],   \
+                (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1],                  \
+                (uint16_t*)x.data, (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data,  \
+                (uint32_t)y_ld, (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
 #define FZ_PCN_T(WF, HM)                                                                           \
     return thr == 1024 ? FZ_PCN(WF, 1024, HM) : thr == 512 ? FZ_PCN(WF, 512, HM) : FZ_PCN(WF, 256, HM)
 #define FZ_PCN_W(WF)                                                                               \

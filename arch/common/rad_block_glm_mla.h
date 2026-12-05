@@ -12,7 +12,10 @@
  * every rank already, so the split needs no other exchange. The gather moves half the bytes of
  * the head form's all-reduce, and the attention loads each key once for all 64 heads of a row.
  * The price is the three projections at full width on every rank (126 MB a layer); RowsWire::q
- * unset declares neither them nor the form. */
+ * unset declares neither them nor the form. q_a and kv_a are two bf16 weights over the same
+ * normed input, so where the kernel library has the fused op they are one `gemm_nt_multi` launch
+ * (an encoded q_a/kv_a keeps the two linears); the normalized latent and its paged store are one
+ * `rmsnorm_kv_store` launch (a streamed group keeps the two ops). */
 #ifndef RAD_BLOCK_GLM_MLA_H
 #define RAD_BLOCK_GLM_MLA_H
 #include "rad_linear.h"
@@ -141,11 +144,19 @@ struct GlmMla {
     int layer = 0;
     rad_kvgroup kv = 0;
     LinearQ q_a{}, kv_a{}, q_b{}, output{};
+    /* The fused q_a + kv_a projection: one `gemm_nt_multi` over the normed input where the kernel
+     * library declares it. The two linears above are then unused and the fallback. */
+    rad_op op_project = 0;
+    rad_weight w_q_a = 0, w_kv_a = 0;
     NormQuant q_norm{};
     QuantAct attn_quant{};
     MlaLatent core{};
     rad_weight q_gain = 0, kv_gain = 0;
     rad_op op_kv_norm = 0, op_store = 0, op_store_stream = 0, op_resolve = 0, op_ar = 0;
+    /* The fused normalized-latent store: rmsnorm(kv_raw) into `latent`, then its two halves into
+     * the cache, in one launch where the kernel library declares it. The norm and store above are
+     * then unused for a non-streamed step and the fallback. */
+    rad_op op_kv_store = 0;
     LinearQ rows_q_b{}, rows_output{};
     QuantAct rows_quant{};
     rad_weight rows_kv_b = 0;
@@ -162,11 +173,43 @@ struct GlmMla {
             w.attn.x != w.core.out)
             return RAD_E_INVAL;
         const auto wg = grp_layer(l);
-        RAD_ARCH_TRY(q_a.declare(b, nm, g, nm.f("blk.%d.attn_q_a", l), 1536, 4096, RAD_SHARD_NONE,
-                                 wg, { nm.ckpt("%s.q_a_proj.weight", prefix) }, w.input, w.q_raw));
-        RAD_ARCH_TRY(kv_a.declare(b, nm, g, nm.f("blk.%d.attn_kv_a", l), 512, 4096, RAD_SHARD_NONE,
-                                  wg, { nm.ckpt("%s.kv_a_proj_with_mqa.weight", prefix) }, w.input,
-                                  w.kv_raw));
+        /* q_a and kv_a are two plain-bf16 projections over the same normed input; where the
+         * kernel library has `gemm_nt_multi` they are one launch. The probe maps each weight's
+         * name; an encoded (fp8 or int8) weight keeps the two linears, whose own formats are
+         * unchanged. */
+        const char* qb = nm.f("blk.%d.attn_q_a", l);
+        const char* kb = nm.f("blk.%d.attn_kv_a", l);
+        RAD_ARCH_TRY(q_a.probe(b, nm, g, qb, { nm.ckpt("%s.q_a_proj.weight", prefix) }));
+        RAD_ARCH_TRY(kv_a.probe(b, nm, g, kb, { nm.ckpt("%s.kv_a_proj_with_mqa.weight", prefix) }));
+        RadEncoding qe{}, ke{};
+        const bool q_known = weight_enc(b, nm.f("%s.weight", qb), &qe);
+        const bool k_known = weight_enc(b, nm.f("%s.weight", kb), &ke);
+        const auto plain_bf16 = [](bool known, const RadEncoding& e) {
+            return !known ||
+                   (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16);
+        };
+        if (rad_op_declared(b, "gemm_nt_multi") && plain_bf16(q_known, qe) &&
+            plain_bf16(k_known, ke)) {
+            w_q_a = decl_w(b, nm.f("%s.weight", qb), RAD_BF16, { 1536, 4096 }, RAD_ACCESS_PER_TOKEN,
+                           RAD_SHARD_NONE, wg);
+            w_kv_a = decl_w(b, nm.f("%s.weight", kb), RAD_BF16, { 512, 4096 }, RAD_ACCESS_PER_TOKEN,
+                            RAD_SHARD_NONE, wg);
+            if (!w_q_a || !w_kv_a) return RAD_E_INVAL;
+            op_project = rw(b,
+                            RAD_OP(b, "gemm_nt_multi",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("K", 4096),
+                                              RAD_INT("N0", 1536), RAD_INT("N1", 512),
+                                              RAD_STR("dtype", "bf16")),
+                                   RAD_WEIGHTS(w_q_a, w_kv_a)),
+                            { w.input.x }, { w.q_raw, w.kv_raw });
+            if (!op_project) return RAD_E_INVAL;
+        } else {
+            RAD_ARCH_TRY(q_a.declare(b, nm, g, qb, 1536, 4096, RAD_SHARD_NONE, wg,
+                                     { nm.ckpt("%s.q_a_proj.weight", prefix) }, w.input, w.q_raw));
+            RAD_ARCH_TRY(kv_a.declare(b, nm, g, kb, 512, 4096, RAD_SHARD_NONE, wg,
+                                      { nm.ckpt("%s.kv_a_proj_with_mqa.weight", prefix) },
+                                      w.input, w.kv_raw));
+        }
         const char* qn = nm.f("blk.%d.attn_q_a_norm.weight", l);
         const char* kn = nm.f("blk.%d.attn_kv_a_norm.weight", l);
         RAD_ARCH_TRY(map_copy(b, qn, nm.ckpt("%s.q_a_layernorm.weight", prefix)));
@@ -183,6 +226,25 @@ struct GlmMla {
                                RAD_WEIGHTS(kv_gain)),
                         { w.kv_raw }, { w.latent });
         if (!op_kv_norm) return RAD_E_INVAL;
+        /* The normalized latent and its store in one launch: rmsnorm's parameters and operands,
+         * then kv_store's, exactly as the two ops above; y (the normed latent) is still written.
+         * A streamed group keeps the two ops (the host mirror is not this store). */
+        const char* kvd = g.kv_dtype;
+        const bool store_dtype = !kvd || !std::strcmp(kvd, "bf16") ||
+                                 !std::strcmp(kvd, "fp8_e4m3") || !std::strcmp(kvd, "i8");
+        if (rad_op_declared(b, "rmsnorm_kv_store") && store_dtype) {
+            op_kv_store = rw(b,
+                             RAD_OP(b, "rmsnorm_kv_store",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", 512),
+                                               RAD_INT("head_dim", 256), RAD_INT("n_head_kv", 1),
+                                               RAD_INT("block_size", 4),
+                                               RAD_STR("kv_dtype", g.kv_dtype),
+                                               RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_WEIGHTS(kv_gain)),
+                             { w.kv_raw }, { w.latent });
+            if (!op_kv_store) return RAD_E_INVAL;
+        }
         RAD_ARCH_TRY(q_b.declare(b, nm, g, nm.f("blk.%d.attn_q_b", l), GlmTp::mla_width(g.world),
                                  1536, RAD_SHARD_ROW, wg, { nm.ckpt("%s.q_b_proj.weight", prefix) },
                                  w.q_low, w.core.q));
@@ -286,16 +348,34 @@ struct GlmMla {
             return;
         }
         const int64_t T = batch->n_tok;
-        q_a.step(ctx, w.input, w.q_raw, T);
-        kv_a.step(ctx, w.input, w.kv_raw, T);
+        if (op_project) {
+            /* q_a and kv_a in one launch: a, the two weights, then the two outputs (b2 and y2
+             * absent from the seven-operand schema). */
+            RAD_ISSUE_N(ctx, op_project, T, brows(w.input.x, T), RAD_W(w_q_a), RAD_W(w_kv_a),
+                        RAD_NONE, brows(w.q_raw, T), brows(w.kv_raw, T), RAD_NONE);
+        } else {
+            q_a.step(ctx, w.input, w.q_raw, T);
+            kv_a.step(ctx, w.input, w.kv_raw, T);
+        }
         q_norm.step(ctx, T);
-        RAD_ISSUE_N(ctx, op_kv_norm, T, brows(w.kv_raw, T), RAD_W(kv_gain), brows(w.latent, T));
+        if (!kb->stream && op_kv_store) {
+            /* The normalized latent and its paged store in one launch; y is still written, so a
+             * later fallback/streamed use reads the same bytes. */
+            RAD_ISSUE_N(ctx, op_kv_store, T, brows(w.kv_raw, T), RAD_W(kv_gain),
+                        brows(w.latent, T), praw(kb->slot_mapping, RAD_I32, T),
+                        kv_cache(kv, layer));
+        } else {
+            RAD_ISSUE_N(ctx, op_kv_norm, T, brows(w.kv_raw, T), RAD_W(kv_gain),
+                        brows(w.latent, T));
+        }
         /* The row form splits the query projection into finish_rows (per rank), so q_b runs here
          * only in the head form; the latent store below is full length either way. */
         if (!rows_take(T)) q_b.step(ctx, w.q_low, w.core.q, T);
         if (!kb->stream) {
-            RAD_ISSUE_N(ctx, op_store, T, bcol(w.latent, 0, 256, T), bcol(w.latent, 256, 256, T),
-                        praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
+            if (!op_kv_store)
+                RAD_ISSUE_N(ctx, op_store, T, bcol(w.latent, 0, 256, T),
+                            bcol(w.latent, 256, 256, T), praw(kb->slot_mapping, RAD_I32, T),
+                            kv_cache(kv, layer));
             return;
         }
         /* A streamed group writes its host mirror, and the ring slot only where the block is

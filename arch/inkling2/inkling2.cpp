@@ -759,7 +759,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_wts = decl_b(b, nm.f("wts"), RAD_F32, {T, m.K});
     m.b_sorted = decl_b(b, nm.f("sorted"), RAD_I32, {T * m.K});
     m.b_eoff = decl_b(b, nm.f("eoff"), RAD_I32, {m.E + 1});
-    m.b_ecnt = decl_b(b, nm.f("ecnt"), RAD_I32, {m.E});
+    /* PERSIST: rad_route_report reads the histogram, not a declared op, so liveness would
+     * otherwise let a transient share its memory with a buffer written before the report runs. */
+    m.b_ecnt = decl_b(b, nm.f("ecnt"), RAD_I32, {m.E}, RAD_BUF_PERSIST);
     /* the gather's slot table, written by the sort so the gather need not rebuild it */
     if (rad_op_declared(b, "moe_scatter_inv") && rad_op_declared(b, "moe_gather_inv"))
         m.b_inv = decl_b(b, nm.f("inv"), RAD_I32, {T * m.K});
@@ -992,11 +994,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 const int64_t fw = L.fq[0], parts[2] = { fw, fw };
                 for (int64_t e = 0; e < m.E; ++e)
                     L.w_egu.push_back(decl_w_n(b, nm.f("blk.%d.e%lld.gu", l, (long long)e), RAD_BF16, {2 * fw, m.H},
-                                               RAD_ACCESS_PER_TOKEN, sh_row, grp_expert(l, (int)e), 0,
+                                               RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)e, 0), 0,
                                                split ? parts : nullptr, split ? 2 : 0));
                 for (int64_t e = 0; e < m.E; ++e)
                     L.w_edn.push_back(decl_w(b, nm.f("blk.%d.e%lld.dn", l, (long long)e), RAD_BF16, {m.H, fw},
-                                             RAD_ACCESS_PER_TOKEN, sh_col, grp_expert_slot(l, (int)e, 1)));
+                                             RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)e, 1)));
             } else {
                 /* An IQR expert: its codes as one view and its scales as another, declared by
                  * parity class (moe_gemm_q takes the even experts' table, then the odd's), so each
@@ -1023,7 +1025,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             const char* w = nm.f("blk.%d.e%lld.%s", l, (long long)e, leg);
                             wc[(size_t)e] = decl_view(b, w, nullptr, "codes,trellis,trellis.mad",
                                                       L.ex_cdt[gu ? 0 : 1], {N, K},
-                                                      RAD_ACCESS_PER_TOKEN, gu ? sh_row : sh_col,
+                                                      RAD_ACCESS_CONDITIONAL, gu ? sh_row : sh_col,
                                                       grp_expert_slot(l, (int)e, slot),
                                                       gu && split ? parts : nullptr, gu && split ? 2 : 0);
                             if (!wc[(size_t)e]) return RAD_E_INVAL;
@@ -1035,7 +1037,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             const int64_t parts[2] = { L.fq[q], L.fq[q] };
                             const char* w = nm.f("blk.%d.e%lld.%s", l, (long long)e, leg);
                             ws[(size_t)e] = decl_view(b, nm.f("%s.scale", w), w, "scale,scale.col", RAD_F32,
-                                                      {N, K}, RAD_ACCESS_PER_TOKEN, gu ? sh_row : sh_col,
+                                                      {N, K}, RAD_ACCESS_CONDITIONAL, gu ? sh_row : sh_col,
                                                       grp_expert_slot(l, (int)e, slot),
                                                       gu && split ? parts : nullptr, gu && split ? 2 : 0);
                             if (!ws[(size_t)e]) return RAD_E_INVAL;
@@ -2115,6 +2117,18 @@ static void run_layer(RadCtx* c, const Model& m, const RadBatch* batch, int a, b
                         RAD_B(m.b_ecnt), RAD_B(m.b_inv));
         else
             RAD_ISSUE_N(c, L.op_scatter, T, brows(m.b_ids, T), RAD_B(m.b_sorted), RAD_B(m.b_eoff), RAD_B(m.b_ecnt));
+    }
+    /* Hand the routing over to the heat engine so expert-tiered placement can promote hot
+     * experts. Both the fused router/scatter op and moe_scatter write the per-layer histogram. */
+    if (m.E > 0) {
+        RadRouting r{};
+        r.expert_ids    = (const int32_t*)rad_buf_ptr(c, m.b_ids);
+        r.expert_count  = (const int32_t*)rad_buf_ptr(c, m.b_ecnt);
+        r.sorted_tok    = (const int32_t*)rad_buf_ptr(c, m.b_sorted);
+        r.expert_offset = (const int32_t*)rad_buf_ptr(c, m.b_eoff);
+        r.top_k         = m.K;
+        r.n_expert      = m.E;
+        rad_route_report(c, ip, &r);
     }
     if (L.ex_form == kExpBf16) {
         RAD_ISSUE_N(c, L.op_egu, T, brows(m.b_fm, T), RAD_WTAB(L.w_egu[0], m.E), RAD_B(m.b_sorted),

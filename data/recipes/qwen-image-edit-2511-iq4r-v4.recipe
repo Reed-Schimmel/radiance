@@ -1,0 +1,85 @@
+# qwen-image-edit-2511-iq4r-v4.recipe -- IQ4R-V4 (~4.70 bpw) for Qwen-Image-Edit-2511 (base & Lightning).
+#
+#   CALIB=/path/to/RADGRAM2 rad-convert /path/to/qwen-image-edit-2511-hf \
+#       --recipe data/recipes/qwen-image-edit-2511-iq4r-v4.recipe \
+#       --gpus 0 --kernels libhalo -o /path/to/qwen-image-edit-2511-iq4r-v4.rad
+#
+# IQR-V4 trellis (docs/IQR.md, "IQR-V4"): every trunk linear in the 60-layer MMDiT (including
+# per-block img_mod and txt_mod) and the 28-layer Qwen2.5-VL LM is rotated by fwht128 and fitted
+# by GPTQ against calibration Hessians, served at i8a8h on both RDNA3.5 (libhalo) and RDNA4 (libr4d):
+#   - Attention output projections (to_out, to_add_out, attn_output): u5 with per-(row, 128) bf16
+#     scales and dyn=1 (tcq_order=1 is incompatible with group=128/dyn=1; lq_registry.cpp:201).
+#   - QKV, MLPs, and modulations: computed 2^16-state MAD trellis under one f32 scale a row with
+#     act-order column traversal (tcq_order=1). Outer bands (DiT 0..9, 40..59; LM 0..3, 20..27)
+#     and MLP down projections take u5; middle trunk bands take u4 (~4.70 bpw, DiT ~12.0 GB,
+#     LM ~3.8 GB).
+#   - Note: recipe_glob supports only `*` and `?` (first match decides).
+#
+# Logical weight names (arch/qwenimageeditplus/qwenimageeditplus.cpp):
+#   - LM:  te.blk.<l>.{attn_qkv,attn_output,ffn_gate_up,ffn_down}.weight
+#   - DiT: dit.blk.<l>.{img_qkv,txt_qkv,to_out,to_add_out,img_mlp_in,img_mlp_out,txt_mlp_in,txt_mlp_out,img_mod,txt_mod}.weight
+#   - ViT: vit.* (unmatched -> BF16)
+#   - VAE: vae.* -> cast dtype=bf16
+#
+# Kept in BF16 (unmatched, retaining checkpoint BF16):
+#   - Qwen2.5-VL ViT (vit.* in rad_block_vit_qwen25.h / visual.* in checkpoint), embed_tokens
+#     (te.token_embd.weight), lm_head (if present), LM norms & biases
+#   - DiT img_in, txt_in, txt_norm, time_text_embed, norm_out, proj_out, and all DiT norms/biases
+#   - VAE weights cast to BF16 (vae.*).
+
+# ---- 28-layer Qwen2.5-VL LM trunk (te.blk.0..27) ----
+# Attention outputs: u5, group=128 scale=bf16 dyn=1 across all 28 layers
+te.blk.*.attn_output.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 group=128 scale=bf16 dyn=1 transform=fwht128 tcq_gain=1.2 damp=0.01 calib=$CALIB
+# FFN down projections: u5, row-scaled f32 + tcq_order=1 across all 28 layers
+te.blk.*.ffn_down.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+# Early (0..3) and late (20..27) LM bands: u5
+te.blk.0.attn_qkv.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.1.attn_qkv.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.2.attn_qkv.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.3.attn_qkv.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.2?.attn_qkv.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.0.ffn_gate_up.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.1.ffn_gate_up.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.2.ffn_gate_up.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.3.ffn_gate_up.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.2?.ffn_gate_up.weight    gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+# Middle LM band (4..19): u4
+te.blk.*.attn_qkv.weight        gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+te.blk.*.ffn_gate_up.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+
+# ---- 60-layer Dual-Stream MMDiT trunk (dit.blk.0..59) ----
+# Attention outputs (to_out, to_add_out): u5, group=128 scale=bf16 dyn=1 across all 60 blocks
+dit.blk.*.to_out.weight         gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 group=128 scale=bf16 dyn=1 transform=fwht128 tcq_gain=1.2 damp=0.01 calib=$CALIB
+dit.blk.*.to_add_out.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 group=128 scale=bf16 dyn=1 transform=fwht128 tcq_gain=1.2 damp=0.01 calib=$CALIB
+# MLP down projections (img_mlp_out, txt_mlp_out): u5, row-scaled f32 + tcq_order=1 across all 60 blocks
+dit.blk.*.img_mlp_out.weight    gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.*.txt_mlp_out.weight    gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=256 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+# Early (0..9) and late (40..59) DiT bands: u5
+dit.blk.?.img_qkv.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.4?.img_qkv.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.5?.img_qkv.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.?.txt_qkv.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.4?.txt_qkv.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.5?.txt_qkv.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.?.img_mlp_in.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.4?.img_mlp_in.weight    gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.5?.img_mlp_in.weight    gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.?.txt_mlp_in.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.4?.txt_mlp_in.weight    gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.5?.txt_mlp_in.weight    gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.?.img_mod.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.4?.img_mod.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.5?.img_mod.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.?.txt_mod.weight        gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.4?.txt_mod.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.5?.txt_mod.weight       gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 calib=$CALIB tcq_order=1
+# Middle DiT band (10..39): u4
+dit.blk.*.img_qkv.weight        gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.*.txt_qkv.weight        gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.*.img_mlp_in.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.*.txt_mlp_in.weight     gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.*.img_mod.weight        gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+dit.blk.*.txt_mod.weight        gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=512 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+
+# ---- Wan 2.1 VAE (encoder & decoder) ----
+vae.*                           cast dtype=bf16

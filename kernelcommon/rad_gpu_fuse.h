@@ -366,6 +366,41 @@ extern "C" int RAD_FUSE_FN(fuse_router_sigmoid_topk_scatter)(const RadParam* p, 
     }
 }
 
+/* ==========================================================================================
+ * router_ernie_topk_scatter -- ERNIE-5.5's selection and the sort over its ids in one launch.
+ * (kernel: libgeneric/gen_router.hip, router_ernie_scatter_kernel)
+ *
+ * Operands: [0] logits  [1] bias  [2] scale  [3] ids  [4] weights  [5] sorted_tok
+ *           [6] expert_offset  [7] expert_count  [8] inverse?
+ */
+extern "C" int RAD_FUSE_FN(fuse_router_ernie_topk_scatter)(const RadParam* p, int n_p,
+                                                           uint64_t present, int step,
+                                                           RadFuseStep* out) {
+
+    if (!out) return RAD_E_INVAL;
+    const int64_t ne = pi(p, n_p, "n_expert"), nl = pi(p, n_p, "n_local", ne);
+    if (ne <= 0 || nl <= 0 || nl > ne) return RAD_E_UNSUPPORTED;
+
+    switch (step) {
+    case 0: {
+        Step s(out, "router_ernie_topk");
+        s.mirror(p, n_p, "M").mirror(p, n_p, "n_expert").mirror(p, n_p, "top_k")
+         .mirror(p, n_p, "norm").mirror(p, n_p, "dtype");
+        return s.wire({ 0, 1, 2, 3, 4 });           /* logits, bias, scale, ids, weights */
+    }
+    case 1: {
+        const bool inv = RAD_FUSE_HAS(present, 8) != 0;
+        Step s(out, inv ? "moe_scatter_inv" : "moe_scatter");
+        s.mirror(p, n_p, "M").pint("n_expert", nl).mirror(p, n_p, "top_k")
+         .mirror_opt(p, n_p, "expert_base").mirror_opt(p, n_p, "protect");
+        if (inv) return s.wire({ 3, 5, 6, 7, 8 });  /* expert_ids, sorted_tok, offset, count, inverse */
+        return s.wire({ 3, 5, 6, 7 });              /* expert_ids, sorted_tok, offset, count */
+    }
+    default:
+        return RAD_E_NOTFOUND;
+    }
+}
+
 #if !RAD_FUSE_GEN_ONLY
 /* ==========================================================================================
  * gate_quant_fp8 -- the same epilogue with the gate in its own operand.
@@ -1088,7 +1123,8 @@ extern "C" int RAD_FUSE_FN(fuse_ar_mhc_post_collapse_rmsnorm)(const RadParam* p,
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
     const int64_t world = pi(p, n_p, "world_size");
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 || world != 4)
+    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) || hc < 2 || hc > 8 ||
+        (world != 3 && world != 4))
         return RAD_E_UNSUPPORTED;
     switch (step) {
     case 0: {

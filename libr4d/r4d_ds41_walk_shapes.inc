@@ -9,6 +9,7 @@ extern "C" int r4d_shape_dspark_walk_step(const RadParam* p, int n_p, int operan
     const int64_t M = pi(p, n_p, "M"), steps = pi(p, n_p, "steps"), R = pi(p, n_p, "rank");
     const int64_t V = pi(p, n_p, "n_vocab"), N = pi(p, n_p, "N"), voff = pi(p, n_p, "vocab_off", 0);
     const int64_t world = pi(p, n_p, "world"), astr = pi(p, n_p, "anchor_stride", 1);
+    const int64_t succ_sharded = pi(p, n_p, "succ_sharded", 0);
     if (M <= 0 || steps <= 0 || R <= 0 || V <= 0 || N <= 0 || voff < 0 || voff + N > V || world <= 0 || astr < 1)
         return RAD_E_UNSUPPORTED;
     const RadOpdDesc l[] = {
@@ -16,9 +17,11 @@ extern "C" int r4d_shape_dspark_walk_step(const RadParam* p, int n_p, int operan
         opd_idx((M - 1) * astr + 1, 0, V),              /* anchor */
         opd((uint32_t)RAD_F32, M, 4 * world),           /* prev, gathered key slots */
         opd((uint32_t)RAD_BF16, V, R),                  /* pred */
-        opd((uint32_t)RAD_BF16, V, R),                  /* succ */
+        opd((uint32_t)RAD_BF16, succ_sharded ? N : V, R), /* succ */
         opd((uint32_t)RAD_F32, M, 4),                   /* keys, one slot a sequence */
         opd_idx(M, steps, V),                           /* tokens */
+        opd((uint32_t)RAD_F32, 4),                      /* mm_r, optional multimax boundaries */
+        opd((uint32_t)RAD_F32, 4),                      /* mm_t, optional multimax coefficients */
     };
     R4D_PICK(l);
 }

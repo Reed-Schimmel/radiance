@@ -1141,6 +1141,10 @@ int Replay::load() {
      * need one. */
     if (rad_tools_load_plugins(o_.home, o_.hierarchy, "", "", &plugins_) < 0) return 1;
     reg_ = &rad_tools_registry();
+    {
+        RadDeviceProps dp0{};
+        if (rad_dev_props(0, &dp0) >= 0 && !dp0.is_host_backend) reg_->set_code_device(0);
+    }
     ref_name_ = resolve_reference(*reg_, o_.ref_arg);
     if (ref_name_.empty()) return 1;
 
@@ -2592,6 +2596,11 @@ int main(int argc, char** argv) {
     LoadedPlugins plugins;
     if (rad_tools_load_plugins(home, hierarchy, f.str(f.header().arch_id),
                                f.str(f.header().quant), &plugins) < 0) return 1;
+    {
+        RadDeviceProps dp0{};
+        if (rad_dev_props(0, &dp0) >= 0 && !dp0.is_host_backend)
+            rad_tools_registry().set_code_device(0);
+    }
     ref_name = resolve_reference(rad_tools_registry(), ref_name);
     if (ref_name.empty()) return 1;
 

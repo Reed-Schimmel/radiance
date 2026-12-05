@@ -6,11 +6,17 @@
 #include "plugin_loader.h"
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <map>
+#include <random>
+#include <string>
 #include <thread>
 #include <sys/stat.h>
+#include <vector>
 
 /* ==================================================================== the plugin under test */
 
@@ -1211,6 +1217,56 @@ TEST(glm53_fp8_kv_cache_narrows_the_latent_group_only) {
     }
 }
 
+/* The KDA state cache's width is the deployment's: f32 by default, f16 under
+ * RadBuildCtx::state_dtype (--state-cache-dtype f16), which the probe says the plugin serves. The
+ * group's dtype and every kda_update's `state_fp16` agree, and the declare log names it. */
+TEST(glm53_v2_kda_state_is_f32_unless_the_deployment_asks_f16) {
+    const RadModelMeta meta = glm_meta();
+    RadArchProbe pb{};
+    CHECK_OK(glm5next::probe(&meta, &pb));
+    CHECK_EQ(pb.state_f16_ok, 1);
+    for (uint32_t want : { (uint32_t)0, (uint32_t)RAD_F16 }) {
+        RadBuilder b;
+        b.kv_block = 4;
+        b.encs = glm_v2_encs(glm_iqr());
+        RadBuildCtx ctx = spec_ctx(0, 4, 0);
+        ctx.max_tok = 256;
+        ctx.max_seqs = 4;
+        ctx.max_ctx = 32768;
+        ctx.state_dtype = want;
+        REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
+        std::map<std::string, RadKVGroupDecl> groups;
+        for (const auto& g : b.kv_groups) groups[g.name] = g.d;
+        CHECK_EQ(groups["kv_kda"].dtype, want == RAD_F16 ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32);
+        CHECK_EQ(groups["kv_kda"].n_head_kv, 16);   /* GlmTp::heads at four ranks */
+        CHECK_EQ(groups["kv_kda"].state_dim[0], 128);
+        CHECK_EQ(groups["kv_kda"].state_dim[1], 128);
+        int kdas = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "kda_update") continue;
+            ++kdas;
+            CHECK_EQ(param(&o, "state_fp16") ? pint(&o, "state_fp16") : 0, want == RAD_F16 ? 1 : 0);
+        }
+        CHECK(kdas > 0);
+        bool noted = false;
+        for (const std::string& n : b.notes)
+            noted = noted || n == "KDA state cache f16 (--state-cache-dtype f16)";
+        CHECK_EQ(noted, want == RAD_F16);
+    }
+    /* Refused dtype values never reach the group: anything but RAD_F16 is f32. */
+    RadBuilder b;
+    b.kv_block = 4;
+    b.encs = glm_v2_encs(glm_iqr());
+    RadBuildCtx ctx = spec_ctx(0, 4, 0);
+    ctx.max_tok = 256;
+    ctx.max_seqs = 4;
+    ctx.max_ctx = 32768;
+    ctx.state_dtype = RAD_BF16;
+    REQUIRE_EQ(glm5next::declare(&b, &meta, &ctx), RAD_OK);
+    for (const auto& g : b.kv_groups)
+        if (g.name == "kv_kda") CHECK_EQ(g.d.dtype, (uint32_t)RAD_F32);
+}
+
 /* The MoE block's decode fusions: over a two-row trunk step, its draft pass and a 512-row prefill
  * (past the router fusion's one-workgroup sort), each fused launch stands where it fits and the
  * launches it replaces are gone, with the step lint clean throughout. The sort writes each slot's
@@ -1506,65 +1562,131 @@ TEST(glm_dense_ffn_keeps_clipping_and_disables_the_unclipped_fp8_epilogue) {
     CHECK(std::find(ops.begin(), ops.end(), "quant_act_fp8") != ops.end());
 }
 
-TEST(glm_mla_stores_one_normalized_latent_and_exposes_q_lora_before_sparse_attention) {
+/* One rank's MLA declaration and step, with q_a + kv_a fused where `fused` is true and as the
+ * two separate linears where the op is undeclared or the weights are encoded. */
+static void check_glm_mla_rank(int rank, bool fused) {
     using namespace rad::arch;
-    for (int rank = 0; rank < 4; ++rank) {
-        RadBuilder b;
-        b.kv_block = 4;
-        Names nm("");
-        Geom g{};
-        g.n_embd = 4096;
-        g.max_tok = 32;
-        g.world = 4;
-        g.rank = rank;
-        RadKVGroupDecl kd{};
-        kd.kind = RAD_KV_FULL;
-        kd.dtype = RAD_BF16;
-        kd.n_head_kv = 1;
-        kd.head_dim = 256;
-        const auto kv = rad_decl_kv_group(&b, "latent", &kd);
-        auto buf = [&](const char* name, int64_t n) {
-            return decl_b(&b, name, RAD_BF16, { 32, n });
-        };
-        GlmMla::Wire w;
-        w.input.x = buf("input", 4096);
-        w.q_raw = buf("q_raw", 1536);
-        w.kv_raw = buf("kv_raw", 512);
-        w.q_low.x = buf("q_low", 1536);
-        w.latent = buf("latent_out", 512);
-        w.out = buf("out", 4096);
-        REQUIRE_EQ(w.input.declare_qs(&b, nm, g, "input", 4096), RAD_OK);
-        REQUIRE_EQ(w.q_low.declare_qs(&b, nm, g, "q_low", 1536), RAD_OK);
-        w.core.q = buf("q", 4096);
-        w.core.q_latent = decl_b(&b, "q_latent", RAD_BF16, { 32, 16, 512 });
-        w.core.attn_latent = decl_b(&b, "attn_latent", RAD_BF16, { 32, 16, 512 });
-        w.core.out = buf("expanded", 4096);
-        w.attn.x = w.core.out;
-        REQUIRE_EQ(w.attn.declare_qs(&b, nm, g, "expanded", 4096), RAD_OK);
-        w.core.selected = decl_b(&b, "selected", RAD_I32, { 32, 513 });
-        w.core.length = decl_b(&b, "length", RAD_I32, { 32 });
-        GlmMla block;
-        REQUIRE_EQ(block.declare(&b, nm, g, 3, w, "attn", kv), RAD_OK);
+    RadBuilder b;
+    if (!fused) b.undeclared = { "gemm_nt_multi", "rmsnorm_kv_store" };
+    b.kv_block = 4;
+    Names nm("");
+    Geom g{};
+    g.n_embd = 4096;
+    g.max_tok = 32;
+    g.world = 4;
+    g.rank = rank;
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.dtype = RAD_BF16;
+    kd.n_head_kv = 1;
+    kd.head_dim = 256;
+    const auto kv = rad_decl_kv_group(&b, "latent", &kd);
+    auto buf = [&](const char* name, int64_t n) {
+        return decl_b(&b, name, RAD_BF16, { 32, n });
+    };
+    GlmMla::Wire w;
+    w.input.x = buf("input", 4096);
+    w.q_raw = buf("q_raw", 1536);
+    w.kv_raw = buf("kv_raw", 512);
+    w.q_low.x = buf("q_low", 1536);
+    w.latent = buf("latent_out", 512);
+    w.out = buf("out", 4096);
+    REQUIRE_EQ(w.input.declare_qs(&b, nm, g, "input", 4096), RAD_OK);
+    REQUIRE_EQ(w.q_low.declare_qs(&b, nm, g, "q_low", 1536), RAD_OK);
+    w.core.q = buf("q", 4096);
+    w.core.q_latent = decl_b(&b, "q_latent", RAD_BF16, { 32, 16, 512 });
+    w.core.attn_latent = decl_b(&b, "attn_latent", RAD_BF16, { 32, 16, 512 });
+    w.core.out = buf("expanded", 4096);
+    w.attn.x = w.core.out;
+    REQUIRE_EQ(w.attn.declare_qs(&b, nm, g, "expanded", 4096), RAD_OK);
+    w.core.selected = decl_b(&b, "selected", RAD_I32, { 32, 513 });
+    w.core.length = decl_b(&b, "length", RAD_I32, { 32 });
+    GlmMla block;
+    REQUIRE_EQ(block.declare(&b, nm, g, 3, w, "attn", kv), RAD_OK);
+    CHECK_EQ(b.weights[block.q_b.w - 1].d.shard, RAD_SHARD_ROW);
+    CHECK_EQ(b.weights[block.output.w - 1].d.shard, RAD_SHARD_COL);
+    if (fused) {
+        /* The two weights are declared as the separate linears would, with one op over them and
+         * the two existing output buffers. */
+        REQUIRE(block.op_project != 0);
+        CHECK_EQ(b.op_of(block.op_project)->op, "gemm_nt_multi");
+        CHECK_EQ(b.op_of(block.op_project)->w.size(), (size_t)2);
+        CHECK_EQ(b.weights[block.w_q_a - 1].name, "blk.3.attn_q_a.weight");
+        CHECK_EQ(b.weights[block.w_q_a - 1].d.shard, RAD_SHARD_NONE);
+        CHECK_EQ(b.weights[block.w_q_a - 1].d.shape[0], 1536);
+        CHECK_EQ(b.weights[block.w_q_a - 1].d.shape[1], 4096);
+        CHECK_EQ(b.weights[block.w_kv_a - 1].name, "blk.3.attn_kv_a.weight");
+        CHECK_EQ(b.weights[block.w_kv_a - 1].d.shard, RAD_SHARD_NONE);
+        CHECK_EQ(b.weights[block.w_kv_a - 1].d.shape[0], 512);
+        CHECK_EQ(b.weights[block.w_kv_a - 1].d.shape[1], 4096);
+        CHECK_EQ(block.q_a.w, (rad_weight)0);
+        CHECK_EQ(block.kv_a.w, (rad_weight)0);
+        /* The normalized latent and its store, one op over the norm's gain. */
+        REQUIRE(block.op_kv_store != 0);
+        CHECK_EQ(b.op_of(block.op_kv_store)->op, "rmsnorm_kv_store");
+        CHECK_EQ(b.op_of(block.op_kv_store)->w.size(), (size_t)1);
+        CHECK_EQ(b.op_of(block.op_kv_store)->w[0], block.kv_gain);
+    } else {
+        CHECK_EQ(block.op_project, (rad_op)0);
+        CHECK_EQ(block.op_kv_store, (rad_op)0);
         CHECK_EQ(b.weights[block.q_a.w - 1].d.shard, RAD_SHARD_NONE);
-        CHECK_EQ(b.weights[block.q_b.w - 1].d.shard, RAD_SHARD_ROW);
-        CHECK_EQ(b.weights[block.output.w - 1].d.shard, RAD_SHARD_COL);
-        int32_t slots[4]{};
-        RadKVGroupBatch kb{};
-        kb.group = kv;
-        kb.slot_mapping = slots;
-        RadBatch batch{};
-        batch.n_tok = 4;
-        batch.kv = &kb;
-        batch.n_kv_groups = 1;
-        RadCtx ctx;
-        ctx.b = &b;
-        ctx.batch = &batch;
-        block.prepare(&ctx, &batch);
-        auto find_issue = [&](rad_op op) -> const RecIssue* {
-            for (const auto& issue : ctx.issues)
-                if (issue.op == op) return &issue;
-            return nullptr;
-        };
+        CHECK_EQ(b.weights[block.q_a.w - 1].d.shape[0], 1536);
+        CHECK_EQ(b.weights[block.kv_a.w - 1].d.shard, RAD_SHARD_NONE);
+        CHECK_EQ(b.weights[block.kv_a.w - 1].d.shape[0], 512);
+    }
+    int32_t slots[4]{};
+    RadKVGroupBatch kb{};
+    kb.group = kv;
+    kb.slot_mapping = slots;
+    RadBatch batch{};
+    batch.n_tok = 4;
+    batch.kv = &kb;
+    batch.n_kv_groups = 1;
+    RadCtx ctx;
+    ctx.b = &b;
+    ctx.batch = &batch;
+    block.prepare(&ctx, &batch);
+    auto find_issue = [&](rad_op op) -> const RecIssue* {
+        for (const auto& issue : ctx.issues)
+            if (issue.op == op) return &issue;
+        return nullptr;
+    };
+    if (fused) {
+        const auto* proj = find_issue(block.op_project);
+        REQUIRE(proj);
+        REQUIRE_EQ(proj->opd.size(), (size_t)7);
+        CHECK_EQ(proj->opd[0].handle, w.input.x);
+        CHECK_EQ(proj->opd[1].handle, block.w_q_a);
+        CHECK_EQ(proj->opd[2].handle, block.w_kv_a);
+        CHECK_EQ(proj->opd[3].kind, RAD_OPK_NONE);
+        CHECK_EQ(proj->opd[4].handle, w.q_raw);
+        CHECK_EQ(proj->opd[5].handle, w.kv_raw);
+        CHECK_EQ(proj->opd[6].kind, RAD_OPK_NONE);
+        CHECK(find_issue(block.q_a.op) == nullptr);
+        CHECK(find_issue(block.kv_a.op) == nullptr);
+    } else {
+        CHECK(find_issue(block.op_project) == nullptr);
+        CHECK(find_issue(block.q_a.op) != nullptr);
+        CHECK(find_issue(block.kv_a.op) != nullptr);
+    }
+    if (fused) {
+        const auto* st = find_issue(block.op_kv_store);
+        REQUIRE(st);
+        REQUIRE_EQ(st->opd.size(), (size_t)5);
+        CHECK_EQ(st->opd[0].handle, w.kv_raw);
+        CHECK_EQ(st->opd[1].kind, RAD_OPK_WEIGHT);
+        CHECK_EQ(st->opd[1].handle, block.kv_gain);
+        CHECK_EQ(st->opd[2].handle, w.latent);
+        CHECK(st->opd[3].raw == slots);
+        CHECK_EQ(st->opd[4].kind, RAD_OPK_KV);
+        CHECK_EQ(st->opd[4].handle, kv);
+        CHECK(find_issue(block.op_kv_norm) == nullptr);
+        CHECK(find_issue(block.op_store) == nullptr);
+    } else {
+        const auto* norm = find_issue(block.op_kv_norm);
+        REQUIRE(norm);
+        CHECK_EQ(norm->opd[0].handle, w.kv_raw);
+        CHECK_EQ(norm->opd[2].handle, w.latent);
         const auto* store = find_issue(block.op_store);
         REQUIRE(store);
         CHECK_EQ(store->opd[0].handle, w.latent);
@@ -1572,86 +1694,260 @@ TEST(glm_mla_stores_one_normalized_latent_and_exposes_q_lora_before_sparse_atten
         CHECK_EQ(store->opd[1].offset, 256);
         CHECK_EQ(store->opd[1].cols, 256);
         CHECK(store->opd[2].raw == slots);
-        const auto before = issued_ops(b, ctx);
-        CHECK(std::find(before.begin(), before.end(), "mla_attn") == before.end());
-        block.finish(&ctx, &batch);
-        const auto* attn = find_issue(block.core.op_attn);
-        REQUIRE(attn);
-        CHECK_EQ(attn->opd[2].handle, w.core.selected);
-        CHECK_EQ(ctx.issues.back().op, block.op_ar);
     }
+    const auto before = issued_ops(b, ctx);
+    CHECK(std::find(before.begin(), before.end(), "mla_attn") == before.end());
+    block.finish(&ctx, &batch);
+    const auto* attn = find_issue(block.core.op_attn);
+    REQUIRE(attn);
+    CHECK_EQ(attn->opd[2].handle, w.core.selected);
+    CHECK_EQ(ctx.issues.back().op, block.op_ar);
 }
 
-TEST(glm_kda_projects_local_heads_and_reduces_only_after_the_output_projection) {
+TEST(glm_mla_stores_one_normalized_latent_and_exposes_q_lora_before_sparse_attention) {
+    for (int rank = 0; rank < 4; ++rank)
+        for (const bool fused : { true, false }) check_glm_mla_rank(rank, fused);
+}
+
+/* The same block at --kv-cache-dtype i6r (abi/rad_kv_i4r.h): the latent group is the rotated int6
+ * cache, the normalized-latent store is the pair (rmsnorm, then kv_store of the two 256-wide
+ * halves) because the fused rmsnorm_kv_store is declared for bf16, fp8 and i8 only, the streamed
+ * store is declared beside it, and every mla_attn names i6r. The device rows are plugin/glm's
+ * glm_mla_attn_i6rkv and libr4d's kv_store_i6r / kv_store_streamed_i6r. */
+TEST(glm_mla_i6r_runs_the_store_pair_and_names_the_rotated_cache) {
     using namespace rad::arch;
-    for (int rank = 0; rank < 4; ++rank) {
-        RadBuilder b;
-        Names nm("");
-        Geom g{};
-        g.n_embd = 4096;
-        g.max_tok = 32;
-        g.world = 4;
-        g.rank = rank;
-        g.max_spec = 3;
-        RadKVGroupDecl sd{};
-        sd.kind = RAD_KV_LINEAR;
-        sd.dtype = RAD_F32;
-        sd.n_head_kv = 16;
-        sd.state_dim[0] = sd.state_dim[1] = 128;
-        RadKVGroupDecl cd{};
-        cd.kind = RAD_KV_CONV;
-        cd.dtype = RAD_BF16;
-        cd.n_head_kv = 1;
-        cd.head_dim = 6144;
-        cd.conv_width = 4;
-        const auto state = rad_decl_kv_group(&b, "state", &sd),
-                   history = rad_decl_kv_group(&b, "conv", &cd);
-        auto buf = [&](const char* name, int64_t width) {
-            return decl_b(&b, name, RAD_BF16, { 32, width });
-        };
-        GlmKda::Wire w;
-        w.input = buf("input", 4096);
-        w.forget_low = buf("forget_low", 128);
-        w.gate_low = buf("gate_low", 128);
-        w.out = buf("out", 4096);
-        w.core.qkv = buf("qkv", 6144);
-        w.core.conv = buf("conv_out", 6144);
-        w.core.a = buf("a", 2048);
-        w.core.beta = buf("beta", 16);
-        w.core.gate = buf("gate", 2048);
-        w.core.out = buf("core_out", 2048);
-        KdaState::Src src{ "attn.q_conv1d.weight", "attn.k_conv1d.weight", "attn.v_conv1d.weight",
-                           "attn.A_log",           "attn.dt_bias",         "attn.o_norm.weight" };
-        GlmKda block;
-        REQUIRE_EQ(block.declare(&b, nm, g, 0, w, "attn", src, state, history), RAD_OK);
-        CHECK_EQ(b.weights[block.qkv.w - 1].d.n_row_parts, 3);
+    RadBuilder b;
+    b.kv_block = 4;
+    Names nm("");
+    Geom g{};
+    g.n_embd = 4096;
+    g.max_tok = 32;
+    g.world = 4;
+    g.rank = 1;
+    g.kv_dtype = "i6r";
+    RadKVGroupDecl kd{};
+    kd.kind = RAD_KV_FULL;
+    kd.dtype = RAD_I6R;
+    kd.n_head_kv = 1;
+    kd.head_dim = 256;
+    const auto kv = rad_decl_kv_group(&b, "latent", &kd);
+    auto buf = [&](const char* name, int64_t n) { return decl_b(&b, name, RAD_BF16, { 32, n }); };
+    GlmMla::Wire w;
+    w.input.x = buf("input", 4096);
+    w.q_raw = buf("q_raw", 1536);
+    w.kv_raw = buf("kv_raw", 512);
+    w.q_low.x = buf("q_low", 1536);
+    w.latent = buf("latent_out", 512);
+    w.out = buf("out", 4096);
+    REQUIRE_EQ(w.input.declare_qs(&b, nm, g, "input", 4096), RAD_OK);
+    REQUIRE_EQ(w.q_low.declare_qs(&b, nm, g, "q_low", 1536), RAD_OK);
+    w.core.q = buf("q", 16384);
+    w.core.q_latent = decl_b(&b, "q_latent", RAD_BF16, { 32, 16, 512 });
+    w.core.attn_latent = decl_b(&b, "attn_latent", RAD_BF16, { 32, 16, 512 });
+    w.core.out = buf("expanded", 4096);
+    w.attn.x = w.core.out;
+    REQUIRE_EQ(w.attn.declare_qs(&b, nm, g, "expanded", 4096), RAD_OK);
+    w.core.selected = decl_b(&b, "selected", RAD_I32, { 32, 513 });
+    w.core.length = decl_b(&b, "length", RAD_I32, { 32 });
+    GlmMla block;
+    REQUIRE_EQ(block.declare(&b, nm, g, 3, w, "attn", kv), RAD_OK);
+    /* The fused store is not declared: the i6r row is kv_store's, and the pair is what runs. */
+    CHECK_EQ(block.op_kv_store, (rad_op)0);
+    const RecOp* norm = b.op_of(block.op_kv_norm);
+    REQUIRE(norm != nullptr);
+    CHECK_EQ(norm->op, std::string("rmsnorm"));
+    const RecOp* store = b.op_of(block.op_store);
+    REQUIRE(store != nullptr);
+    CHECK_EQ(store->op, std::string("kv_store"));
+    CHECK_EQ(std::string(pstr(store, "kv_dtype")), std::string("i6r"));
+    CHECK_EQ(pint(store, "head_dim"), 256);
+    CHECK_EQ(pint(store, "block_size"), 4);
+    const RecOp* stream = b.op_of(block.op_store_stream);
+    REQUIRE(stream != nullptr);
+    CHECK_EQ(stream->op, std::string("kv_store_streamed"));
+    CHECK_EQ(std::string(pstr(stream, "kv_dtype")), std::string("i6r"));
+    const RecOp* attn = b.op_of(block.core.op_attn);
+    REQUIRE(attn != nullptr);
+    CHECK_EQ(attn->op, std::string("mla_attn"));
+    CHECK_EQ(std::string(pstr(attn, "kv_dtype")), std::string("i6r"));
+    CHECK_EQ(pint(attn, "block_size"), 4);
+    CHECK_EQ(pint(attn, "latent_dim"), 512);
+    int32_t slots[4]{};
+    RadKVGroupBatch kb{};
+    kb.group = kv;
+    kb.slot_mapping = slots;
+    RadBatch batch{};
+    batch.n_tok = 4;
+    batch.kv = &kb;
+    batch.n_kv_groups = 1;
+    RadCtx ctx;
+    ctx.b = &b;
+    ctx.batch = &batch;
+    block.prepare(&ctx, &batch);
+    /* The store is the pair: the norm into the latent, then kv_store of its two halves (the q_b
+     * projection runs between them, as with every unfused store). */
+    auto at = [&](rad_op op) {
+        for (size_t i = 0; i < ctx.issues.size(); ++i)
+            if (ctx.issues[i].op == op) return (int)i;
+        return -1;
+    };
+    const int norm_i = at(block.op_kv_norm), store_i = at(block.op_store);
+    CHECK(norm_i >= 0);
+    CHECK(store_i > norm_i);
+    if (norm_i >= 0 && store_i > norm_i) {
+        CHECK_EQ(ctx.issues[(size_t)store_i].opd[0].cols, 256);
+        CHECK_EQ(ctx.issues[(size_t)store_i].opd[1].offset, 256);   /* the latent's second half */
+        CHECK_EQ(ctx.issues[(size_t)store_i].opd[1].cols, 256);
+    }
+    block.finish(&ctx, &batch);
+    const auto ops = issued_ops(b, ctx);
+    CHECK_EQ(std::count(ops.begin(), ops.end(), "mla_attn"), 1);
+}
+
+/* One rank's KDA declaration and prefill step, with the fused down-projection where `fused` is
+ * true and the three separate linears where the op is undeclared. */
+static void check_glm_kda_rank(int rank, bool fused) {
+    using namespace rad::arch;
+    RadBuilder b;
+    if (!fused) b.undeclared = { "gemm_nt_multi" };
+    Names nm("");
+    Geom g{};
+    g.n_embd = 4096;
+    g.max_tok = 32;
+    g.world = 4;
+    g.rank = rank;
+    g.max_spec = 3;
+    RadKVGroupDecl sd{};
+    sd.kind = RAD_KV_LINEAR;
+    sd.dtype = RAD_F32;
+    sd.n_head_kv = 16;
+    sd.state_dim[0] = sd.state_dim[1] = 128;
+    RadKVGroupDecl cd{};
+    cd.kind = RAD_KV_CONV;
+    cd.dtype = RAD_BF16;
+    cd.n_head_kv = 1;
+    cd.head_dim = 6144;
+    cd.conv_width = 4;
+    const auto state = rad_decl_kv_group(&b, "state", &sd),
+               history = rad_decl_kv_group(&b, "conv", &cd);
+    auto buf = [&](const char* name, int64_t width) {
+        return decl_b(&b, name, RAD_BF16, { 32, width });
+    };
+    GlmKda::Wire w;
+    w.input = buf("input", 4096);
+    w.forget_low = buf("forget_low", 128);
+    w.gate_low = buf("gate_low", 128);
+    w.out = buf("out", 4096);
+    w.core.qkv = buf("qkv", 6144);
+    w.core.conv = buf("conv_out", 6144);
+    w.core.a = buf("a", 2048);
+    w.core.beta = buf("beta", 16);
+    w.core.gate = buf("gate", 2048);
+    w.core.out = buf("core_out", 2048);
+    KdaState::Src src{ "attn.q_conv1d.weight", "attn.k_conv1d.weight", "attn.v_conv1d.weight",
+                       "attn.A_log",           "attn.dt_bias",         "attn.o_norm.weight" };
+    GlmKda block;
+    REQUIRE_EQ(block.declare(&b, nm, g, 0, w, "attn", src, state, history), RAD_OK);
+    CHECK_EQ(b.weights[block.qkv.w - 1].d.n_row_parts, 3);
+    CHECK_EQ(b.weights[block.output.w - 1].d.shard, RAD_SHARD_COL);
+    if (fused) {
+        /* The three weights are declared as the separate linears would, with one op over them
+         * and the three existing output buffers. */
+        REQUIRE(block.op_low != 0);
+        CHECK_EQ(b.op_of(block.op_low)->op, "gemm_nt_multi");
+        CHECK_EQ(b.op_of(block.op_low)->w.size(), (size_t)3);
+        CHECK_EQ(b.weights[block.w_beta - 1].name, "blk.0.attn_beta.weight");
+        CHECK_EQ(b.weights[block.w_beta - 1].d.shard, RAD_SHARD_ROW);
+        CHECK_EQ(b.weights[block.w_beta - 1].d.shape[0], 16);
+        CHECK_EQ(b.weights[block.w_forget_a - 1].d.shard, RAD_SHARD_NONE);
+        CHECK_EQ(b.weights[block.w_forget_a - 1].d.shape[0], 128);
+        CHECK_EQ(b.weights[block.w_gate_a - 1].d.shard, RAD_SHARD_NONE);
+        CHECK_EQ(b.weights[block.w_gate_a - 1].d.shape[0], 128);
+        CHECK_EQ(block.beta.w, (rad_weight)0);
+        CHECK_EQ(block.forget_a.w, (rad_weight)0);
+        CHECK_EQ(block.gate_a.w, (rad_weight)0);
+        /* The two up-projection weights, one op over the two low-rank outputs. */
+        REQUIRE(block.op_up != 0);
+        const RecOp* up = b.op_of(block.op_up);
+        CHECK_EQ(up->op, "gemm_nt_multi");
+        CHECK_EQ(up->w.size(), (size_t)2);
+        CHECK_EQ(pint(up, "K"), 128);
+        CHECK_EQ(pint(up, "N0"), 2048);
+        CHECK_EQ(pint(up, "N1"), 2048);
+        CHECK_EQ(pint(up, "src0"), 0);
+        CHECK_EQ(pint(up, "src1"), 1);
+        CHECK_EQ(b.weights[block.w_forget_b - 1].name, "blk.0.attn_forget_b.weight");
+        CHECK_EQ(b.weights[block.w_forget_b - 1].d.shard, RAD_SHARD_ROW);
+        CHECK_EQ(b.weights[block.w_forget_b - 1].d.shape[0], 2048);
+        CHECK_EQ(b.weights[block.w_forget_b - 1].d.shape[1], 128);
+        CHECK_EQ(b.weights[block.w_gate_b - 1].name, "blk.0.attn_gate_b.weight");
+        CHECK_EQ(b.weights[block.w_gate_b - 1].d.shard, RAD_SHARD_ROW);
+        CHECK_EQ(b.weights[block.w_gate_b - 1].d.shape[0], 2048);
+        CHECK_EQ(block.forget_b.w, (rad_weight)0);
+        CHECK_EQ(block.gate_b.w, (rad_weight)0);
+    } else {
+        CHECK_EQ(block.op_low, (rad_op)0);
+        CHECK_EQ(block.op_up, (rad_op)0);
         CHECK_EQ(b.weights[block.forget_a.w - 1].d.shard, RAD_SHARD_NONE);
+        CHECK_EQ(b.weights[block.gate_a.w - 1].d.shard, RAD_SHARD_NONE);
         CHECK_EQ(b.weights[block.forget_b.w - 1].d.shard, RAD_SHARD_ROW);
-        CHECK_EQ(b.weights[block.output.w - 1].d.shard, RAD_SHARD_COL);
-        int32_t cu[] = { 0, 4 }, ctxlens[] = { 0 }, indices[] = { 0, 0, 0, 1, 1, 1 }, ci[] = { 0 };
-        RadKVGroupBatch kv[2]{};
-        kv[0].group = state;
-        kv[0].state_index = indices;
-        kv[0].state_index_pitch = 6;
-        kv[1].group = history;
-        kv[1].state_index = ci;
-        RadBatch batch{};
-        batch.phase = RAD_PHASE_PREFILL;
-        batch.n_tok = 4;
-        batch.n_seq = 1;
-        batch.cu_seqlens = cu;
-        batch.ctx_lens = ctxlens;
-        batch.kv = kv;
-        batch.n_kv_groups = 2;
-        RadCtx ctx;
-        ctx.b = &b;
-        ctx.batch = &batch;
-        block.step(&ctx, &batch);
-        const auto ops = issued_ops(b, ctx);
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "gemm_nt"), 7);
-        CHECK_EQ(std::count(ops.begin(), ops.end(), "silu"), 0);
+        CHECK_EQ(b.weights[block.gate_b.w - 1].d.shard, RAD_SHARD_ROW);
+    }
+    int32_t cu[] = { 0, 4 }, ctxlens[] = { 0 }, indices[] = { 0, 0, 0, 1, 1, 1 }, ci[] = { 0 };
+    RadKVGroupBatch kv[2]{};
+    kv[0].group = state;
+    kv[0].state_index = indices;
+    kv[0].state_index_pitch = 6;
+    kv[1].group = history;
+    kv[1].state_index = ci;
+    RadBatch batch{};
+    batch.phase = RAD_PHASE_PREFILL;
+    batch.n_tok = 4;
+    batch.n_seq = 1;
+    batch.cu_seqlens = cu;
+    batch.ctx_lens = ctxlens;
+    batch.kv = kv;
+    batch.n_kv_groups = 2;
+    RadCtx ctx;
+    ctx.b = &b;
+    ctx.batch = &batch;
+    block.step(&ctx, &batch);
+    const auto ops = issued_ops(b, ctx);
+    CHECK_EQ(std::count(ops.begin(), ops.end(), "gemm_nt"), fused ? 2 : 7);
+    CHECK_EQ(std::count(ops.begin(), ops.end(), "gemm_nt_multi"), fused ? 2 : 0);
+    CHECK_EQ(std::count(ops.begin(), ops.end(), "silu"), 0);
+    if (fused) {
+        /* qkv, the fused down-projection, the fused pair, conv, kda_update, norm, output,
+         * all_reduce: three launches fewer than the five separate projections here. */
+        REQUIRE_EQ(ctx.issues.size(), (size_t)8);
+        CHECK_EQ(ctx.issues[0].op, block.qkv.op);
+        CHECK_EQ(ctx.issues[1].op, block.op_low);
+        REQUIRE_EQ(ctx.issues[1].opd.size(), (size_t)7);
+        CHECK_EQ(ctx.issues[1].opd[0].handle, w.input);
+        CHECK_EQ(ctx.issues[1].opd[1].handle, block.w_beta);
+        CHECK_EQ(ctx.issues[1].opd[2].handle, block.w_forget_a);
+        CHECK_EQ(ctx.issues[1].opd[3].handle, block.w_gate_a);
+        CHECK_EQ(ctx.issues[1].opd[4].handle, w.core.beta);
+        CHECK_EQ(ctx.issues[1].opd[5].handle, w.forget_low);
+        CHECK_EQ(ctx.issues[1].opd[6].handle, w.gate_low);
+        CHECK_EQ(ctx.issues[2].op, block.op_up);
+        REQUIRE_EQ(ctx.issues[2].opd.size(), (size_t)8);
+        CHECK_EQ(ctx.issues[2].opd[0].handle, w.forget_low);
+        CHECK_EQ(ctx.issues[2].opd[1].handle, block.w_forget_b);
+        CHECK_EQ(ctx.issues[2].opd[2].handle, block.w_gate_b);
+        CHECK_EQ(ctx.issues[2].opd[3].kind, RAD_OPK_NONE);
+        CHECK_EQ(ctx.issues[2].opd[4].handle, w.core.a);
+        CHECK_EQ(ctx.issues[2].opd[5].handle, w.core.gate);
+        CHECK_EQ(ctx.issues[2].opd[6].kind, RAD_OPK_NONE);
+        CHECK_EQ(ctx.issues[2].opd[7].handle, w.gate_low);
+        CHECK_EQ(ctx.issues[4].op, block.core.op_prefill);
+        CHECK_EQ(ctx.issues[6].op, block.output.op);
+        CHECK_EQ(ctx.issues[7].op, block.op_ar);
+        CHECK_EQ(ctx.issues[7].opd[0].handle, w.out);
+    } else {
+        /* The five linears, in the order the recorded pass had before: the input's four readers,
+         * then both up-projections. */
         REQUIRE_EQ(ctx.issues.size(), (size_t)11);
-        // The input's four readers first, then both up-projections.
         CHECK_EQ(ctx.issues[2].op, block.forget_a.op);
         CHECK_EQ(ctx.issues[3].op, block.gate_a.op);
         CHECK_EQ(ctx.issues[4].op, block.forget_b.op);
@@ -1659,6 +1955,455 @@ TEST(glm_kda_projects_local_heads_and_reduces_only_after_the_output_projection) 
         CHECK_EQ(ctx.issues[9].op, block.output.op);
         CHECK_EQ(ctx.issues[10].op, block.op_ar);
         CHECK_EQ(ctx.issues[10].opd[0].handle, w.out);
+    }
+}
+
+TEST(glm_kda_projects_local_heads_and_reduces_only_after_the_output_projection) {
+    for (int rank = 0; rank < 4; ++rank)
+        for (const bool fused : { true, false }) check_glm_kda_rank(rank, fused);
+}
+
+/* ==================================================================== the fusion's arithmetic
+ *
+ * One `gemm_nt_multi` over the shared input must give each slice the bytes `gemm_nt` gives that
+ * linear alone. This holds the host kernels to it at the shapes the block declares, for the two
+ * host libraries the engine can run: libref (the reference) and libavx (the host backend). */
+namespace {
+
+struct GemmFuseKernel {
+    void* handle = nullptr;
+    RadLaunchFn gemm_nt = nullptr;
+    RadLaunchFn gemm_nt_multi = nullptr;
+};
+
+/* The library's kernel rows, through the plugin's own exports, or false. */
+bool gemm_fuse_open(const char* lib, GemmFuseKernel* k) {
+    const char* home = std::getenv("RADIANCE_HOME");
+    if (!home || !*home) return false;
+    const std::string path = std::string(home) + "/kernels/" + lib;
+    k->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!k->handle) {
+        std::fprintf(stderr, "    cannot load %s: %s\n", path.c_str(), dlerror());
+        return false;
+    }
+    auto open = (int (*)(void))dlsym(k->handle, "rad_plugin_open");
+    if (open && open() < 0) return false;
+    auto count = (int (*)(void))dlsym(k->handle, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(k->handle, "rad_kernel_at");
+    if (!count || !at) return false;
+    for (int i = 0; i < count(); ++i) {
+        const RadKernelInfo* row = at(i);
+        if (!row || !row->op) continue;
+        if (!std::strcmp(row->op, "gemm_nt")) k->gemm_nt = row->launch;
+        if (!std::strcmp(row->op, "gemm_nt_multi")) k->gemm_nt_multi = row->launch;
+    }
+    return true;
+}
+
+uint16_t gemm_fuse_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+RadTensor gemm_fuse_tensor(void* p, int64_t rows, int64_t cols) {
+    RadTensor t{};
+    t.data = p;
+    t.dtype = RAD_BF16;
+    t.rank = 2;
+    t.shape[0] = rows;
+    t.shape[1] = cols;
+    t.stride[0] = cols;
+    t.stride[1] = 1;
+    return t;
+}
+
+/* One slice through the separate op: y = a @ b^T. */
+int gemm_fuse_one(const GemmFuseKernel& k, const RadTensor& a, const RadTensor& b,
+                  const RadTensor& y, int64_t M, int64_t N, int64_t K) {
+    const RadParam ps[] = { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("K", K),
+                            RAD_STR("dtype", "bf16") };
+    const RadTensor ts[] = { a, b, y };
+    RadArgs args{};
+    args.t = ts;
+    args.n_t = 3;
+    args.p = ps;
+    args.n_p = (int)(sizeof ps / sizeof ps[0]);
+    args.world_size = 1;
+    return k.gemm_nt(&args, nullptr);
+}
+
+/* The three slices through the fused op: one launch over the shared input. */
+int gemm_fuse_multi(const GemmFuseKernel& k, const RadTensor& a, const RadTensor& b0,
+                    const RadTensor& b1, const RadTensor& b2, const RadTensor& y0,
+                    const RadTensor& y1, const RadTensor& y2, int64_t M, int64_t N0,
+                    int64_t N1, int64_t N2, int64_t K) {
+    const RadParam ps[] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("N0", N0),
+                            RAD_INT("N1", N1), RAD_INT("N2", N2), RAD_STR("dtype", "bf16") };
+    const RadTensor ts[] = { a, b0, b1, b2, y0, y1, y2 };
+    RadArgs args{};
+    args.t = ts;
+    args.n_t = 7;
+    args.p = ps;
+    args.n_p = (int)(sizeof ps / sizeof ps[0]);
+    args.world_size = 1;
+    return k.gemm_nt_multi(&args, nullptr);
+}
+
+/* The block's shapes at one `heads` (64 at one rank, 8 at eight) and one row count. Returns the
+ * number of byte differences between the fused slices and the separate GEMMs. */
+int gemm_fuse_check_kda(const GemmFuseKernel& k, int64_t M, int64_t heads) {
+    const int64_t K = 4096, n[3] = { heads, 128, 128 };
+    std::mt19937 rng((uint32_t)(M * 131 + heads));
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::vector<uint16_t> a((size_t)(M * K)), b((size_t)((heads + 256) * K));
+    for (auto& v : a) v = gemm_fuse_bf16(u(rng));
+    for (auto& v : b) v = gemm_fuse_bf16(u(rng));
+    std::vector<uint16_t> sep[3], fused[3];
+    int64_t n0 = 0;
+    const RadTensor at = gemm_fuse_tensor(a.data(), M, K);
+    for (int i = 0; i < 3; ++i) {
+        sep[i].assign((size_t)(M * n[i]), 0);
+        fused[i].assign((size_t)(M * n[i]), 0);
+        const RadTensor bt = gemm_fuse_tensor(b.data() + n0 * K, n[i], K);
+        const int rc = gemm_fuse_one(k, at, bt, gemm_fuse_tensor(sep[i].data(), M, n[i]), M, n[i], K);
+        if (rc != RAD_OK) {
+            std::fprintf(stderr, "    M=%lld heads=%lld: separate slice %d returned %d\n",
+                         (long long)M, (long long)heads, i, rc);
+            return 1;
+        }
+        n0 += n[i];
+    }
+    const int rc = gemm_fuse_multi(
+        k, at, gemm_fuse_tensor(b.data(), n[0], K), gemm_fuse_tensor(b.data() + n[0] * K, n[1], K),
+        gemm_fuse_tensor(b.data() + (n[0] + n[1]) * K, n[2], K),
+        gemm_fuse_tensor(fused[0].data(), M, n[0]), gemm_fuse_tensor(fused[1].data(), M, n[1]),
+        gemm_fuse_tensor(fused[2].data(), M, n[2]), M, n[0], n[1], n[2], K);
+    if (rc != RAD_OK) {
+        std::fprintf(stderr, "    M=%lld heads=%lld: gemm_nt_multi returned %d\n", (long long)M,
+                     (long long)heads, rc);
+        return 1;
+    }
+    int fails = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (std::memcmp(sep[i].data(), fused[i].data(), sep[i].size() * 2)) {
+            std::fprintf(stderr, "    M=%lld heads=%lld: slice %d (N=%lld) differs from gemm_nt\n",
+                         (long long)M, (long long)heads, i, (long long)n[i]);
+            ++fails;
+        }
+    }
+    return fails;
+}
+
+/* Two slices through the fused op: the MLA pair's shape, where b2 and y2 are absent and the
+ * seven-operand schema gets a null tensor for each. */
+int gemm_fuse_multi_pair(const GemmFuseKernel& k, const RadTensor& a, const RadTensor& b0,
+                         const RadTensor& b1, const RadTensor& y0, const RadTensor& y1,
+                         int64_t M, int64_t N0, int64_t N1, int64_t K) {
+    const RadParam ps[] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("N0", N0),
+                            RAD_INT("N1", N1), RAD_STR("dtype", "bf16") };
+    const RadTensor ts[] = { a, b0, b1, RadTensor{}, y0, y1, RadTensor{} };
+    RadArgs args{};
+    args.t = ts;
+    args.n_t = 7;
+    args.p = ps;
+    args.n_p = (int)(sizeof ps / sizeof ps[0]);
+    args.world_size = 1;
+    return k.gemm_nt_multi(&args, nullptr);
+}
+
+/* Two slices through the fused op over TWO activations: the KDA forget_b/gate_b pair, with
+ * src0=0 and src1=1. b2 and y2 are absent; a1 is the trailing second input. */
+int gemm_fuse_multi_pair2(const GemmFuseKernel& k, const RadTensor& a0, const RadTensor& a1,
+                          const RadTensor& b0, const RadTensor& b1, const RadTensor& y0,
+                          const RadTensor& y1, int64_t M, int64_t N0, int64_t N1, int64_t K) {
+    const RadParam ps[] = { RAD_INT("M", M), RAD_INT("K", K), RAD_INT("N0", N0),
+                            RAD_INT("N1", N1), RAD_STR("dtype", "bf16"), RAD_INT("src0", 0),
+                            RAD_INT("src1", 1) };
+    const RadTensor ts[] = { a0, b0, b1, RadTensor{}, y0, y1, RadTensor{}, a1 };
+    RadArgs args{};
+    args.t = ts;
+    args.n_t = 8;
+    args.p = ps;
+    args.n_p = (int)(sizeof ps / sizeof ps[0]);
+    args.world_size = 1;
+    return k.gemm_nt_multi(&args, nullptr);
+}
+
+/* The MLA block's q_a (1536 x 4096) and kv_a (512 x 4096), both replicated, at one row count.
+ * Returns the number of byte differences between the fused pair and the two separate GEMMs. */
+int gemm_fuse_check_mla(const GemmFuseKernel& k, int64_t M) {
+    const int64_t K = 4096, n[2] = { 1536, 512 };
+    std::mt19937 rng((uint32_t)(M * 977 + 5));
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::vector<uint16_t> a((size_t)(M * K)), b((size_t)((n[0] + n[1]) * K));
+    for (auto& v : a) v = gemm_fuse_bf16(u(rng));
+    for (auto& v : b) v = gemm_fuse_bf16(u(rng));
+    std::vector<uint16_t> sep[2], fused[2];
+    const RadTensor at = gemm_fuse_tensor(a.data(), M, K);
+    for (int i = 0; i < 2; ++i) {
+        sep[i].assign((size_t)(M * n[i]), 0);
+        fused[i].assign((size_t)(M * n[i]), 0);
+        const int64_t off = i == 0 ? 0 : n[0];
+        const RadTensor bt = gemm_fuse_tensor(b.data() + off * K, n[i], K);
+        const int rc = gemm_fuse_one(k, at, bt, gemm_fuse_tensor(sep[i].data(), M, n[i]), M, n[i], K);
+        if (rc != RAD_OK) {
+            std::fprintf(stderr, "    M=%lld: separate MLA slice %d returned %d\n", (long long)M, i,
+                         rc);
+            return 1;
+        }
+    }
+    const int rc = gemm_fuse_multi_pair(
+        k, at, gemm_fuse_tensor(b.data(), n[0], K), gemm_fuse_tensor(b.data() + n[0] * K, n[1], K),
+        gemm_fuse_tensor(fused[0].data(), M, n[0]), gemm_fuse_tensor(fused[1].data(), M, n[1]), M,
+        n[0], n[1], K);
+    if (rc != RAD_OK) {
+        std::fprintf(stderr, "    M=%lld: the fused MLA pair returned %d\n", (long long)M, rc);
+        return 1;
+    }
+    int fails = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (std::memcmp(sep[i].data(), fused[i].data(), sep[i].size() * 2)) {
+            std::fprintf(stderr, "    M=%lld: MLA slice %d (N=%lld) differs from gemm_nt\n",
+                         (long long)M, i, (long long)n[i]);
+            ++fails;
+        }
+    }
+    return fails;
+}
+
+/* The KDA forget_b/gate_b pair: two width x 128 projections over two different low-rank
+ * outputs. At each TP world's width (8192/4096/2048/1024), the fused pair must equal the two
+ * separate gemm_nt calls byte for byte. */
+int gemm_fuse_check_kda_up(const GemmFuseKernel& k, int64_t M, int64_t width) {
+    const int64_t K = 128, n[2] = { width, width };
+    std::mt19937 rng((uint32_t)(M * 313 + width));
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::vector<uint16_t> a[2], b[2];
+    for (int i = 0; i < 2; ++i) {
+        a[i].resize((size_t)(M * K));
+        b[i].resize((size_t)(n[i] * K));
+        for (auto& v : a[i]) v = gemm_fuse_bf16(u(rng));
+        for (auto& v : b[i]) v = gemm_fuse_bf16(u(rng));
+    }
+    std::vector<uint16_t> sep[2], fused[2];
+    for (int i = 0; i < 2; ++i) {
+        sep[i].assign((size_t)(M * n[i]), 0);
+        fused[i].assign((size_t)(M * n[i]), 0);
+        const int rc = gemm_fuse_one(k, gemm_fuse_tensor(a[i].data(), M, K),
+                                     gemm_fuse_tensor(b[i].data(), n[i], K),
+                                     gemm_fuse_tensor(sep[i].data(), M, n[i]), M, n[i], K);
+        if (rc != RAD_OK) {
+            std::fprintf(stderr, "    M=%lld width=%lld: separate up slice %d returned %d\n",
+                         (long long)M, (long long)width, i, rc);
+            return 1;
+        }
+    }
+    const int rc = gemm_fuse_multi_pair2(
+        k, gemm_fuse_tensor(a[0].data(), M, K), gemm_fuse_tensor(a[1].data(), M, K),
+        gemm_fuse_tensor(b[0].data(), n[0], K), gemm_fuse_tensor(b[1].data(), n[1], K),
+        gemm_fuse_tensor(fused[0].data(), M, n[0]), gemm_fuse_tensor(fused[1].data(), M, n[1]), M,
+        n[0], n[1], K);
+    if (rc != RAD_OK) {
+        std::fprintf(stderr, "    M=%lld width=%lld: the fused up pair returned %d\n", (long long)M,
+                     (long long)width, rc);
+        return 1;
+    }
+    int fails = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (std::memcmp(sep[i].data(), fused[i].data(), sep[i].size() * 2)) {
+            std::fprintf(stderr, "    M=%lld width=%lld: up slice %d differs from gemm_nt\n",
+                         (long long)M, (long long)width, i);
+            ++fails;
+        }
+    }
+    return fails;
+}
+
+}  /* namespace */
+
+/* ==================================================================== the MLA store fusion */
+namespace {
+
+struct NormStoreKernel {
+    void* handle = nullptr;
+    RadLaunchFn rmsnorm = nullptr;
+    RadLaunchFn kv_store = nullptr;
+    RadLaunchFn fused = nullptr;
+};
+
+bool norm_store_open(const char* lib, NormStoreKernel* k) {
+    const char* home = std::getenv("RADIANCE_HOME");
+    if (!home || !*home) return false;
+    const std::string path = std::string(home) + "/kernels/" + lib;
+    k->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!k->handle) return false;
+    auto open = (int (*)(void))dlsym(k->handle, "rad_plugin_open");
+    if (open && open() < 0) return false;
+    auto count = (int (*)(void))dlsym(k->handle, "rad_kernel_count");
+    auto at = (const RadKernelInfo* (*)(int))dlsym(k->handle, "rad_kernel_at");
+    if (!count || !at) return false;
+    for (int i = 0; i < count(); ++i) {
+        const RadKernelInfo* row = at(i);
+        if (!row || !row->op) continue;
+        if (!std::strcmp(row->op, "rmsnorm")) k->rmsnorm = row->launch;
+        if (!std::strcmp(row->op, "kv_store")) k->kv_store = row->launch;
+        if (!std::strcmp(row->op, "rmsnorm_kv_store")) k->fused = row->launch;
+    }
+    return true;
+}
+
+/* rmsnorm [M,512] into y, then y's two 256-wide halves into the paged cache at one of bf16 /
+ * fp8_e4m3 / i8. The fused launch must write the same y and the same whole cache as the two
+ * separate launches. */
+int norm_store_check(const NormStoreKernel& k, int64_t M, uint32_t cache_dtype) {
+    const int64_t n = 512, hd = 256, kvh = 1, bs = 4;
+    const int64_t nb = (M + bs - 1) / bs + 2;
+    const bool i8 = cache_dtype == RAD_I8;
+    const int64_t rowe = i8 ? 2 * hd + 4 : 2 * hd;
+    const int64_t cbytes = nb * kvh * bs * rowe * (cache_dtype == RAD_BF16 ? 2 : 1);
+    const char* cdt = cache_dtype == RAD_I8 ? "i8"
+                    : cache_dtype == RAD_BF16 ? "bf16" : "fp8_e4m3";
+    std::mt19937 rng((uint32_t)(M * 41 + (int64_t)cache_dtype));
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::vector<uint16_t> x((size_t)(M * n));
+    std::vector<float> gain((size_t)n);
+    for (auto& v : x) v = gemm_fuse_bf16(u(rng));
+    for (auto& v : gain) v = u(rng);
+    std::vector<int32_t> slots((size_t)M);
+    for (int64_t t = 0; t < M; ++t) slots[(size_t)t] = (int32_t)t;
+
+    auto cache_tensor = [&](std::vector<uint8_t>& c) {
+        RadTensor t{};
+        t.data = c.data();
+        t.dtype = cache_dtype;
+        t.rank = 4;
+        t.shape[0] = nb; t.shape[1] = kvh; t.shape[2] = bs; t.shape[3] = rowe;
+        int64_t s = 1;
+        for (int d = 3; d >= 0; --d) { t.stride[d] = s; s *= t.shape[d]; }
+        return t;
+    };
+    auto run = [&](bool fused, std::vector<uint16_t>* y, std::vector<uint8_t>* cache) {
+        y->assign((size_t)(M * n), 0);
+        cache->assign((size_t)cbytes, 0);
+        std::mt19937 crng((uint32_t)(cbytes + M));
+        for (auto& v : *cache) v = (uint8_t)(crng() & 0xff);
+        RadTensor xt = gemm_fuse_tensor(x.data(), M, n);
+        RadTensor wt{};
+        wt.data = gain.data(); wt.dtype = RAD_F32; wt.rank = 1;
+        wt.shape[0] = n; wt.stride[0] = 1;
+        RadTensor yt = gemm_fuse_tensor(y->data(), M, n);
+        RadTensor st{};
+        st.data = slots.data(); st.dtype = RAD_I32; st.rank = 1;
+        st.shape[0] = M; st.stride[0] = 1;
+        RadTensor ct = cache_tensor(*cache);
+        if (fused) {
+            const RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_INT("head_dim", hd),
+                                    RAD_INT("n_head_kv", kvh), RAD_INT("block_size", bs),
+                                    RAD_STR("kv_dtype", cdt), RAD_F64("eps", 1e-5),
+                                    RAD_F64("wadd", 0.0), RAD_STR("dtype", "bf16") };
+            const RadTensor ts[] = { xt, wt, yt, st, ct };
+            RadArgs a{};
+            a.t = ts; a.n_t = 5; a.p = ps;
+            a.n_p = (int)(sizeof ps / sizeof ps[0]); a.world_size = 1;
+            return k.fused(&a, nullptr);
+        }
+        const RadParam np[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_F64("eps", 1e-5),
+                                RAD_F64("wadd", 0.0), RAD_STR("dtype", "bf16") };
+        const RadTensor nt[] = { xt, wt, yt };
+        RadArgs na{};
+        na.t = nt; na.n_t = 3; na.p = np;
+        na.n_p = (int)(sizeof np / sizeof np[0]); na.world_size = 1;
+        int rc = k.rmsnorm(&na, nullptr);
+        if (rc < 0) return rc;
+        RadTensor kk = yt, vv = yt;
+        kk.rank = vv.rank = 2;
+        kk.shape[0] = vv.shape[0] = M;
+        kk.shape[1] = vv.shape[1] = hd;
+        kk.stride[0] = vv.stride[0] = n;
+        kk.stride[1] = vv.stride[1] = 1;
+        vv.data = (uint8_t*)yt.data + rad_dtype_bytes(yt.dtype, hd);
+        const RadParam sp[] = { RAD_INT("M", M), RAD_INT("head_dim", hd),
+                                RAD_INT("n_head_kv", kvh), RAD_INT("block_size", bs),
+                                RAD_STR("kv_dtype", cdt) };
+        const RadTensor stt[] = { kk, vv, st, ct };
+        RadArgs sa{};
+        sa.t = stt; sa.n_t = 4; sa.p = sp;
+        sa.n_p = (int)(sizeof sp / sizeof sp[0]); sa.world_size = 1;
+        return k.kv_store(&sa, nullptr);
+    };
+
+    std::vector<uint16_t> y_sep, y_fused;
+    std::vector<uint8_t> c_sep, c_fused;
+    if (run(false, &y_sep, &c_sep) != RAD_OK || run(true, &y_fused, &c_fused) != RAD_OK) {
+        std::fprintf(stderr, "    M=%lld dtype=%u: a store launch returned an error\n",
+                     (long long)M, cache_dtype);
+        return 1;
+    }
+    int fails = 0;
+    if (std::memcmp(y_sep.data(), y_fused.data(), y_sep.size() * 2)) {
+        std::fprintf(stderr, "    M=%lld dtype=%u: the fused y differs from rmsnorm's\n",
+                     (long long)M, cache_dtype);
+        ++fails;
+    }
+    if (std::memcmp(c_sep.data(), c_fused.data(), c_sep.size())) {
+        std::fprintf(stderr, "    M=%lld dtype=%u: the fused cache differs from kv_store's\n",
+                     (long long)M, cache_dtype);
+        ++fails;
+    }
+    return fails;
+}
+
+}  /* namespace */
+
+TEST(mla_fused_rmsnorm_kv_store_is_bit_identical_to_the_two_separate_ops) {
+    for (const char* lib : { "libref.so", "libavx.so" }) {
+        NormStoreKernel k;
+        if (!norm_store_open(lib, &k) || !k.fused || !k.rmsnorm || !k.kv_store) {
+            std::fprintf(stderr, "    SKIP: %s's rmsnorm_kv_store is not loadable here\n", lib);
+            continue;
+        }
+        for (const int64_t M : { (int64_t)1, (int64_t)4, (int64_t)9, (int64_t)32, (int64_t)65 })
+            for (const uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F8E4M3, (uint32_t)RAD_I8 })
+                CHECK_EQ(norm_store_check(k, M, dt), 0);
+    }
+}
+
+TEST(kda_fused_down_projection_is_bit_identical_to_the_three_separate_gemms) {
+    for (const char* lib : { "libref.so", "libavx.so" }) {
+        GemmFuseKernel k;
+        if (!gemm_fuse_open(lib, &k) || !k.gemm_nt_multi || !k.gemm_nt) {
+            std::fprintf(stderr, "    SKIP: %s's gemm_nt_multi is not loadable here\n", lib);
+            continue;
+        }
+        for (const int64_t heads : { (int64_t)64, (int64_t)32, (int64_t)16, (int64_t)8 })
+            for (const int64_t M : { (int64_t)1, (int64_t)4, (int64_t)9, (int64_t)32, (int64_t)65 })
+                CHECK_EQ(gemm_fuse_check_kda(k, M, heads), 0);
+    }
+}
+
+TEST(mla_fused_q_a_kv_a_are_bit_identical_to_the_two_separate_gemms) {
+    for (const char* lib : { "libref.so", "libavx.so" }) {
+        GemmFuseKernel k;
+        if (!gemm_fuse_open(lib, &k) || !k.gemm_nt_multi || !k.gemm_nt) {
+            std::fprintf(stderr, "    SKIP: %s's gemm_nt_multi is not loadable here\n", lib);
+            continue;
+        }
+        for (const int64_t M : { (int64_t)1, (int64_t)4, (int64_t)9, (int64_t)32, (int64_t)65 })
+            CHECK_EQ(gemm_fuse_check_mla(k, M), 0);
+    }
+}
+
+TEST(kda_fused_up_projections_are_bit_identical_to_the_two_separate_gemms) {
+    for (const char* lib : { "libref.so", "libavx.so" }) {
+        GemmFuseKernel k;
+        if (!gemm_fuse_open(lib, &k) || !k.gemm_nt_multi || !k.gemm_nt) {
+            std::fprintf(stderr, "    SKIP: %s's gemm_nt_multi is not loadable here\n", lib);
+            continue;
+        }
+        for (const int64_t width : { (int64_t)8192, (int64_t)4096, (int64_t)2048, (int64_t)1024 })
+            for (const int64_t M : { (int64_t)1, (int64_t)4, (int64_t)9, (int64_t)32, (int64_t)65 })
+                CHECK_EQ(gemm_fuse_check_kda_up(k, M, width), 0);
     }
 }
 
@@ -1904,6 +2649,9 @@ TEST(glm53_v2_kv_cache_dtype_narrows_the_latent_group_only) {
         { (int)RAD_BF16, RAD_BF16, "bf16", "<absent>" },
         { (int)RAD_F8E4M3, RAD_F8E4M3, "fp8_e4m3", "fp8_e4m3" },
         { (int)RAD_I8, RAD_I8, "i8", "i8" },
+        /* The rotated int6 cache (abi/rad_kv_i4r.h): 388-byte rows, read by plugin/glm's
+         * glm_mla_attn_i6rkv and written by libr4d's kv_store_i6r. */
+        { (int)RAD_I6R, RAD_I6R, "i6r", "i6r" },
     };
     for (const int max_spec : { 0, 3 })
         for (const Want& w : wants)
@@ -1943,6 +2691,10 @@ TEST(glm53_v2_kv_cache_dtype_narrows_the_latent_group_only) {
     RadBuilder& b = rig.b;
     RadBuildCtx& ctx = rig.ctx;
     ctx.kv_dtype = RAD_F16;
+    CHECK_EQ(glm5next::declare(&b, &meta, &ctx), RAD_E_UNSUPPORTED);
+    /* The rotated int4 cache has no MLA device row, so the deploy-time dtype check refuses it by
+     * name rather than declaring a cache nothing reads. */
+    ctx.kv_dtype = RAD_I4R;
     CHECK_EQ(glm5next::declare(&b, &meta, &ctx), RAD_E_UNSUPPORTED);
 }
 

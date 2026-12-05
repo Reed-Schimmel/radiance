@@ -269,6 +269,14 @@ public:
      * Text that must reach the model as characters is encoded with false. */
     virtual std::vector<int32_t> encode(const std::string& text, bool add_special,
                                         bool parse_special) const = 0;
+    /* Same as encode(..., parse_special = true), except control tokens overlapping any sorted,
+     * disjoint [begin, end) byte span in `no_special_spans` are encoded as ordinary text. */
+    virtual std::vector<int32_t> encode_no_special_spans(
+        const std::string& text, bool add_special,
+        const std::vector<std::pair<size_t, size_t>>& no_special_spans) const {
+        (void)no_special_spans;
+        return encode(text, add_special, /*parse_special=*/true);
+    }
     virtual std::string          decode(const std::vector<int32_t>& toks) const = 0;
     virtual int32_t              eos() const = 0;
     virtual int32_t              bos() const = 0;
@@ -338,6 +346,9 @@ struct ChatRenderOptions {
  * strings. Dropping them yields tool calls no client can read. */
 struct ChatRender {
     std::string prompt;
+    /* Sorted, disjoint [begin, end) byte ranges in `prompt` from caller-supplied message/tool
+     * content; control tokens overlapping these ranges are tokenised as ordinary text. */
+    std::vector<std::pair<size_t, size_t>> input_spans;
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;
@@ -618,9 +629,9 @@ struct SpeechFormat {
  * reads the pictures back off its ticket. */
 struct ImageGenInfo {
     std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
-                tmpl_transparent;
+                drop_prefix_edit, tmpl_transparent;
     int64_t latent_scale = 16, size_multiple = 32, pixel_channels = 4, max_tokens = 0;
-    int64_t max_refs = 0, ref_area = 0, default_width = 0, default_height = 0;
+    int64_t max_refs = 0, ref_area = 0, vit_ref_area = 0, default_width = 0, default_height = 0;
     int64_t default_steps = 0, max_lanes = 1, max_cond_tokens = 0;
     /* The model samples on a schedule of its own and takes no step count (a distilled model). */
     bool    fixed_schedule = false;

@@ -147,11 +147,13 @@ int plan_check_weights_pool(const Plan& p, int64_t pool_bytes) {
  * Declare rejects only ops with no kernel in either domain, so a host-only op (e.g.
  * `embed_lookup_q` with no device kernel loaded) does reach the planner. */
 static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
-                          std::vector<uint8_t>* device_ok) {
+                          std::vector<uint8_t>* device_ok, bool host_backend) {
     host_ok->assign(prog.weights.size(), 1u);
     device_ok->assign(prog.weights.size(), 1u);
     for (const OpInfo& o : prog.ops) {
-        bool host = !o.bands.empty();
+        /* A RAD_DOMAIN_HOST kernel runs on the CPU, which cannot dereference RAD_DOMAIN_DEVICE
+         * arena pointers on a discrete card (!host_backend). */
+        bool host = !o.bands.empty() && (host_backend || !o.device_bufs);
         bool dev  = !o.bands.empty();
         for (const Band& b : o.bands) {
             if (!b.dom[RAD_DOMAIN_HOST]) host = false;
@@ -165,6 +167,12 @@ static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
             if (!dev) (*device_ok)[w] = 0u;
         }
     }
+    for (size_t w = 1; w < prog.weights.size(); ++w) {
+        const rad_weight bw = prog.weights[w].alias_of;
+        if (bw == 0 || bw >= host_ok->size()) continue;
+        if (!(*host_ok)[w]) (*host_ok)[bw] = 0u;
+        if (!(*device_ok)[w]) (*device_ok)[bw] = 0u;
+    }
 }
 
 /* Planner::build_units and pin_mapped replayed without a Plan, for the budget resolver that runs
@@ -175,7 +183,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     *out = WeightFootprint{};
 
     std::vector<uint8_t> host_ok, device_ok;
-    resolve_sites(prog, &host_ok, &device_ok);
+    resolve_sites(prog, &host_ok, &device_ok, host_backend);
 
     /* build_units: a model-level weight is its own unit, everything else groups by the declared
      * (layer, expert). */
@@ -187,6 +195,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
 
     for (rad_weight w = 1; (size_t)w < prog.weights.size(); ++w) {
         const WeightInfo& wi = prog.weights[w];
+        if (wi.alias_of > 0) continue;
         const int32_t layer = wi.decl.group.layer, expert = wi.decl.group.expert;
         size_t u;
         if (layer < 0) {
@@ -377,6 +386,7 @@ void Planner::build_units(const Program& prog, Plan* p) {
 
     for (rad_weight w = 1; (size_t)w < prog.weights.size(); ++w) {
         const WeightInfo& wi = prog.weights[w];
+        if (wi.alias_of > 0) continue;
         const int32_t layer = wi.decl.group.layer;
         const int32_t expert = wi.decl.group.expert;
 
@@ -736,11 +746,24 @@ int Planner::assign_expert_tiered(Plan* p) {
         fall = HostFall{host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
+        const bool copyless = in_.config && in_.config->copyless_residents;
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+            /* Copyless-resident model (--copyless-residents): a resident's host copy is
+             * best-effort-funded. The pool is this model's second tier - cold units live there,
+             * and an eviction there is a blocking file read inside a dispatch - so a copy that
+             * would evict placement must not be taken: the unit keeps FULL residency (slab
+             * only), MoveUnit::copy stays false, and its demotion runs the classic path (D2H,
+             * donor first). Funded units demote as a copyless drop; Mover::init allocates pool
+             * slots from these same flags, so the two cannot drift. Classic model (off): only
+             * the slab is charged, exactly as before. */
             if (k.residents < cap && k.used + mu.slot_bytes <= room) {
                 k.used += mu.slot_bytes;
+                if (copyless && fall.host_used + mu.slot_bytes <= fall.host_budget) {
+                    mu.copy = true;
+                    fall.host_used += mu.slot_bytes;
+                }
                 ++k.residents;
                 mu.tier = Tier::VRAM;
                 mu.site = Site::Device;
@@ -1011,6 +1034,14 @@ void Planner::finish(const Program& prog, Plan* p) {
             if (mu.host_forced) p->forced_host_used += pl.bytes;
         }
     }
+    for (size_t w = 1; w < prog.weights.size(); ++w) {
+        const WeightInfo& wi = prog.weights[w];
+        if (wi.alias_of == 0 || wi.alias_of >= prog.weights.size()) continue;
+        p->weight[w] = p->weight[wi.alias_of];
+        p->weight[w].bytes = 0;
+        p->weight[w].reason = "alias of whole weight";
+        p->unit_of_weight[w] = p->unit_of_weight[wi.alias_of];
+    }
 }
 
 /* ------------------------------------------------------------------ the lookup tables */
@@ -1230,7 +1261,7 @@ int Planner::plan(Plan* out) {
         return RAD_E_INVAL;
     }
 
-    resolve_sites(prog, &host_ok_, &device_ok_);
+    resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
     build_units(prog, out);
     /* Before build_classes and assign: mapped units get no class and no budget. */
     pin_mapped(prog, out);

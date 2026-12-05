@@ -380,6 +380,8 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
     if (kvd && *kvd) {
         if (!std::strcmp(kvd, "fp8_e4m3")) {
             if (kv->dtype != (uint32_t)RAD_F8E4M3) return RAD_E_DTYPE;
+        } else if (!std::strcmp(kvd, "i8")) {
+            if (kv->dtype != (uint32_t)RAD_I8) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "bf16")) {
             if (kv->dtype != (uint32_t)RAD_BF16) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "f32") || !std::strcmp(kvd, "fp32")) {
@@ -393,7 +395,10 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
         return RAD_E_DTYPE;
     }
 
-    if (M_t < 1 || M_b < 1 || M < 1 || heads < 1 || L < 1 || R < 0 || bs < 1) return RAD_E_SHAPE;
+    const bool i8 = kv->dtype == (uint32_t)RAD_I8;
+    if (M_t < 1 || M_b < 1 || M < 1 || heads < 1 || L < 1 || R < 0 || bs < 1 ||
+        (i8 && (L + R) % 2 != 0))
+        return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
 
     int64_t q_rs = 0, q_hs = 0, qr_rs = 0, qr_hs = 0, o_rs = 0, o_hs = 0;
@@ -401,8 +406,9 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
     if (R > 0 && !parse_head_mat_f(qr, M, heads, R, &qr_rs, &qr_hs)) return RAD_E_SHAPE;
     if (!parse_head_mat_f(out, M, heads, L, &o_rs, &o_hs)) return RAD_E_SHAPE;
 
+    const int64_t row_elems = L + R + (i8 ? 4 : 0);
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
-        kv->shape[3] < L + R || kv->stride[3] != 1 || kv->stride[2] < L + R ||
+        kv->shape[3] < row_elems || kv->stride[3] != 1 || kv->stride[2] < row_elems ||
         kv->stride[0] < bs * kv->stride[2])
         return RAD_E_SHAPE;
     if (slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 ||
@@ -418,6 +424,20 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
     const int64_t sl_rs     = slots->stride[0], sl_cs = slots->stride[1];
     const int64_t ln_ds     = len->stride[0];
     const int64_t sk_ds     = sinks ? laststride(sinks) : 0;
+
+    const int64_t half      = (L + R) / 2;
+    auto kv_scales = [&](int64_t kb, float (&s)[2]) {
+        if (!i8) return;
+        const int8_t* raw = (const int8_t*)kv->data + kb + L + R;
+        uint16_t bits[2];
+        std::memcpy(bits, raw, sizeof(bits));
+        s[0] = f16_to_f32(bits[0]);
+        s[1] = f16_to_f32(bits[1]);
+    };
+    auto kv_at = [&](int64_t kb, int64_t c, const float (&s)[2]) -> float {
+        return i8 ? (float)((const int8_t*)kv->data)[kb + c] * s[c >= half ? 1 : 0]
+                  : ldt(kv, kb + c);
+    };
 
     REF_PAR_FOR(M * heads * L * 64)
     for (int64_t rh = 0; rh < M * heads; ++rh) {
@@ -438,11 +458,13 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
             const int64_t sl = ld_int(RAD_I32, slots->data, r * sl_rs + k * sl_cs);
             if (sl < 0 || sl >= max_slots) continue;
             const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
+            float s[2] = { 1.0f, 1.0f };
+            kv_scales(kb, s);
             float dot = 0.0f;
-            for (int64_t c = 0; c < L; ++c) dot += ldt(q, qbase + c) * ldt(kv, kb + c);
+            for (int64_t c = 0; c < L; ++c) dot += ldt(q, qbase + c) * kv_at(kb, c, s);
             if (R > 0) {
                 for (int64_t c = 0; c < R; ++c)
-                    dot += ldt(qr, rbase + c) * ldt(kv, kb + L + c);
+                    dot += ldt(qr, rbase + c) * kv_at(kb, L + c, s);
             }
             const float sc = dot * scale;
             if (sc > mx) mx = sc;
@@ -466,7 +488,9 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
             const float w = ref_exp(scores[i] - mx);
             den += w;
             const int64_t kb = kv_off[i];
-            for (int64_t c = 0; c < L; ++c) acc[(size_t)c] += w * ldt(kv, kb + c);
+            float s[2] = { 1.0f, 1.0f };
+            kv_scales(kb, s);
+            for (int64_t c = 0; c < L; ++c) acc[(size_t)c] += w * kv_at(kb, c, s);
         }
         const float inv = 1.0f / den;
         for (int64_t c = 0; c < L; ++c) stt(out, obase + c, acc[(size_t)c] * inv);

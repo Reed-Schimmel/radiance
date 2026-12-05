@@ -49,8 +49,13 @@ struct ErnieHca {
         double  theta = 160000.0;
         bool    yarn = true;
         /* A block drafter's stage (ratio 0 only): hca_attn's `anchor` form over the window group,
-         * read through its own seqused. Off, ratio 0 is the attn_paged_sink window. */
+         * read through its own seqused. Off, ratio 0 is causal sliding-window `hca_attn`. */
         bool    block = false;
+        /* History calibration on a block drafter stage: context() already populated kv.raw, so
+         * step() skips store_kv() and attends causally (ratio 0, anchor 0) over those keys. */
+        bool    calib_skip_kv_store = false;
+        /* Keep gated.x populated alongside quantized codes when activation calibration records it. */
+        bool    calib_gated = false;
     };
 
     struct Wire {
@@ -63,7 +68,11 @@ struct ErnieHca {
         rad_buf q_raw = 0, q = 0;
         rad_buf kv_tmp = 0, k_raw = 0;
         rad_buf comp_kg = 0, stage = 0, page = 0, bpos = 0, nc = 0;
-        rad_buf attn_out = 0, o_mix = 0;
+        rad_buf attn_out = 0;
+        rad_buf o_mix = 0;   /* full-width: the sharded finish writes this rank's head range into it */
+        rad_buf part = 0;    /* the f32 slab the attention ranks sum before the finish; only
+                                under the head-sharded attention world */
+        rad_buf q_raw_1 = 0, q_1 = 0, attn_out_1 = 0, o_mix_1 = 0; /* M == 1 head-aliased scratch */
         rad_buf gate = 0;
         ActQ    o_mix_act{};
         rad_buf wo_tmp = 0;
@@ -82,23 +91,56 @@ struct ErnieHca {
     int64_t max_work = 0;
     int64_t ring_cap = 0;
     bool    attn_zero = false;
+    bool    head_sharded = false;
+    bool    head_alias = false;
     int     og_base = 0;
     int     og_count = (int)kOGroups;
     int64_t local_qdim = kQDim;
     int64_t local_odim = kODim;
+    int64_t local_heads = kHeads;
+    int64_t local_heads_1 = kHeads;
 
-    LinearQ    q_down{}, q_up{}, kv_proj{}, comp_proj{}, gate_proj{}, o_proj{};
+    struct Split {
+        int  aw = 1;
+        bool heads = false;
+        bool out = false;
+    };
+    static Split split_of(const Geom& g) {
+        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
+        const bool heads = g.attn_shard != 0 && aw > 1 && kHeads % aw == 0 && kOGroups % aw == 0;
+        const bool out = (aw > 1 && aw < g.world) || heads;
+        return { aw, heads, out };
+    }
+    /* When whole attention weights are loaded (`!sp.heads`) under an attention split (`sp.out`,
+     * e.g. TP3 with --shard-attn off), alias the head projections for M == 1 single-row decode. */
+    /* When whole attention weights are loaded (`!sp.heads`) under an attention split (`sp.out`,
+     * e.g. TP3 with --shard-attn off), alias the head projections for M == 1 single-row decode.
+     * Off under --deterministic so M == 1 decode and M > 1 verify keep identical reduction order. */
+    static bool head_alias_ok(const Geom& g, bool block = false) {
+        const Split sp = split_of(g);
+        return !block && !sp.heads && sp.out && sp.aw > 1 &&
+               kHeads % sp.aw == 0 && kOGroups % sp.aw == 0 && g.max_tok >= 2 &&
+               !rad_deterministic_on();
+    }
+
+    LinearQ    q_down{}, q_up{}, q_up_1{}, kv_proj{}, comp_proj{}, gate_proj{}, o_proj{};
     LinearQ    wo_a[kOGroups]{};
-    QuantAct   q_quant{}, gated_quant{};
+    NormQuantPair q_nq{};
+    QuantAct      gated_quant{};
     rad_weight w_q_norm = 0, w_kv_norm = 0, w_ape = 0, w_comp_norm = 0;
     rad_weight w_sink = 0, w_u = 0, w_v = 0;
+    rad_weight w_sink_1 = 0, w_u_1 = 0, w_v_1 = 0;
 
-    rad_op op_q_norm = 0, op_q_norm_p = 0, op_q_rope = 0;
+    rad_op op_q_norm_p = 0, op_q_rope = 0;
     rad_op op_kv_norm = 0, op_k_rope = 0, op_kv_store = 0;
     rad_op op_work = 0, op_comp = 0, op_tail = 0;
     rad_op op_attn = 0, op_o_rope = 0, op_vha = 0;
+    rad_op op_vha_partial = 0, op_vha_finish = 0, op_part_ar = 0, op_fill = 0;
+    rad_op op_q_norm_p_1 = 0, op_q_rope_1 = 0, op_attn_1 = 0, op_o_rope_1 = 0;
+    rad_op op_vha_partial_1 = 0, op_vha_finish_1 = 0, op_part_ar_1 = 0, op_fill_1 = 0;
     bool   wo_bf16 = false;
-    rad_op op_wo_q[kOGroups]{}, op_act_mul[kOGroups]{};
+    rad_op op_wo_q = 0, op_gate_hq_all = 0;
+    rad_op op_act_mul[kOGroups]{};
 
     /* YaRN find_correction_dim for rotary_dim=64, original_max_position_embeddings=65536. */
     static void yarn_bounds(double theta, double* low_out, double* high_out) {
@@ -112,9 +154,9 @@ struct ErnieHca {
     }
 
     static rad_op decl_hca_rope(RadBuilder* b, const Config& cfg, int64_t max_tok,
-                                int64_t n_head, int inverse) {
+                                int64_t n_head, int inverse, int64_t min_tok = 1) {
         std::vector<RadParam> ps = {
-            RAD_RANGE("M", 1, max_tok), RAD_INT("head_dim", kHeadDim),
+            RAD_RANGE("M", min_tok, max_tok), RAD_INT("head_dim", kHeadDim),
             RAD_INT("n_head", n_head), RAD_INT("n_head_kv", 0),
             RAD_F64("theta", cfg.theta), RAD_F64("scale", 1.0),
             RAD_STR("mode", "gptj"), RAD_INT("rotary_dim", kRopeDim),
@@ -133,16 +175,25 @@ struct ErnieHca {
     }
 
     static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, const Config& cfg, Wire* w) {
-        if (!b || !w || !w->in.x || !w->out || g.n_embd != kEmbd || g.max_tok < 1 ||
-            g.max_seqs < 1 || cfg.window < 1 || (cfg.ratio != 0 && cfg.ratio != 128) ||
-            cfg.theta <= 0.0)
+        if (!b || !w || g.n_embd != kEmbd || g.max_tok < 1 || g.max_seqs < 1 ||
+            cfg.window < 1 || (cfg.ratio != 0 && cfg.ratio != 128) || cfg.theta <= 0.0)
             return RAD_E_INVAL;
         const int64_t T = g.max_tok;
+        const Split sp = split_of(g);
+        const bool alias_w = head_alias_ok(g);
+        if (g.attn_zero) {
+            w->part = sp.heads ? decl_b(b, nm.f("hca.part"), RAD_F32, { T, kVhaRank * kHeadDim })
+                    : alias_w  ? decl_b(b, nm.f("hca.part"), RAD_F32, { 1, kVhaRank * kHeadDim })
+                               : 0;
+            return (!(sp.heads || alias_w) || w->part) ? RAD_OK : RAD_E_INVAL;
+        }
+        if (!w->in.x || !w->out) return RAD_E_INVAL;
         w->q_a_raw = decl_b(b, nm.f("hca.q_a_raw"), RAD_BF16, { T, kQLora });
         w->c_q.x = decl_b(b, nm.f("hca.c_q"), RAD_BF16, { T, kQLora });
         RAD_ARCH_TRY(w->c_q.declare_trunk(b, nm, g, "hca.c_q", kQLora));
-        w->q_raw = decl_b(b, nm.f("hca.q_raw"), RAD_BF16, { T, kQDim });
-        w->q = decl_b(b, nm.f("hca.q"), RAD_BF16, { T, kQDim });
+        const int64_t qdim = sp.heads ? kQDim / sp.aw : kQDim;
+        w->q_raw = decl_b(b, nm.f("hca.q_raw"), RAD_BF16, { T, qdim });
+        w->q = decl_b(b, nm.f("hca.q"), RAD_BF16, { T, qdim });
         w->kv_tmp = decl_b(b, nm.f("hca.kv_tmp"), RAD_BF16, { T, kHeadDim });
         w->k_raw = decl_b(b, nm.f("hca.k_raw"), RAD_BF16, { T, kHeadDim });
 
@@ -156,25 +207,32 @@ struct ErnieHca {
             if (!w->comp_kg || !w->stage || !w->page || !w->bpos || !w->nc) return RAD_E_INVAL;
         }
 
-        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
-        const bool out_sharded = !g.attn_zero && aw > 1 && aw < g.world;
-        const int64_t w_qdim = out_sharded ? kQDim / aw : kQDim;
-        const int64_t w_odim = out_sharded ? kODim / aw : kODim;
+        const int64_t w_groups = sp.out ? kOGroups / sp.aw : kOGroups;
+        const int64_t w_odim = sp.out ? kODim / sp.aw : kODim;
 
-        w->attn_out = decl_b(b, nm.f("hca.attn_out"), RAD_BF16, { T, kQDim });
-        w->o_mix = decl_b(b, nm.f("hca.o_mix"), RAD_BF16, { T, kQDim });
+        w->attn_out = decl_b(b, nm.f("hca.attn_out"), RAD_BF16, { T, qdim });
+        w->o_mix = decl_b(b, nm.f("hca.o_mix"), RAD_BF16, { T, qdim });
+        w->part = sp.heads ? decl_b(b, nm.f("hca.part"), RAD_F32, { T, kVhaRank * kHeadDim })
+                : alias_w  ? decl_b(b, nm.f("hca.part"), RAD_F32, { 1, kVhaRank * kHeadDim })
+                           : 0;
+        if (alias_w) {
+            const int64_t qdim_1 = kQDim / sp.aw;
+            w->q_raw_1 = decl_b(b, nm.f("hca.q_raw_1"), RAD_BF16, { 1, qdim_1 });
+            w->q_1 = decl_b(b, nm.f("hca.q_1"), RAD_BF16, { 1, qdim_1 });
+            w->attn_out_1 = decl_b(b, nm.f("hca.attn_out_1"), RAD_BF16, { 1, qdim_1 });
+            w->o_mix_1 = decl_b(b, nm.f("hca.o_mix_1"), RAD_BF16, { 1, qdim_1 });
+            if (!w->q_raw_1 || !w->q_1 || !w->attn_out_1 || !w->o_mix_1) return RAD_E_INVAL;
+        }
         w->gate = decl_b(b, nm.f("hca.gate"), RAD_BF16, { T, w_odim });
-        /* Each wo_a group's rotated int8 codes live in their own rows (a GEMM reads whole rows of
-         * its input), group i at row i * (the step's rows). */
         w->o_mix_act.x = w->o_mix;
-        RAD_ARCH_TRY(w->o_mix_act.declare_trunk(b, nm, g, "hca.o_mix", kOGroupIn,
-                                                T * (w_qdim / kOGroupIn)));
-        w->wo_tmp = decl_b(b, nm.f("hca.wo_tmp"), RAD_BF16, { T, kOGroupOut });
+        RAD_ARCH_TRY(w->o_mix_act.declare_trunk(b, nm, g, "hca.o_mix", w_groups * kOGroupIn, T));
+        w->wo_tmp = decl_b(b, nm.f("hca.wo_tmp"), RAD_BF16, { T * w_groups, kOGroupOut });
         w->gated.x = decl_b(b, nm.f("hca.gated"), RAD_BF16, { T, w_odim });
         RAD_ARCH_TRY(w->gated.declare_trunk(b, nm, g, "hca.gated", w_odim));
 
         if (!w->q_a_raw || !w->c_q.x || !w->q_raw || !w->q || !w->kv_tmp || !w->k_raw ||
-            !w->attn_out || !w->o_mix || !w->gate || !w->o_mix_act.x || !w->wo_tmp || !w->gated.x)
+            !w->attn_out || !w->o_mix || !w->gate || !w->o_mix_act.x || !w->wo_tmp || !w->gated.x ||
+            ((sp.heads || alias_w) && !w->part))
             return RAD_E_INVAL;
         return RAD_OK;
     }
@@ -197,9 +255,12 @@ struct ErnieHca {
 
         const auto wg = grp_layer(l);
         const int64_t T = g.max_tok;
-        const int aw = g.attn_world > 0 && g.attn_world < g.world ? g.attn_world : g.world;
-        const bool rep_kv = aw == g.world;
+        const Split sp = split_of(g);
+        const bool rep_kv = sp.aw == g.world;
         attn_zero = g.attn_zero;
+        head_sharded = sp.heads;
+        head_alias = head_alias_ok(g, c.block);
+        local_heads_1 = head_alias ? kHeads / sp.aw : kHeads;
         if (attn_zero) {
             ring_cap = c.ratio > 0 ? (c.ratio + g.max_spec) : 0;
             auto decl_bs = [&](int64_t bs, int64_t hd) {
@@ -247,17 +308,43 @@ struct ErnieHca {
                 }
                 RAD_ARCH_TRY(rad_bind_layer_kv(b, l, out_caches->comp));
             }
+            if (head_sharded || head_alias) {
+                if (!w.part) return RAD_E_INVAL;
+                const int64_t pt = head_sharded ? T : 1;
+                rad_op& rf = head_sharded ? op_fill : op_fill_1;
+                rad_op& ra = head_sharded ? op_part_ar : op_part_ar_1;
+                rf = rw(b, RAD_OP(b, "fill",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, pt),
+                                             RAD_INT("n", kVhaRank * kHeadDim),
+                                             RAD_STR("dtype", "f32")),
+                                  RAD_NOWEIGHTS),
+                        {}, { w.part });
+                ra = rw(b, RAD_OP(b, "all_reduce",
+                                  RAD_PARAMS(RAD_INT("world_size", g.world),
+                                             RAD_RANGE("numel", kVhaRank * kHeadDim,
+                                                       pt * kVhaRank * kHeadDim),
+                                             RAD_STR("dtype", "f32"),
+                                             RAD_INT("exact", 1),
+                                             RAD_INT("min_bytes", g.wire_min_bytes)),
+                                  RAD_NOWEIGHTS),
+                        { w.part }, { w.part });
+                if (!rf || !ra) return RAD_E_INVAL;
+            }
             caches = *out_caches;
             return RAD_OK;
         }
         if (!w.in.x || !w.out || !w.q_a_raw || !w.c_q.x || !w.q_raw || !w.q || !w.kv_tmp ||
             !w.k_raw || !w.attn_out || !w.o_mix || !w.gate || !w.o_mix_act.x ||
             !w.o_mix_act.cq() || !w.o_mix_act.cs() || !w.wo_tmp || !w.gated.x || w.attn_out == w.o_mix ||
+            ((head_sharded || head_alias) && !w.part) ||
+            (head_alias && (!w.q_raw_1 || !w.q_1 || !w.attn_out_1 || !w.o_mix_1)) ||
             (c.ratio > 0 && (!w.comp_kg || !w.stage || !w.page || !w.bpos || !w.nc)))
             return RAD_E_INVAL;
-        const bool out_sharded = aw > 1 && aw < g.world;
-        if (out_sharded && (kOGroups % aw != 0)) return RAD_E_UNSUPPORTED;
-        og_count = out_sharded ? (int)(kOGroups / aw) : (int)kOGroups;
+        const bool out_sharded = sp.out;
+        if (out_sharded && (kOGroups % sp.aw != 0)) return RAD_E_UNSUPPORTED;
+        local_heads = head_sharded ? kHeads / sp.aw : kHeads;
+        const int64_t w_qdim = local_heads * kHeadDim;
+        og_count = out_sharded ? (int)(kOGroups / sp.aw) : (int)kOGroups;
         og_base = out_sharded ? g.attn_rank * og_count : 0;
         local_qdim = (int64_t)og_count * kOGroupIn;
         local_odim = (int64_t)og_count * kOGroupOut;
@@ -274,25 +361,39 @@ struct ErnieHca {
         w_q_norm = decl_w(b, q_norm_nm, RAD_F32, { kQLora }, RAD_ACCESS_PER_TOKEN,
                           RAD_SHARD_NONE, wg);
         if (!w_q_norm) return RAD_E_INVAL;
-        op_q_norm = rw(b,
-                       RAD_OP(b, "rmsnorm",
-                              RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kQLora),
-                                         RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
-                              RAD_WEIGHTS(w_q_norm)),
-                       { w.q_a_raw }, { w.c_q.x });
-        RAD_ARCH_TRY(q_quant.declare(b, g, w.c_q, kQLora));
-        RAD_ARCH_TRY(q_up.declare(b, nm, g, nm.f("blk.%d.attn_q_up", l), kQDim, kQLora,
-                                  RAD_SHARD_NONE, wg,
+        RAD_ARCH_TRY(q_nq.declare(b, g, w_q_norm, w.q_a_raw, w.c_q, kQLora));
+        const int head_shard_row = head_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+        const int64_t q_lo = head_sharded ? (int64_t)g.attn_rank * w_qdim : 0;
+        const int64_t q_hi = head_sharded ? q_lo + w_qdim : 0;
+        if (head_alias) q_up.min_rows = 2;
+        RAD_ARCH_TRY(q_up.declare(b, nm, g, nm.f("blk.%d.attn_q_up", l), w_qdim, kQLora,
+                                  head_shard_row, wg,
                                   { nm.ckpt("%s.linear_q_up_proj.weight", ckpt_attn) },
-                                  w.c_q, w.q_raw));
+                                  w.c_q, w.q_raw, 0, {}, q_lo, q_hi));
+        const int64_t lo_w = head_alias ? 2 : 1;
         op_q_norm_p = rw(b,
                          RAD_OP(b, "rmsnorm_p",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T * kHeads), RAD_INT("n", kHeadDim),
+                                RAD_PARAMS(RAD_RANGE("M", lo_w, T * local_heads), RAD_INT("n", kHeadDim),
                                            RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
                                 RAD_NOWEIGHTS),
                          { w.q_raw }, { w.q });
-        op_q_rope = rw(b, decl_hca_rope(b, c, T, kHeads, 0), { w.q }, { w.q });
-        if (!op_q_norm || !op_q_norm_p || !op_q_rope) return RAD_E_INVAL;
+        op_q_rope = rw(b, decl_hca_rope(b, c, T, local_heads, 0, lo_w), { w.q }, { w.q });
+        if (!op_q_norm_p || !op_q_rope) return RAD_E_INVAL;
+        if (head_alias) {
+            const int64_t q1_dim = local_heads_1 * kHeadDim;
+            const int64_t q1_lo = (int64_t)g.attn_rank * q1_dim;
+            RAD_ARCH_TRY(q_up_1.declare_alias(b, nm, g, nm.f("blk.%d.attn_q_up_1", l), q_up,
+                                            q1_dim, q1_lo, RAD_SHARD_ROW, wg, w.c_q, w.q_raw_1,
+                                            1, 1, q1_lo, q1_lo + q1_dim));
+            op_q_norm_p_1 = rw(b,
+                               RAD_OP(b, "rmsnorm_p",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, local_heads_1), RAD_INT("n", kHeadDim),
+                                                 RAD_F64("eps", g.eps), RAD_STR("dtype", "bf16")),
+                                      RAD_NOWEIGHTS),
+                               { w.q_raw_1 }, { w.q_1 });
+            op_q_rope_1 = rw(b, decl_hca_rope(b, c, 1, local_heads_1, 0), { w.q_1 }, { w.q_1 });
+            if (!op_q_norm_p_1 || !op_q_rope_1) return RAD_E_INVAL;
+        }
 
         /* 2. Raw KV path: kv_proj -> kv_layernorm -> YaRN RoPE -> raw RAD_KV_WINDOW. */
         RAD_ARCH_TRY(kv_proj.declare(b, nm, g, nm.f("blk.%d.attn_kv", l), kHeadDim, kEmbd,
@@ -335,10 +436,8 @@ struct ErnieHca {
         if (!op_kv_store || rad_kv_block_size(b, out_caches->raw) != kRawBlock)
             return RAD_E_INVAL;
 
-        /* 3. Compressor: bf16 [wkv | wgate] -> state ring -> hca_compress -> comp KV. */
+        /* 3. Compressor: bf16 or IQ8R [wkv | wgate] -> state ring -> hca_compress -> comp KV. */
         if (c.ratio > 0) {
-            Geom bg = g;
-            bg.w_bf16 = true;
             const char* cproj_nm = nm.f("blk.%d.attn_comp_proj.weight", l);
             RAD_ARCH_TRY(map_concat(b, cproj_nm,
                                     { nm.ckpt("%s.core_attention.compressor.linear_wkv.weight",
@@ -346,6 +445,9 @@ struct ErnieHca {
                                       nm.ckpt("%s.core_attention.compressor.linear_wgate.weight",
                                               ckpt_attn) }));
             comp_proj.mapped = true;
+            RadEncoding cenc{};
+            Geom bg = g;
+            bg.w_bf16 = !(weight_enc(b, cproj_nm, &cenc) && linear_is_iq8r(cenc));
             RAD_ARCH_TRY(comp_proj.declare(
                 b, nm, bg, nm.f("blk.%d.attn_comp_proj", l), 2 * kHeadDim, kEmbd, RAD_SHARD_NONE,
                 wg,
@@ -433,61 +535,136 @@ struct ErnieHca {
         /* 4. HCA attention + inverse RoPE + VHA postmix. */
         const char* sink_nm = nm.f("blk.%d.attn_sink.weight", l);
         RAD_ARCH_TRY(map_copy(b, sink_nm, nm.ckpt("%s.core_attention.attn_sink", ckpt_attn)));
-        w_sink = decl_w(b, sink_nm, RAD_F32, { kHeads }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, wg);
+        const int64_t head0 = head_sharded ? (int64_t)g.attn_rank * local_heads : 0;
+        const int64_t head1 = head0 + local_heads;
+        w_sink = decl_w(b, sink_nm, RAD_F32, { local_heads }, RAD_ACCESS_PER_TOKEN,
+                        head_shard_row, wg);
+        if (head_sharded) RAD_ARCH_TRY(rad_weight_shard_span(b, w_sink, head0, head1));
         const char* u_nm = nm.f("blk.%d.attn_vha_u.weight", l);
         const char* v_nm = nm.f("blk.%d.attn_vha_v.weight", l);
         RAD_ARCH_TRY(map_copy(b, u_nm, nm.ckpt("%s.vha_postmix_U", ckpt_attn)));
         RAD_ARCH_TRY(map_copy(b, v_nm, nm.ckpt("%s.vha_postmix_V", ckpt_attn)));
-        w_u = decl_w(b, u_nm, RAD_BF16, { kHeads, kVhaRank }, RAD_ACCESS_PER_TOKEN,
-                     RAD_SHARD_NONE, wg);
-        w_v = decl_w(b, v_nm, RAD_BF16, { kHeads, kVhaRank }, RAD_ACCESS_PER_TOKEN,
-                     RAD_SHARD_NONE, wg);
+        w_u = decl_w(b, u_nm, RAD_BF16, { local_heads, kVhaRank }, RAD_ACCESS_PER_TOKEN,
+                     head_shard_row, wg);
+        if (head_sharded) RAD_ARCH_TRY(rad_weight_shard_span(b, w_u, head0, head1));
+        w_v = decl_w(b, v_nm, RAD_BF16, { local_heads, kVhaRank }, RAD_ACCESS_PER_TOKEN,
+                     head_shard_row, wg);
+        if (head_sharded) RAD_ARCH_TRY(rad_weight_shard_span(b, w_v, head0, head1));
         if (!w_sink || !w_u || !w_v) return RAD_E_INVAL;
 
-        if (c.ratio > 0) {
-            op_attn = rw(b,
-                         RAD_OP(b, "hca_attn",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", kHeads),
-                                           RAD_INT("latent_dim", kHeadDim),
-                                           RAD_INT("ratio", c.ratio), RAD_INT("window", c.window),
-                                           RAD_INT("block_size", kRawBlock),
-                                           RAD_F64("scale", 1.0 / std::sqrt((double)kHeadDim)),
-                                           RAD_STR("dtype", "bf16")),
-                                RAD_WEIGHTS(w_sink)),
-                         { w.q }, { w.attn_out });
-        } else if (c.block) {
-            /* Every row of a block sees the window behind the block's first row and the whole
-             * block (`anchor`), with no compressed entries (`ratio` 0). */
-            op_attn = rw(b,
-                         RAD_OP(b, "hca_attn",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", kHeads),
+        auto decl_hca_attn_op = [&](int64_t min_m, int64_t max_m, int64_t nh, rad_weight wsink,
+                                    rad_buf qbuf, rad_buf obuf) {
+            if (c.ratio > 0)
+                return rw(b, RAD_OP(b, "hca_attn",
+                                    RAD_PARAMS(RAD_RANGE("M", min_m, max_m), RAD_INT("heads", nh),
+                                               RAD_INT("latent_dim", kHeadDim),
+                                               RAD_INT("ratio", c.ratio), RAD_INT("window", c.window),
+                                               RAD_INT("block_size", kRawBlock),
+                                               RAD_F64("scale", 1.0 / std::sqrt((double)kHeadDim)),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_WEIGHTS(wsink)),
+                          { qbuf }, { obuf });
+            return rw(b, RAD_OP(b, "hca_attn",
+                                RAD_PARAMS(RAD_RANGE("M", min_m, max_m), RAD_INT("heads", nh),
                                            RAD_INT("latent_dim", kHeadDim), RAD_INT("ratio", 0),
                                            RAD_INT("window", c.window),
                                            RAD_INT("block_size", kRawBlock),
                                            RAD_F64("scale", 1.0 / std::sqrt((double)kHeadDim)),
-                                           RAD_STR("dtype", "bf16"), RAD_INT("anchor", 1)),
-                                RAD_WEIGHTS(w_sink)),
-                         { w.q }, { w.attn_out });
-        } else {
-            op_attn = rw(b,
-                         RAD_OP(b, "attn_paged_sink",
-                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
-                                           RAD_INT("gqa", kHeads), RAD_INT("causal", 1),
                                            RAD_STR("dtype", "bf16"),
-                                           RAD_F64("scale", 1.0 / std::sqrt((double)kHeadDim)),
-                                           RAD_INT("window", c.window)),
-                                RAD_WEIGHTS(w_sink)),
-                         { w.q }, { w.attn_out });
+                                           RAD_INT("anchor", c.block ? 1 : 0)),
+                                RAD_WEIGHTS(wsink)),
+                      { qbuf }, { obuf });
+        };
+        op_attn = decl_hca_attn_op(lo_w, T, local_heads, w_sink, w.q, w.attn_out);
+        op_o_rope = rw(b, decl_hca_rope(b, c, T, local_heads, 1, lo_w), { w.attn_out }, { w.attn_out });
+        if (head_sharded) {
+            op_vha_partial = rw(b,
+                                RAD_OP(b, "vha_postmix_partial",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                  RAD_INT("heads", local_heads),
+                                                  RAD_INT("head_dim", kHeadDim),
+                                                  RAD_INT("rank", kVhaRank),
+                                                  RAD_STR("dtype", "bf16")),
+                                       RAD_WEIGHTS(w_u)),
+                                { w.attn_out }, { w.part });
+            op_part_ar = rw(b, RAD_OP(b, "all_reduce",
+                                      RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                 RAD_RANGE("numel", kVhaRank * kHeadDim,
+                                                           T * kVhaRank * kHeadDim),
+                                                 RAD_STR("dtype", "f32"),
+                                                 RAD_INT("exact", 1),
+                                                 RAD_INT("min_bytes", g.wire_min_bytes)),
+                                      RAD_NOWEIGHTS),
+                              { w.part }, { w.part });
+            op_vha_finish = rw(b,
+                               RAD_OP(b, "vha_postmix_finish",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, T),
+                                                 RAD_INT("heads", local_heads),
+                                                 RAD_INT("head_dim", kHeadDim),
+                                                 RAD_INT("rank", kVhaRank),
+                                                 RAD_STR("dtype", "bf16")),
+                                      RAD_WEIGHTS(w_v)),
+                               { w.attn_out, w.part }, { w.o_mix });
+        } else {
+            op_vha = rw(b,
+                        RAD_OP(b, "vha_postmix",
+                               RAD_PARAMS(RAD_RANGE("M", lo_w, T), RAD_INT("heads", local_heads),
+                                          RAD_INT("head_dim", kHeadDim), RAD_INT("rank", kVhaRank),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_WEIGHTS(w_u, w_v)),
+                        { w.attn_out }, { w.o_mix });
         }
-        op_o_rope = rw(b, decl_hca_rope(b, c, T, kHeads, 1), { w.attn_out }, { w.attn_out });
-        op_vha = rw(b,
-                    RAD_OP(b, "vha_postmix",
-                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("heads", kHeads),
-                                      RAD_INT("head_dim", kHeadDim), RAD_INT("rank", kVhaRank),
-                                      RAD_STR("dtype", "bf16")),
-                           RAD_WEIGHTS(w_u, w_v)),
-                    { w.attn_out }, { w.o_mix });
-        if (!op_attn || !op_o_rope || !op_vha) return RAD_E_INVAL;
+        if (!op_attn || !op_o_rope ||
+            (head_sharded ? (!op_vha_partial || !op_part_ar || !op_vha_finish) : !op_vha))
+            return RAD_E_INVAL;
+        if (head_alias) {
+            const int64_t h1_lo = (int64_t)g.attn_rank * local_heads_1;
+            const int64_t h1_hi = h1_lo + local_heads_1;
+            w_sink_1 = decl_w_alias(b, w_sink, nm.f("blk.%d.attn_sink_1.weight", l), RAD_F32,
+                                    { local_heads_1 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, wg, h1_lo);
+            w_u_1 = decl_w_alias(b, w_u, nm.f("blk.%d.attn_vha_u_1.weight", l), RAD_BF16,
+                                 { local_heads_1, kVhaRank }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
+                                 wg, h1_lo);
+            w_v_1 = decl_w_alias(b, w_v, nm.f("blk.%d.attn_vha_v_1.weight", l), RAD_BF16,
+                                 { local_heads_1, kVhaRank }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
+                                 wg, h1_lo);
+            if (!w_sink_1 || !w_u_1 || !w_v_1) return RAD_E_INVAL;
+            RAD_ARCH_TRY(rad_weight_shard_span(b, w_sink_1, h1_lo, h1_hi));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, w_u_1, h1_lo, h1_hi));
+            RAD_ARCH_TRY(rad_weight_shard_span(b, w_v_1, h1_lo, h1_hi));
+            op_attn_1 = decl_hca_attn_op(1, 1, local_heads_1, w_sink_1, w.q_1, w.attn_out_1);
+            op_o_rope_1 = rw(b, decl_hca_rope(b, c, 1, local_heads_1, 1),
+                             { w.attn_out_1 }, { w.attn_out_1 });
+            op_vha_partial_1 = rw(b,
+                                  RAD_OP(b, "vha_postmix_partial",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, 1),
+                                                    RAD_INT("heads", local_heads_1),
+                                                    RAD_INT("head_dim", kHeadDim),
+                                                    RAD_INT("rank", kVhaRank),
+                                                    RAD_STR("dtype", "bf16")),
+                                         RAD_WEIGHTS(w_u_1)),
+                                  { w.attn_out_1 }, { w.part });
+            op_part_ar_1 = rw(b, RAD_OP(b, "all_reduce",
+                                        RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                   RAD_RANGE("numel", kVhaRank * kHeadDim,
+                                                             kVhaRank * kHeadDim),
+                                                   RAD_STR("dtype", "f32"),
+                                                   RAD_INT("exact", 1),
+                                                   RAD_INT("min_bytes", g.wire_min_bytes)),
+                                        RAD_NOWEIGHTS),
+                              { w.part }, { w.part });
+            op_vha_finish_1 = rw(b,
+                                 RAD_OP(b, "vha_postmix_finish",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, 1),
+                                                   RAD_INT("heads", local_heads_1),
+                                                   RAD_INT("head_dim", kHeadDim),
+                                                   RAD_INT("rank", kVhaRank),
+                                                   RAD_STR("dtype", "bf16")),
+                                        RAD_WEIGHTS(w_v_1)),
+                                 { w.attn_out_1, w.part }, { w.o_mix_1 });
+            if (!op_attn_1 || !op_o_rope_1 || !op_vha_partial_1 || !op_part_ar_1 || !op_vha_finish_1)
+                return RAD_E_INVAL;
+        }
 
         /* 5. Output gate + 8-group wo_a (IQ8R, or 4-group per rank when attn_world < world) * sigmoid + o_proj. */
         const int out_shard_row = out_sharded ? RAD_SHARD_ROW : RAD_SHARD_NONE;
@@ -501,21 +678,24 @@ struct ErnieHca {
 
         const char* wo_src = nm.ckpt("%s.linear_o_group_proj", ckpt_attn); /* no .weight */
         const bool wo_i8 = w.o_mix_act.q8_fed;
+        const bool use_gate_hq = w.gated.q8_fed && w.gated.q8_rot &&
+                                 rad_op_declared(b, "gate_had_quant_i8g") != 0;
+        op_wo_q = rw(b,
+                     wo_i8 ? RAD_OP(b, "had_quant_act_i8g",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", local_qdim),
+                                               RAD_INT("group", w.o_mix_act.g8),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_NOWEIGHTS)
+                           : RAD_OP(b, "quant_act_fp8",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", local_qdim),
+                                               RAD_INT("group", w.o_mix_act.group),
+                                               RAD_STR("dtype", "bf16"), RAD_INT("ue8m0", 1)),
+                                    RAD_NOWEIGHTS),
+                     { w.o_mix }, { w.o_mix_act.cq(), w.o_mix_act.cs() });
+        if (!op_wo_q) return RAD_E_INVAL;
+        if (head_alias) RAD_ARCH_TRY(rad_op_reads(b, op_wo_q, &w.o_mix_1, 1));
         for (int i = 0; i < og_count; ++i) {
             const int gi = og_base + i;
-            op_wo_q[i] = rw(b,
-                            wo_i8 ? RAD_OP(b, "had_quant_act_i8g",
-                                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupIn),
-                                                      RAD_INT("group", w.o_mix_act.g8),
-                                                      RAD_STR("dtype", "bf16")),
-                                           RAD_NOWEIGHTS)
-                                  : RAD_OP(b, "quant_act_fp8",
-                                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupIn),
-                                                      RAD_INT("group", w.o_mix_act.group),
-                                                      RAD_STR("dtype", "bf16"),
-                                                      RAD_INT("ue8m0", 1)),
-                                           RAD_NOWEIGHTS),
-                            { w.o_mix }, { w.o_mix_act.cq(), w.o_mix_act.cs() });
             const char* wnm = nm.f("blk.%d.attn_wo_a.%d.weight", l, gi);
             RAD_ARCH_TRY(map_rows(b, wnm, { { wo_src, (int)(gi * kOGroupOut), (int)kOGroupOut } }));
             wo_a[i].mapped = true;
@@ -527,16 +707,38 @@ struct ErnieHca {
             wo_bf16 = wo_a[i].bf16;
             if ((!wo_a[i].bf16 && wo_a[i].i8 != wo_i8) || wo_a[i].w4 || wo_a[i].iqr || wo_a[i].ggml)
                 return RAD_E_DTYPE;
-            op_act_mul[i] = rw(b,
-                               RAD_OP(b, "act_mul",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupOut),
-                                                 RAD_STR("act", "sigmoid"),
-                                                 RAD_STR("dtype", "bf16")),
-                                      RAD_NOWEIGHTS),
-                               { w.gate, w.wo_tmp }, { w.gated.x });
-            if (!op_wo_q[i] || !op_act_mul[i]) return RAD_E_INVAL;
+            if (!use_gate_hq) {
+                op_act_mul[i] = rw(b,
+                                   RAD_OP(b, "act_mul",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", kOGroupOut),
+                                                     RAD_STR("act", "sigmoid"),
+                                                     RAD_STR("dtype", "bf16")),
+                                          RAD_NOWEIGHTS),
+                                   { w.gate, w.wo_tmp }, { w.gated.x });
+                if (!op_act_mul[i]) return RAD_E_INVAL;
+            }
         }
-        RAD_ARCH_TRY(gated_quant.declare(b, g, w.gated, local_odim));
+        if (use_gate_hq) {
+            const auto mk_ghq = [&](bool with_x) {
+                const rad_op h = og_count > 1
+                    ? RAD_OP(b, "gate_had_quant_i8g",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", local_odim),
+                                        RAD_INT("group", w.gated.g8), RAD_STR("dtype", "bf16"),
+                                        RAD_STR("act", "sigmoid"), RAD_INT("x_groups", og_count)),
+                             RAD_NOWEIGHTS)
+                    : RAD_OP(b, "gate_had_quant_i8g",
+                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", local_odim),
+                                        RAD_INT("group", w.gated.g8), RAD_STR("dtype", "bf16"),
+                                        RAD_STR("act", "sigmoid")),
+                             RAD_NOWEIGHTS);
+                return with_x
+                    ? rw(b, h, { w.gate, w.wo_tmp }, { w.gated.cq(), w.gated.cs(), w.gated.x })
+                    : rw(b, h, { w.gate, w.wo_tmp }, { w.gated.cq(), w.gated.cs() });
+            };
+            op_gate_hq_all = mk_ghq(c.calib_gated);
+            if (!op_gate_hq_all) return RAD_E_INVAL;
+        }
+        if (!use_gate_hq) RAD_ARCH_TRY(gated_quant.declare(b, g, w.gated, local_odim));
         RAD_ARCH_TRY(o_proj.declare(b, nm, g, nm.f("blk.%d.attn_output", l), kEmbd, local_odim,
                                     out_shard_col, wg,
                                     { nm.ckpt("%s.o_proj.weight", ckpt_attn) },
@@ -569,12 +771,24 @@ struct ErnieHca {
     }
 
     void step(RadCtx* ctx, const RadBatch* batch) const {
-        if (attn_zero || !ctx || !batch || batch->n_tok < 1) return;
+        if (attn_zero) {
+            /* The attention-zero rank joins the head-split slab's collective with a zero fill: it
+             * carries no heads, so the only thing it contributes is a zero. */
+            if (!ctx || !batch || batch->n_tok < 1) return;
+            const int64_t T = batch->n_tok;
+            const bool use_alias = T == 1 && head_alias;
+            if (!op_part_ar && !(use_alias && op_part_ar_1)) return;
+            RAD_ISSUE_N(ctx, use_alias ? op_fill_1 : op_fill, T, brows(w.part, T));
+            RAD_ISSUE_N(ctx, use_alias ? op_part_ar_1 : op_part_ar,
+                        T * kVhaRank * kHeadDim, brows(w.part, T), RAD_NONE);
+            return;
+        }
+        if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
         const int64_t S = batch->n_seq;
         const auto* rawb = kv_batch(batch, caches.raw);
-        if (!rawb || !rawb->slot_mapping || !rawb->block_table || !batch->positions ||
-            !batch->cu_seqlens) {
+        if (!rawb || !rawb->slot_mapping || !batch->positions || !batch->cu_seqlens ||
+            !rawb->block_table) {
             rad_step_fail(ctx, "ernie_hca: missing raw KV batch or sequence bounds");
             return;
         }
@@ -582,17 +796,23 @@ struct ErnieHca {
             rad_step_fail(ctx, "ernie_hca: missing compressor state cache");
             return;
         }
+        const bool use_alias = T == 1 && head_alias;
+        const int64_t nh = use_alias ? local_heads_1 : local_heads;
+        const rad_buf q_raw_b = use_alias ? w.q_raw_1 : w.q_raw;
+        const rad_buf q_b = use_alias ? w.q_1 : w.q;
+        const rad_buf ao_b = use_alias ? w.attn_out_1 : w.attn_out;
+        const rad_buf omix_b = use_alias ? w.o_mix_1 : w.o_mix;
 
         /* Query projection + norm + RoPE */
         q_down.step(ctx, w.in, w.q_a_raw, T);
-        RAD_ISSUE_N(ctx, op_q_norm, T, brows(w.q_a_raw, T), RAD_W(w_q_norm), brows(w.c_q.x, T));
-        q_quant.step(ctx, T);
-        q_up.step(ctx, w.c_q, w.q_raw, T);
-        RAD_ISSUE_N(ctx, op_q_norm_p, T * kHeads, brows(w.q_raw, T), brows(w.q, T));
-        RAD_ISSUE_N(ctx, op_q_rope, T, brows(w.q, T), rope_pos1(batch, T));
+        q_nq.step(ctx, T, w_q_norm, w.q_a_raw, w.c_q);
+        (use_alias ? q_up_1 : q_up).step(ctx, w.c_q, q_raw_b, T);
+        RAD_ISSUE_N(ctx, use_alias ? op_q_norm_p_1 : op_q_norm_p, T * nh,
+                    brows(q_raw_b, T), brows(q_b, T));
+        RAD_ISSUE_N(ctx, use_alias ? op_q_rope_1 : op_q_rope, T, brows(q_b, T), rope_pos1(batch, T));
 
         /* Raw KV projection + norm + RoPE + raw window store */
-        store_kv(ctx, batch);
+        if (!c.calib_skip_kv_store) store_kv(ctx, batch);
 
         /* Compressor + HCA attention */
         if (c.ratio > 0) {
@@ -647,8 +867,8 @@ struct ErnieHca {
                             praw2(st->state_index, RAD_I32, S, s_pitch));
             }
 
-            RAD_ISSUE_N(ctx, op_attn, T,
-                        brows(w.q, T),
+            RAD_ISSUE_N(ctx, use_alias ? op_attn_1 : op_attn, T,
+                        brows(q_b, T),
                         kv_cache(caches.comp, layer),
                         praw2(compb->block_table, RAD_I32, S, compb->block_table_pitch),
                         kv_cache(caches.raw, layer),
@@ -656,70 +876,77 @@ struct ErnieHca {
                         rawb->seqused ? praw(rawb->seqused, RAD_I32, S) : RAD_NONE,
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
-                        RAD_W(w_sink),
-                        brows(w.attn_out, T));
-        } else if (c.block) {
-            /* The block's own K and V are stored past the context; the window group's seqused
-             * rebases its table (hca_attn's raw_used). */
-            if (!rawb->seqused) {
+                        RAD_W(use_alias ? w_sink_1 : w_sink),
+                        brows(ao_b, T));
+        } else {
+            if (c.block && !rawb->seqused) {
                 rad_step_fail(ctx, "ernie_hca: a drafter block stage requires the window's seqused");
                 return;
             }
-            RAD_ISSUE_N(ctx, op_attn, T,
-                        brows(w.q, T),
+            RAD_ISSUE_N(ctx, use_alias ? op_attn_1 : op_attn, T,
+                        brows(q_b, T),
                         RAD_NONE, RAD_NONE,
                         kv_cache(caches.raw, layer),
                         praw2(rawb->block_table, RAD_I32, S, rawb->block_table_pitch),
-                        praw(rawb->seqused, RAD_I32, S),
+                        rawb->seqused ? praw(rawb->seqused, RAD_I32, S) : RAD_NONE,
                         praw(batch->positions, RAD_I32, T),
                         praw(batch->cu_seqlens, RAD_I32, S + 1),
-                        RAD_W(w_sink),
-                        brows(w.attn_out, T));
-        } else {
-            if (!rawb->seqused) {
-                rad_step_fail(ctx, "ernie_hca: SWA mode requires raw seqused");
-                return;
-            }
-            RAD_ISSUE_N(ctx, op_attn, T,
-                        brows(w.q, T),
-                        kv_cache(caches.raw, layer),
-                        praw2(rawb->block_table, RAD_I32, S, rawb->block_table_pitch),
-                        praw(rawb->seqused, RAD_I32, S),
-                        RAD_NONE, RAD_NONE,
-                        praw(batch->cu_seqlens, RAD_I32, S + 1),
-                        RAD_W(w_sink),
-                        brows(w.attn_out, T));
+                        RAD_W(use_alias ? w_sink_1 : w_sink),
+                        brows(ao_b, T));
         }
 
         /* Inverse RoPE -> VHA postmix -> gate -> 8x wo_a * sigmoid -> o_proj */
-        RAD_ISSUE_N(ctx, op_o_rope, T, brows(w.attn_out, T), rope_pos1(batch, T));
-        RAD_ISSUE_N(ctx, op_vha, T, brows(w.attn_out, T), RAD_W(w_u), RAD_W(w_v),
-                    brows(w.o_mix, T));
+        RAD_ISSUE_N(ctx, use_alias ? op_o_rope_1 : op_o_rope, T, brows(ao_b, T), rope_pos1(batch, T));
+        if (use_alias || op_vha_partial) {
+            RAD_ISSUE_N(ctx, use_alias ? op_vha_partial_1 : op_vha_partial, T, brows(ao_b, T),
+                        RAD_W(use_alias ? w_u_1 : w_u), brows(w.part, T));
+            RAD_ISSUE_N(ctx, use_alias ? op_part_ar_1 : op_part_ar,
+                        T * kVhaRank * kHeadDim, brows(w.part, T), RAD_NONE);
+            RAD_ISSUE_N(ctx, use_alias ? op_vha_finish_1 : op_vha_finish, T, brows(ao_b, T),
+                        RAD_W(use_alias ? w_v_1 : w_v), brows(w.part, T), brows(omix_b, T));
+        } else {
+            RAD_ISSUE_N(ctx, op_vha, T, brows(ao_b, T), RAD_W(w_u), RAD_W(w_v), brows(omix_b, T));
+        }
         gate_proj.step(ctx, w.c_q, w.gate, T);
         if (wo_bf16) {
             rad_step_fail(ctx, "ernie_hca: wo_a is stored bf16; this plugin serves it block fp8 or IQ8R");
             return;
         }
         const int64_t wg = w.o_mix_act.cg();
-        /* Group i's rows start at i * T: the buffer holds groups * (the arena level's max_tok)
-         * rows, so the offset follows this step's rows, never the declared max_tok. */
+        const int64_t o_g0 = (head_sharded || use_alias) ? 0 : og_base;
+        RAD_ISSUE_N(ctx, op_wo_q, T,
+                    bcol(omix_b, (int64_t)o_g0 * kOGroupIn, local_qdim, T),
+                    brows(w.o_mix_act.cq(), T),
+                    brows(w.o_mix_act.cs(), T));
+        /* Group i's output slice starts at i * T: disjoint rows let haz_mark overlap all
+         * og_count GEMMs without an extra copy. */
         const int64_t T0 = T;
+        const int64_t ngs_in = kOGroupIn / wg;
         for (int i = 0; i < og_count; ++i) {
-            RAD_ISSUE_N(ctx, op_wo_q[i], T,
-                        bcol(w.o_mix, (int64_t)(og_base + i) * kOGroupIn, kOGroupIn, T),
-                        brow_slice(w.o_mix_act.cq(), i * T0, T, kOGroupIn),
-                        brow_slice(w.o_mix_act.cs(), i * T0, T, kOGroupIn / wg));
             RAD_ISSUE_N(ctx, wo_a[i].op, T,
-                        brow_slice(w.o_mix_act.cq(), i * T0, T, kOGroupIn),
-                        brow_slice(w.o_mix_act.cs(), i * T0, T, kOGroupIn / wg),
-                        RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws), brows(w.wo_tmp, T),
-                        RAD_NONE, RAD_NONE);
-            RAD_ISSUE_N(ctx, op_act_mul[i], T,
-                        bcol(w.gate, (int64_t)i * kOGroupOut, kOGroupOut, T),
-                        brows(w.wo_tmp, T),
-                        bcol(w.gated.x, (int64_t)i * kOGroupOut, kOGroupOut, T));
+                        bcol(w.o_mix_act.cq(), (int64_t)i * kOGroupIn, kOGroupIn, T),
+                        bcol(w.o_mix_act.cs(), (int64_t)i * ngs_in, ngs_in, T),
+                        RAD_W(wo_a[i].w), RAD_W(wo_a[i].ws),
+                        brow_slice(w.wo_tmp, i * T0, T, kOGroupOut), RAD_NONE, RAD_NONE);
         }
-        gated_quant.step(ctx, T);
+        if (op_gate_hq_all) {
+            if (c.calib_gated)
+                RAD_ISSUE_N(ctx, op_gate_hq_all, T, brows(w.gate, T),
+                            brows(w.wo_tmp, (int64_t)og_count * T), brows(w.gated.cq(), T),
+                            brows(w.gated.cs(), T), brows(w.gated.x, T));
+            else
+                RAD_ISSUE_N(ctx, op_gate_hq_all, T, brows(w.gate, T),
+                            brows(w.wo_tmp, (int64_t)og_count * T), brows(w.gated.cq(), T),
+                            brows(w.gated.cs(), T));
+        } else {
+            for (int i = 0; i < og_count; ++i) {
+                RAD_ISSUE_N(ctx, op_act_mul[i], T,
+                            bcol(w.gate, (int64_t)i * kOGroupOut, kOGroupOut, T),
+                            brow_slice(w.wo_tmp, i * T0, T, kOGroupOut),
+                            bcol(w.gated.x, (int64_t)i * kOGroupOut, kOGroupOut, T));
+            }
+            gated_quant.step(ctx, T);
+        }
         o_proj.step(ctx, w.gated, w.out, T);
     }
 };

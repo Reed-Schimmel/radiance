@@ -1208,6 +1208,101 @@ static const RadConstraint cAttnDenseH128[] = {
 static const RadConstraint cAttnVitH72[] = {
     C_EQ("head_dim", 72), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cAttnDenseH80[] = {
+    C_EQ("head_dim", 80), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseH384[] = {
+    C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cConv2dBf16[] = { C_IN("dtype", "bf16") };
+
+static int r3d_conv_geom(const RadParam* p, int n_p, const RadTensor* pl, int n,
+                         long long* cout, long long* cin, long long* k) {
+    *cout = r3d_pgeti_or(p, n_p, "cout", 0);
+    *cin = r3d_pgeti_or(p, n_p, "cin", 0);
+    *k = r3d_pgeti_or(p, n_p, "k", 0);
+    if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *k <= 0) return RAD_E_SHAPE;
+    if (pl[0].dtype != RAD_BF16 || pl[0].rank != 2 ||
+        pl[0].shape[0] * pl[0].shape[1] != *cout * *cin * *k * *k)
+        return RAD_E_SHAPE;
+    return RAD_OK;
+}
+
+static int r3d_rad_layout_conv_tap(const RadParam* p, int n_p, int operand,
+                                   const RadEncoding* enc, const int* sel, const RadTensor* pl,
+                                   int n, RadLayout* out) {
+    (void)sel;
+    if (!out) return RAD_E_INVAL;
+    if (operand != 1) return RAD_E_UNSUPPORTED;
+    if (!enc || !rad_enc_is(enc, "plain")) return RAD_E_DTYPE;
+    long long co, ci, k;
+    const int rc = r3d_conv_geom(p, n_p, pl, n, &co, &ci, &k);
+    if (rc != RAD_OK) return rc;
+    std::memset(out, 0, sizeof(*out));
+    out->tag = "r4d.conv.tap_major";
+    out->dtype = RAD_BF16;
+    out->rank = 2;
+    out->shape[0] = co;
+    out->shape[1] = k * k * ci;
+    out->bytes = co * k * k * ci * 2;
+    return RAD_OK;
+}
+
+static int r3d_rad_relayout_conv_tap(const RadParam* p, int n_p, int operand,
+                                     const RadEncoding* enc, const int* sel,
+                                     const RadTensor* pl, int n, void* dst,
+                                     int64_t dst_bytes) {
+    RadLayout L;
+    const int rc = r3d_rad_layout_conv_tap(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    long long co, ci, k;
+    r3d_conv_geom(p, n_p, pl, n, &co, &ci, &k);
+    const uint16_t* s = (const uint16_t*)pl[0].data;
+    uint16_t* d = (uint16_t*)dst;
+    const long long kk = k * k;
+    for (long long o = 0; o < co; ++o)
+        for (long long c = 0; c < ci; ++c)
+            for (long long t = 0; t < kk; ++t)
+                d[(o * kk + t) * ci + c] = s[(o * ci + c) * kk + t];
+    return RAD_OK;
+}
+
+static int r3d_rad_unrelayout_conv_tap(const RadParam* p, int n_p, int operand,
+                                       const RadEncoding* enc, const int* sel,
+                                       const void* src, int64_t src_bytes,
+                                       const RadTensor* pl, int n) {
+    RadLayout L;
+    const int rc = r3d_rad_layout_conv_tap(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (src_bytes != L.bytes || !pl[0].data) return RAD_E_SHAPE;
+    long long co, ci, k;
+    r3d_conv_geom(p, n_p, pl, n, &co, &ci, &k);
+    const uint16_t* s = (const uint16_t*)src;
+    uint16_t* d = (uint16_t*)pl[0].data;
+    const long long kk = k * k;
+    for (long long o = 0; o < co; ++o)
+        for (long long c = 0; c < ci; ++c)
+            for (long long t = 0; t < kk; ++t)
+                d[(o * ci + c) * kk + t] = s[(o * kk + t) * ci + c];
+    return RAD_OK;
+}
+
+static const RadConstraint cLoraShrink[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "bf16 f16 f32 fp8_e4m3 fp8_e5m2 i8"),
+};
+static const RadConstraint cLoraExpand[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "bf16 f16 f32"),
+};
+static const RadConstraint cLoraShrinkWmma[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cLoraShrinkWmmaQ[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "fp8_e4m3 fp8_e5m2 i8"), C_GE("group", 32), C_DIV("group", 32),
+};
 
 #ifdef R3D_EXPERT_IQR
 template<size_t Count>
@@ -1471,6 +1566,56 @@ ROW_DEV_NOTUNE("attn_dense_h128_bf16", "attn_dense", "attn",
     "head_dim 128, 1/2/4/8 query heads per KV head",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH128, halo_rad_attn_dense_h128),
+
+ROW_DEV_NOTUNE("attn_dense_h80_bf16", "attn_dense", "attn",
+    "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
+    "head_dim 80, multi-head (no GQA), q/k/v/o at their own token pitches",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH80, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h384_bf16", "attn_dense", "attn",
+    "one 384-wide head over every row of a segment: an image encoder's mid-block attention",
+    "head_dim 384 split across eight waves, 16 queries a workgroup",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH384, halo_rad_attn_dense_wide),
+
+ROW_DEV_NOTUNE("conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
+    "2D convolution over NHWC activations (halo_conv2d_nhwc.hip): implicit GEMM over tap-major weights",
+    "any NHWC shape, k=1/3, stride=1/2, same/valid pad, optional 2x nearest upsample",
+    "bf16 input, weight and output, f32 accumulate",
+    R3D_PRIO_ONLY, cConv2dBf16, halo_rad_conv2d_nhwc, nullptr, r3d_rad_layout_conv_tap,
+    r3d_rad_relayout_conv_tap, nullptr, r3d_rad_unrelayout_conv_tap),
+
+ROW_DEV_NOTUNE("lora_shrink_scalar", "lora_shrink", "gemm",
+    "t = x A[slot]^T per row, base rows untouched: one block a row, one wave a column",
+    "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a, a_scale and t honoured",
+    "bf16 / f16 / f32 a, or fp8_e4m3 / fp8_e5m2 / i8 a with its f32 scale stream; bf16 lora_a; i32 slot; f32 t",
+    R3D_PRIO_LORA_SCALAR, cLoraShrink, halo_rad_lora_shrink),
+ROW_DEV_NOTUNE("lora_expand_scalar", "lora_expand", "gemm",
+    "y += scale * (t B[slot]^T) per row, base rows neither read nor written: one thread an output, j in order",
+    "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+    "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+    R3D_PRIO_LORA_SCALAR, cLoraExpand, halo_rad_lora_expand),
+ROW_DEV_NOTUNE("lora_shrink_wmma", "lora_shrink", "gemm",
+    "t = x A[slot]^T per row, base rows untouched: WMMA bf16 over 16-row x 16-j tiles",
+    "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a and t honoured",
+    "bf16 a; bf16 lora_a; i32 slot; f32 t",
+    R3D_PRIO_LORA_TILED, cLoraShrinkWmma, halo_rad_lora_shrink_wmma, halo_rad_lora_shrink_wmma_scratch),
+ROW_DEV_NOTUNE("lora_shrink_wmma_q", "lora_shrink", "gemm",
+    "lora_shrink_wmma over fp8 / i8 codes: each code is exact in bf16, and each 32-wide step's partial is scaled by its group's f32 scale",
+    "any M and K, a scale group that is a multiple of 32 (or one group across K), 1 <= R <= 65536, 1 <= S <= 2^20",
+    "fp8_e4m3 / fp8_e5m2 / i8 a with its f32 scale stream; bf16 lora_a; i32 slot; f32 t",
+    R3D_PRIO_LORA_TILED, cLoraShrinkWmmaQ, halo_rad_lora_shrink_wmma, halo_rad_lora_shrink_wmma_scratch),
+ROW_DEV_NOTUNE("lora_expand_tiled", "lora_expand", "gemm",
+    "y += scale * (t B[slot]^T) per row, base rows neither read nor written: 32-row x 128-column tiles",
+    "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+    "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+    R3D_PRIO_LORA_TILED, cLoraExpand, halo_rad_lora_expand_tiled),
+ROW_DEV_NOTUNE("lora_expand_mm_wmma", "lora_expand_mm", "gemm",
+    "y += scale * (bf16(t) B[slot]^T) per row, base rows neither read nor written: WMMA bf16 over 64-row x 64-column tiles",
+    "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+    "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+    R3D_PRIO_LORA_TILED, cLoraExpand, halo_rad_lora_expand_mm),
 
 ROW_DEV_NOTUNE("attn_vit_h72_bf16", "attn_dense", "attn",
     "dense non-causal vision-encoder attention, varlen over images / windows",
@@ -2700,7 +2845,7 @@ extern "C" int rad_kernel_concurrent(int i) {
     if (!k) return 0;
     if (k->family && std::strcmp(k->family, "ar") == 0) return 0;
     static const char* const kStateful[] = {
-        "ar_", "ministral_rope_", "gemm_nt_q_w4a16asym_m64", "gemm_nt_q_w5a16_m64",
+        "ar_", "ministral_rope_", "gemm_nt_q_w4a16asym_m64", "gemm_nt_q_w5a16_m64", "lora_",
     };
     for (const char* p : kStateful)
         if (std::strncmp(k->name, p, std::strlen(p)) == 0) return 0;

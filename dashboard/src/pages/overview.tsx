@@ -29,6 +29,16 @@ export function Overview() {
   // overview counts and draws the models themselves.
   const f = { ...live, models: live.models.filter((m) => m.adapter !== true) }
   const hueOf = new Map(f.models.map((m, i) => [m.id, hue(i)]))
+  const groups = f.groups ?? []
+  const groupsOf = new Map<string, typeof groups>()
+  for (const g of groups) {
+    for (const member of g.members) {
+      const list = groupsOf.get(member)
+      if (list) list.push(g)
+      else groupsOf.set(member, [g])
+    }
+  }
+  const hasGroups = groups.length > 0
   const resident = f.models.filter((m) => m.state === "resident")
   const parked = f.models.filter((m) => m.state === "parked")
   const cold = f.models.filter((m) => m.state === "cold")
@@ -79,6 +89,7 @@ export function Overview() {
             <TableRow className="hover:bg-transparent">
               <TableHead className="pl-4">Model</TableHead>
               <TableHead>State</TableHead>
+              {hasGroups && <TableHead>Groups</TableHead>}
               <TableHead className="text-right">Priority</TableHead>
               <TableHead>Accelerators</TableHead>
               <TableHead className="text-right">VRAM</TableHead>
@@ -100,6 +111,32 @@ export function Overview() {
                   <div className="mt-0.5 max-w-72 truncate pl-4 text-xs text-muted-foreground">{m.error ?? m.file}</div>
                 </TableCell>
                 <TableCell><StateBadge state={m.state} doing={m.doing} /></TableCell>
+                {hasGroups && (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    {(groupsOf.get(m.id)?.length ?? 0) > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {groupsOf.get(m.id)!.map((g) => {
+                          const tone = g.kind === "exclusive" ? "var(--warn)" : "var(--series-1)"
+                          const peers = g.members.filter((x) => x !== m.id)
+                          return (
+                            <Tooltip key={g.name}>
+                              <TooltipTrigger render={
+                                <span className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium whitespace-nowrap"
+                                  style={{ borderColor: `color-mix(in oklab, ${tone} 35%, transparent)`, background: `color-mix(in oklab, ${tone} 10%, transparent)` }}>
+                                  <span className="size-1.5 rounded-full" style={{ background: tone }} />
+                                  {g.name}
+                                </span>
+                              } />
+                              <TooltipContent>
+                                {g.kind === "exclusive" ? "Exclusive" : "Together"} group{peers.length ? ` · with ${peers.join(", ")}` : ""}
+                              </TooltipContent>
+                            </Tooltip>
+                          )
+                        })}
+                      </div>
+                    ) : <span className="text-muted-foreground">–</span>}
+                  </TableCell>
+                )}
                 <TableCell className="num text-right">{fNum(m.priority)}{m.pinned ? " · pinned" : ""}</TableCell>
                 <TableCell className="num text-muted-foreground">{m.cards?.length ? m.cards.join(", ") : "–"}</TableCell>
                 <TableCell className="num text-right">{held(m) > 0 ? fBytes(held(m)) : "–"}</TableCell>

@@ -472,6 +472,27 @@ void shape_cases(std::vector<Hand>& hs) {
                 .ps("dtype", "f32");
         }
     }
+    /* ---- the Raon Delta Attention (RDA) fold over column slices of a fused [q|k|v] projection --
+     * The RDA block passes v as a column of the conv output and o a column of its own buffer:
+     * the row stride is the projection's width and the bytes outside the view stand for the
+     * other columns, which must come back untouched. */
+    {
+        const int64_t M = 5, H = 3, D = 17, W = 3 * H * D;
+        for (const uint32_t dt : { RAD_BF16, RAD_F32 }) {
+            const uint64_t seed = 210 + (dt == RAD_F32);
+            char name[96];
+            std::snprintf(name, sizeof name, "v and o are rank-2 column slices, row stride %lld (%s)",
+                          (long long)W, dt == RAD_BF16 ? "bf16" : "f32");
+            Hand h(name, "rda_v_scale", 1e-6);
+            h.view(dt, { M, H * D }, { W, 1 }, M * W, hfill(seed))
+             .dense(dt, { M, H }, hfill(seed + 1))
+             .dense(dt, { M, H }, hfill(seed + 2))
+             .view(dt, { M, H * D }, { W, 1 }, M * W, hfill(seed + 3), true)
+             .pi("M", M).pi("heads", H).pi("head_v", D)
+             .ps("dtype", dt == RAD_BF16 ? "bf16" : "f32");
+            hs.push_back(std::move(h));
+        }
+    }
     /* ---- the GDN decode convolution read past offset zero ---------------------------------- */
     {
         const int64_t S = 2, QL = 3, HG = 2, H = 2, K = 16, V = 16, WID = 4;
@@ -643,24 +664,27 @@ void shape_cases(std::vector<Hand>& hs) {
             .idx({ 7, 9 }).idx({ 2, 3 }).fc(RAD_I32, { T, 4 }, -1.0f, true).pi("M", BAND)
             .pi("heads", 4).pi("ngram", 3).pi("eos", 5);
     }
-    /* GLM's two-copy speculative state, including a nonempty previous replay window. */
-    for (const char* mode : { "prefill", "verify" })
-        for (int accepted : { 1, 2, 3 })
-            for (int cold : { 0, 1 }) {
-                constexpr int64_t D = 128;
-                add(hs, "KDA anchor accepted-prefix replay", "kda_update", 0.01)
-                    .df(RAD_BF16, { 2, 1, D }, 201, 0.25f).df(RAD_BF16, { 2, 1, D }, 202, 0.25f)
-                    .df(RAD_BF16, { 2, 1, D }, 203, 0.25f).df(RAD_BF16, { 2, 1, D }, 204, 0.25f)
-                    .df(RAD_BF16, { 2, 1 }, 205, 0.25f).z(RAD_F32, { 1 }, false)
-                    .fc(RAD_F32, { D }, -1.0f)
-                    .dense( RAD_F32, { 2, 1, D, D }, [](int64_t i) { if (i < D * D) return 0.125f; i -= D * D; if (!i) return 3.0f; if (i > 3 * 385) return 0.0f; const int at = (int)((i - 1) % 385); return at < 128 ? 0.01f : at < 256 ? 0.125f : at < 384 ? 0.75f : 0.5f; }, true)
-                    .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
-                    .idx({ 0, 2 }).idx({ accepted }).idx({ cold ? 0 : 1 })
-                    .df(RAD_BF16, { 2, 1, D }, 206, true).pi("M", 2).pi("heads", 1).pi("head_k", D)
-                    .pi("head_v", D).pf("lower_bound", -5).pf("scale", 1.0 / std::sqrt(128.0))
-                    .pf("l2_eps", 1e-6).ps("mode", mode).ps("dtype", "bf16")
-                    .ps("state_form", "anchor");
-            }
+    /* GLM's two-copy speculative state, including a nonempty previous replay window, at f32 and f16. */
+    for (int fp16 : { 0, 1 })
+        for (const char* mode : { "prefill", "verify" })
+            for (int accepted : { 1, 2, 3 })
+                for (int cold : { 0, 1 }) {
+                    constexpr int64_t D = 128;
+                    Hand& h = add(hs, fp16 ? "KDA anchor accepted-prefix replay, f16 state"
+                                           : "KDA anchor accepted-prefix replay", "kda_update", 0.01)
+                        .df(RAD_BF16, { 2, 1, D }, 201, 0.25f).df(RAD_BF16, { 2, 1, D }, 202, 0.25f)
+                        .df(RAD_BF16, { 2, 1, D }, 203, 0.25f).df(RAD_BF16, { 2, 1, D }, 204, 0.25f)
+                        .df(RAD_BF16, { 2, 1 }, 205, 0.25f).z(RAD_F32, { 1 }, false)
+                        .fc(RAD_F32, { D }, -1.0f)
+                        .dense(fp16 ? RAD_F16 : RAD_F32, { 2, 1, D, D }, [](int64_t i) { if (i < D * D) return 0.125f; i -= D * D; if (!i) return 3.0f; if (i > 3 * 385) return 0.0f; const int at = (int)((i - 1) % 385); return at < 128 ? 0.01f : at < 256 ? 0.125f : at < 384 ? 0.75f : 0.5f; }, true)
+                        .dense(RAD_I32, { 1, 6 }, [](int64_t i) { return i < 3 ? 0.0f : 1.0f; })
+                        .idx({ 0, 2 }).idx({ accepted }).idx({ cold ? 0 : 1 })
+                        .df(RAD_BF16, { 2, 1, D }, 206, true).pi("M", 2).pi("heads", 1).pi("head_k", D)
+                        .pi("head_v", D).pf("lower_bound", -5).pf("scale", 1.0 / std::sqrt(128.0))
+                        .pf("l2_eps", 1e-6).ps("mode", mode).ps("dtype", "bf16")
+                        .ps("state_form", "anchor");
+                    if (fp16) h.pi("state_fp16", 1);
+                }
     /* Nemotron-H's Mamba-2 under the same two-copy state: a scratch holding three records of
      * 1 + head_dim + d_state floats (decay, u, B) behind the count. */
     for (const char* mode : { "prefill", "verify" })
@@ -2065,6 +2089,41 @@ void gen_cases(std::vector<Hand>& hs) {
                 .dense(RAD_F32, { 24 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
                 .df(dt, { 24, n }, 223, true).df(dt, { 24, n }, 224, true).pi("M", 17).pi("n", n)
                 .pi("stride", 6).ps("dtype", dn);
+        }
+        for (const int64_t n : { 64, 37 }) {
+            static const uint32_t kSeeds[8] = { 3u, 0u, 4u, 0u, 5u, 9u, 0xfffffffeu, 2u };
+            Hand h(("guided renorm 1, parked, repainted, previewed, n " + std::to_string(n) + sfx).c_str(),
+                   "flow_euler", 0.0);
+            h.dense(dt, { 17, n }, hfill(221))
+             .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.8f - 0.1f * (float)i; })
+             .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.55f - 0.1f * (float)i; })
+             .dense(RAD_F32, { 4 }, [](int64_t) { return 3.5f; })
+             .idx({ 1, -2, -1, -1 })
+             .idx({ 0, 1, 2, 3 })
+             .idx({ 6, 0, 2, 0 })
+             .raw(RAD_U32, { 8 }, kSeeds)
+             .idx({ 0, 5, 10, 13, 17 })
+             .dense(dt, { 24, n }, hfill(222))
+             .dense(RAD_F32, { 24 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
+             .dense(dt, { 24, n }, hfill(223), true)
+             .dense(dt, { 24, n }, hfill(224), true)
+             .pi("M", 17).pi("n", n).pi("stride", 6).ps("dtype", dn).pi("renorm", 1);
+            hs.push_back(std::move(h));
+        }
+        {
+            Hand h(("non-i8 q refused" + sfx).c_str(), "rms_mod_had_quant_i8g", 0.0);
+            h.none().none()
+             .dense(dt, { 1, 256 }, hfill(231))
+             .none()
+             .idx({ 0, 2 })
+             .dense(dt, { 2, 128 }, hfill(232))
+             .dense(RAD_F8E4M3, { 2, 128 }, hfill(233), true)
+             .dense(RAD_F32, { 2, 1 }, hfill(234), true)
+             .none().none()
+             .pi("M", 2).pi("n", 128).pf("eps", 1e-6).pi("group", 128).pi("gated", 0)
+             .ps("dtype", dn).ps("norm", "layer")
+             .refuses(RAD_E_DTYPE);
+            hs.push_back(std::move(h));
         }
         {
             /* The k-diffusion input: entry 0 a first step guided against entry 1 (pair -2, which
@@ -4803,12 +4862,53 @@ void ds41_cases(std::vector<Hand>& hs) {
     }
 }
 
+/* ================================================================== mla_attn_sparse at kv_dtype i8
+ *
+ * ERNIE-5.5's DSA latent cache under --kv-cache-dtype i8: kv_store_i8's row at head_dim
+ * (L + R) / 2, the L + R codes in order and then one f16 scale a half. The rope columns lie in the
+ * second half, so a reader that takes the first half's scale for them, or reads the codes as
+ * unsigned, disagrees. The halves' scales differ by a factor of 8 (powers of two, exact in f16).
+ */
+void mla_sparse_i8_cases(std::vector<Hand>& hs) {
+    const int64_t M = 3, H = 4, L = 32, R = 16, bs = 4, pages = 4, max_sel = 7;
+    const int64_t hd = (L + R) / 2, rowb = 2 * hd + 4;
+    std::vector<uint8_t> kv((size_t)(pages * bs * rowb));
+    for (int64_t t = 0; t < pages * bs; ++t) {
+        uint8_t* r = kv.data() + t * rowb;
+        for (int64_t c = 0; c < L + R; ++c)
+            r[c] = (uint8_t)(int8_t)(((t * 29 + c * 11) % 255) - 127);
+        const uint16_t s0 = 0x2400, s1 = 0x3000; /* 2^-6 and 2^-3 */
+        std::memcpy(r + 2 * hd, &s0, 2);
+        std::memcpy(r + 2 * hd + 2, &s1, 2);
+    }
+    for (int sink : { 0, 1 }) {
+        Hand h(sink ? "int8 latent row, rope in the second half, with a sink"
+                    : "int8 latent row, rope in the second half", "mla_attn_sparse", 2e-5);
+        h.dense(RAD_BF16, { M, H, L }, [](int64_t i) { return (float)((int)(i % 17) - 8) * 0.03f; })
+         .dense(RAD_BF16, { M, H, R }, [](int64_t i) { return (float)((int)(i % 7) - 3) * 0.05f; })
+         .raw(RAD_I8, { pages, 1, bs, rowb }, kv.data())
+         .dense(RAD_I32, { M, max_sel },
+                [](int64_t i) { const int64_t v[] = { 0, 5, 9, -1, 15, 3, 12,
+                                                      7, 7, 2, 14, 1, 99, 6,
+                                                      11, 4, 8, 13, 10, 0, 5 };
+                                return (float)v[i]; })
+         .idx({ 7, 5, 0 });
+        if (sink) h.dense(RAD_F32, { H }, [](int64_t i) { return 0.4f - 0.3f * (float)i; });
+        else      h.none();
+        h.dense(RAD_BF16, { M, H, L }, [](int64_t) { return 0.0f; }, true)
+         .pi("M", M).pi("heads", H).pi("latent_dim", L).pi("rope_dim", R).pi("block_size", bs)
+         .pf("scale", 0.125).ps("dtype", "bf16").ps("kv_dtype", "i8");
+        hs.push_back(std::move(h));
+    }
+}
+
 }  // namespace
 
 bool hand_cases(const Check& ck) {
     std::vector<Hand> hs;
     shape_cases(hs);
     mla_latent_cases(hs);
+    mla_sparse_i8_cases(hs);
     format_cases(hs);
     anchor_cases(hs);
     gdn_tree_cases(hs);

@@ -72,9 +72,15 @@ using std::max;
 #ifndef G8_UNION
 #define G8_UNION 0
 #endif
-#define GQ_JOIN_(a, b, c) a##b##c
-#define GQ_JOIN(a, b, c)  GQ_JOIN_(a, b, c)
-#define GQ_SYM(pre, suf)  GQ_JOIN(pre, HALO_ATTN_GQA, suf)
+/* A unit that instantiates a ratio a second time at another page size tags its entry points
+ * (`_bs4`: halo_rad_attn_decode_h256_gqa8_bs4_bf16), so the two units link side by side. Empty by
+ * default: every other unit's names are unchanged. As libr4d/r4d_attn_paged_gqa8.hip. */
+#ifndef G8_SYM_TAG
+#define G8_SYM_TAG
+#endif
+#define GQ_JOIN_(a, b, c, d) a##b##c##d
+#define GQ_JOIN(a, b, c, d)  GQ_JOIN_(a, b, c, d)
+#define GQ_SYM(pre, suf)     GQ_JOIN(pre, HALO_ATTN_GQA, G8_SYM_TAG, suf)
 
 #define G8_GQA         HALO_ATTN_GQA
 /* KV page size in tokens; the kernel body is generic in it, so an including unit may override.
@@ -337,10 +343,15 @@ enum { AP_GQ_G = AP_OUT + 1, AP_GQ_Q, AP_GQ_S };
  * A row's softmax runs over its selected keys in union order rather than table order, so the bits
  * differ from the per-row form within rounding; the set, the scale and the epilogue are the same.
  * The page ids need not be ordered (a pool's free list need not be): the union is by lookup. */
-constexpr int kG8UnionR = 5;            /* rows a group: 60 of the 64-row workgroup at gqa 12 */
+/* Rows a group (G8_UNION_R): 5 at gqa 12 (60 of the 64-row workgroup), 7 at gqa 8 (56: eight would
+ * fill it, but eight rows' selections can reach 8 x 513 pages, past the LDS hash). */
+#ifndef G8_UNION_R
+#define G8_UNION_R 5
+#endif
+constexpr int kG8UnionR = G8_UNION_R;
 constexpr int kG8UnionMinRows = 64;     /* below this the per-row form (decode) */
 constexpr int kG8UnionMaxSp = 520;      /* the selection's pitch it plans for (topk + 1 = 513) */
-constexpr int kG8UnionHash = 4096;      /* LDS hash slots: >= 1.5x the largest union */
+constexpr int kG8UnionHash = 4096;      /* LDS hash slots: > the largest union (static_assert below) */
 /* Keys a staging round: 32 ran ~1% faster end to end than 16 (8.9K prefill, 1590 against 1580
  * tok/s); in isolation the two are within 2%. */
 #ifndef G8_UNION_TILE
@@ -348,6 +359,9 @@ constexpr int kG8UnionHash = 4096;      /* LDS hash slots: >= 1.5x the largest u
 #endif
 constexpr int kG8UnionTile = G8_UNION_TILE;
 constexpr int kG8UnionUp = (kG8UnionR * kG8UnionMaxSp + 7) & ~7;
+static_assert(kG8UnionR * G8_GQA <= 64, "a group's rows are one 64-row workgroup");
+static_assert(kG8UnionR <= 8, "a row's tokens of a page are four bits of one word");
+static_assert(kG8UnionR * kG8UnionMaxSp < kG8UnionHash, "the largest union fits the hash");
 
 struct G8UnionPlan {
     int* u; uint32_t* m; int* gctx; int* cu; int* fs;
@@ -371,7 +385,8 @@ __device__ __forceinline__ uint32_t g8_union_hash(int pg) {
 }
 static_assert(kG8UnionHash == 4096, "g8_union_hash keeps 12 bits");
 
-__global__ __launch_bounds__(256) void g8_union_plan_kernel(
+/* Internal to its unit: each instantiates it at its own group size. */
+static __global__ __launch_bounds__(256) void g8_union_plan_kernel(
     const int* __restrict__ sel, int sp, const int* __restrict__ su, int rows, int up,
     int* __restrict__ U, uint32_t* __restrict__ M, int* __restrict__ gctx, int* __restrict__ cu,
     int* __restrict__ fs, int fsv) {
@@ -458,7 +473,10 @@ static int64_t g8_union_scratch(const RadArgs* a) {
     return (int64_t)(((part + 255) & ~255LL) + g8_union_plan(nullptr, rows, kG8UnionUp).bytes);
 }
 
-/* 1 when the launch is not the union form's (the per-row form takes it), else 0 or the error. */
+/* 1 when the launch is not the union form's (the per-row form takes it), else 0 or the error.
+ * KVP and XOPT name the cache as g8_decode_launch takes them: fp8 (0, 0), bf16 (1, 0) or int8
+ * (0, O_KVI8). */
+template <int KVP = 0, int XOPT = 0>
 static int g8_union_launch(const HaloArgs* a, long long scratch_bytes, RadStream stream,
                            const HaloGateQuant* gq) {
     if (a->cu_q || a->q_len != 1 || a->num_seqs < kG8UnionMinRows || a->k_descale ||
@@ -491,14 +509,17 @@ static int g8_union_launch(const HaloArgs* a, long long scratch_bytes, RadStream
     u.seqused_k = pl.gctx;
     u.umask = pl.m;
     u.splits = 1;
-    hipLaunchKernelGGL((halo_attn_decode_kernel<4, kG8UnionTile, 256, G8_GQA, 4, 0, G8_D_OPT | O_UNION>),
+    hipLaunchKernelGGL((halo_attn_decode_kernel<4, kG8UnionTile, 256, G8_GQA, 4, KVP, G8_D_OPT | XOPT | O_UNION>),
                        dim3(1, a->kv_heads, (unsigned)G), dim3(4 * halo_dec_ds(256) * 32), 0, s, u, 1);
     CHK8();
     /* The merge reads one partial a row: `fs` gives a live row one tile of context. */
     HaloArgs m = *a;
     m.seqused_k = pl.fs;
     const int jobs = (int)rows * a->q_heads, blocks = (jobs + JPB - 1) / JPB;
-    if (gq->i8)
+    if (gq->rot)        /* the rotated int8 quantiser (attn_paged_gate_had_quant) */
+        hipLaunchKernelGGL((halo_attn_splitkv_combine_vec_gq_kernel<256, 4, PF16, JPB, 0, 3>),
+                           dim3(blocks), dim3(32 * JPB), 0, s, m, 1, TILE, *gq);
+    else if (gq->i8)
         hipLaunchKernelGGL((halo_attn_splitkv_combine_vec_gq_kernel<256, 4, PF16, JPB, 0, 2>),
                            dim3(blocks), dim3(32 * JPB), 0, s, m, 1, TILE, *gq);
     else
@@ -548,6 +569,10 @@ extern "C" int GQ_SYM(halo_rad_attn_decode_gq_h256_gqa, _bf16)(const RadArgs* a,
     HaloGateQuant gq{};
     const int gc = g8_gate_quant_args(a, r, &gq);
     if (gc != RAD_OK) return gc;
+#if G8_UNION
+    const int uc = g8_union_launch<1>(&r, (long long)a->scratch_bytes, s, &gq);
+    if (uc <= 0) return uc;
+#endif
     return g8_decode_launch<256, 1>(&r, s, &gq);
 }
 /* The same with the rotated int8 quantiser in the merge (attn_paged_gate_had_quant), for an out
@@ -559,6 +584,10 @@ extern "C" int GQ_SYM(halo_rad_attn_decode_ghq_h256_gqa, _bf16)(const RadArgs* a
     HaloGateQuant gq{};
     const int gc = g8_gate_quant_args(a, r, &gq, true);
     if (gc != RAD_OK) return gc;
+#if G8_UNION
+    const int uc = g8_union_launch<1>(&r, (long long)a->scratch_bytes, s, &gq);
+    if (uc <= 0) return uc;
+#endif
     return g8_decode_launch<256, 1>(&r, s, &gq);
 }
 #endif  /* HALO_ATTN_GQ */
@@ -682,6 +711,7 @@ extern "C" int GQ_SYM(halo_rad_attn_decode_gq_h256_gqa, _##TAG)(const RadArgs* a
     HaloGateQuant gq{};                                                                        \
     const int gc = g8_gate_quant_args(a, r, &gq);                                              \
     if (gc != RAD_OK) return gc;                                                               \
+    G8_UNION_TRY(XOPT);                                                                        \
     return g8_decode_launch<256, 0, (XOPT)>(&r, s, &gq);                                       \
 }                                                                                              \
 extern "C" int GQ_SYM(halo_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* a, RadStream s) { \
@@ -691,8 +721,20 @@ extern "C" int GQ_SYM(halo_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* 
     HaloGateQuant gq{};                                                                        \
     const int gc = g8_gate_quant_args(a, r, &gq, true);                                        \
     if (gc != RAD_OK) return gc;                                                               \
+    G8_UNION_TRY(XOPT);                                                                        \
     return g8_decode_launch<256, 0, (XOPT)>(&r, s, &gq);                                       \
 }
+/* The gated rows' prefill form over groups of query rows, where the unit builds it. */
+#if G8_UNION
+#define G8_UNION_TRY(XOPT)                                                                     \
+    do {                                                                                       \
+        const int uc = g8_union_launch<0, (XOPT)>(&r, (long long)a->scratch_bytes, s, &gq);    \
+        if (uc <= 0) return uc;                                                                \
+    } while (0)
+#else
+#define G8_UNION_TRY(XOPT) do { } while (0)
+#endif
 G8_I8_ENTRIES(i8, 516, O_KVI8)
+#undef G8_UNION_TRY
 #undef G8_I8_ENTRIES
 #endif  /* HALO_ATTN_H256 */

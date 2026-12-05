@@ -47,7 +47,8 @@ int ref_kda_update(const RadArgs* a, RadStream) {
     if (T < 1) return RAD_E_SHAPE;
     if (!headed(q, T, H, K) || !headed(k, T, H, K) || !headed(v, T, H, V) || !headed(g, T, H, K) ||
         !headed(beta, T, H, 1) || !headed(out, T, H, V) || numel(&alog) != H ||
-        numel(&bias) != H * K || state.rank != 4 || state.dtype != RAD_F32 || state.shape[1] != H ||
+        numel(&bias) != H * K || state.rank != 4 ||
+        (state.dtype != RAD_F32 && state.dtype != RAD_F16) || state.shape[1] != H ||
         state.shape[2] != V || state.shape[3] != K || idx.dtype != RAD_I32 || idx.rank != 2 ||
         idx.shape[0] < N || idx.shape[1] < 1 ||
         (accepted && (accepted->dtype != RAD_I32 || numel(accepted) < N)) ||

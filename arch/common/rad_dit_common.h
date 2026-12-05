@@ -137,11 +137,17 @@ inline rad_op dit_lane_store(RadBuilder* b, int64_t rows, int64_t n, int64_t str
 
 inline rad_op dit_flow_euler(RadBuilder* b, int64_t rows, int64_t C, int64_t stride,
                              rad_buf b_v, rad_buf b_state, rad_buf b_prev,
-                             rad_buf b_inp = 0, rad_buf b_mask = 0) {
-    rad_op op = RAD_OP(b, "flow_euler",
-                       RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", C),
-                                  RAD_INT("stride", stride), RAD_STR("dtype", "bf16")),
-                       RAD_NOWEIGHTS);
+                             rad_buf b_inp = 0, rad_buf b_mask = 0, int renorm = 0) {
+    rad_op op = renorm
+        ? RAD_OP(b, "flow_euler",
+                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", C),
+                            RAD_INT("stride", stride), RAD_STR("dtype", "bf16"),
+                            RAD_INT("renorm", renorm)),
+                 RAD_NOWEIGHTS)
+        : RAD_OP(b, "flow_euler",
+                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", C),
+                            RAD_INT("stride", stride), RAD_STR("dtype", "bf16")),
+                 RAD_NOWEIGHTS);
     return b_inp ? rw(b, op, { b_v, b_inp, b_mask, b_state, b_prev }, { b_state, b_prev })
                  : rw(b, op, { b_v, b_state, b_prev }, { b_state, b_prev });
 }

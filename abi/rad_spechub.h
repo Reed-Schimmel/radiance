@@ -56,7 +56,7 @@ typedef struct RadMtpCoupleState {
 #define RAD_MTP_COUPLE_MAX_RHEO_M 7
 #define RAD_MTP_COUPLE_DRAW_WORDS  (sizeof(RadMtpCoupleDraw) / 4)
 #define RAD_MTP_COUPLE_STATE_WORDS (sizeof(RadMtpCoupleState) / 4)
-#define RAD_MTP_COUPLE_MAX_ROUNDS 8
+#define RAD_MTP_COUPLE_MAX_ROUNDS 15
 /* Draft stream of round r: seed ^ (KEY_DRAFT + r) at coordinate `base`. Acceptance and the
  * residual draw use RAD_SAMPLE_KEY_ACCEPT / RAD_SAMPLE_KEY_RESID at the verify position. */
 #define RAD_MTP_COUPLE_KEY_DRAFT 0x4d5450434f55504cull

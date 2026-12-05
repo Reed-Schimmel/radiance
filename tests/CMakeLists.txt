@@ -15,7 +15,7 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test nemotronh_test qwen25_vit_test)
 
 # fixture_test tests tools/kfixture.cpp and tools/opshapes.cpp (the seeded draw, the reduction and
 # the on-disk recording) directly, kbench_test tools/kbench_core.cpp (rad-kbench's rules), and
@@ -291,6 +291,12 @@ foreach(t ${RAD_TESTS})
     if(n STREQUAL relayout_iqr_test)
       target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d/r4d_iqr_layout.cpp)
     endif()
+  elseif(n STREQUAL "r4d_attn_prefill_gqa1_shape_test")
+    # The h256 gqa1 prefill row's declare, checked against the bench's own shape: the
+    # declare is pure host C++, so only r4d_shapes.cpp is compiled in.
+    add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr4d/r4d_shapes.cpp)
+    target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
+    target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d ${CMAKE_SOURCE_DIR}/kernelcommon)
   elseif(n IN_LIST RAD_TESTS_WITH_PACK)
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/arch/minimaxh3/rad_ref2va_pack.cpp)
     target_link_libraries(${n} PRIVATE rad_json)
@@ -422,6 +428,17 @@ if(TARGET nemotronh_test)
                  ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_tables.cpp)
   target_include_directories(nemotronh_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
   target_compile_definitions(nemotronh_test PRIVATE RAD_ARCH_HAVE_GGML=1)
+endif()
+
+# gguf_pair_test holds a produced .rad to the GGUF it was converted from, byte for byte. The run is
+# optional (RAD_GGUF_PAIR names the pair) and long -- a 100+ GiB pair takes hours -- so it
+# is `slow`: the fast tier never waits on it, `ctest -L slow` runs it alone, and its entry allows
+# the whole run (a day) with the CPU budget off.
+if(TEST gguf_pair_test)
+  set_tests_properties(gguf_pair_test PROPERTIES
+    LABELS "unit;slow"
+    TIMEOUT 86400
+    ENVIRONMENT "${RAD_TEST_ENV};RAD_TEST_CPU_BUDGET=0")
 endif()
 
 # ================================================================== perf_ cases
@@ -701,6 +718,18 @@ if(RAD_HIP_FOUND AND TARGET r4d_selftest)
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
 endif()
 
+# cdna_selftest checks libcdna's row table (constraints, priorities, shape hooks) and diffs every
+# schema it declares against libref's, slot for slot, so an op whose schema moves upstream is caught
+# here rather than at load. Host only; milliseconds.
+if(RAD_HIP_FOUND AND TARGET cdna_selftest)
+  add_test(NAME cdna_selftest
+           COMMAND cdna_selftest ${RAD_PLUGIN_OUT}/kernels/libcdna.so)
+  set_tests_properties(cdna_selftest PROPERTIES
+    LABELS "fast;unit"
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
+endif()
+
 # ================================================================== the chained waits' scalar-cache flush
 #
 # A chained kernel whose wait is r4d_chain_wait_vec skips `s_dcache_inv` (libr4d/r4d_chain.h). This
@@ -803,8 +832,8 @@ set_tests_properties(isa_tools PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT})
 # expert_scale, the QSA block selection, the runtime-LoRA pair, the F32 routing projection's tile
 # forms, GLM's mHC read with its chunk split, the F32-scale E4M3 GEMM's forms, GLM's KDA
 # recurrence, the MXFP4 expert GEMM's forms, the MLA matrix row's pairings, GLM's MoE decode
-# fusions and GLM's DSA scoring split by query rows, whose kernels a card-less build otherwise
-# never runs. emu/hip/hip_runtime.h supplies the HIP names, each GPU thread is a fiber, and
+# fusions, GLM's DSA scoring split by query rows and the rotated int6 cache's store with the MLA
+# row that reads it, whose kernels a card-less build otherwise never runs. emu/hip/hip_runtime.h supplies the HIP names, each GPU thread is a fiber, and
 # __syncthreads and cross-lane ops are barriers (one not reached uniformly is reported as a
 # deadlock). Checked against ports of libref's ref_attn_paged and ref_qsa_select, the host
 # arithmetic in ref_host.cpp, for the joins the unfused chain bit for bit, for the LoRA pair libref
@@ -832,9 +861,11 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${GEN_DIR}/gen_pair_argmax_
                 ${GEN_DIR}/gen_vit_muse.hip ${GEN_DIR}/gen_vision_cold.hip ${GEN_DIR}/gen_ple_conv_bf16.hip
                 ${GEN_DIR}/gen_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${GEN_DIR}/gen_attn_res.hip ${GEN_DIR}/gen_situ.hip
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
-                ${R4D_DIR}/r4d_ds41_walk.hip)
+                ${R4D_DIR}/r4d_ds41_walk.hip ${R4D_DIR}/r4d_attn_paged_h256_gqa1.hip
+                # GLM's MLA row, the only attention that reads the rotated int6 cache.
+                ${CMAKE_SOURCE_DIR}/plugin/glm/glm_mla.hip)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
+                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr)
 # Shared compiler discovery and build helper for r4d_emu and halo_emu.
 set(RAD_EMU_NATIVE_CLANG OFF)
 set(RAD_EMU_CXX "")
@@ -940,7 +971,7 @@ rad_add_emu_suite(r4d_emu
   TESTS       ${R4D_EMU_TESTS}
   OUT_BUILT   R4D_EMU_BUILT)
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
+  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvi6r kvr)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,
@@ -951,10 +982,13 @@ if(R4D_EMU_BUILT)
   endforeach()
   set_tests_properties(r4d_emu_attn_shard0 r4d_emu_attn_shard1 r4d_emu_attn_shard2 r4d_emu_pick
                        r4d_emu_norm r4d_emu_escale r4d_emu_qsa r4d_emu_lora r4d_emu_f32 r4d_emu_mhc
-                       r4d_emu_kda r4d_emu_mla r4d_emu_moefuse r4d_emu_kvres
+                       r4d_emu_kda r4d_emu_moefuse r4d_emu_kvres r4d_emu_kvi6r
                        r4d_emu_dsa r4d_emu_lili r4d_emu_vit r4d_emu_sconv r4d_emu_l2clip r4d_emu_rel r4d_emu_attnres
                        r4d_emu_inkling r4d_emu_ds41mr r4d_emu_kvr
                        PROPERTIES LABELS "r4d_emu" TIMEOUT ${RAD_TEST_TIMEOUT})
+  # The expand, q pack and expand rows cases run the f64 references at the card geometry:
+  # a few minutes on the emulator (the matrix row cases run in well under RAD_TEST_TIMEOUT).
+  set_tests_properties(r4d_emu_mla PROPERTIES LABELS "r4d_emu" TIMEOUT 600)
   # The DSpark walk (both kernel forms, 1-4 shards, the key gather's admission): a few minutes on the emulator.
   set_tests_properties(r4d_emu_ds41walk PROPERTIES LABELS "r4d_emu" TIMEOUT 900)
   # The LoRA pair has a libref oracle, and the test holds the emulated kernels to it when it can
@@ -1150,7 +1184,7 @@ if(RAD_HIP_FOUND AND RAD_HIP_RUNTIME)
   set(RAD_OOT_ENV "ROCM_PATH=${RAD_OOT_ROCM}" "HIP_PATH=${RAD_OOT_ROCM}"
                   "PATH=${RAD_OOT_ROCM}/bin:${RAD_OOT_ROCM}/lib/llvm/bin:$ENV{PATH}")
 endif()
-if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo))
+if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libr3d OR TARGET libhalo OR TARGET libcdna))
   string(REPLACE ";" "\\;" RAD_OOT_ALL_ARCH "${RAD_GPU_TARGETS}")
   set(RAD_OOT_COMPILER "${CMAKE_HIP_COMPILER}")
   set(RAD_OOT_TARGETS "${RAD_OOT_ALL_ARCH}")
@@ -1273,6 +1307,10 @@ if(TARGET r4d_ggml_wmma_device_test)
     add_test(NAME r4d_ggml_wmma_device_test_card COMMAND r4d_ggml_wmma_device_test)
     set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu"
       ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
+    # ...and with the routed launch walking the experts that have rows (r4d_ggml_wmma_moe).
+    add_test(NAME r4d_ggml_wmma_device_test_card_moe_live COMMAND r4d_ggml_wmma_device_test)
+    set_tests_properties(r4d_ggml_wmma_device_test_card_moe_live PROPERTIES LABELS "gpu"
+      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0;RADIANCE_R4D_MOE_LIVE=1" TIMEOUT 600)
   endif()
 endif()
 
@@ -1324,3 +1362,7 @@ foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 r4d_emu_attn_sweep:80 kben
     set_tests_properties(${t} PROPERTIES COST ${c})
   endif()
 endforeach()
+if(TARGET v20_signed_iqr_test AND EXISTS "${CMAKE_SOURCE_DIR}/libv20/v20_iqr.h")
+  target_sources(v20_signed_iqr_test PRIVATE ${CMAKE_SOURCE_DIR}/libv20/v20_iqr_layout.cpp)
+  target_include_directories(v20_signed_iqr_test PRIVATE ${CMAKE_SOURCE_DIR}/libv20)
+endif()

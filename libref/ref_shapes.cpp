@@ -70,6 +70,7 @@
 /* rad_param_find / rad_param_getdim / rad_param_gets / rad_dtype_parse. */
 #include "rad_builder.h"   /* rad_kv_row_elems */
 #include "rad_kv_fp8.h"
+#include "rad_kv_i4r.h"
 #include "rad_plugin.h"
 #include "rad_runtime.h"   /* RAD_VGEOM_N */
 #include "rad_sample.h"
@@ -379,11 +380,12 @@ SHAPE_FN(kda_update) {
     if (M < 1 || H < 1 || K < 1 || K > 128 || V < 1 || V > 128) return RAD_E_UNSUPPORTED;
     const char* mode = gs(p, n_p, "mode");
     const int64_t history = mode && !std::strcmp(mode, "verify") ? M : 1;
+    const uint32_t S = G("state_fp16") ? (uint32_t)RAD_F16 : (uint32_t)RAD_F32;
     Opd o;
     o.t(D, {M, H, K}); o.t(D, {M, H, K}); o.t(D, {M, H, V});
     o.t(D, {M, H, K}); o.t(D, {M, H});
     o.f32({H}); o.f32({H * K});
-    o.f32({history + 1, H, V, K}).idx_u({1, history}, history + 1)
+    o.t(S, {history + 1, H, V, K}).idx_u({1, history}, history + 1)
      .t_idx({2}, M, -1, (uint32_t)RAD_OPD_F_IDX_CU);
     o.idx_c({1}, 1); o.idx_c({1}, 1);
     return o.t(D, {M, H, V}).finish("kda_update", operand, out);
@@ -491,6 +493,26 @@ SHAPE_FN(hc_project) {
     return Opd().t(D, { M, hc * n }).f32({ n }).i32({ M }).finish("hc_project", operand, out);
 }
 
+SHAPE_FN(raon_mhc_route) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 4), hn = s * n, sel = 2 * s + (s - 1) * (s - 1);
+    return Opd().t(D, { M, hn }).t(D, { sel, hn }).f32({ 4 }).f32({ sel })
+        .f32({ M, s }).f32({ M, s }).f32({ M, s, s }).finish("raon_mhc_route", operand, out);
+}
+
+SHAPE_FN(raon_mhc_agg) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 4);
+    return Opd().t(D, { M, s * n }).f32({ M, s }).t(D, { M, n }).finish("raon_mhc_agg", operand, out);
+}
+
+SHAPE_FN(raon_mhc_mix) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), s = GD("streams", 4);
+    return Opd().t(D, { M, s * n }).t(D, { M, n }).f32({ M, s }).f32({ M, s, s })
+        .t(D, { M, s * n }).finish("raon_mhc_mix", operand, out);
+}
+
 SHAPE_FN(mtp_enter) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M  = G("M"), n = G("n"), hc = G("hc");
@@ -573,6 +595,23 @@ SHAPE_FN(vha_postmix) {
     if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
     return Opd().t(D, { M, heads, hd }).t(D, { heads, rk }).t(D, { heads, rk })
         .t(D, { M, heads, hd }).finish("vha_postmix", operand, out);
+}
+
+/* The head-range pair's operands. `part` is f32 at every activation dtype; see ref_hca.cpp. */
+SHAPE_FN(vha_postmix_partial) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), heads = G("heads"), hd = G("head_dim"), rk = G("rank");
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, heads, hd }).t(D, { heads, rk }).f32({ M, rk, hd })
+        .finish("vha_postmix_partial", operand, out);
+}
+
+SHAPE_FN(vha_postmix_finish) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), heads = G("heads"), hd = G("head_dim"), rk = G("rank");
+    if (M <= 0 || heads <= 0 || hd <= 0 || rk <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, heads, hd }).t(D, { heads, rk }).f32({ M, rk, hd })
+        .t(D, { M, heads, hd }).finish("vha_postmix_finish", operand, out);
 }
 
 SHAPE_FN(hca_compress) {
@@ -827,6 +866,15 @@ SHAPE_FN(router_ernie_topk) {
         .idx({ M, k }, ne).t(D, { M, k }).finish("router_ernie_topk", operand, out);
 }
 SHAPE_ALIAS(swiglu_step, silu_mul)
+SHAPE_ALIAS(swiglu_oss, silu_mul)
+SHAPE_FN(moe_bias_add) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0),
+                  ne = gi(p, n_p, "n_expert", 0), k = gi(p, n_p, "top_k", 0);
+    if (M < 1 || N < 1 || ne < 1 || k < 1) return RAD_E_UNSUPPORTED;
+    return Opd().t(act_dt(p, n_p), { M * k, N }).f32({ ne, N })
+        .t_idx({ ne + 1 }, M * k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX)
+        .finish("moe_bias_add", operand, out);
+}
 SHAPE_FN(router_sigmoid_group_topk) {
     return router_bias_topk_shape(p, n_p, operand, "router_sigmoid_group_topk", true, out);
 }
@@ -882,7 +930,8 @@ SHAPE_FN(mla_attn_sparse) {
     const int64_t M = G("M"), h = G("heads"),
                   L = G("latent_dim"), R = G("rope_dim"),
                   bs = G("block_size");
-    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1)
+    if (KV == (uint32_t)RAD_DT_INVALID || M < 1 || h < 1 || L < 1 || R < 0 || bs < 1 ||
+        (KV == (uint32_t)RAD_I8 && (L + R) % 2 != 0))
         return RAD_E_UNSUPPORTED;
     const int64_t max_sel = std::max<int64_t>(16, bs * 2);
     const int64_t pages = std::max<int64_t>(2, (max_sel + bs - 1) / bs + 1);
@@ -890,7 +939,7 @@ SHAPE_FN(mla_attn_sparse) {
     o.t(DT, { M, h, L });
     if (R > 0) o.t(DT, { M, h, R });
     else o.skip();
-    o.t(KV, { pages, 1, bs, L + R }).idx({ M, max_sel }, pages * bs)
+    o.t(KV, { pages, 1, bs, L + R + (KV == (uint32_t)RAD_I8 ? 4 : 0) }).idx({ M, max_sel }, pages * bs)
      .idx_c({ M }, max_sel).f32({ h }).t(DT, { M, h, L });
     return o.finish("mla_attn_sparse", operand, out);
 }
@@ -925,8 +974,11 @@ SHAPE_FN(mla_attn) {
     /* An i8 latent has D codes followed by the two halves' f16 scales (four bytes). */
     const char* kvs = gs(p, n_p, "kv_dtype");
     const uint32_t kv = kvs && dt_parse(kvs) != (uint32_t)RAD_DT_INVALID ? dt_parse(kvs) : dtype;
+    const int bits = rad_kvr_bits(kv);
+    if (bits && (D % 2 || !rad_kv_i4r_hd_ok(D / 2))) return RAD_E_UNSUPPORTED;
     if (kv == (uint32_t)RAD_I8 && D % 2) return RAD_E_UNSUPPORTED;
-    return Opd().t(dtype, { M, H, D }).t(kv, { pages, 1, bs, D + (kv == (uint32_t)RAD_I8 ? 4 : 0) })
+    const int64_t row = bits ? (D / 2) * bits / 4 + 4 : D + (kv == (uint32_t)RAD_I8 ? 4 : 0);
+    return Opd().t(dtype, { M, H, D }).t(kv, { pages, 1, bs, row })
         .idx({ M, B }, pages).idx_c({ M }, B * bs).t(dtype, { M, H, D })
         .finish("mla_attn", operand, out);
 }
@@ -1173,6 +1225,25 @@ SHAPE_FN(gemm_nt) {
     return Opd().t(D, { M, K }).t(D, { N, K }).t(D, { M, N }).finish("gemm_nt", operand, out);
 }
 
+SHAPE_FN(gemm_nt_multi) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), K = G("K"), N0 = G("N0"), N1 = G("N1"), N2 = G("N2");
+    if (M < 1 || K < 1 || N0 < 1) return RAD_E_UNSUPPORTED;
+    const int n = N1 < 1 ? 1 : N2 < 1 ? 2 : 3;
+    const int64_t S[3] = { G("src0"), G("src1"), G("src2") };
+    Opd o;
+    o.t(D, { M, K }).t(D, { N0, K });
+    if (n > 1) o.t(D, { N1, K }); else o.skip();
+    if (n > 2) o.t(D, { N2, K }); else o.skip();
+    o.t(D, { M, N0 });
+    if (n > 1) o.t(D, { M, N1 }); else o.skip();
+    if (n > 2) o.t(D, { M, N2 }); else o.skip();
+    bool second = false;
+    for (int i = 0; i < n; ++i) second = second || S[i] == 1;
+    if (second) o.t(D, { M, K }); else o.skip();
+    return o.finish("gemm_nt_multi", operand, out);
+}
+
 SHAPE_FN(gemm_nt_bias) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), N = G("N"), K = G("K");
@@ -1267,7 +1338,7 @@ SHAPE_FN(lora_shrink) {
     o.t(D, { M, K });                                           /* a */
     if (coded) o.f32({ M, (K + group - 1) / group });   /* a_scale */
     else o.skip();                                              /* a_scale */
-    o.idx({ M }, M > 1 ? S + 1 : S).bf16({ S, R, K }).f32({ M, R });
+    o.idx({ M }, M > 1 ? S + 1 : S).bf16({ S, R, K }).f32({ M, R }).skip();
     return o.finish("lora_shrink", operand, out);
 }
 
@@ -1377,7 +1448,9 @@ static int attn_dense_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
      * picks `gqa` query heads over one KV head, the smallest geometry exercising the grouping. */
     const int64_t nh = gqa, kvh = 1;
     const uint32_t D = act_dt(p, n_p);
-    const int64_t S = n_seq_of(p, n_p);
+    const int64_t msl = GD("max_seqlen", 0);
+    int64_t S = n_seq_of(p, n_p);
+    if (msl > 0) S = std::max<int64_t>(S, (M + msl - 1) / msl);
 
     Opd o;
     o.t(D, { M, nh, hd }).t(D, { M, kvh, hd }).t(D, { M, kvh, hd });
@@ -1398,7 +1471,9 @@ SHAPE_FN(attn_cross) {
     if (M <= 0 || hd <= 0 || gqa <= 0) return RAD_E_UNSUPPORTED;
     const int64_t nh = gqa, kvh = 1;
     const uint32_t D = act_dt(p, n_p);
-    const int64_t S = n_seq_of(p, n_p);
+    const int64_t msl = GD("max_seqlen", 0);
+    int64_t S = n_seq_of(p, n_p);
+    if (msl > 0) S = std::max<int64_t>(S, (M + msl - 1) / msl);
 
     /* As many key rows as query rows, each side bounded by its own [0, ..., T]. */
     return Opd().t(D, { M, nh, hd }).t(D, { M, kvh, hd }).t(D, { M, kvh, hd }).cu(S).cu(S)
@@ -1466,6 +1541,19 @@ SHAPE_FN(kv_store) {
     /* A scatter destination: distinct (see the file header), over the whole cache in slots. */
     o.idx_u({ M }, nb * bs).t(KV, { nb, kvh, bs, rad_kv_row_elems(KV, hd) });
     return o.finish("kv_store", operand, out);
+}
+
+SHAPE_FN(rmsnorm_kv_store) {
+    const int64_t M = G("M"), n = G("n"), hd = G("head_dim"), kvh = G("n_head_kv"), bs = G("block_size");
+    if (M <= 0 || n <= 0 || hd <= 0 || n != 2 * hd * kvh || kvh <= 0 || bs <= 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t nb = (M + bs - 1) / bs + 2;
+    const uint32_t D = (uint32_t)RAD_BF16;
+    const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? D : kv;
+    return Opd().t(D, { M, n }).f32({ n }).t(D, { M, n })
+        .idx_u({ M }, nb * bs).t(KV, { nb, kvh, bs, rad_kv_row_elems(KV, hd) })
+        .finish("rmsnorm_kv_store", operand, out);
 }
 
 /* The streamed store: kv_store's geometry plus the mirror (one block a row at the ring's pitch)
@@ -2358,6 +2446,14 @@ SHAPE_FN(gdn_gated_rmsnorm) {
         .finish("gdn_gated_rmsnorm", operand, out);
 }
 
+SHAPE_FN(rda_v_scale) {
+    const int64_t M = G("M"), H = G("heads"), D = G("head_v");
+    if (M <= 0 || H <= 0 || D <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t Dt = act_dt(p, n_p);
+    return Opd().t(Dt, { M, H * D }).f32({ M, H }).f32({ M, H }).t(Dt, { M, H * D })
+        .finish("rda_v_scale", operand, out);
+}
+
 /* ================================================================== collectives */
 
 SHAPE_FN(all_reduce) {
@@ -2579,6 +2675,22 @@ SHAPE_FN(rms_mod) {
     else                                     o.t(D, { n });  /* w */
     return o.cu(1).t(D, { M, n }).t(D, { M, n }).skip().finish("rms_mod", operand, out);
 }
+SHAPE_FN(rms_mod_had_quant_i8g) {
+    const int64_t M = G("M"), n = G("n"), grp = G("group");
+    if (M <= 0 || n <= 0 || grp <= 0 || (grp & (grp - 1)) || n % grp) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    if (G("gated")) {
+        o.t(D, { M, n }).t(D, { 1, n });
+    } else o.skip(2);
+    o.t(D, { 1, 2 * n });                                     /* s: [shift | scale] */
+    const char* nk = gs(p, n_p, "norm");
+    if (nk && (std::strcmp(nk, "layer") == 0 || std::strcmp(nk, "none") == 0)) o.skip();  /* w */
+    else                                     o.t(D, { n });  /* w */
+    return o.cu(1).t(D, { M, n }).t((uint32_t)RAD_I8, { M, n })
+        .t((uint32_t)RAD_F32, { M, scale_groups(n, grp) }).t(D, { M, n }).skip()
+        .finish("rms_mod_had_quant_i8g", operand, out);
+}
 /* The sampler's three scalars in (0, 1), the state f32. */
 SHAPE_FN(flow_x0_step) {
     const int64_t M = G("M"), n = G("n");
@@ -2652,7 +2764,9 @@ static bool lane_pair_geom(const RadParam* p, int n_p, int64_t* M, int64_t* n, i
 
 SHAPE_FN(flow_euler) {
     int64_t M, n, st, S;
-    if (!lane_pair_geom(p, n_p, &M, &n, &st, &S)) return RAD_E_UNSUPPORTED;
+    const int64_t renorm = GD("renorm", 0);
+    if (!lane_pair_geom(p, n_p, &M, &n, &st, &S) || (renorm != 0 && renorm != 1))
+        return RAD_E_UNSUPPORTED;
     return Opd().bf16({ M, n }).f32({ S }).f32({ S }).f32({ S }).idx({ S }, S)
         .idx_u({ S }, REF_LANES).idx({ S }, 8).idx({ 2 * S }, (int64_t)1 << 30).cu(S)
         .bf16({ REF_LANES * st, n }).f32({ REF_LANES * st }).bf16({ REF_LANES * st, n })

@@ -231,7 +231,10 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     const int sp = SPLIT ? (int)blockIdx.x - qb * a.splits : 0;
     const int kvh = blockIdx.y, seq = blockIdx.z;
     const int ctx = a.seqused_k[seq];
-    if (ctx <= 0) return;
+    if (ctx <= 0 && !SPLIT) return;
+    /* ctx <= 0 with the partial form: the chain's merge reads this sequence's one segment, so
+     * the rows below store the empty partial (O = 0, m = -3e38, l = 0) and keep the running
+     * state; the tile walk is empty, the prologue's block-0 prefetch stays inside the table. */
 
     // Ragged batches: this sequence owns rows [qoff, qoff+qlen) of q and out. grid.x is sized from
     // the batch maximum q_len, so blocks past a shorter sequence's end exit here.
@@ -256,7 +259,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     // k6_v4's next-tile fetch addresses inside the tile loop.)
     const int sp_tps = SPLIT ? ((ctx + TILE - 1) / TILE + a.splits - 1) / a.splits : 0;
     if constexpr (SPLIT) {
-        if (sp * sp_tps >= (ctx + TILE - 1) / TILE) return;
+        if (ctx > 0 && sp * sp_tps >= (ctx + TILE - 1) / TILE) return;
     }
 
     const float kdesc = a.k_descale ? a.k_descale[seq * a.kv_heads + kvh] : 1.0f;
@@ -301,7 +304,10 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         }
     }
 
-    const int klimit = ctx - qlen + qpos;
+    //  causal guard: the key mask uses each query row's absolute position. A non-causal
+    //  segment (a.causal = 0) attends to the whole context, so its limit is the context's
+    //  own last key; the split-KV merge reads the same bound.
+    const int klimit = a.causal ? (ctx - qlen + qpos) : (ctx - 1);
     // First key in this row's window, floored at zero. Same formula as r4d_attn_wlo, which is
     // defined in the decode unit, included after this one.
     int wlo = (WIN && a.window > 0) ? (ctx - qlen + qpos - a.window + 1) : 0;
@@ -315,7 +321,7 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
     for (int t = 0; t < NKS; ++t) acc[t] = (v8f){0,0,0,0,0,0,0,0};
 
     const int qmax_cta   = min(qb * BLOCK_Q + BLOCK_Q - 1, qlen - 1);
-    const int klimit_cta = ctx - qlen + qmax_cta;
+    const int klimit_cta = a.causal ? (ctx - qlen + qmax_cta) : (ctx - 1);
     const int ctiles = (min(klimit_cta + 1, ctx) + TILE - 1) / TILE;
     // SPLIT: the segment's tiles, clipped at the causal end (empty when it starts past it).
     const int ntiles = SPLIT ? min((sp + 1) * sp_tps, ctiles) : ctiles;
@@ -359,8 +365,16 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
                     const int kk = min(k0 + 2 * kp + j, ctx - 1);
-                    const int bk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
-                    const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk * a.kv_block_stride
+                    const int bk_c = (BTS ? blks[(kk - k0) / BS] : bt[kk / BS]);
+                    // A missing page's key is masked below; zero its codes and scale. The clamped
+                    // address stays only so the load target keeps a valid page.
+                    if (bk_c < 0) {
+                        if constexpr (I8) v4c[r][2 * j] = v4c[r][2 * j + 1] = 0;
+                        else              v4c[r][j] = 0;
+                        sc[j] = 0;
+                        continue;
+                    }
+                    const uint8_t* base = (const uint8_t*)a.kv + (size_t)bk_c * a.kv_block_stride
                                         + (size_t)kvh * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
                     if constexpr (I8) {
                         const uint2 cw = *(const uint2*)(base + VOFF + o * 8);
@@ -450,8 +464,21 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 const int ch  = KWIDE ? ((i & 31) >> 1) : (i - key * (HEAD_DIM / KEL));
                 if (KWIDE && key >= TILE) continue;
                 const int kk  = min(k0 + key, ctx - 1);
-                const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
-                const size_t o = (size_t)blk * a.kv_block_stride
+                const int blk_c = (BTS ? blks[(kk - k0) / BS] : bt[kk / BS]);
+                // A missing page's key is masked below; zero its K, and keep the clamped address
+                // only so the load target stays on a valid page.
+                if (blk_c < 0) {
+                    if (KVP) {
+                        #pragma unroll
+                        for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q)
+                            kreg[p * (KEL / 8) + q] = make_uint4(0u, 0u, 0u, 0u);
+                    } else {
+                        kreg[p] = make_uint4(0u, 0u, 0u, 0u);
+                        if constexpr (I8) ksc8[p] = 0;
+                    }
+                    continue;
+                }
+                const size_t o = (size_t)blk_c * a.kv_block_stride
                                + (size_t)kvh * a.kv_head_stride + (size_t)(kk % BS) * ROWB;
                 if (KVP) {
                     const uint16_t* g = (const uint16_t*)a.kv + o + ch * KEL;
@@ -507,13 +534,17 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
                 const int kg = idx / DG, dg = idx - kg * DG;
                 const int kk = min(k0 + kg * 8 + vj, ctx - 1);
                 const int d0 = dg * (KVP ? 32 : 64) + vg * (KVP ? 8 : 16);
-                const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
+                const int blk_c = (BTS ? blks[(kk - k0) / BS] : bt[kk / BS]);
+                const int blk = blk_c < 0 ? 0 : blk_c;
                 const size_t o = (size_t)blk * a.kv_block_stride
                                + (size_t)kvh * a.kv_head_stride
                                + (size_t)(kk % BS) * ROWB + HEAD_DIM + d0;
                 const void* p = KVP ? (const void*)((const uint16_t*)a.kv + o)
                                     : (const void*)((const uint8_t*)a.kv + o);
+                // The transpose load is a wave-wide exchange: every lane takes part. A missing
+                // page's key is masked below, so its lane zeroes the loaded value.
                 vreg[r] = __builtin_bit_cast(uint4, load_tr_b128(p));
+                if (blk_c < 0) vreg[r] = make_uint4(0u, 0u, 0u, 0u);
             }
         }
     };
@@ -619,10 +650,15 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
         }
     };
     int blk[NB];
-    if (BTS) load_bt(tstart * NB, blk);
-    if (GPREV) fetchV(tstart * TILE, blk);
-    if (V4) fetchV4(tstart * TILE, blk);
-    if (KLATE) fetchK(tstart * TILE, blk);
+    /* An empty walk (a sequence with no keys, the chain's zero-context case) does no tile: the
+     * prologue's fetches would clamp their key rows to ctx - 1 = - 1, a row past the table's
+     * start, and their values are never read. */
+    if (ntiles > tstart) {
+        if (BTS) load_bt(tstart * NB, blk);
+        if (GPREV) fetchV(tstart * TILE, blk);
+        if (V4) fetchV4(tstart * TILE, blk);
+        if (KLATE) fetchK(tstart * TILE, blk);
+    }
 
     for (int ti = tstart; ti < ntiles; ++ti) {
         const int k0 = ti * TILE;
@@ -686,11 +722,26 @@ void r4d_attn_prefill_kernel(const R4DArgs a)
             for (int e = 0; e < 8; ++e) sc[e] = FOLDQ ? s[e] : s[e] * mul;
 
             const int kbase = k0 + mt * 16 + 8 * h;
-            // Mask keys past klimit and, with WIN, before wlo. MSKIP skips tiles straddling neither.
-            if (!MSKIP || wave_any(kbase + 7 > klimit) || (WIN && wave_any(kbase < wlo))) {
+            // A block-table entry < 0 is a missing page: its keys are not visible. The tiles are
+            // loaded once a tile, so the flag is per tile and the mask per key.
+            bool any_miss = false;
+            if constexpr (BTS)
                 #pragma unroll
-                for (int e = 0; e < 8; ++e) sc[e] = ((kbase + e <= klimit) && (!WIN || kbase + e >= wlo))
-                                                    ? sc[e] : -INFINITY;
+                for (int i = 0; i < NB; ++i) any_miss = any_miss || blk[i] < 0;
+            else
+                #pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    any_miss = any_miss || bt[min(kbase + e, ctx - 1) / BS] < 0;
+            // Mask keys past klimit, with WIN keys before wlo and, with a missing page, its keys.
+            // MSKIP skips tiles straddling neither.
+            if (!MSKIP || any_miss || wave_any(kbase + 7 > klimit) || (WIN && wave_any(kbase < wlo))) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int kk = kbase + e;
+                    const int bk = BTS ? blk[(kk - k0) / BS] : bt[min(kk, ctx - 1) / BS];
+                    sc[e] = ((kk <= klimit) && (!WIN || kk >= wlo) && bk >= 0)
+                            ? sc[e] : -INFINITY;
+                }
             }
 
             float smax = sc[0];

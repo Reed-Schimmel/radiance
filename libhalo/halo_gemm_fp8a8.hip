@@ -963,18 +963,18 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
     struct Slot { uint4 w[4]; float wsc, as[MR]; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
-    const int rot = ROT && SK > 1 ? (ts % (ng / UG)) * UG : 0;
+    const int rot = ROT ? (ts % (ng / UG)) * UG : 0;
     auto gmap = [&](int g) { return g + rot < ng ? g + rot : g + rot - ng; };
     auto load = [&](Slot& s, int g) {
         const int k0 = kbase + gmap(g) * 128, gabs = k0 / SB;
         const uint8_t* ch = wt + (size_t)(k0 >> 6) * 1024;
-        s.w[0] = *(const uint4*)ch;
-        s.w[1] = *(const uint4*)(ch + 512);
-        s.w[2] = *(const uint4*)(ch + 1024);
-        s.w[3] = *(const uint4*)(ch + 1536);
-        s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+        s.w[0] = halo_ldg((const uint4*)ch);
+        s.w[1] = halo_ldg((const uint4*)(ch + 512));
+        s.w[2] = halo_ldg((const uint4*)(ch + 1024));
+        s.w[3] = halo_ldg((const uint4*)(ch + 1536));
+        s.wsc = __uint_as_float((uint32_t)halo_ldg(wst + (size_t)gabs * 16) << 16);
 #pragma unroll
-        for (int m = 0; m < MR; ++m) s.as[m] = Ascale[(size_t)(m < M ? m : M - 1) * sa_ld + gabs];
+        for (int m = 0; m < MR; ++m) s.as[m] = halo_ldg(Ascale + (size_t)(m < M ? m : M - 1) * sa_ld + gabs);
     };
     /* The block's activation rows (M x K bytes) are read into registers first and stored to LDS
      * after the weight's first groups are issued: loads retire in order, so a staging load issued
@@ -989,7 +989,7 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
         int i = threadIdx.x + j * blockDim.x;
         i = i < total ? i : total - 1;
         const int m = i / per_row, q = i - m * per_row;
-        stg[j] = *(const uint4*)(A + (size_t)m * a_ld + q * 16);
+        stg[j] = halo_ldg((const uint4*)(A + (size_t)m * a_ld + q * 16));
     }
     Slot r[D];
 #pragma unroll
@@ -1092,7 +1092,7 @@ static bool i8v_takes(int M, int K, int a_ld, const void* A) {
 template <int SB>
 static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                       __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
-                      int SK, hipStream_t stream, bool chain) {
+                      int SK, hipStream_t stream, bool chain, int rotf = 1) {
     if (SK < 1 || SK > 16 || (K / SB) % SK) return -1;
     const int MR = M <= 4 ? M : 8, stg = MR > 4 ? 16 : 8;
     /* At least I8V_BLOCK_WAVES waves, and enough that the staging loads cover M x K (at most
@@ -1103,7 +1103,6 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
     const size_t smem = (size_t)M * K + (SK > 1 ? (size_t)waves * 16 * MR * 4 : 0);
-    const int rotf = 1;
 #define I8VG(MR_, CH_) hipLaunchKernelGGL((halo_gemm_i8v_kernel<MR_, I8V_D, SB, CH_>), dim3(nblocks), \
                                           dim3(waves * 32), smem, stream, A, As, W, Ws, C, M, K, N,   \
                                           a_ld, sa_ld, c_ld, SK, tpb, rotf)
@@ -1175,9 +1174,12 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
             if (16 % sv) sv = 1;
             while (sv > 1 && (K / sb) % sv) sv /= 2;
         }
+        /* Rotate K at SK == 1 too unless the caller explicitly pinned split_k == 1 (e.g. i8_tiled
+         * expecting unrotated prefill-tile bytes). */
+        const int rotf = sk_want == 1 ? 0 : 1;
         const int rc = sb == 256
-            ? i8v_launch<256>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain)
-            : i8v_launch<128>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain);
+            ? i8v_launch<256>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain, rotf)
+            : i8v_launch<128>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sv, stream, chain, rotf);
         if (rc != -1) return rc;
     }
     int sk = sk_want > 0 ? sk_want

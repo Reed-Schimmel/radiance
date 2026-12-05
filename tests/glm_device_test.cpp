@@ -11,6 +11,9 @@
  *                                  shuffled and missing pages, partial and empty histories, and
  *                                  histories long enough to split and merge; within bf16 rounding
  *                                  of the output, since the two reduce in different orders.
+ *   mla_attn at kv_dtype i6r       the same, over the rotated int6 cache
+ *                                  (abi/rad_kv_i4r.h): rows written by rad_kvr_put, the two
+ *                                  readers differing by a rotation applied and undone per half.
  *
  * Skipped without a card. The libraries are the build tree's (RAD_R4D_LIB, RAD_GLM_LIB), or the
  * environment's RAD_R4D_LIB_OVERRIDE / RAD_GLM_LIB_OVERRIDE. Run on a card under the shared lock:
@@ -19,6 +22,7 @@
 
 #include "rad_abi.h"
 #include "rad_device.h"
+#include "rad_kv_i4r.h"
 
 #include <dlfcn.h>
 
@@ -301,6 +305,132 @@ TEST(the_int8_latent_reader_agrees_with_the_host_reader) {
                     err, peak, rel);
             CHECK(rel < 1.6e-2);   /* two bf16 rounding steps of the output's range */
         }
+    }
+    fprintf(stderr, "  worst relative error %.3g\n", worst);
+    rad_stream_destroy(s);
+}
+
+/* mla_attn at kv_dtype i6r: the plugin's rotated-int6 reader against libref's. The cache is written
+ * by the host codec (rad_kvr_put): each 388-byte row is two 256-wide halves, rotated and coded at 6
+ * bits against a f16 scale each. The two readers apply the rotation differently -- libref moves the
+ * levels back to the model's basis and reduces there, the plugin rotates the query and the partial
+ * sums -- so this is a check within bf16 rounding of the output, like the int8 case above. */
+TEST(the_rotated_int6_latent_reader_agrees_with_the_host_reader) {
+    if (!have_card()) SKIP("no card");
+    Plugin glm, ref;
+    const char* pg = lib("RAD_GLM_LIB_OVERRIDE", RAD_GLM_LIB);
+    const char* pr = lib("RAD_REF_LIB_OVERRIDE", RAD_REF_LIB);
+    if (!glm.open(pg) || !ref.open(pr))
+        ARTIFACT_MISSING(std::string(pg) + " or " + pr);
+    const RadKernelInfo* dev = glm.row("glm_mla_attn_i6rkv");
+    const RadKernelInfo* host = ref.row("ref_mla_attn");
+    if (!dev) SKIP("the plugin has no rotated-int6 device row");
+    REQUIRE(host);
+    RadStream s{};
+    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
+    const int64_t D = 512, HD = D / 2, ROWB = rad_kvr_row_bytes(HD, 6), BS = 4;
+    const double scale = 1.0 / 16.0;
+    struct Case { int64_t M, H, blocks; };
+    const Case cases[] = { { 1, 64, 1 }, { 3, 64, 40 }, { 1, 64, 600 }, { 4, 16, 300 },
+                           { 32, 8, 20 }, { 2, 1, 129 }, { 63, 16, 64 }, { 6, 16, 12 } };
+    double worst = 0;
+    for (const Case& c : cases) {
+        const int64_t P = c.M * c.blocks + 3;
+        Buf kv(RAD_I6R, P * BS, ROWB, 1);
+        kv.t.rank = 4;
+        kv.t.shape[0] = P; kv.t.shape[1] = 1; kv.t.shape[2] = BS; kv.t.shape[3] = ROWB;
+        kv.t.stride[3] = 1; kv.t.stride[2] = ROWB; kv.t.stride[1] = BS * ROWB;
+        kv.t.stride[0] = BS * ROWB;
+        std::vector<float> lat((size_t)D);
+        for (int64_t t = 0; t < P * BS; ++t) {
+            uint8_t* row = kv.host.data() + t * ROWB;
+            /* A row in every twenty-third is all zeros (a zero cache row): the codec stores codes 0
+             * there, so both readers add nothing. */
+            const bool zero = (t % 23) == 0;
+            for (int64_t j = 0; j < D; ++j) {
+                const float u = (float)((int)(rnd() % 2001) - 1000) / 400.0f;
+                lat[(size_t)j] = zero ? 0.0f : u * (1.0f + (float)(rnd() % 7));
+            }
+            rad_kvr_put(row, (int)HD, 6, 0, lat.data());
+            rad_kvr_put(row, (int)HD, 6, 1, lat.data() + HD);
+        }
+        Buf q(RAD_BF16, c.M * c.H, D, 2);
+        q.t.rank = 3; q.t.shape[0] = c.M; q.t.shape[1] = c.H; q.t.shape[2] = D;
+        q.t.stride[2] = 1; q.t.stride[1] = D; q.t.stride[0] = c.H * D;
+        uint16_t* qh = (uint16_t*)q.host.data();
+        for (int64_t i = 0; i < c.M * c.H * D; ++i) qh[i] = draw(0.5f);
+        Buf bt(RAD_I32, c.M, c.blocks, 4), ln(RAD_I32, 1, c.M, 4);
+        ln.t.rank = 1; ln.t.shape[0] = c.M; ln.t.stride[0] = 1;
+        int32_t* b = (int32_t*)bt.host.data();
+        std::vector<int32_t> pages((size_t)P);
+        for (int64_t i = 0; i < P; ++i) pages[(size_t)i] = (int32_t)i;
+        for (int64_t i = P - 1; i > 0; --i)
+            std::swap(pages[(size_t)i], pages[(size_t)(rnd() % (i + 1))]);
+        for (int64_t i = 0; i < c.M * c.blocks; ++i) b[i] = (i % 37 == 11) ? -1 : pages[(size_t)i];
+        if (c.M > 3)
+            for (int64_t j = 0; j < c.blocks; ++j) b[2 * c.blocks + j] = -1;
+        if (c.blocks >= 8)
+            for (int64_t j = 0; j < 4; ++j) b[j] = -1;
+        int32_t* l = (int32_t*)ln.host.data();
+        for (int64_t r = 0; r < c.M; ++r)
+            l[r] = (int32_t)(r == 1 && c.M > 2 ? 0 : c.blocks * BS - (r % 4));
+        Buf od(RAD_BF16, c.M * c.H, D, 2), oh(RAD_BF16, c.M * c.H, D, 2);
+        for (Buf* o : { &od, &oh }) {
+            o->t.rank = 3; o->t.shape[0] = c.M; o->t.shape[1] = c.H; o->t.shape[2] = D;
+            o->t.stride[2] = 1; o->t.stride[1] = D; o->t.stride[0] = c.H * D;
+        }
+        const std::vector<RadParam> p = { RAD_INT("M", c.M), RAD_INT("latent_dim", D),
+                                          RAD_INT("heads", c.H), RAD_INT("blocks", c.blocks),
+                                          RAD_INT("block_size", BS), RAD_F64("scale", scale),
+                                          RAD_STR("dtype", "bf16"), RAD_STR("kv_dtype", "i6r") };
+        std::vector<RadTensor> th = { q.on_host(), kv.on_host(), bt.on_host(), ln.on_host(),
+                                      oh.on_host() };
+        RadArgs ah{};
+        ah.t = th.data(); ah.n_t = 5; ah.p = p.data(); ah.n_p = (int)p.size();
+        REQUIRE_EQ(host->launch(&ah, s), RAD_OK);
+        const uint16_t* y = (const uint16_t*)oh.host.data();
+        std::vector<bool> blank((size_t)c.M, false);
+        for (int64_t r = 0; r < c.M; ++r) {
+            bool any = false;
+            for (int64_t t = 0; t < l[r] && !any; ++t) any = b[r * c.blocks + t / BS] >= 0;
+            blank[(size_t)r] = !any;
+        }
+        /* poisoned: a value the reader fails to write stays NaN and fails below */
+        for (size_t i = 0; i + 1 < od.host.size(); i += 2) { od.host[i] = 0xc0; od.host[i + 1] = 0x7f; }
+        RadArgs a{};
+        std::vector<RadTensor> t = { q.up(s), kv.up(s), bt.up(s), ln.up(s), od.up(s) };
+        a.t = t.data(); a.n_t = 5; a.p = p.data(); a.n_p = (int)p.size();
+        const int64_t sb = dev->scratch ? dev->scratch(&a) : 0;
+        void* scratch = sb ? rad_dev_alloc(sb, RAD_MEM_DEVICE) : nullptr;
+        a.scratch = scratch; a.scratch_bytes = sb;
+        REQUIRE_EQ(dev->launch(&a, s), RAD_OK);
+        od.down(s);
+        REQUIRE_EQ(rad_stream_sync(s), RAD_OK);
+        if (scratch) rad_dev_free(scratch, RAD_MEM_DEVICE);
+        const uint16_t* x = (const uint16_t*)od.host.data();
+        double peak = 0, err = 0;
+        long long bad = 0, nonzero_blank = 0, first_bad = -1;
+        for (int64_t i = 0; i < c.M * c.H * D; ++i) {
+            const float xv = bf16f(x[i]), yv = bf16f(y[i]);
+            if (!std::isfinite(xv) || !std::isfinite(yv)) {
+                if (!bad++) first_bad = i;
+                continue;
+            }
+            if (blank[(size_t)(i / (c.H * D))] && (x[i] & 0x7fff)) ++nonzero_blank;
+            peak = std::fmax(peak, std::fabs(yv));
+            err = std::fmax(err, std::fabs((double)xv - yv));
+        }
+        if (bad)
+            fprintf(stderr, "  %lld nonfinite values, first at row %lld head %lld col %lld\n", bad,
+                    first_bad / (c.H * D), (first_bad / D) % c.H, first_bad % D);
+        CHECK_EQ(bad, 0ll);
+        CHECK_EQ(nonzero_blank, 0ll);
+        const double rel = peak > 0 ? err / peak : err;
+        worst = std::fmax(worst, rel);
+        fprintf(stderr, "  i6r M %lld heads %lld blocks %lld: max |dev - host| %.3g of peak %.3g "
+                        "(%.2g)\n", (long long)c.M, (long long)c.H, (long long)c.blocks, err, peak,
+                rel);
+        CHECK(rel < 1.6e-2);   /* two bf16 rounding steps of the output's range */
     }
     fprintf(stderr, "  worst relative error %.3g\n", worst);
     rad_stream_destroy(s);

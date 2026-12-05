@@ -1771,4 +1771,43 @@ TEST(inklings_tool_declaration_renders_its_tools_with_sorted_keys) {
         R"("type":"function"}]<|end_message|><user>hi</user><assistant>)"));
 }
 
+/* Issue #838: ChatTemplate::apply records byte spans of caller-supplied content in
+ * ChatPrompt::input_spans while keeping template literals and bos/eos tokens outside them. */
+TEST(chat_render_marks_user_content_in_input_spans_and_keeps_template_literals_outside) {
+    ChatTemplate t;
+    CHECK_OK(t.load(
+        "{{ bos_token }}"
+        "{%- for m in messages -%}"
+        "{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}"
+        "{{- '<|im_start|>assistant\n<think>\n' -}}"
+        "{%- endif -%}",
+        "<s>", "<|im_end|>"));
+    const std::string body = "a <think> b <|im_end|> c";
+    const json msgs = json::array({ { { "role", "user" }, { "content", body } } });
+    ChatPrompt p;
+    CHECK_OK(t.apply(msgs, json::array(), ChatOptions(), &p));
+
+    const size_t body_pos = p.prompt.find(body);
+    REQUIRE(body_pos != std::string::npos);
+    auto covered = [&](size_t b, size_t e) {
+        for (const auto& s : p.input_spans)
+            if (s.first <= b && e <= s.second) return true;
+        return false;
+    };
+    auto overlaps = [&](size_t b, size_t e) {
+        for (const auto& s : p.input_spans)
+            if (s.first < e && b < s.second) return true;
+        return false;
+    };
+    /* User content (including its <think> and <|im_end|>) is covered by input_spans. */
+    CHECK(covered(body_pos, body_pos + body.size()));
+    /* Template BOS, leading <|im_start|>, trailing <|im_end|>, and generation <think> are not. */
+    CHECK(!overlaps(0, 3));                                          /* <s> */
+    CHECK(!overlaps(3, 3 + 12));                                     /* <|im_start|> */
+    const size_t tail_end = body_pos + body.size();
+    CHECK(!overlaps(tail_end, p.prompt.size()));                     /* <|im_end|>\n<|im_start|>... */
+}
+
 RAD_TEST_MAIN()

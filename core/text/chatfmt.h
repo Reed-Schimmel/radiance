@@ -82,8 +82,9 @@ enum class ChatThink : uint32_t {
 
 /* How a call's arguments are written. The numbering is the ABI's (RAD_CHAT_ARGS_*). */
 enum class ChatArgs : uint32_t {
-    Tagged = 0,  /* each argument in its own tags: arg_prefix NAME .. VALUE arg_value_suffix */
-    Object = 1,  /* one object after the name: `{` key `:` value, ... `}` */
+    Tagged  = 0,  /* each argument in its own tags: arg_prefix NAME .. VALUE arg_value_suffix */
+    Object  = 1,  /* one object after the name: `{` key `:` value, ... `}` */
+    Harmony = 2,  /* OpenAI Harmony multi-channel protocol (GPT-OSS) */
 };
 
 struct ChatFormat {
@@ -171,10 +172,11 @@ struct ChatFormat {
      * reply is unconstrained. */
     std::vector<std::string> triggers;
 
-    bool has_reasoning() const { return !reasoning_close.empty(); }
+    bool has_reasoning() const { return !reasoning_close.empty() || harmony(); }
     bool typed_tags() const { return !arg_json_value_prefix.empty(); }
-    bool has_tools() const { return !name_prefix.empty(); }
+    bool has_tools() const { return !name_prefix.empty() || harmony(); }
     bool object_args() const { return args_form == ChatArgs::Object; }
+    bool harmony() const { return args_form == ChatArgs::Harmony; }
     bool args_envelope() const { return object_args() && !object_args_key.empty(); }
 };
 

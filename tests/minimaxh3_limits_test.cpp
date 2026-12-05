@@ -497,4 +497,35 @@ TEST(h3_reference_encoder_refuses_stride_profiles_its_geometry_cannot_serve) {
     }
 }
 
+/* The audio decoder's declared weight names are the container schema: every baked container holds
+ * the final activation under 2.4.1's act_post, not the checkpoint module's activation_post. */
+TEST(h3_audio_decoder_declares_the_weight_names_baked_containers_hold) {
+    auto meta = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    std::vector<std::string> aud;
+    for (const auto& w : builder.weights)
+        if (w.name.rfind("aud.", 0) == 0) aud.push_back(w.name);
+    const auto has = [&aud](const char* name) {
+        return std::find(aud.begin(), aud.end(), name) != aud.end();
+    };
+    /* The final SnakeBeta: the activation after conv_post. */
+    CHECK(has("aud.act_post.alpha"));
+    CHECK(has("aud.act_post.beta"));
+    CHECK(has("aud.act_post.up"));
+    CHECK(has("aud.act_post.down"));
+    /* The rest of the decoder's schema, spot-checked. */
+    CHECK(has("aud.in_proj.weight"));
+    CHECK(has("aud.conv_pre.weight"));
+    CHECK(has("aud.conv_post.weight"));
+    CHECK(has("aud.s0.up.weight"));
+    CHECK(has("aud.s0.amp0.d0.act1.alpha"));
+    CHECK(has("aud.s0.amp2.d2.conv2.bias"));
+    /* The checkpoint module's name must not leak into the declared schema. */
+    for (const auto& n : aud) CHECK(n.rfind("aud.activation_post", 0) != 0);
+}
+
 RAD_TEST_MAIN()

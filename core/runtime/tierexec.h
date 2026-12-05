@@ -31,8 +31,11 @@
  * one window per rank. slot_layout() is the one place the arithmetic lives.
  */
 #pragma once
+#include "device/device.h"
 #include "mem/kv.h"
 #include "mem/kvtier.h"
+
+namespace rad { class P2PParcelArena; }
 #include "plugin/registry.h"
 #include "rad_core.h"
 
@@ -81,7 +84,13 @@ public:
      * size, and the VRAM device_init() takes for them. The VRAM budget reserves device_bytes() and
      * bringup configures with sizes(), so the two cannot drift apart. */
     struct Sizes { int max_batch = 0; int64_t max_copy = 0, max_chain = 0; };
-    static Sizes   sizes(int64_t entry_bytes, int64_t max_ctx, int64_t block_size);
+    /* `whole_copy`: a copy out may be a whole chain, as a restore is. A handoff's prefill end
+     * copies a prompt out in one pass (the request's first token waits on it), where the idle
+     * tiers' copies stay four batches (kBatchesPerCopy) so a promotion never waits long behind
+     * one. Only the index buffers grow. */
+    static Sizes   sizes(int64_t entry_bytes, int64_t max_ctx, int64_t block_size,
+                         bool whole_copy = false);
+    static constexpr int64_t kBatchesPerCopy = 4;
     static int64_t device_bytes(int64_t entry_bytes, int n_groups, const Sizes& s);
 
     /* Planning and transfer are separate for tensor parallelism. The policy describes conversations,
@@ -90,12 +99,39 @@ public:
      * follower consulting the policy itself would find records already pending and silently move
      * nothing, corrupting KV on one card only. */
 
+    /* Direct GPU-to-GPU P2P posted-write push targets for disaggregated prefill export.
+     * Each target names one decode rank's VRAM slab inside a P2PParcelArena. Empty `groups`
+     * copies the full contiguous staging entry (symmetric TP); non-empty `groups` slices
+     * each (group, layer) via 2D strided P2P writes (asymmetric TP=1 -> TP=W). */
+    struct P2PPush {
+        struct Group {
+            int64_t pre_group_off = 0;
+            int64_t pre_layer_bytes = 0;
+            int64_t pre_slice_off = 0;
+            int64_t dec_group_off = 0;
+            int64_t dec_layer_bytes = 0;
+            int64_t dec_slice_off = 0;
+            int64_t slice_bytes = 0;   /* 0 => dec_layer_bytes */
+            int64_t n_layers = 0;
+        };
+        struct Target {
+            P2PParcelArena* arena = nullptr;
+            int             dec_rank = 0;
+            int64_t         dec_entry_bytes = 0;
+            std::vector<Group> groups;
+        };
+        std::vector<Target> targets;
+    };
+
+    int64_t entry_bytes() const { return entry_bytes_; }
+
     /* ---------------- copy on idle ----------------
      *
      * Enqueues a batch of WriteBack jobs on this rank, ordered after everything `compute` had been
      * given; `copy_state` says when it has landed. One batch at a time: the engine issues the next
      * only after this one reports, so the staging and index buffers are reused without a wait. */
-    int  issue_copy(std::vector<TierJob>& jobs, RadStream compute);
+    int  issue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into = nullptr,
+                    const P2PPush* p2p_out = nullptr, RadEvent compute_ev = nullptr);
     /* 1 when nothing is out or the last batch has landed, 0 while it is in flight, negative when
      * the transfer stream reported an error. Taking the answer clears it. */
     int  copy_state();
@@ -105,6 +141,9 @@ public:
     /* Waits until everything this rank enqueued has landed. Used before a block is given back on a
      * failure path, where a late in-flight copy would overwrite its next owner's writes. */
     int quiesce();
+    /* Waits only for the most recent issue_restore() event (ev_restore_) on this rank, without
+     * blocking behind unrelated Mover or writeback transfers queued on the shared stream. */
+    int quiesce_restore();
 
     /* ---------------- restore ----------------
      *
@@ -112,7 +151,58 @@ public:
      * leader chooses every block first, recalling the loan for the whole chain at once; a chain
      * the pool cannot hold is cut where the reservation ran out and the rest left unstarted.
      * `ok[i]` is whether job i was fully enqueued on this rank. */
-    int  issue_restore(std::vector<TierJob>& jobs, RadStream compute, std::vector<char>* ok);
+    /* Asymmetric TP handoff (arbitrary M -> N prefill -> decode): maps each cached group of this
+     * rank into one or more head sub-slices inside the producer's host slot. Null on same-TP. */
+    struct SliceMap {
+        int64_t pre_slot_bytes = 0;
+        struct Piece {
+            int64_t pre_group_off = 0;
+            int64_t pre_layer_bytes = 0;
+            int64_t pre_slice_off = 0;
+            int64_t dec_slice_off = 0;
+            int64_t bytes = 0;
+        };
+        struct Group {
+            std::vector<Piece> pieces;
+        };
+        std::vector<Group> groups;       /* parallel to TierExec's cached groups (gi_) */
+    };
+
+    int  issue_restore(std::vector<TierJob>& jobs, RadStream compute, std::vector<char>* ok,
+                       HostArena* from = nullptr, bool reserved = false,
+                       const SliceMap* slice = nullptr,
+                       const P2PParcelArena* p2p_in = nullptr, int p2p_rank = -1);
+    /* Leader only: the block ids of a restore, chosen and reserved ahead of issue_restore, which
+     * is then told `reserved` and takes the jobs as they stand (the ones past a cut carry no
+     * ids). With the ids in hand every rank's enqueue is independent of the others, and a caller
+     * may run them side by side, each on a thread of its own with its own copy of the jobs: the
+     * enqueue of a long chain waits on the card's queue for most of the transfer's time, and a
+     * handoff's import, which every decoding sequence waits behind, then costs one rank's wait
+     * instead of the sum (Engine::handoff_import). */
+    void reserve_restore(std::vector<TierJob>& jobs);
+    /* Leader only: gives back what reserve_restore took, for a chain nothing was issued against
+     * (so there is no queued transfer to wait for, unlike release_jobs). */
+    void unreserve(std::vector<TierJob>& jobs);
+    /* ---------------- a handoff's parcel (core/mem/parcel.h) ----------------
+     *
+     * issue_copy and issue_restore take the arena their jobs' `host_slot`s index: the tiers' own
+     * when none is named, or a parcel pool's, whose slots are laid out as the tiers' are (the
+     * engines at both ends compare layouts before either copies). A parcel's jobs have no record
+     * in the policy, so nothing reports them: the caller keeps or releases the blocks a restore
+     * reserved (release_jobs for the ones that failed), and a copy's slots are the parcel's. They
+     * are not hashed under RADIANCE_DEBUG_TIER_VERIFY, which follows records.
+     *
+     * Leader only. Gives back the blocks of every job `ok` does not mark, once nothing this rank
+     * queued against them can still land, and clears their ids. A fence that fails gives nothing
+     * back and returns its status (report_pass's rule). The ids are every rank's, so the caller
+     * stops the other ranks' transfers first (Engine::drain_tier_streams). */
+    int  release_jobs(std::vector<TierJob>& jobs, const std::vector<char>& ok);
+    /* Enqueue an async device-to-host copy on this rank's transfer stream (initializing the
+     * stream on demand) and record `done_ev` after it. Used to persist P2P VRAM snapshots into
+     * the decode PrefixCache checkpoint store off the TTFT critical path. */
+    int  copy_d2h_async(void* host_dst, const void* dev_src, int64_t bytes, RadEvent done_ev);
+    /* The tiers' slot size, which a foreign arena's must equal. */
+    int64_t slot_bytes() const { return slot_bytes_; }
     /* Leader only. Gives back a failed restore's blocks and reports every job to the policy.
      * `now_ns` is the pass time; a promotion counts as a use. */
     int report_pass(std::vector<TierJob>& jobs, const std::vector<char>& ok, uint64_t now_ns);
@@ -176,7 +266,10 @@ private:
     /* One strided copy per window per run of consecutive arena slots, `n` entries starting at job
      * `first` of `order`. To host when `out` (the replicated window from the leader only), from
      * host otherwise. */
-    int  copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out);
+    int  copy_runs(const std::vector<TierJob*>& order, size_t first, int64_t n, bool out,
+                   const HostArena* arena, const SliceMap* slice = nullptr,
+                   const P2PPush* p2p_out = nullptr,
+                   const P2PParcelArena* p2p_in = nullptr, int p2p_rank = -1);
     /* Whether this rank gathers group `gi` for a copy out: its own groups always, a replicated
      * one as the leader or to verify. */
     bool gathers(const GroupInfo& gi) const {
@@ -184,10 +277,14 @@ private:
     }
     /* The hash of one entry as the slot holds it: the replicated window, then this rank's own. */
     uint64_t entry_sum(const char* slot) const;
-    int  enqueue_copy(std::vector<TierJob>& jobs, RadStream compute);
+    int  enqueue_copy(std::vector<TierJob>& jobs, RadStream compute, HostArena* into,
+                      const P2PPush* p2p_out, RadEvent compute_ev);
 
     bool      enabled_ = false;
     bool      leader_ = false;   /* this rank chooses block ids; the others follow */
+    /* The rows are a host library's (the host backend, where no device kernel serves them):
+     * run_rows drains the stream before each launch. */
+    bool      host_rows_ = false;
     bool      warned_ = false;
     /* Separate from `warned_`: an unaddressable id is a broken invariant, not a transfer failure.
      * Logged once, since the pass retries the refusal every tick. */
@@ -236,6 +333,7 @@ private:
     RadStream shared_ = nullptr;
     bool      own_stream_ = false;
     std::vector<TierJob*> order_;
+    std::vector<RadCopySeg> copy_segs_;
     /* ---- RADIANCE_DEBUG_TIER_VERIFY ----
      *
      * Round-trip check: hashes each entry going out and coming back and names the entry when they

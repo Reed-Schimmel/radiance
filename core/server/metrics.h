@@ -14,6 +14,8 @@
  */
 #pragma once
 
+#include "rad_core.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -29,6 +31,26 @@ struct SchedMetrics;
 
 /* A label value as the Prometheus text format spells it: backslash, quote and newline escaped. */
 std::string esc_label(const std::string& s);
+
+/* Disaggregated prefill (docs/DISAGG.md), one model's share of it. A prefill end counts the
+ * prefixes it computed for another model and copied out; a decode end the parcels it took in. A
+ * model that is neither reports zeros and `on` false. */
+struct HandoffCounters {
+    bool    on = false;
+    /* The prefill end. `export_ns` runs from a prompt's last step to its copy landed. */
+    int64_t exports = 0, export_failed = 0, export_bytes = 0, export_ns = 0;
+    int64_t pool_bytes = 0, pool_in_use_bytes = 0, pool_refused = 0;
+    /* The decode end. `import_ns` is the step thread's time on parcels, under the scheduler's
+     * lock; `refused` parcels were of another layout, `short` ones found no room in the pool or
+     * the snapshot store, `failed` ones were not copied in whole, and all three prompts were
+     * computed here. */
+    int64_t imports = 0, import_entries = 0, import_bytes = 0, import_ns = 0;
+    int64_t import_refused = 0, import_short = 0, import_failed = 0;
+    /* Chunk-level P2P streaming telemetry. */
+    int64_t p2p_stream_chunks_out = 0, p2p_stream_chunks_in = 0;
+    int64_t p2p_backpressure_ns = 0;
+    int64_t p2p_ring_cap_slots = 0, p2p_ring_free_slots = 0;
+};
 
 /* ------------------------------------------------------------------ primitives */
 
@@ -108,6 +130,9 @@ public:
 
     /* --- pulled from the scheduler at scrape time --- */
     void sample(const SchedMetrics& m);
+    /* Disaggregated prefill's counters, pulled from the engine at scrape time; never called on a
+     * model that takes no part, whose exposition then has none of the series. */
+    void sample_handoff(const HandoffCounters& h);
 
     /* Prometheus text exposition format, version 0.0.4. */
     std::string render() const;
@@ -119,6 +144,7 @@ private:
     std::string cache_labels_;  /* vllm:cache_config_info's; empty until set_cache_config */
 
     Gauge   g_running_, g_waiting_, g_kv_util_, g_prefix_hit_;
+    Gauge   g_aged_waiting_, g_oldest_wait_;
     Gauge   g_kv_max_tokens_, g_kv_max_bytes_, g_kv_resident_blocks_;
     /* KV streaming: blocks and bytes copied into the rings, cumulative. */
     Counter c_kv_stream_misses_, c_kv_stream_bytes_;
@@ -142,7 +168,8 @@ private:
 
     /* sample() turns the scheduler's cumulative totals into counter increments (read, add the
      * difference). Concurrent scrapes would both add the same difference, so they are serialised. */
-    std::mutex sample_mu_;
+    mutable std::mutex sample_mu_;
+    HandoffCounters handoff_;
 
     Counter c_prompt_tokens_, c_generation_tokens_, c_preemptions_, c_preempt_forced_;
     /* Engine steps. With speculation a step emits 1 + the accepted drafts, so tokens/s does not
@@ -174,6 +201,8 @@ private:
     Counter c_prefix_evict_, c_prefix_ckpt_evict_;
     Counter c_prefix_expired_, c_prefix_ckpt_expired_;
     Counter c_prefix_released_, c_prefix_ckpt_released_;
+    Counter c_prefix_ckpt_dead_;
+    Counter c_kv_dropped_[kDropFroms][kDropWhys], c_preempted_tokens_;
     Counter c_ckpt_retired_, c_ckpt_lru_, c_ckpt_refused_;
     Counter c_cut_no_snapshot_, c_cut_window_, c_cut_adopt_, c_cut_resumed_below_, c_cut_tokens_;
     Counter c_restore_cuts_;

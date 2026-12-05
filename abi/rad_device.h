@@ -41,6 +41,7 @@ typedef struct RadDeviceProps {
                                * the pinned host pools are charged against the same bytes,
                                * KV tiers collapse to resident, and a copy whose source and
                                * destination are the same address is a no-op */
+    int64_t  mem_bw_bytes_per_s; /* rated device memory bandwidth (B/s); 0 if unknown */
 } RadDeviceProps;
 
 int  rad_dev_count(void);

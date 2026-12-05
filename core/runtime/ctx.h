@@ -40,6 +40,7 @@ namespace rad {
 
 class Registry;
 struct XpState;
+struct CtState;
 struct XpLayer;
 
 typedef void (*ArchStepFn)(RadCtx*, const RadBatch*);
@@ -257,6 +258,16 @@ public:
     int             slot()       const { return slot_; }
     /* Whether repeated passes are recorded and played back (prepare() says when they are not). */
     bool            records_passes() const { return tape_on_; }
+    /* Programmatic op-oracle / op-repeat control (used by --autodiagnose). Must be called while
+     * no step is in flight; disables tape playback while active and restores it on stop. */
+    struct OracleStats {
+        int64_t checked        = 0;
+        int64_t differed       = 0;
+        int64_t skipped_nohost = 0;
+        int64_t unchecked      = 0;
+    };
+    void        oracle_configure(const char* spec, bool repeat, int64_t budget, double tol = 2e-2);
+    OracleStats oracle_stop();
     /* Whether the pass being issued is being recorded. */
     bool            recording()  const { return rec_ != nullptr; }
     /* A KV stage call while recording: a host step that re-runs at every play, because its DMA
@@ -345,6 +356,21 @@ public:
      * calls are no-ops. */
     void xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
+    /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
+     * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
+     * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
+    void ct_open(const uint64_t* lo, const uint64_t* hi, int n);
+    void ct_close();
+    bool ct_on() const { return ct_ != nullptr; }
+    int  ct_post(const RadCpuTail* d);
+    int  ct_merge(rad_buf edn, int64_t n_embd);
+    /* Once a step is issued (run_step): keeps the workers polling. */
+    void ct_kick();
+    /* From the step loop's idle branch: nothing is issued or in flight, the workers may sleep. */
+    void ct_idle();
+    /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
+     * recomputed its experts) and an ERR when the tail switched itself off. */
+    void ct_poll();
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark();
     int  xp_step(int layer);
@@ -592,7 +618,8 @@ private:
      * differing dispatch. */
     enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
                               kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
-                              kTapeKvStage = 7, kTapeKvStageAfter = 8 };
+                              kTapeKvStage = 7, kTapeKvStageAfter = 8,
+                              kTapeCtTable = 9 };   /* the CPU tail's early refresh (cputail.cpp) */
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
@@ -629,6 +656,7 @@ private:
         LinkTraffic traffic;      /* what the recording added to the kernel library's count */
         bool     touch_pending[2] = {};
         bool     scratch_open[2] = {};
+        bool     lane1_used = false;
         int64_t  plays = 0;
         uint64_t used = 0;
         int32_t  dispatches = 0, unordered = 0;   /* its kernels, and those haz_mark left unordered */
@@ -730,6 +758,7 @@ private:
      * compares. `oracle_` is null otherwise, so the hot path pays one not-taken branch. */
     struct OracleState;
     OracleState* oracle_ = nullptr;
+    bool  oracle_tape_saved_ = false;
     void  oracle_open();
     void  oracle_close();
     bool  oracle_arm(rad_op h) const;
@@ -773,6 +802,16 @@ private:
     /* The expert prefetch's state (xp_state.h), null while it is off. */
     std::unique_ptr<XpState> xp_;
     void xp_free(XpState& x);
+    /* The CPU tail's state (cputail_state.h), null while it is off. */
+    std::unique_ptr<CtState> ct_;
+    /* Set by ct_post when a layer's GEMM tables do not exist yet (their first issue is later in this
+     * pass): the pass goes on the card whole, but the next issue of the same key will hand experts to
+     * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */
+    bool ct_unready_ = false;
+    void ct_free(CtState& x);
+    bool ct_bind(int layer, const RadCpuTail& d);
+    int  ct_refresh_slot(int32_t slot);
+    int  ct_refresh_live(WeightTable& t);
     void xp_serve(XpState& x);
     void xp_judge(XpState& x);
     bool xp_bind(XpLayer& L, int layer);
@@ -828,6 +867,7 @@ private:
     /* An op was issued on lane 1 since lane 1 was last joined into lane 0; lane 0 joins it before
      * an op outside the second lane's window (Ctx::issue_body). */
     bool      lane1_pending_ = false;
+    bool      lane1_used_    = false;   /* any op issued on lane 1 since the last lane_join(1, 0) */
     /* The last device op on each lane that touched host-domain memory. A host op runs at issue on
      * this thread and must be ordered behind every earlier device op that touched the host arena;
      * on each lane those complete no later than the last one. So a device op with a host-domain

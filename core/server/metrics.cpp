@@ -138,10 +138,17 @@ void Metrics::observe_http(int status) {
     else c_http_2xx_.inc();
 }
 
+void Metrics::sample_handoff(const HandoffCounters& h) {
+    std::lock_guard<std::mutex> lk(sample_mu_);
+    handoff_ = h;
+}
+
 void Metrics::sample(const SchedMetrics& m) {
     std::lock_guard<std::mutex> lk(sample_mu_);
     g_running_.set((double)m.running);
     g_waiting_.set((double)m.waiting);
+    g_aged_waiting_.set((double)m.aged_waiting);
+    g_oldest_wait_.set((double)m.oldest_wait_ms / 1000.0);
     g_preempted_.set((double)m.preempted);
     g_kv_util_.set(m.kv_util);
     g_kv_max_tokens_.set((double)m.kv_tokens_max);
@@ -227,6 +234,10 @@ void Metrics::sample(const SchedMetrics& m) {
     c_prefix_ckpt_expired_.advance_to(m.prefix_ckpt_expired);
     c_prefix_released_.advance_to(m.prefix_released);
     c_prefix_ckpt_released_.advance_to(m.prefix_ckpt_released);
+    c_prefix_ckpt_dead_.advance_to(m.prefix_ckpt_dead);
+    for (int f = 0; f < kDropFroms; ++f)
+        for (int w = 0; w < kDropWhys; ++w) c_kv_dropped_[f][w].advance_to(m.kv_dropped[f][w]);
+    c_preempted_tokens_.advance_to(m.preempted_tokens);
     c_ckpt_retired_.advance_to(m.prefix_ckpt_retired);
     c_ckpt_lru_.advance_to(m.prefix_ckpt_lru);
     c_ckpt_refused_.advance_to(m.prefix_ckpt_refused);
@@ -309,6 +320,12 @@ std::string Metrics::render() const {
             "Number of requests currently running on GPU.", L, g_running_.get());
     w.gauge("vllm:num_requests_waiting",
             "Number of requests waiting to be processed.", L, g_waiting_.get());
+    w.gauge("radiance:sched_aged_waiting",
+            "Waiting requests served first in their priority: waited past --sched-max-wait-ms, "
+            "or an overdue preempted prefill (--sched-policy throughput).", L, g_aged_waiting_.get());
+    w.gauge("radiance:sched_oldest_wait_seconds",
+            "How long the longest-waiting request has waited, since its arrival or its last "
+            "preemption.", L, g_oldest_wait_.get());
     w.gauge("vllm:gpu_cache_usage_perc",
             "GPU KV-cache usage. 1 means 100 percent usage.", L, g_kv_util_.get());
     w.gauge("vllm:kv_cache_usage_perc",
@@ -588,6 +605,35 @@ std::string Metrics::render() const {
                  c_prefix_released_.get());
         labelled("radiance:prefix_cache_released_total", "what", "snapshots",
                  c_prefix_ckpt_released_.get());
+        /* Every place KV left the cache or a running sequence, in tokens: one family, so a chart
+         * stacks where it went and why. `hit` is not a drop but its cost: attention-cached prompt
+         * tokens computed again because no snapshot let a hit resume from them. */
+        auto two = [&](const char* name, const char* from, const char* why, double v) {
+            w.out += name; w.out += base; w.out += ",from=\""; w.out += from;
+            w.out += "\",why=\""; w.out += why; w.out += "\"} "; w.out += num(v); w.out += '\n';
+        };
+        w.help("radiance:kv_dropped_tokens_total",
+               "Tokens of KV given up, by where they were (from: vram and host lose them, "
+               "vram_to_host only moves them off the card, running is a sequence preempted by "
+               "recompute whose KV the cache could not keep, hit is cached prompt computed again for want of a snapshot) and why "
+               "(pressure, reserve, ttl, release, dead: nothing could hit it, reset, preempt, "
+               "no_snapshot).", "counter");
+        for (int f = 0; f < kDropFroms; ++f)
+            for (int wy = 0; wy < kDropWhys; ++wy)
+                two("radiance:kv_dropped_tokens_total", drop_from_name(f), drop_why_name(wy),
+                    c_kv_dropped_[f][wy].get());
+        two("radiance:kv_dropped_tokens_total", "running", "preempt", c_preempted_tokens_.get());
+        two("radiance:kv_dropped_tokens_total", "hit", "no_snapshot", c_cut_tokens_.get());
+        w.help("radiance:kv_snapshots_dropped_total",
+               "Linear-state / sliding-window snapshots given up, by why: retention "
+               "(--checkpoint-policy), store_full, ttl, release (DELETE /sessions), dead (past a "
+               "block the cache lost).", "counter");
+        labelled("radiance:kv_snapshots_dropped_total", "why", "retention", c_ckpt_retired_.get());
+        labelled("radiance:kv_snapshots_dropped_total", "why", "store_full", c_ckpt_lru_.get());
+        labelled("radiance:kv_snapshots_dropped_total", "why", "ttl", c_prefix_ckpt_expired_.get());
+        labelled("radiance:kv_snapshots_dropped_total", "why", "release",
+                 c_prefix_ckpt_released_.get());
+        labelled("radiance:kv_snapshots_dropped_total", "why", "dead", c_prefix_ckpt_dead_.get());
         w.counter("radiance:prefix_cache_ckpt_refused_total",
                   "Checkpoints not written because every snapshot slot was in use by a restore "
                   "in the same step.", L, c_ckpt_refused_.get());
@@ -602,6 +648,89 @@ std::string Metrics::render() const {
         labelled("radiance:prefix_hit_cuts_total", "reason", "adopt_failed", c_cut_adopt_.get());
         labelled("radiance:prefix_hit_cuts_total", "reason", "resumed_below",
                  c_cut_resumed_below_.get());
+        HandoffCounters h;
+        {
+            std::lock_guard<std::mutex> lk(sample_mu_);
+            h = handoff_;
+        }
+        if (h.on) {
+            const std::string out = L.substr(0, L.size() - 1) + ",end=\"prefill\"}";
+            const std::string in  = L.substr(0, L.size() - 1) + ",end=\"decode\"}";
+            w.help("radiance:handoff_prefixes_total",
+                   "Disaggregated prefill: prompt prefixes this model computed for another model "
+                   "and copied out (end=\"prefill\"), and parcels it took in from the model that "
+                   "computes its prompts (end=\"decode\").", "counter");
+            w.out += "radiance:handoff_prefixes_total" + out + ' ' + num((double)h.exports) + '\n';
+            w.out += "radiance:handoff_prefixes_total" + in + ' ' + num((double)h.imports) + '\n';
+            w.help("radiance:handoff_bytes_total",
+                   "Disaggregated prefill: KV and state bytes copied out to host memory by the "
+                   "prefill end, and scattered into this model's pool by the decode end.",
+                   "counter");
+            w.out += "radiance:handoff_bytes_total" + out + ' ' + num((double)h.export_bytes) + '\n';
+            w.out += "radiance:handoff_bytes_total" + in + ' ' + num((double)h.import_bytes) + '\n';
+            w.help("radiance:handoff_seconds_total",
+                   "Disaggregated prefill: on the prefill end, the time from a prompt's last step "
+                   "to its copy landed, which the request's first token waits on; on the decode "
+                   "end, the step thread's time taking parcels in, which every decoding sequence "
+                   "waits on.", "counter");
+            w.out += "radiance:handoff_seconds_total" + out + ' ' +
+                     num((double)h.export_ns * 1e-9) + '\n';
+            w.out += "radiance:handoff_seconds_total" + in + ' ' +
+                     num((double)h.import_ns * 1e-9) + '\n';
+            w.counter("radiance:handoff_entries_total",
+                      "Disaggregated prefill: cache entries parcels brought the decode end; the "
+                      "rest of each prefix its own cache already held.", L,
+                      (double)h.import_entries);
+            w.help("radiance:handoff_failed_total",
+                   "Disaggregated prefill: prefixes whose prompt was computed where it is "
+                   "generated after all. copy: the prefill end could not copy one out, or this "
+                   "model could not copy one in. pool: the prefill end's pool had no room for a "
+                   "parcel (--handoff-pool-mib). layout: a parcel was not this model's layout. "
+                   "room: this model's KV pool or snapshot store had no room for a parcel.",
+                   "counter");
+            const std::string base = L.substr(0, L.size() - 1);
+            w.out += "radiance:handoff_failed_total" + base + ",why=\"copy\"} " +
+                     num((double)(h.export_failed + h.import_failed)) + '\n';
+            w.out += "radiance:handoff_failed_total" + base + ",why=\"pool\"} " +
+                     num((double)h.pool_refused) + '\n';
+            w.out += "radiance:handoff_failed_total" + base + ",why=\"layout\"} " +
+                     num((double)h.import_refused) + '\n';
+            w.out += "radiance:handoff_failed_total" + base + ",why=\"room\"} " +
+                     num((double)h.import_short) + '\n';
+            if (h.pool_bytes > 0) {
+                w.gauge("radiance:handoff_pool_bytes",
+                        "Disaggregated prefill: the prefill end's pinned host memory for prefixes "
+                        "on their way out.", L, (double)h.pool_bytes);
+                w.gauge("radiance:handoff_pool_in_use_bytes",
+                        "Disaggregated prefill: how much of that pool parcels hold now, from a "
+                        "prefill's start until the request that generates from it is done.", L,
+                        (double)h.pool_in_use_bytes);
+            }
+            if (h.p2p_stream_chunks_out > 0 || h.p2p_stream_chunks_in > 0 ||
+                h.p2p_backpressure_ns > 0 || h.p2p_ring_cap_slots > 0) {
+                w.help("radiance:handoff_p2p_stream_chunks_total",
+                       "Disaggregated prefill: intermediate KV chunks streamed over P2P VRAM "
+                       "(end=\"prefill\" pushed, end=\"decode\" scattered and recycled).",
+                       "counter");
+                w.out += "radiance:handoff_p2p_stream_chunks_total" + out + ' ' +
+                         num((double)h.p2p_stream_chunks_out) + '\n';
+                w.out += "radiance:handoff_p2p_stream_chunks_total" + in + ' ' +
+                         num((double)h.p2p_stream_chunks_in) + '\n';
+                w.counter("radiance:handoff_p2p_backpressure_seconds_total",
+                          "Disaggregated prefill: time the prefill export pump waited for free "
+                          "slots in decode's P2P VRAM staging ring.", L,
+                          (double)h.p2p_backpressure_ns * 1e-9);
+                if (h.p2p_ring_cap_slots > 0) {
+                    w.gauge("radiance:handoff_p2p_ring_cap_slots",
+                            "Disaggregated prefill: total KV staging slots per decode card in the "
+                            "P2P VRAM ring (--handoff-p2p-mib).", L,
+                            (double)h.p2p_ring_cap_slots);
+                    w.gauge("radiance:handoff_p2p_ring_free_slots",
+                            "Disaggregated prefill: currently free KV staging slots in the P2P "
+                            "VRAM ring.", L, (double)h.p2p_ring_free_slots);
+                }
+            }
+        }
         w.counter("radiance:prefix_restore_cuts_total",
                   "Restores from the host tier the pool could not hold whole, even after giving "
                   "up the VRAM copies of other stored conversations; each came back only in "

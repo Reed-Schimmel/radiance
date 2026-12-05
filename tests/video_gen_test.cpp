@@ -1094,6 +1094,69 @@ TEST(a_keyframe_pair_is_encoded_and_pins_both_ends) {
     CHECK(stepped);
 }
 
+/* Two concurrent first-frame jobs: the VAE encoder slots are shared across lanes, so the second
+ * job must not encode its keyframe while the first is still denoising (issue #810). */
+TEST(concurrent_keyframe_jobs_do_not_clobber_shared_encode_slots) {
+    VideoFixture f;
+    f.build();
+    with_tower(f, 16);
+    CHECK_OK(f.start_refs());
+    std::string why;
+
+    auto a = f.req(1, 4);   /* 3 denoising steps */
+    auto ta = a->ticket;
+    a->refs.push_back(picture(gen::VideoRefMedia::FIRST_FRAME, "first_frame", 1, 64, 32));
+    CHECK_OK(f.drv.submit(std::move(a), &why));
+
+    /* Run A through VENCODE, VCOND, and its first denoising step. */
+    int step_idx = 0;
+    const RadBatch* b = f.drv.next(step_idx++);
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->gen, (int)RAD_GEN_PASS_VENCODE);
+    const int32_t lane_a = b->vgen_b->lane;
+    CHECK_OK(f.drv.done());
+
+    b = f.drv.next(step_idx++);
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->gen, (int)RAD_GEN_PASS_VCOND);
+    CHECK_EQ(b->vgen_b->lane, lane_a);
+    CHECK_OK(f.drv.done());
+
+    b = f.drv.next(step_idx++);
+    REQUIRE(b != nullptr);
+    CHECK_EQ(b->gen, (int)RAD_GEN_PASS_VSTEP);
+    CHECK_EQ(b->vgen_b->lane, lane_a);
+    CHECK_OK(f.drv.done());
+
+    /* Submit B with its own first_frame while A still has 2 denoising steps left. */
+    auto r2 = f.req(1, 3);  /* 2 denoising steps */
+    auto tb = r2->ticket;
+    r2->refs.push_back(picture(gen::VideoRefMedia::FIRST_FRAME, "first_frame", 1, 64, 32));
+    CHECK_OK(f.drv.submit(std::move(r2), &why));
+
+    int a_steps = 1;
+    bool b_encoded = false;
+    while (step_idx < 30) {
+        b = f.drv.next(step_idx++);
+        if (!b) break;
+        const int32_t lane = b->vgen_b->lane;
+        if (b->gen == RAD_GEN_PASS_VSTEP && lane == lane_a) {
+            CHECK(!b_encoded);  /* B must not overwrite encode slots while A is still stepping */
+            ++a_steps;
+        }
+        if (b->gen == RAD_GEN_PASS_VENCODE) {
+            CHECK_EQ(a_steps, 3);   /* A has completed all 3 denoising steps */
+            b_encoded = true;
+        }
+        f.answer(0);
+        CHECK_OK(f.drv.done());
+    }
+    CHECK_EQ(a_steps, 3);
+    CHECK(b_encoded);
+    CHECK_EQ(ta->status(), RAD_OK);
+    CHECK_EQ(tb->status(), RAD_OK);
+}
+
 /* References ride a latent upscale, laid out again at the small size for the steps before it. */
 TEST(references_are_laid_out_again_at_an_upscales_small_size) {
     VideoFixture f;

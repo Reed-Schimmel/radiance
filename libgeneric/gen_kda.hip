@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 struct KdaMeta {
@@ -18,16 +19,45 @@ struct KdaMeta {
 struct KdaJob : KdaMeta {
     const uint16_t* input[5];
     const float *alog, *bias;
-    float* state;
+    void* state;
     uint16_t* out;
     const int *idx, *cu, *accepted, *init;
 };
+
+/* SDT is the state cache's element type (0 = f32, 1 = f16); arithmetic stays f32 either way. */
+template <int SDT>
+__device__ __forceinline__ float kda_get(const void* p, long i) {
+    if constexpr (SDT) return (float)((const _Float16*)p)[i];
+    return ((const float*)p)[i];
+}
+template <int SDT>
+__device__ __forceinline__ void kda_set(void* p, long i, float v) {
+    if constexpr (SDT) ((_Float16*)p)[i] = (_Float16)v;
+    else ((float*)p)[i] = v;
+}
+/* gfx1151/gfx11: two adjacent 16-bit stores in one thread are merged into a dword that gfx11
+ * cannot encode. Pack the four contiguous factor values of a value row into one 64-bit store. */
+template <int SDT>
+__device__ __forceinline__ void kda_set_run4(void* p, long base, const float* v) {
+    if constexpr (SDT) {
+        typedef float    f4 __attribute__((ext_vector_type(4)));
+        typedef _Float16 h4 __attribute__((ext_vector_type(4)));
+        f4 f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) f[r] = v[r];
+        *(h4*)((_Float16*)p + base) = __builtin_convertvector(f, h4);
+    } else {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) ((float*)p)[base + r] = v[r];
+    }
+}
 
 __device__ long factor_offset(long base, int logical, long pitch) {
     return base + (logical / 128) * pitch + (logical % 128);
 }
 /* Separate dispatch: all old factor reads finish before the next window overwrites them. */
-__global__ void kda_replay_kernel(float* state, const int* idx, const int* cu, const int* accepted,
+template <int SDT>
+__global__ void kda_replay_kernel(void* state, const int* idx, const int* cu, const int* accepted,
                                   const int* init, KdaMeta m) {
     const int lane = threadIdx.x & 31, e = blockIdx.x * 4 + (threadIdx.x >> 5), head = blockIdx.y,
               seq = blockIdx.z;
@@ -41,43 +71,44 @@ __global__ void kda_replay_kernel(float* state, const int* idx, const int* cu, c
     const long sb = (long)anchor * m.ss0 + (long)head * m.ss1 + (long)e * m.ss2;
     if (init && !init[(long)seq * m.hs0]) {
 #pragma unroll
-        for (int d = 0; d < 4; ++d) state[sb + lane + d * 32] = 0;
+        for (int d = 0; d < 4; ++d) kda_set<SDT>(state, sb + lane + d * 32, 0);
         return;
     }
-    const float count = state[fb];
+    const float count = kda_get<SDT>(state, fb);
     const int na = accepted ? accepted[(long)seq * m.as0] : 1;
     if (!(count >= 0 && count <= 32) || count != floorf(count) || na < 1 || na > 32 ||
         (count > 0 && na > count))
         return;
     float s[4];
 #pragma unroll
-    for (int d = 0; d < 4; ++d) s[d] = state[sb + lane + d * 32];
+    for (int d = 0; d < 4; ++d) s[d] = kda_get<SDT>(state, sb + lane + d * 32);
     for (int t = 0; t < (count > 0 ? na : 0); ++t) {
         const int f = 1 + t * 385;
         float k[4], prediction = 0;
 #pragma unroll
         for (int d = 0; d < 4; ++d) {
             const int c = lane + d * 32;
-            k[d] = state[factor_offset(fb, f + c, m.ss2)];
-            s[d] *= state[factor_offset(fb, f + 256 + c, m.ss2)];
+            k[d] = kda_get<SDT>(state, factor_offset(fb, f + c, m.ss2));
+            s[d] *= kda_get<SDT>(state, factor_offset(fb, f + 256 + c, m.ss2));
             prediction += s[d] * k[d];
         }
         const float delta =
-            state[factor_offset(fb, f + 384, m.ss2)] *
-            (state[factor_offset(fb, f + 128 + e, m.ss2)] - gen_wave_sum32(prediction));
+            kda_get<SDT>(state, factor_offset(fb, f + 384, m.ss2)) *
+            (kda_get<SDT>(state, factor_offset(fb, f + 128 + e, m.ss2)) -
+             gen_wave_sum32(prediction));
 #pragma unroll
         for (int d = 0; d < 4; ++d) s[d] += delta * k[d];
     }
 #pragma unroll
-    for (int d = 0; d < 4; ++d) state[sb + lane + d * 32] = s[d];
+    for (int d = 0; d < 4; ++d) kda_set<SDT>(state, sb + lane + d * 32, s[d]);
 }
 /* R value rows a wave: the loads, norms and decay exponentials, which do not depend on the state,
  * are formed once for R rows, and the rows' reductions interleave. The next token's operands are
  * loaded while this one is reduced. */
-template <int R>
+template <int R, int SDT>
 __global__ void kda_rows_kernel(const uint16_t* q, const uint16_t* k, const uint16_t* v,
                                 const uint16_t* g, const uint16_t* beta, const float* alog,
-                                const float* bias, float* state_ptr, uint16_t* out, const int* idx,
+                                const float* bias, void* state_ptr, uint16_t* out, const int* idx,
                                 const int* cu, const int* accepted_ptr, const int* init,
                                 KdaMeta meta) {
     static_assert(32 % R == 0, "the 128 value rows split evenly over the waves");
@@ -122,7 +153,9 @@ __global__ void kda_rows_kernel(const uint16_t* q, const uint16_t* k, const uint
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int d = 0; d < 4; ++d)
-            state[r][d] = initialized ? j.state[initial + r * j.ss2 + lane + 32 * d] : 0;
+            state[r][d] = initialized
+                              ? kda_get<SDT>(j.state, initial + r * j.ss2 + lane + 32 * d)
+                              : 0;
     const float gain = expf(j.alog[head]);
     float shift[4];
 #pragma unroll
@@ -190,15 +223,21 @@ __global__ void kda_rows_kernel(const uint16_t* q, const uint16_t* k, const uint
 #pragma unroll
                 for (int d = 0; d < 4; ++d) {
                     const int c = lane + 32 * d;
-                    j.state[factor_offset(fb, f + c, j.ss2)] = kv[d];
-                    j.state[factor_offset(fb, f + 256 + c, j.ss2)] = decay[d];
+                    kda_set<SDT>(j.state, factor_offset(fb, f + c, j.ss2), kv[d]);
+                    kda_set<SDT>(j.state, factor_offset(fb, f + 256 + c, j.ss2), decay[d]);
                 }
-                if (!lane) j.state[factor_offset(fb, f + 384, j.ss2)] = b;
+                if (!lane) kda_set<SDT>(j.state, factor_offset(fb, f + 384, j.ss2), b);
             }
             if (!lane) {
+                static_assert(R == 4, "the packed factor store is the four-row wave's");
+                const int vb0 = f + 128 + e0;
+                const long vbase = factor_offset(fb, vb0, j.ss2);
+                if ((vb0 % 128) + R <= 128 && vbase % 4 == 0)
+                    kda_set_run4<SDT>(j.state, vbase, value);
+                else
 #pragma unroll
-                for (int r = 0; r < R; ++r)
-                    j.state[factor_offset(fb, f + 128 + e0 + r, j.ss2)] = value[r];
+                    for (int r = 0; r < R; ++r)
+                        kda_set<SDT>(j.state, factor_offset(fb, vb0 + r, j.ss2), value[r]);
             }
         }
         float result[R];
@@ -227,12 +266,13 @@ __global__ void kda_rows_kernel(const uint16_t* q, const uint16_t* k, const uint
                 for (int r = 0; r < R; ++r)
 #pragma unroll
                     for (int d = 0; d < 4; ++d)
-                        j.state[target + r * j.ss2 + lane + 32 * d] = state[r][d];
+                        kda_set<SDT>(j.state, target + r * j.ss2 + lane + 32 * d, state[r][d]);
             }
         }
         cur = next;
     }
-    if (j.anchor && e0 == 0 && !lane) j.state[fb] = j.verify ? (float)(end - begin) : 0.0f;
+    if (j.anchor && e0 == 0 && !lane)
+        kda_set<SDT>(j.state, fb, j.verify ? (float)(end - begin) : 0.0f);
 }
 
 template <class Pitch>
@@ -266,8 +306,9 @@ int body(const RadArgs* a, RadStream stream) {
     KdaJob j{};
     const auto &state = a->t[7], &idx = a->t[8], &cu = a->t[9];
     const long tokens = a->t[0].shape[0];
-    if (tokens < 1 || tokens > INT_MAX || state.rank != 4 || state.dtype != RAD_F32 ||
-        !state.data || state.shape[0] < 1 || state.shape[0] > INT_MAX || state.shape[1] != H ||
+    if (tokens < 1 || tokens > INT_MAX || state.rank != 4 ||
+        (state.dtype != RAD_F32 && state.dtype != RAD_F16) || !state.data ||
+        state.shape[0] < 1 || state.shape[0] > INT_MAX || state.shape[1] != H ||
         state.shape[2] != 128 || state.shape[3] != 128 || state.stride[3] != 1 ||
         state.stride[2] < 128 || state.stride[1] < 128 * state.stride[2] ||
         state.stride[0] < H * state.stride[1] || cu.rank != 1 || cu.dtype != RAD_I32 || !cu.data ||
@@ -305,7 +346,7 @@ int body(const RadArgs* a, RadStream stream) {
     j.width = (int)idx.shape[1];
     j.alog = (const float*)a->t[5].data;
     j.bias = (const float*)a->t[6].data;
-    j.state = (float*)state.data;
+    j.state = state.data;
     j.out = (uint16_t*)a->t[12].data;
     j.ss0 = state.stride[0];
     j.ss1 = state.stride[1];
@@ -324,17 +365,22 @@ int body(const RadArgs* a, RadStream stream) {
         j.hs0 = init->stride[0];
     }
     const unsigned seqs = (unsigned)(cu.shape[0] - 1);
-    if (j.anchor && j.verify) {
-        const int rc =
-            GEN_EMIT(stream, kda_replay_kernel, dim3(32, (unsigned)H, seqs), dim3(128), 0, j.state,
-                     j.idx, j.cu, j.accepted, j.init, static_cast<KdaMeta>(j));
-        if (rc != RAD_OK) return rc;
-    }
-    constexpr int kRows = 4;
-    return GEN_EMIT(stream, (kda_rows_kernel<kRows>), dim3(32 / kRows, (unsigned)H, seqs),
-                    dim3(128), 0, j.input[0], j.input[1], j.input[2], j.input[3], j.input[4],
-                    j.alog, j.bias, j.state, j.out, j.idx, j.cu, j.accepted, j.init,
-                    static_cast<KdaMeta>(j));
+    const bool fp16 = state.dtype == RAD_F16;
+    auto emit = [&](auto sdt) {
+        constexpr int SDT = decltype(sdt)::value;
+        if (j.anchor && j.verify) {
+            const int rc =
+                GEN_EMIT(stream, kda_replay_kernel<SDT>, dim3(32, (unsigned)H, seqs), dim3(128),
+                         0, j.state, j.idx, j.cu, j.accepted, j.init, static_cast<KdaMeta>(j));
+            if (rc != RAD_OK) return rc;
+        }
+        constexpr int kRows = 4;
+        return GEN_EMIT(stream, (kda_rows_kernel<kRows, SDT>),
+                        dim3(32 / kRows, (unsigned)H, seqs), dim3(128), 0, j.input[0], j.input[1],
+                        j.input[2], j.input[3], j.input[4], j.alog, j.bias, j.state, j.out, j.idx,
+                        j.cu, j.accepted, j.init, static_cast<KdaMeta>(j));
+    };
+    return fp16 ? emit(std::integral_constant<int, 1>{}) : emit(std::integral_constant<int, 0>{});
 }
 }
 extern "C" int gen_rad_kda_update(const RadArgs* a, RadStream stream) { return body(a, stream); }

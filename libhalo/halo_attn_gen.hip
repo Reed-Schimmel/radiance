@@ -712,6 +712,7 @@ static int halo_attn_ps(const void* q, const void* k, const void* k8, const floa
         case 1: HALO_PS(1, 16, 64, false);
         case 2: HALO_PS(2, 4, 64, false);
         case 4: HALO_PS(4, 2, 64, false);
+        case 7: HALO_PS(7, 1, 64, false);
         case 8: HALO_PS(8, 1, 64, false);
         default: return -1;
     }

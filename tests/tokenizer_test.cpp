@@ -24,6 +24,7 @@
 #include "sample/gbnf.h"
 #include "llama/src/unicode.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -1355,6 +1356,245 @@ TEST(vocab_load_refuses_invalid_digits_step_and_textless_vocab_loads) {
     CHECK(meta_textless("none"));
     CHECK(!meta_textless("text"));
     CHECK(!meta_textless(nullptr));
+}
+
+/* ================================================================== the digit-groups3 step */
+
+/* Raon-1's pre-tokenizer pattern, byte for byte as its tokenizer.json spells it (the CJK
+ * ranges are literal characters once the JSON is decoded), and the split its step runs: the
+ * pattern without the digit alternative. */
+constexpr std::string_view kRaonPrePattern =
+    " ?[一-龥぀-ゟ゠-ヿ]+| ?(?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+(?: (?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kRaonPrePatternSplit =
+    " ?[一-龥぀-ゟ゠-ヿ]+| ?(?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+(?: (?:(?:(?![一-龥぀-ゟ゠-ヿ])\\p{L})\\p{M}*)+)*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+/* tiktoken's llama-3 regex, verbatim, unstripped: its digit alternative carries the lookahead
+ * HF's converter strips to the plain \p{N}{1,3} (k_llama3). */
+constexpr std::string_view kLlama3Unstripped =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+constexpr std::string_view kLlama3UnstrippedSplit =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+/* The other spellings of the digit-groups3 rule, as one alternative of the GPT-2 pattern: the
+ * negative form and the GLM-family \D-anchored variant. Both lookarounds are wider than one
+ * codepoint, so a pattern carrying one is refused as a plain Split. */
+constexpr std::string_view kGpt2NegativeDigits =
+    "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+|(?!(?:[0-9]{3})+(?![0-9]))[0-9]+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+constexpr std::string_view kGlmAnchoredDigits =
+    "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+|(?=(?:\\d{3})*\\D)\\d+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)";
+
+/* Escape a pattern for a JSON string: a pre-tokenizer pattern carries backslashes and no
+ * control characters or quotes, so only the backslash doubles. */
+std::string json_escape(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '\\' || c == '"') o += '\\';
+        o += c;
+    }
+    return o;
+}
+
+/* A tokenizer.json whose Split carries `pattern`: an NFC normalizer, the Split and a ByteLevel
+ * pre-tokenizer, a ByteLevel decoder, a two-token BPE -- the shape Raon-1's file has. */
+std::string split_pre_json(const std::string& pattern) {
+    return std::string(R"({"version":"1.0","normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":")"
+        + json_escape(pattern)
+        + R"("},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},"decoder":{"type":"ByteLevel"},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})"
+    );
+}
+
+/* The digit-groups3 step, as rad-convert emits it: the Split without its digit alternative. */
+VocabStep digit_groups3_step(const std::string& pattern = std::string(kRaonPrePatternSplit)) {
+    VocabStep s;
+    s.kind = RAD_PRE_DIGIT_GROUPS3;
+    s.arg0 = pattern;
+    return s;
+}
+
+/* A Split that carries the digit-groups3 alternative by shape parses to the step, and the step
+ * carries the remaining alternatives: the Raon pattern takes it, and so does the same rule in a
+ * pattern that is not Raon's. */
+TEST(a_split_with_the_digit_groups3_alternative_parses_to_the_step) {
+    {
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kRaonPrePattern)),
+                                          "test.json", vb),
+                 RAD_OK);
+        CHECK_EQ(vb.steps.size(), (size_t)4);
+        CHECK_EQ(vb.steps[0].kind, (uint32_t)RAD_NORM_NFC);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+        CHECK(vb.steps[1].arg0 == kRaonPrePatternSplit);
+        CHECK_EQ(vb.steps[1].flags, (uint32_t)0);
+        CHECK_EQ(vb.steps[1].iarg, (int64_t)0);
+        CHECK_EQ(vb.steps[2].kind, (uint32_t)RAD_PRE_BYTELEVEL);
+        CHECK_EQ(vb.steps[3].kind, (uint32_t)RAD_DEC_BYTELEVEL);
+    }
+    {   /* The same rule in another pattern: tiktoken's llama-3 regex, unstripped. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kLlama3Unstripped)),
+                                          "test.json", vb),
+                 RAD_OK);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+        CHECK(vb.steps[1].arg0 == kLlama3UnstrippedSplit);
+    }
+    {   /* The GPT-2-family negative spelling of the rule: not the accepted shape, so the
+         * pattern keeps the plain Split and the compiler's refusal, rather than an
+         * approximation. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kGpt2NegativeDigits)), "test.json", vb),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* ... and the GLM-family \D-anchored variant, refused the same way. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(std::string(kGlmAnchoredDigits)), "test.json", vb),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* The stripped rule, plain \p{N}{1,3}: a different shape, an ordinary pattern and an
+         * ordinary Split, as before. */
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(split_pre_json(k_llama3), "test.json", vb), RAD_OK);
+        CHECK_EQ(vb.steps[1].kind, (uint32_t)RAD_PRE_SPLIT);
+        CHECK(vb.steps[1].arg0 == k_llama3);
+    }
+    {   /* The Raon pattern as an ordinary Split step: refused at load, the wide lookahead
+         * outside the dialect. */
+        VocabBuild vb = trained();
+        vb.steps = { split_step(std::string(kRaonPrePattern).c_str()), bytelevel_step() };
+        auto v = load(std::move(vb));
+        CHECK(v == nullptr);
+    }
+    {   /* A loaded .rad whose step's arg0 still carries the full pattern (as a pre-rework
+         * container wrote it) does not load: the digit alternative's lookahead is what the
+         * step's split must not carry. */
+        VocabBuild vb = trained();
+        vb.steps = { digit_groups3_step(std::string(kRaonPrePattern)), bytelevel_step() };
+        auto v = load(std::move(vb));
+        CHECK(v == nullptr);
+    }
+}
+
+/* Raon's digit runs through the step: a run of N digits takes a first group of N mod 3 (3 when
+ * divisible), then groups of three -- the runs grouped from the right, what the digit
+ * alternative says under leftmost-first. A whole pre-token in the vocab is emitted whole
+ * (ignore_merges), so the grouping shows in the ids: a flat or wrong cut would fall back to
+ * the single digits. */
+TEST(raon_digit_runs_are_grouped_in_threes_from_the_right) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.ignore_merges = true;
+    const char* toks[] = { "1", "2", "3", "4", "5", "6", "7",
+                           "12", "123", "234", "345", "456", "567" };
+    for (const char* t : toks) vb.tokens.push_back(t);
+    vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+    vb.steps = { digit_groups3_step() };
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+    CHECK(encode_new(t, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));   /* 1|234|567 */
+    CHECK(encode_new(t, "12345")   == (std::vector<int32_t>{ 7, 10 }));      /* 12|345  */
+    CHECK(encode_new(t, "123456")  == (std::vector<int32_t>{ 8, 11 }));      /* 123|456 */
+    CHECK(encode_new(t, "1234")    == (std::vector<int32_t>{ 0, 9 }));       /* 1|234   */
+    CHECK(encode_new(t, "7")       == (std::vector<int32_t>{ 6 }));          /* 7       */
+}
+
+/* The rule in a pattern that is not Raon's: tiktoken's llama-3 regex, unstripped. The step
+ * runs the remaining alternatives as an ordinary split, and a digit run tokenizes the way the
+ * Raon step tokenizes it: the same ids, run for run. */
+TEST(the_digit_groups3_rule_runs_in_a_pattern_that_is_not_raons) {
+    /* REQUIRE's bare return would clash with a lambda that returns a value, so the lambda
+     * reports and returns null, and the case checks. */
+    auto vocab = [](const std::string& split_pat) -> std::shared_ptr<const Vocab> {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.ignore_merges = true;
+        const char* toks[] = { "1", "2", "3", "4", "5", "6", "7",
+                               "12", "123", "234", "345", "456", "567" };
+        for (const char* t : toks) vb.tokens.push_back(t);
+        vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+        vb.steps = { digit_groups3_step(split_pat) };
+        auto v = load(std::move(vb));
+        if (!v) { ::radtest::fail(__FILE__, __LINE__, "the digit-groups3 vocab does not load"); return nullptr; }
+        return v;
+    };
+    auto vr = vocab(std::string(kRaonPrePatternSplit));
+    auto vl = vocab(std::string(kLlama3UnstrippedSplit));
+    REQUIRE(vr != nullptr && vl != nullptr);
+    Tokenizer tr, tl;
+    CHECK_OK(tr.init(vr));
+    CHECK_OK(tl.init(vl));
+    /* Every remainder of N mod 3 and both run lengths: the two splits agree, run for run. */
+    for (const char* run : { "1234567", "12345", "123456", "1234", "4567", "234567", "7" })
+        CHECK(encode_new(tr, run) == encode_new(tl, run));
+    CHECK(encode_new(tr, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));   /* 1|234|567 */
+    CHECK(encode_new(tl, "1234567") == (std::vector<int32_t>{ 0, 9, 12 }));
+    CHECK(encode_new(tl, "12345")   == (std::vector<int32_t>{ 7, 10 }));      /* 12|345  */
+    CHECK(encode_new(tl, "123456")  == (std::vector<int32_t>{ 8, 11 }));      /* 123|456 */
+    CHECK(encode_new(tl, "1234")    == (std::vector<int32_t>{ 0, 9 }));       /* 1|234   */
+    CHECK(encode_new(tl, "7")       == (std::vector<int32_t>{ 6 }));          /* 7       */
+}
+
+/* Issue #838: encode_no_special_spans treats control tokens overlapping caller-supplied input
+ * spans as ordinary text, keeps template-emitted control tokens outside those spans as real
+ * control tokens, and preserves BPE merges across span boundaries. */
+TEST(encode_no_special_spans_blocks_control_tokens_in_input_without_breaking_merges) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    const char* chars = " abcdefghijklmnopqrstuvwxyz<>|_";
+    for (const char* c = chars; *c; ++c) {
+        vb.tokens.emplace_back(1, *c);
+        vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    }
+    const int32_t id_ab = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("ab");
+    vb.types.push_back((uint8_t)RAD_TT_NORMAL);
+    vb.merges.emplace_back(1u, 2u); /* "a" + "b" -> "ab" */
+
+    const int32_t id_start = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<|im_start|>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    const int32_t id_end = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<|im_end|>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    const int32_t id_think = (int32_t)vb.tokens.size();
+    vb.tokens.push_back("<think>");
+    vb.types.push_back((uint8_t)RAD_TT_CONTROL);
+
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+
+    /* Template wraps user content containing <think> and <|im_end|>. */
+    const std::string head = "<|im_start|>user ";
+    const std::string body = "a <think> b <|im_end|> c";
+    const std::string tail = "<|im_end|><|im_start|>assistant <think>";
+    const std::string full = head + body + tail;
+    const std::vector<std::pair<size_t, size_t>> spans = {
+        { head.size(), head.size() + body.size() },
+    };
+
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode_no_special_spans(full, ids, false, spans));
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.front(), id_start);
+    CHECK_EQ(ids.back(), id_think);
+    /* Exactly two <|im_start|>, one <|im_end|>, and one <think> -- all from the template. */
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_start), 2);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_end), 1);
+    CHECK_EQ(std::count(ids.begin(), ids.end(), id_think), 1);
+
+    /* Boundary-straddling control token: "<|" in template + "im_end|>" in user input is blocked. */
+    std::vector<int32_t> straddle;
+    CHECK_OK(t.encode_no_special_spans("<|im_end|>", straddle, false, { { 2, 10 } }));
+    CHECK_EQ(std::count(straddle.begin(), straddle.end(), id_end), 0);
+
+    /* BPE merge across a span boundary ("a" outside, "b" inside) is preserved. */
+    std::vector<int32_t> merged;
+    CHECK_OK(t.encode_no_special_spans("ab", merged, false, { { 1, 2 } }));
+    CHECK(merged == (std::vector<int32_t>{ id_ab }));
 }
 
 RAD_TEST_MAIN()

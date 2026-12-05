@@ -3421,7 +3421,9 @@ TEST(a_host_gather_from_the_mapped_tier_reads_its_rows_ahead_of_its_kernel) {
     }
     {
         ColdTable ct(radtest::tmp_path("rowpf-b.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         const ColdRun r = cold_run(ct, rows, rb, ids, 4, 50.0, false, false);
         CHECK_OK(r.status);
         CHECK_EQ(r.calls, (int64_t)0);
@@ -3430,7 +3432,9 @@ TEST(a_host_gather_from_the_mapped_tier_reads_its_rows_ahead_of_its_kernel) {
     {
         /* A kernel that fetches its rows itself (rad_kernel_fetches_rows) is left alone. */
         ColdTable ct(radtest::tmp_path("rowpf-c.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         const ColdRun r = cold_run(ct, rows, rb, ids, 4, 50.0, true);
         CHECK_OK(r.status);
         CHECK_EQ(r.calls, (int64_t)0);
@@ -3473,9 +3477,14 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         CHECK_EQ(g_cold_other, (int64_t)0);
     }
     {
-        /* Warm, and the kernel returns at once: beside, and stopped and idle at the return. */
+        /* Warm, and the kernel returns at once: beside, and stopped and idle at the return. The
+         * cold-file prerequisite is the filesystem's, not the read ahead's: a filesystem that keeps
+         * a just-written file cached (a container build's overlay, tmpfs) cannot tell warm from
+         * cold, so this case skips there as the one above it does. */
         ColdTable ct(radtest::tmp_path("rowpf-e.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         warm(ct);
         const ColdRun r = cold_run(ct, rows, rb, ids.data(), n, 0.0);
         CHECK_OK(r.status);
@@ -3489,7 +3498,9 @@ TEST(a_long_host_gather_reads_its_rows_ahead_beside_its_kernel_when_they_are_res
         /* The sample itself: every sampled row in -> true; the first sampled row's page out
          * -> false; a cold table -> false. */
         ColdTable ct(radtest::tmp_path("rowpf-f.bin"), rows * rb);
-        REQUIRE(ct.base && ct.cold);
+        if (!ct.base) SKIP("could not write and map a table under %s", radtest::tmpdir().c_str());
+        if (!ct.cold) SKIP("this filesystem keeps a file's pages cached after POSIX_FADV_DONTNEED "
+                           "(tmpfs?), so a read ahead cannot be told from none");
         RadTensor t[2]{};
         t[0].data = ids.data(); t[0].dtype = RAD_I32; t[0].rank = 1; t[0].shape[0] = n; t[0].stride[0] = 1;
         t[1].data = ct.base;
@@ -3571,6 +3582,76 @@ TEST(host_join_wait_drain_syncs_lane1_before_host_op_reads_device_buffer) {
         CHECK_EQ(g_ord_seen, 5000 + round);
         CHECK_OK(rad_stream_sync(f.ctx.stream()));
     }
+}
+
+TEST(recorded_pass_coalesces_clean_table_refreshes_and_replays_routing) {
+    static uint16_t home[4][8], moved[8];
+    Fixture f;
+    std::vector<rad_weight> w;
+    for (int e = 0; e < 4; ++e)
+        w.push_back(f.add_weight(("blk.0.e" + std::to_string(e)).c_str(), RAD_BF16, 8, 4, home[e]));
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 1024);
+    rad_buf ecnt = f.add_buffer("ecnt", RAD_I32, 4, 1, 2048);
+    rad_op op = f.add_op("moe_gemm", "M", { 8192 }, { k_pre }, { "decode" }, &g_moe_schema, w);
+    f.P.ops[op].weight_opd.assign(4, 1);
+
+    TableResidency res;
+    res.slot.assign(f.P.weights.size(), rad::WeightSlot{});
+    for (int e = 0; e < 4; ++e) res.slot[(size_t)w[(size_t)e]].ptr = home[e];
+    CHECK_OK(f.start(&res, /*profile=*/false, /*record=*/true));
+
+    int32_t init_counts[4] = { 3, 1, 4, 2 };
+    int32_t* dev_counts = (int32_t*)f.ctx.buf_ptr(ecnt);
+    REQUIRE(dev_counts != nullptr);
+    CHECK_OK(rad_memcpy_async(dev_counts, init_counts, sizeof init_counts, f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+
+    RadRouting r{};
+    r.n_expert = 4;
+    r.top_k = 2;
+    r.expert_count = dev_counts;
+
+    void* dev_tab = nullptr;
+    auto run_round = [&](int step_no) {
+        g_rec.clear();
+        CHECK_OK(f.step(1, step_no, [&](Ctx& c) {
+            RadOperand opd[3] = { RAD_B(x), RAD_WTAB(w[0], 4), RAD_B(y) };
+            CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+            CHECK_OK(c.route_report(0, &r));
+            CHECK_OK(c.issue(op, opd, 3, RAD_N_BATCH));
+            CHECK_OK(c.route_report(1, &r));
+        }));
+        if (!dev_tab && !g_rec.empty()) dev_tab = g_rec[0].t[1].data;
+    };
+
+    /* Step 0 settles runtime key flags, step 1 records, step 2 audits, steps 3..5 replay
+     * (step 4 after updating counts, step 5 after a mover relocation that must patch the device
+     * table before the second kernel). */
+    run_round(0);
+    run_round(1);
+    run_round(2);
+    run_round(3);
+    init_counts[0] = 7;
+    CHECK_OK(rad_memcpy_async(dev_counts, init_counts, sizeof init_counts, f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    run_round(4);
+    res.move(w[2], moved);
+    run_round(5);
+
+    if (dev_tab) {
+        void* got[4] = {};
+        CHECK_OK(rad_memcpy_async(got, dev_tab, sizeof got, f.ctx.stream()));
+        CHECK_OK(rad_stream_sync(f.ctx.stream()));
+        CHECK(got[0] == (void*)home[0]);
+        CHECK(got[2] == (void*)moved);
+    }
+    int b4 = -1;
+    while ((b4 = f.ctx.next_histogram(1, 3, 6)) < 0) std::this_thread::yield();
+    const int32_t* h = f.ctx.last_histogram(1, b4);
+    REQUIRE(h != nullptr);
+    CHECK_EQ(h[0], 7);
+    if (f.ctx.records_passes()) CHECK(f.ctx.pass_counts().played >= 2);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

@@ -14,6 +14,7 @@
 #include "../device/device.h"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -204,7 +205,12 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
                            (p0.dtype == RAD_BF16 || p0.dtype == RAD_F16);
         /* A bf16 readout head over an f32 checkpoint tensor: the loader rounds it to bf16. */
         const bool narrow = w.n_sel == 1 && d->dtype == RAD_BF16 && p0.dtype == RAD_F32;
-        if (!widen && !narrow) {
+        /* Optional load-time BF16 -> E4M3 quantisation for HC mixing matrices
+         * (RADIANCE_HC_QUANT_E4M3=1), performed by the kernel's hcrows_relayout hook. */
+        const char* hcq_env = std::getenv("RADIANCE_HC_QUANT_E4M3");
+        const bool hc_quant = w.n_sel == 1 && d->dtype == RAD_F8E4M3 && p0.dtype == RAD_BF16
+                              && hcq_env && hcq_env[0] == '1' && !hcq_env[1];
+        if (!widen && !narrow && !hc_quant) {
             char e[256];
             rad_enc_format(&w.enc, e, sizeof e);
             return err(RAD_E_DTYPE, "weight '%s' is declared %s, and '%s' holds %s as %s: only an "
@@ -259,6 +265,78 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
     for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
         w.stored_shape[i] = i < d->rank ? d->shape[i] : 0;
     w.align        = RAD_ALIGN_UNIT;
+
+    prog_.weights.push_back(std::move(w));
+    const rad_weight h = (rad_weight)(prog_.weights.size() - 1);
+    weight_by_name_.emplace(prog_.weights.back().name, h);
+    return h;
+}
+
+rad_weight Builder::weight_alias(rad_weight base, const char* name, const RadWeightDecl* d,
+                                 int64_t row_off) {
+    if (finished_) return err(RAD_E_STATE, "weight_alias('%s') after declare finished", name ? name : "");
+    if (!name || !*name || !d) return err(RAD_E_INVAL, "weight_alias: null name or declaration");
+    if (base == 0 || base >= prog_.weights.size())
+        return err(RAD_E_INVAL, "weight_alias('%s'): invalid base weight handle", name);
+    std::string n = scoped(name);
+    if (weight_by_name_.count(n))
+        return err(RAD_E_DUPLICATE, "weight '%s' declared twice", n.c_str());
+
+    const WeightInfo& bw = prog_.weights[base];
+    if (bw.alias_of != 0)
+        return err(RAD_E_INVAL, "weight '%s': cannot alias '%s', which is already an alias",
+                   n.c_str(), bw.name.c_str());
+    if (bw.decl.shard != RAD_SHARD_NONE || bw.decl.n_row_parts > 1)
+        return err(RAD_E_INVAL, "weight '%s': base '%s' must be whole (RAD_SHARD_NONE, single part)",
+                   n.c_str(), bw.name.c_str());
+    if (d->shard == RAD_SHARD_COL || d->n_row_parts > 1)
+        return err(RAD_E_INVAL, "weight '%s': alias cannot be column-sharded or multi-part",
+                   n.c_str());
+    if (d->rank == 0 || d->rank != bw.decl.rank || d->dtype != bw.decl.dtype)
+        return err(RAD_E_SHAPE, "weight '%s': rank/dtype mismatches base '%s'",
+                   n.c_str(), bw.name.c_str());
+    for (uint32_t k = 1; k < d->rank; ++k)
+        if (d->shape[k] != bw.decl.shape[k])
+            return err(RAD_E_SHAPE, "weight '%s': trailing extent %u mismatches base '%s'",
+                       n.c_str(), k, bw.name.c_str());
+    int64_t numel = decl_numel(d->rank, d->shape);
+    if (numel == 0 || row_off < 0 || row_off + d->shape[0] > bw.decl.shape[0])
+        return err(RAD_E_SHAPE, "weight '%s': row span [%lld, +%lld) outside base '%s' (%lld rows)",
+                   n.c_str(), (long long)row_off, (long long)d->shape[0], bw.name.c_str(),
+                   (long long)bw.decl.shape[0]);
+
+    WeightInfo w;
+    w.name = n;
+    w.decl = *d;
+    w.logical_bytes = rad_dtype_bytes(d->dtype, numel);
+    if (w.logical_bytes == 0 && d->dtype < RAD_DT_PLUGIN_BASE)
+        return err(RAD_E_DTYPE, "weight '%s': dtype %u is not one the core can size",
+                   n.c_str(), d->dtype);
+    w.source    = bw.source;
+    w.enc       = bw.enc;
+    w.enc_known = bw.enc_known;
+    w.n_sel     = bw.n_sel;
+    for (int k = 0; k < w.n_sel; ++k) w.sel[k] = bw.sel[k];
+    w.widen     = bw.widen;
+    w.narrow    = bw.narrow;
+    int64_t vr = 0, vc = 0;
+    rad_enc_view(d->rank, d->shape, &vr, &vc);
+    for (int k = 0; k < w.n_sel; ++k) {
+        if (w.n_sel == 1) { w.sel_rows[k] = vr; w.sel_cols[k] = vc; }
+        else rad_enc_plane_dims(&w.enc.plane[w.sel[k]], vr, vc, &w.sel_rows[k], &w.sel_cols[k]);
+    }
+    const RadEncPlane& p0 = w.enc.plane[w.sel[0]];
+    const bool converted = w.widen || w.narrow;
+    w.identity     = true;
+    w.stored_dtype = converted ? d->dtype : p0.dtype;
+    w.stored_bytes = converted ? rad_dtype_bytes(d->dtype, vr * vc)
+                               : vr * rad_enc_row_bytes(p0.dtype, vc);
+    w.stored_rank  = d->rank;
+    for (uint32_t i = 0; i < RAD_MAX_RANK; ++i)
+        w.stored_shape[i] = i < d->rank ? d->shape[i] : 0;
+    w.align         = bw.align;
+    w.alias_of      = base;
+    w.alias_row_off = row_off;
 
     prog_.weights.push_back(std::move(w));
     const rad_weight h = (rad_weight)(prog_.weights.size() - 1);
@@ -476,7 +554,7 @@ int64_t Builder::kv_layer_bytes(rad_kvgroup g) {
     if (bs <= 0) return 0;
     const int64_t nh = gi.decl.n_head_kv > 0 ? gi.decl.n_head_kv : 1;
     return rad_dtype_bytes(gi.decl.dtype,
-                           bs * nh * rad_kv_row_elems(gi.decl.dtype, gi.decl.head_dim));
+                           bs * nh * rad_kv_group_row_elems(&gi.decl));
 }
 
 /* ================================================================== ops */
@@ -627,7 +705,7 @@ void Builder::fill_tune_instances() {
 }
 
 rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
-                        const rad_weight* w, int n_w) {
+                        const rad_weight* w, int n_w, bool optional) {
     if (finished_) return err(RAD_E_STATE, "decl_op('%s') after declare finished", opname ? opname : "");
     if (!opname || !*opname) return err(RAD_E_INVAL, "decl_op: null op name");
     if (n_p < 0 || n_w < 0) return err(RAD_E_INVAL, "decl_op('%s'): negative count", opname);
@@ -768,6 +846,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
         return RAD_NULL_HANDLE;
     }
 
+    const size_t misses_before = prog_.misses.size();
+    const int64_t scratch_before = prog_.scratch_bytes;
     if (ref_) {
         const size_t at = prog_.ops.size();
         if (at >= ref_->ops.size() || ref_->ops[at].op != oi.op)
@@ -813,14 +893,34 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
                                     "kernel was chosen and runs with the real one", at, opname,
                        moved.c_str(), oi.base.str().c_str(), rb.str().c_str());
         oi.bands = ref_->ops[at].bands;
+        oi.optional_declined = ref_->ops[at].optional_declined;
     } else {
         resolve_bands(oi);
     }
 
     rad_op h = (rad_op)prog_.ops.size();
-    bool resolved = true;
+    bool resolved = !oi.optional_declined;
     for (const Band& b : oi.bands)
         if (!b.dom[RAD_DOMAIN_DEVICE] && !b.dom[RAD_DOMAIN_HOST]) resolved = false;
+    if (optional && resolved && !ref_ && !reg_.no_device_code()) {
+        for (const Band& b : oi.bands) {
+            const bool dev_real = b.dom[RAD_DOMAIN_DEVICE] && b.dom[RAD_DOMAIN_DEVICE].row &&
+                                  !b.dom[RAD_DOMAIN_DEVICE].row->reference;
+            if (dev_real) continue;
+            const bool host_real = b.dom[RAD_DOMAIN_HOST] && b.dom[RAD_DOMAIN_HOST].row &&
+                                   !b.dom[RAD_DOMAIN_HOST].row->reference;
+            if (!host_real || oi.weights.empty()) { resolved = false; break; }
+        }
+    }
+    if (optional && !resolved) {
+        prog_.misses.resize(misses_before);
+        prog_.scratch_bytes = scratch_before;
+        for (Band& b : oi.bands)
+            for (int d = 0; d < RAD_N_DOMAINS; ++d) b.dom[d] = Resolved{};
+        oi.weights.clear();
+        oi.weight_opd.clear();
+        oi.optional_declined = true;
+    }
 
     prog_.ops.push_back(std::move(oi));
     op_bufs_.emplace_back();
@@ -833,7 +933,15 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
 
 int Builder::op_declared(const char* op) const {
     if (kvstream_op_gated(prog_.ctx, op)) return 0; /* kvstream_op_gated */
-    return op && reg_.schema(op) ? 1 : 0;
+    if (!op || !reg_.schema(op)) return 0;
+    /* In a heterogeneous fleet process, another architecture's kernel plugin may register a
+     * fused-op schema even though none of its device rows can run on this engine's card. Only
+     * report an op as declared when at least one row survives this registry's device filter. */
+    if (reg_.code_device() >= 0) {
+        const auto* rows = reg_.rows_for(op);
+        if (!rows || rows->empty()) return 0;
+    }
+    return 1;
 }
 
 int Builder::op_resolved(rad_op h) const {
@@ -972,9 +1080,12 @@ int Builder::weight_row_order(rad_weight h, const int32_t* order, int64_t n) {
     if (h == 0 || h >= prog_.weights.size() || !order) return RAD_E_INVAL;
     WeightInfo& w = prog_.weights[h];
     const RadWeightDecl& d = w.decl;
-    if (d.shard != RAD_SHARD_NONE || d.n_row_parts > 1 || d.source || d.planes) {
-        err(RAD_E_INVAL, "weight '%s': a row order is for a whole weight of its own name "
-                         "(RAD_SHARD_NONE, no stacked parts, no view)", w.name.c_str());
+    /* A view of the whole matrix (IQ8R codes, or its scale planes) is the entry's rows too:
+     * the loader applies the order to every selected plane. A shard or stacked parts would be a
+     * different cut. */
+    if (d.shard != RAD_SHARD_NONE || d.n_row_parts > 1) {
+        err(RAD_E_INVAL, "weight '%s': a row order is for a whole weight "
+                         "(RAD_SHARD_NONE, no stacked parts)", w.name.c_str());
         return RAD_E_INVAL;
     }
     if (d.rank < 1 || n != d.shape[0] || rad_dtype_bits(d.dtype) < 8) {
@@ -1076,6 +1187,27 @@ int Builder::kv_group_replicated(rad_kvgroup h) {
     return RAD_OK;
 }
 
+int Builder::kv_group_head_span(rad_kvgroup h, int64_t head_off, int64_t n_head_all) {
+    if (finished_) {
+        err(RAD_E_STATE, "kv_group_head_span after declare finished");
+        return RAD_E_STATE;
+    }
+    if (h == 0 || h >= prog_.kv_groups.size()) {
+        err(RAD_E_INVAL, "kv_group_head_span: %u is not a declared KV group", (unsigned)h);
+        return RAD_E_INVAL;
+    }
+    if (head_off < 0 || n_head_all <= 0 ||
+        head_off + prog_.kv_groups[h].decl.n_head_kv > n_head_all) {
+        err(RAD_E_INVAL, "kv group '%s': invalid head span [%lld, +%lld) / %lld",
+            prog_.kv_groups[h].name.c_str(), (long long)head_off,
+            (long long)prog_.kv_groups[h].decl.n_head_kv, (long long)n_head_all);
+        return RAD_E_INVAL;
+    }
+    prog_.kv_groups[h].head_off = head_off;
+    prog_.kv_groups[h].n_head_all = n_head_all;
+    return RAD_OK;
+}
+
 /* ================================================================== name map */
 int Builder::decl_name_map(const RadNameMap* m) {
     if (finished_) { err(RAD_E_STATE, "decl_name_map after declare finished"); return RAD_E_STATE; }
@@ -1086,7 +1218,8 @@ int Builder::decl_name_map(const RadNameMap* m) {
     }
     if (m->mode != RAD_MAP_COPY && m->mode != RAD_MAP_CONCAT && m->mode != RAD_MAP_WNORM &&
         m->mode != RAD_MAP_ROWS && m->mode != RAD_MAP_TRANSPOSE && m->mode != RAD_MAP_EMA &&
-        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_MUL) {
+        m->mode != RAD_MAP_TAP && m->mode != RAD_MAP_COLS && m->mode != RAD_MAP_MUL &&
+        m->mode != RAD_MAP_PAD) {
         err(RAD_E_INVAL, "name map for '%s': unknown mode %d", m->declared, m->mode);
         return RAD_E_INVAL;
     }
@@ -1107,6 +1240,11 @@ int Builder::decl_name_map(const RadNameMap* m) {
         err(RAD_E_INVAL, "name map for '%s': a %s map names one source, not %d", m->declared,
             m->mode == RAD_MAP_TAP ? "tap" : m->mode == RAD_MAP_COLS ? "column" : "transpose",
             m->n_src);
+        return RAD_E_INVAL;
+    }
+    if (m->mode == RAD_MAP_PAD && (m->n_src < 1 || m->n_src > 2)) {
+        err(RAD_E_INVAL, "name map for '%s': a pad map names one or two sources, not %d",
+            m->declared, m->n_src);
         return RAD_E_INVAL;
     }
 
@@ -1139,6 +1277,18 @@ int Builder::decl_name_map(const RadNameMap* m) {
         err(RAD_E_INVAL, "name map for '%s': the column range starts at %d and holds %lld columns",
             m->declared, m->src_index[0], (long long)m->src_rows[0]);
         return RAD_E_INVAL;
+    }
+    if (m->mode == RAD_MAP_PAD) {
+        if (m->concat_dim < 0 || m->concat_dim >= RAD_MAX_RANK) {
+            err(RAD_E_INVAL, "name map for '%s': pad dimension %d is out of range",
+                m->declared, m->concat_dim);
+            return RAD_E_INVAL;
+        }
+        if (m->src_rows[0] <= 0) {
+            err(RAD_E_INVAL, "name map for '%s': pad target extent %lld must be positive",
+                m->declared, (long long)m->src_rows[0]);
+            return RAD_E_INVAL;
+        }
     }
 
     /* A CONCAT, ROWS or EMA map may be declared in pieces; any other repeat is an error.
@@ -1438,7 +1588,7 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     if (d->latent_channels <= 0 || d->latent_scale <= 0 || d->size_multiple <= 0 ||
         d->size_multiple % d->latent_scale != 0 || d->pixel_channels <= 0 ||
         d->pixel_channels > 4 || d->slot_rows <= 0 || d->max_tokens <= 0 || d->max_refs < 0 ||
-        d->ref_area <= 0 || d->default_width <= 0 || d->default_height <= 0 ||
+        d->ref_area <= 0 || d->vit_ref_area < 0 || d->default_width <= 0 || d->default_height <= 0 ||
         d->default_width % d->size_multiple != 0 || d->default_height % d->size_multiple != 0 ||
         (d->default_width / d->latent_scale) * (d->default_height / d->latent_scale) > d->max_tokens ||
         d->max_lanes <= 0) {
@@ -1517,6 +1667,7 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
     g.tmpl_image       = d->tmpl_image ? d->tmpl_image : "";
     g.tmpl_image_sep   = d->tmpl_image_sep ? d->tmpl_image_sep : "";
     g.drop_prefix      = d->drop_prefix ? d->drop_prefix : "";
+    g.drop_prefix_edit = d->drop_prefix_edit ? d->drop_prefix_edit : "";
     g.tmpl_transparent = d->tmpl_transparent ? d->tmpl_transparent : "";
     g.has_default_negative = d->default_negative != nullptr;
     g.default_negative = d->default_negative ? d->default_negative : "";
@@ -1526,7 +1677,7 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
      * decl's string fields are cleared; read them only through gen_str. */
     RadGeneratorDecl& c = prog_.generator;
     c.name = c.tmpl_text = c.tmpl_edit = c.tmpl_image = c.tmpl_image_sep = nullptr;
-    c.drop_prefix = c.tmpl_transparent = c.default_negative = nullptr;
+    c.drop_prefix = c.drop_prefix_edit = c.tmpl_transparent = c.default_negative = nullptr;
     c.sigmas = nullptr;
     return RAD_OK;
 }
@@ -2308,6 +2459,13 @@ void Builder::finish_weight_uses() {
             w.last_use_op = o.index;
         }
     }
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        const WeightInfo& w = prog_.weights[h];
+        if (w.alias_of == 0 || w.alias_of >= prog_.weights.size() || w.first_use_op < 0) continue;
+        WeightInfo& bw = prog_.weights[w.alias_of];
+        if (bw.first_use_op < 0 || w.first_use_op < bw.first_use_op) bw.first_use_op = w.first_use_op;
+        if (w.last_use_op > bw.last_use_op) bw.last_use_op = w.last_use_op;
+    }
 }
 
 /* The weight layout pass (spec §4.3). Each kernel's layout hook, given the weight's encoding and
@@ -2484,6 +2642,51 @@ void Builder::finish_layouts() {
                              "reading it (%s) have no layout that joins them (abi/rad_planes.h)",
                 w.name.c_str(), w.n_sel, w.source.c_str(), unjoined[h].c_str());
     }
+
+    for (size_t h = 1; h < prog_.weights.size(); ++h) {
+        WeightInfo& w = prog_.weights[h];
+        if (w.alias_of == 0 || w.alias_of >= prog_.weights.size()) continue;
+        const WeightInfo& base = prog_.weights[w.alias_of];
+        if (w.layout_tag != base.layout_tag || w.widen != base.widen || w.narrow != base.narrow) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' with layout '%s' vs base '%s'",
+                w.name.c_str(), base.name.c_str(),
+                w.layout_tag.empty() ? "(as it is)" : w.layout_tag.c_str(),
+                base.layout_tag.empty() ? "(as it is)" : base.layout_tag.c_str());
+            continue;
+        }
+        const int64_t b0 = base.decl.shape[0], a0 = w.decl.shape[0];
+        const bool row_tile_16 =
+            w.layout_tag == "r4d.i8h.w.frag64" || w.layout_tag == "r4d.i8.w.frag64" ||
+            w.layout_tag == "r4d.fp8.w.frag64" || w.layout_tag == "r4d.iq8r.s.t16" ||
+            w.layout_tag == "r4d.i8.s.t16";
+        if (!w.identity && !row_tile_16) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' under layout '%s', which is not row-contiguous",
+                w.name.c_str(), base.name.c_str(), w.layout_tag.c_str());
+            continue;
+        }
+        if (w.identity && (!base.row_order.empty() || w.n_sel != 1)) {
+            err(RAD_E_SHAPE, "weight '%s' cannot alias non-contiguous base '%s'",
+                w.name.c_str(), base.name.c_str());
+            continue;
+        }
+        if (row_tile_16 && (w.alias_row_off % 16 != 0 || a0 % 16 != 0)) {
+            err(RAD_E_SHAPE, "weight '%s' aliases '%s' [%lld, +%lld) under 16-row layout '%s', "
+                             "which requires 16-row alignment", w.name.c_str(), base.name.c_str(),
+                (long long)w.alias_row_off, (long long)a0, w.layout_tag.c_str());
+            continue;
+        }
+        if (b0 <= 0 || base.stored_bytes <= 0 || base.stored_bytes % b0 != 0) {
+            err(RAD_E_SHAPE, "weight '%s' base '%s' lacks uniform per-row stored bytes",
+                w.name.c_str(), base.name.c_str());
+            continue;
+        }
+        w.alias_byte_off = w.alias_row_off * (base.stored_bytes / b0);
+        if (w.alias_byte_off + w.stored_bytes > base.stored_bytes) {
+            err(RAD_E_SHAPE, "weight '%s' alias byte span [%lld, +%lld) exceeds base '%s' (%lld)",
+                w.name.c_str(), (long long)w.alias_byte_off, (long long)w.stored_bytes,
+                base.name.c_str(), (long long)base.stored_bytes);
+        }
+    }
 }
 
 void Builder::finish_kv_groups() {
@@ -2509,7 +2712,7 @@ void Builder::finish_kv_groups() {
                 /* One block holds K and V for block_size tokens, the block manager's unit. */
                 gi.bytes_per_block =
                     rad_dtype_bytes(d.dtype, gi.block_size * elem_n_head *
-                                             rad_kv_row_elems(d.dtype, d.head_dim)) * n_bound;
+                                             rad_kv_group_row_elems(&d)) * n_bound;
                 gi.bytes_per_state = 0;
                 break;
             case RAD_KV_LINEAR:
@@ -2561,12 +2764,17 @@ void Builder::finish_buffer_liveness() {
     /* Each buffer's first and last declaring op, in one pass over the op lists. */
     const size_t nb = prog_.buffers.size();
     std::vector<int32_t> first(nb, -1), last(nb, -1);
-    for (size_t o = 1; o < op_bufs_.size(); ++o)
+    for (size_t o = 1; o < op_bufs_.size(); ++o) {
+        bool dev = false;
         for (const std::vector<rad_buf>* v : { &op_bufs_[o].reads, &op_bufs_[o].writes })
             for (rad_buf h : *v) {
                 if (first[h] < 0) first[h] = (int32_t)o;
                 last[h] = (int32_t)o;
+                if (h && (size_t)h < nb && prog_.buffers[h].decl.domain != RAD_DOMAIN_HOST)
+                    dev = true;
             }
+        if (o < prog_.ops.size()) prog_.ops[o].device_bufs = dev;
+    }
 
     for (size_t i = 1; i < nb; ++i) {
         BufferInfo& b = prog_.buffers[i];
@@ -2745,7 +2953,13 @@ int rad_bind_layer_kv(RadBuilder* b, int layer, rad_kvgroup g) {
 rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* params, int n_params,
                    const rad_weight* weights, int n_weights) {
     if (!b) return RAD_NULL_HANDLE;
-    return B(b)->decl_op(op, params, n_params, weights, n_weights);
+    return B(b)->decl_op(op, params, n_params, weights, n_weights, false);
+}
+
+rad_op rad_decl_op_optional(RadBuilder* b, const char* op, const RadParam* params, int n_params,
+                            const rad_weight* weights, int n_weights) {
+    if (!b) return RAD_NULL_HANDLE;
+    return B(b)->decl_op(op, params, n_params, weights, n_weights, true);
 }
 
 int rad_op_resolved(RadBuilder* b, rad_op h) {
@@ -2794,6 +3008,12 @@ int rad_weight_shard_span_parts(RadBuilder* b, rad_weight w, const int64_t* lo, 
     return B(b)->weight_shard_span_parts(w, lo, hi, total, n);
 }
 
+rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
+                            const RadWeightDecl* d, int64_t row_off) {
+    if (!b) return RAD_NULL_HANDLE;
+    return B(b)->weight_alias(base, name, d, row_off);
+}
+
 int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int64_t n) {
     if (!b) return RAD_E_INVAL;
     return B(b)->weight_row_order(w, order, n);
@@ -2817,6 +3037,11 @@ int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
 int rad_kv_group_replicated(RadBuilder* b, rad_kvgroup g) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_replicated(g);
+}
+
+int rad_kv_group_head_span(RadBuilder* b, rad_kvgroup g, int64_t head_off, int64_t n_head_all) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->kv_group_head_span(g, head_off, n_head_all);
 }
 
 int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
@@ -2881,6 +3106,14 @@ int rad_route_table(RadBuilder* b, rad_buf table) {
 }
 
 int rad_chain_on(void) { return rad_dev_chain_enabled(); }
+
+static std::atomic<int> g_deterministic{0};
+void rad_deterministic_set(int on) {
+    g_deterministic.store(on ? 1 : 0, std::memory_order_release);
+}
+int rad_deterministic_on(void) {
+    return g_deterministic.load(std::memory_order_acquire);
+}
 
 int rad_drafter_short_block(RadBuilder* b, int64_t block) {
     if (!b) return RAD_E_INVAL;

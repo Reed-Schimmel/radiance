@@ -1001,7 +1001,8 @@ TEST(parse_tokenizer_json_refuses_unknown_components) {
 
 /* A step the tokenizer does not run is refused at load, not passed over on every encode. */
 TEST(a_vocab_with_an_unknown_step_does_not_load) {
-    for (uint32_t kind : { 10u, 41u, 70u, 200u }) {
+    /* 41 is RAD_PRE_DIGIT_GROUPS3 since the digit-groups3 step; 42 is the first kind past it. */
+    for (uint32_t kind : { 10u, 42u, 70u, 200u }) {
         VocabBuild vb;
         vb.kind = RAD_TOK_BPE;
         vb.tokens = { "a" };

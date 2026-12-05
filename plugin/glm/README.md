@@ -11,9 +11,15 @@ schema cannot select a fused form there that no device row serves; with no card 
 |---|---|---|
 | `swiglu_clamped_had_quant_i8g` | `glm_swiglu_clamped_had_quant_i8g` | clamped SwiGLU, bf16 rounding, fwht128 and int8 quantisation in one pass; groups 128 or 256, optional bf16 product |
 | `mla_attn`, `kv_dtype=i8` | `glm_mla_attn_i8kv` | latent 512, 1-64 heads, blocks of 4; matrix form for multiples of 16 heads, wave form otherwise |
+| `mla_attn`, `kv_dtype=i6r` | `glm_mla_attn_i6rkv` | latent 512, 1-64 heads, blocks of 4, wave form over the rotated int6 cache (388-byte rows) |
 
-`plugin/glm/glm_mla.hip` reads 516-byte cache rows: 512 int8 codes and two f16 scales, one per
-256-channel half. Both QK and PV apply those scales; split histories merge through f32 partials.
+`plugin/glm/glm_mla.hip` reads 516-byte cache rows at `i8`: 512 int8 codes and two f16 scales, one
+per 256-channel half. Both QK and PV apply those scales; split histories merge through f32 partials.
+At `i6r` (abi/rad_kv_i4r.h) the row is 388 bytes, the latent's two 256-wide halves each rotated by
+the signed Hadamard and coded at 6 bits against its own f16 scale: the wave rotates each query half
+once, decodes each key to the codec's level `(c + 0.5) * scale`, sums the values in the rotated
+basis and un-rotates each output half once (after the merge when the history splits). libr4d's
+`kv_store_i6r` / `kv_store_streamed_i6r` write the rows, byte-identical to `rad_kvr_put_rot`.
 `plugin/glm/glm.cpp` declares the rows; `plugin/glm/exports.cpp` registers device and reference rows.
 
 ## Load
@@ -66,4 +72,9 @@ was within 0.23% of libref in the reader comparison; this does not imply byte id
   absent pages and blank rows. Requires a card and device plugins.
 - `tests/plugin_test.cpp`: `glm_i8_latent_selection_obeys_the_real_plugin_hierarchy` loads the real
   plugins without launching kernels. Covers heads 1/8/16/64, M 1-2048, both library orders,
-  bf16/fp8 selection and the fused SwiGLU row; skips when device rows are unavailable.
+  bf16/fp8/i6r selection and the fused SwiGLU row; skips when device rows are unavailable.
+  `libr4d_describes_the_rotated_int6_rows` holds libr4d's `mla_attn` and `kv_store` descriptions to
+  the 388-byte row and the int4 refusal.
+- `tests/r4d_emu/test_kvi6r.cpp`: the i6r store byte for byte against `rad_kvr_put_rot` (head_dim
+  64/128/256, plain and streamed) and the MLA row against an f64 softmax over the decoded rows,
+  through the SIMT emulator: no card needed.

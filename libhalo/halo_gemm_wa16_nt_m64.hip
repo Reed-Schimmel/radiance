@@ -26,13 +26,19 @@ typedef __attribute__((address_space(1))) const uint4v*             halo_gw4;
 typedef __attribute__((address_space(1))) const unsigned long long* halo_gu2;
 typedef __attribute__((address_space(1))) const unsigned*           halo_gu1;
 
-__device__ __forceinline__ v16h fragA(halo_gu2 p, int u) {
-  union { unsigned long long w[4]; v16h f; } x;
+__device__ __forceinline__ v16h fragA(halo_gu2 p, int u, int bf) {
+  union { unsigned long long w[4]; uint16_t h[16]; v16h f; } x;
   x.w[0] = p[4 * u];
   x.w[1] = p[4 * u + 1];
   x.w[2] = p[4 * u + 2];
   x.w[3] = p[4 * u + 3];
-  return x.f;
+  if (!bf) return x.f;
+  // bf16 input, as libr4d: bf16 -> f32 -> f16, nearest even, as narrow_f16_kernel.
+  v16h f;
+#pragma unroll
+  for (int i = 0; i < 16; i++)
+    f[i] = (_Float16)__builtin_bit_cast(float, (uint32_t)x.h[i] << 16);
+  return f;
 }
 
 __device__ __forceinline__ unsigned spread16(unsigned n) {
@@ -136,11 +142,12 @@ struct W8Policy {
   }
 };
 
-template <typename WPolicy, int MT, int NPW, bool NT>
+template <typename WPolicy, int MT, int NPW, bool NT, bool HasBf>
 __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
     const unsigned short* __restrict__ A, const unsigned* __restrict__ Wq,
     const unsigned* __restrict__ Whi, const unsigned* __restrict__ Wsz,
-    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int lda, int ldc) {
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK, int lda, int ldc,
+    int bf) {
   extern __shared__ float red[];
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
   const int col_local = wave / SK, ksplit = wave % SK;
@@ -216,7 +223,7 @@ __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
           const int u = b * WPolicy::kStepsPerBlk + s;
           v16h afrag[MT];
 #pragma unroll
-          for (int i = 0; i < MT; i++) afrag[i] = fragA(pa[i], u);
+          for (int i = 0; i < MT; i++) afrag[i] = fragA(pa[i], u, HasBf ? bf : 0);
 #pragma unroll
           for (int j = 0; j < NPW; j++) {
             const v16h bfrag = WPolicy::dequant(wv[j], hv[j], s, nz[j], lane);
@@ -262,10 +269,10 @@ __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
   }
 }
 
-template <typename WPolicy, bool SupportNpw2>
+template <typename WPolicy, bool SupportNpw2, bool HasBf>
 void launch_wa16_m64(const char* tag, long a, long wq, long whi, long wsz, long c,
                      int M, int K, int N, int WV, int SK, int MB, int NPW, int NT,
-                     long stream, int lda, int ldc, int max_m) {
+                     long stream, int lda, int ldc, int bf, int max_m) {
   if (!lda) lda = K;
   if (!ldc) ldc = N;
   if (M < 1 || (max_m > 0 && M > max_m))
@@ -294,8 +301,8 @@ void launch_wa16_m64(const char* tag, long a, long wq, long whi, long wsz, long 
   auto Sp = (const unsigned*)wsz;
   auto Cp = (__hip_bfloat16*)c;
   hipStream_t st = (hipStream_t)stream;
-#define LAUNCH(MT, NP, TT) hipLaunchKernelGGL((halo_gemm_wa16_nt_m64_kernel<WPolicy, MT, NP, TT>), \
-    grid, block, smem, st, Ap, Wp, Hp, Sp, Cp, M, K, N, WV, SK, lda, ldc)
+#define LAUNCH(MT, NP, TT) hipLaunchKernelGGL((halo_gemm_wa16_nt_m64_kernel<WPolicy, MT, NP, TT, HasBf>), \
+    grid, block, smem, st, Ap, Wp, Hp, Sp, Cp, M, K, N, WV, SK, lda, ldc, bf)
 #define LAUNCH_MB(NP, TT) switch (MB) { \
     case 1: LAUNCH(1, NP, TT); break; \
     case 2: LAUNCH(2, NP, TT); break; \
@@ -319,8 +326,8 @@ void launch_wa16_m64(const char* tag, long a, long wq, long whi, long wsz, long 
 
 void halo_gemm_w4a16_nt_m64(long a, long wq, long wsz, long c, int M, int K, int N,
                             int WV, int SK, int MB, int NPW, int NT, long stream) {
-  launch_wa16_m64<W4SymPolicy, false>(
-      "r4d gemm_w4a16_nt_m64", a, wq, 0, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream, 0, 0,
+  launch_wa16_m64<W4SymPolicy, false, false>(
+      "r4d gemm_w4a16_nt_m64", a, wq, 0, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream, 0, 0, 0,
       HALO_GEMM_W4_MAX_M);
 }
 
@@ -329,15 +336,15 @@ int halo_gemm_w4a16_nt_m64_group(void) { return HALO_GEMM_W4_GROUP; }
 
 void halo_gemm_w5a16_nt_m64(long a, long wq, long whi, long wsz, long c, int M, int K, int N,
                             int WV, int SK, int MB, int NPW, int NT, long stream, int lda, int ldc,
-                            bool hi5) {
+                            bool hi5, bool bf) {
   if (hi5)
-    launch_wa16_m64<W5Policy<true>, false>(
+    launch_wa16_m64<W5Policy<true>, false, true>(
         "r4d gemm_w5a16_nt_m64", a, wq, whi, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream,
-        lda, ldc, HALO_GEMM_W4_MAX_M);
+        lda, ldc, bf, HALO_GEMM_W4_MAX_M);
   else
-    launch_wa16_m64<W5Policy<false>, false>(
+    launch_wa16_m64<W5Policy<false>, false, true>(
         "r4d gemm_w5a16_nt_m64", a, wq, whi, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream,
-        lda, ldc, HALO_GEMM_W4_MAX_M);
+        lda, ldc, bf, HALO_GEMM_W4_MAX_M);
 }
 
 int halo_gemm_w5a16_nt_m64_max_m(void) { return HALO_GEMM_W4_MAX_M; }
@@ -345,8 +352,8 @@ int halo_gemm_w5a16_nt_m64_group(void) { return HALO_GEMM_W4_GROUP; }
 
 void halo_gemm_w8a16_nt_m64(long a, long wq, long wsz, long c, int M, int K, int N,
                             int WV, int SK, int MB, int NPW, int NT, long stream) {
-  launch_wa16_m64<W8Policy, true>(
-      "r4d gemm_w8a16_nt_m64", a, wq, 0, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream, 0, 0, 0);
+  launch_wa16_m64<W8Policy, true, false>(
+      "r4d gemm_w8a16_nt_m64", a, wq, 0, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream, 0, 0, 0, 0);
 }
 
 int halo_gemm_w8a16_nt_m64_max_m(void) { return HALO_GEMM_W8_MAX_M; }
@@ -377,7 +384,9 @@ static int w5_dispatch(const RadArgs* a, RadStream s, bool hi5) {
     int rc = gemm_ops(a, &g, 1, /*parts=*/1);
     if (rc != RAD_OK) return rc;
     if (g.N % 16) return HALO_NO(RAD_E_SHAPE);
-    if (g.a->dtype != RAD_F16) return HALO_NO(RAD_E_DTYPE);
+    /* BF16 is narrowed on load with the cast kernel's rounding (ported from libr4d). */
+    const bool bf = g.a->dtype == RAD_BF16;
+    if (g.a->dtype != RAD_F16 && !bf) return HALO_NO(RAD_E_DTYPE);
     MxParts mp;
     rc = mx_parts(a, &g, &mp);
     if (rc != RAD_OK) return rc;
@@ -404,7 +413,7 @@ static int w5_dispatch(const RadArgs* a, RadStream s, bool hi5) {
                     halo_addr(g.bscale) + (n0 / 16) * nsz * 16 * 4,
                     halo_addr(g.y) + (m0 * Ntot + n0) * 2,
                     (int)mm, (int)K, (int)np, c.wv, c.sk, c.mb, c.npw, c.nt, (long)(uintptr_t)s,
-                    (int)lda, (int)Ntot, hi5));
+                    (int)lda, (int)Ntot, hi5, bf));
         }
     }
     return RAD_OK;

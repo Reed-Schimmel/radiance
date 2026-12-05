@@ -310,3 +310,14 @@ int host_lora_expand(const RadArgs* a) {
     }
     return RAD_OK;
 }
+
+/* The splits axis's host mirror: the emu links no libr4d, whose plugin defines this symbol. The
+ * device rule (libr4d/r4d_rows.cpp) is the axis itself when the issue sets it, else 0 - libr4d's
+ * split law. */
+struct R4dSplitCfg { int splits; };
+extern "C" void r4d_cfg_split(const RadArgs* a, struct R4dSplitCfg* out) {
+    if (!out) return;
+    long long v = 0;
+    (void)rad_args_geti(a, "splits", &v);
+    out->splits = (int)v;
+}

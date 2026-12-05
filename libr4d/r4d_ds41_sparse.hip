@@ -30,6 +30,7 @@
 // is libref's). The decode band keeps the exact kernels, so speculative verify reproduces decode.
 #include "r4d.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
@@ -236,9 +237,12 @@ __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long bl
 }
 
 /* One thread an entry; HS waves of a block share 32 entries, each wave a slice of the heads (its
- * q then uniform, read through scalar loads). A thread holds its key as 128 floats. */
-template <int HS, bool KF8>
+ * q then uniform, read through scalar loads). A thread holds its key as 128 floats. CH: the
+ * chained form (r4d_chain.h), launched at decode heights when the row's `chain` is set; so for
+ * every kernel below that takes it. */
+template <int HS, bool KF8, class CH>
 __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
+    if (CH::on) r4d_chain_wait();
     constexpr int DM = 128, EPB = 256 / HS;
     float* part = (float*)r4d_ds41_sparse_dyn;       /* [H][EPB], HS > 1 */
     /* The wave index through readfirstlane, so a wave's head slice (and its q) is provably uniform
@@ -338,6 +342,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
         }
         if (sub == 0 && j < a.C) srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== exact top-k by radix select
@@ -517,9 +522,11 @@ struct DsTopkKey {
     }
 };
 
+template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_kernel(DsTopkArgs a) {
     __shared__ DsSelShared s;
     __shared__ uint32_t cache[kDsCache];
+    if (CH::on) r4d_chain_wait();
     for (long m = blockIdx.x; m < a.M; m += gridDim.x) {
         const uint32_t n = (uint32_t)ds_topk_reach(a, m);
         const DsTopkKey get{ a.sc + m * a.sr, a.keep ? a.keep + m * a.kr : nullptr, a.scs, a.kcs, 0,
@@ -536,6 +543,7 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_kernel(DsTopkAr
                 });
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* The decode form over long rows. Stage 1: each (chunk, row) keeps its chunk's exact top-K as
@@ -548,9 +556,11 @@ struct DsSplitArgs {
     int nch, chunk;
 };
 
+template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split1_kernel(DsSplitArgs a) {
     __shared__ DsSelShared s;
     __shared__ uint32_t cache[kDsCache];
+    if (CH::on) r4d_chain_wait();
     const int c = blockIdx.x;
     const long m = blockIdx.y;
     const long j0 = (long)c * a.chunk;
@@ -568,6 +578,7 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split1_kernel(D
                              (unsigned long long)(uint32_t)(j0 + (long)i);
             },
             [&](uint32_t tot) { if (threadIdx.x == 0) *cnt = (int)tot; });
+    if (CH::on) r4d_chain_done();
 }
 
 struct DsCandKey {
@@ -579,9 +590,11 @@ struct DsCandKey {
     }
 };
 
+template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split2_kernel(DsSplitArgs a) {
     __shared__ DsSelShared s;
     __shared__ uint32_t cache[kDsCache];
+    if (CH::on) r4d_chain_wait();
     for (long m = blockIdx.x; m < a.t.M; m += gridDim.x) {
         const unsigned long long* cr = a.cand + m * a.nch * (long)a.t.K;
         const uint32_t n = (uint32_t)a.nch * (uint32_t)a.t.K;
@@ -600,6 +613,7 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split2_kernel(D
                 });
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ------------------------------------------------------------------ index_candidates */
@@ -632,9 +646,11 @@ struct DsBlockKey {
 
 static_assert(kDsSelThreads % 32 == 0, "index_candidates writes a wave's ballot as a keep word");
 
+template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_candidates_kernel(DsCandArgs a) {
     __shared__ DsSelShared s;
     __shared__ uint32_t cache[kDsCache];
+    if (CH::on) r4d_chain_wait();
     const long nb = ((long)a.C + a.block - 1) / a.block;
     for (long m = blockIdx.x; m < a.M; m += gridDim.x) {
         const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
@@ -656,6 +672,7 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_candidates_kernel(Ds
                 [&](uint32_t) {});
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== attn_sparse_sink */
@@ -694,10 +711,11 @@ __host__ __device__ constexpr long ds_attn_tile_off(int nkp, int hg) {
 
 /* Workgroup (d half, head group, row). LDS: the row's key pointers (null = no key), scores then p
  * [HG][nkp], max and den [HG], and the waves' transpose tiles. */
-template <int HG, int DS, bool LF8>
+template <int HG, int DS, bool LF8, class CH>
 __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a) {
     constexpr int D = kDsAttnD, NW = 8, DPT = D / DS / 256;
     static_assert(DPT == 1 || DPT == 2, "one or two columns a thread");
+    if (CH::on) r4d_chain_wait();
     const uint16_t** kp = (const uint16_t**)r4d_ds41_sparse_dyn;
     float* sp = (float*)(r4d_ds41_sparse_dyn + (long)a.nkp * 8);
     float* smx = sp + (long)HG * a.nkp;
@@ -872,6 +890,7 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
         }
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== attn_sparse_sink, decode band
@@ -1133,8 +1152,9 @@ __device__ __forceinline__ uint4 ds_tile_cvt(uint4 r, uint32_t s, int lc, bool f
     return f8 ? x : r;
 }
 
-template <int HG, int NT, int DPT, int P, bool PVD, bool LF8>
+template <int HG, int NT, int DPT, int P, bool PVD, bool LF8, class CH>
 __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
+    if (CH::on) r4d_chain_wait();
     constexpr int D = kDsAttnD, NW = NT / 32, NCG = D / DPT, TK = NT / 64;
     constexpr int NHP = (NT / NCG) < HG ? (NT / NCG) : HG;   /* head parts in PV */
     constexpr int HPT = HG / NHP;                           /* heads a PV thread */
@@ -1379,6 +1399,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
             }
         }
     }
+    if (CH::on) r4d_chain_done();
 }
 
 /* ================================================================== attn_sparse_sink on WMMA
@@ -1755,6 +1776,34 @@ int64_t topk_split_bytes(long rows, long C, long K) {
     return (int64_t)rows * nch * K * 8 + (int64_t)rows * nch * 4 + 16;
 }
 
+static_assert(sizeof(DsScoreArgs) <= RAD_CHAIN_KARG_OFF && sizeof(DsSplitArgs) <= RAD_CHAIN_KARG_OFF &&
+              sizeof(DsCandArgs) <= RAD_CHAIN_KARG_OFF && sizeof(DsAttnArgs) <= RAD_CHAIN_KARG_OFF,
+              "a chained kernel's arguments end below the engine's record");
+
+/* Whether a pass launches its chained form: the row's `chain` (the engine sets it on a row that
+ * rad_kernel_chain lists) at a chained launch's heights. */
+bool ds_chain(const RadArgs* a, long rows) {
+    return r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
+}
+
+template <class CH>
+int index_score_emit(RadStream stream, const DsScoreArgs& s, int HS, bool kf8, dim3 grid, uint32_t lds) {
+    if (kf8) {
+        switch (HS) {
+            case 1: return R4D_EMIT(stream, (ds41_index_score_kernel<1, true, CH>), grid, dim3(256), lds, s);
+            case 2: return R4D_EMIT(stream, (ds41_index_score_kernel<2, true, CH>), grid, dim3(256), lds, s);
+            case 4: return R4D_EMIT(stream, (ds41_index_score_kernel<4, true, CH>), grid, dim3(256), lds, s);
+            default: return R4D_EMIT(stream, (ds41_index_score_kernel<8, true, CH>), grid, dim3(256), lds, s);
+        }
+    }
+    switch (HS) {
+        case 1: return R4D_EMIT(stream, (ds41_index_score_kernel<1, false, CH>), grid, dim3(256), lds, s);
+        case 2: return R4D_EMIT(stream, (ds41_index_score_kernel<2, false, CH>), grid, dim3(256), lds, s);
+        case 4: return R4D_EMIT(stream, (ds41_index_score_kernel<4, false, CH>), grid, dim3(256), lds, s);
+        default: return R4D_EMIT(stream, (ds41_index_score_kernel<8, false, CH>), grid, dim3(256), lds, s);
+    }
+}
+
 int index_score_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
@@ -1848,20 +1897,8 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     const int epb = 256 / HS;
     const dim3 grid((unsigned)((s.C + epb - 1) / epb), gy);
     const uint32_t lds = HS > 1 ? (uint32_t)(H * epb * 4) : 0u;
-    if (kf8) {
-        switch (HS) {
-            case 1: return R4D_EMIT(stream, (ds41_index_score_kernel<1, true>), grid, dim3(256), lds, s);
-            case 2: return R4D_EMIT(stream, (ds41_index_score_kernel<2, true>), grid, dim3(256), lds, s);
-            case 4: return R4D_EMIT(stream, (ds41_index_score_kernel<4, true>), grid, dim3(256), lds, s);
-            default: return R4D_EMIT(stream, (ds41_index_score_kernel<8, true>), grid, dim3(256), lds, s);
-        }
-    }
-    switch (HS) {
-        case 1: return R4D_EMIT(stream, (ds41_index_score_kernel<1, false>), grid, dim3(256), lds, s);
-        case 2: return R4D_EMIT(stream, (ds41_index_score_kernel<2, false>), grid, dim3(256), lds, s);
-        case 4: return R4D_EMIT(stream, (ds41_index_score_kernel<4, false>), grid, dim3(256), lds, s);
-        default: return R4D_EMIT(stream, (ds41_index_score_kernel<8, false>), grid, dim3(256), lds, s);
-    }
+    if (ds_chain(a, s.M)) return index_score_emit<r4dchain>(stream, s, HS, kf8, grid, lds);
+    return index_score_emit<R4dUnchained>(stream, s, HS, kf8, grid, lds);
 }
 
 int index_candidates_body(const RadArgs* a, RadStream stream) {
@@ -1893,7 +1930,9 @@ int index_candidates_body(const RadArgs* a, RadStream stream) {
     c.KB = (int)(kb < INT_MAX ? kb : INT_MAX);
     c.ratio = (int)(ratio < INT_MAX ? ratio : INT_MAX);
     const unsigned g = (unsigned)(c.M < 65535 ? c.M : 65535);
-    return R4D_EMIT(stream, ds41_index_candidates_kernel, dim3(g), dim3(kDsSelThreads), 0, c);
+    if (ds_chain(a, c.M))
+        return R4D_EMIT(stream, ds41_index_candidates_kernel<r4dchain>, dim3(g), dim3(kDsSelThreads), 0, c);
+    return R4D_EMIT(stream, ds41_index_candidates_kernel<R4dUnchained>, dim3(g), dim3(kDsSelThreads), 0, c);
 }
 
 int index_topk_params(const RadArgs* a, long long* topk, long long* ratio) {
@@ -1945,6 +1984,7 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
     /* Few rows over a long row: chunks in parallel, then one merge a row. The same selection, so
      * the same bits, as the one-block-a-row kernel. */
     const int64_t need = t.M <= kDsSplitRows ? topk_split_bytes(t.M, t.C, t.K) : 0;
+    const bool chain = ds_chain(a, t.M);
     if (need > 0 && a->scratch && a->scratch_bytes >= need && aligned(a->scratch, 8)) {
         DsSplitArgs sp{};
         sp.t = t;
@@ -1952,38 +1992,40 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
         sp.nch = (t.C + kDsChunk - 1) / kDsChunk;
         sp.cand = (unsigned long long*)a->scratch;
         sp.cnt = (int*)((unsigned char*)a->scratch + (int64_t)t.M * sp.nch * t.K * 8);
-        const int rc = R4D_EMIT(stream, ds41_index_topk_split1_kernel,
-                                dim3((unsigned)sp.nch, (unsigned)t.M), dim3(kDsSelThreads), 0, sp);
+        const dim3 g1((unsigned)sp.nch, (unsigned)t.M), g2((unsigned)t.M), bl(kDsSelThreads);
+        const int rc = chain ? R4D_EMIT(stream, ds41_index_topk_split1_kernel<r4dchain>, g1, bl, 0, sp)
+                             : R4D_EMIT(stream, ds41_index_topk_split1_kernel<R4dUnchained>, g1, bl, 0, sp);
         if (rc != RAD_OK) return rc;
-        return R4D_EMIT(stream, ds41_index_topk_split2_kernel, dim3((unsigned)t.M),
-                        dim3(kDsSelThreads), 0, sp);
+        if (chain) return R4D_EMIT(stream, ds41_index_topk_split2_kernel<r4dchain>, g2, bl, 0, sp);
+        return R4D_EMIT(stream, ds41_index_topk_split2_kernel<R4dUnchained>, g2, bl, 0, sp);
     }
     const unsigned g = (unsigned)(t.M < 65535 ? t.M : 65535);
-    return R4D_EMIT(stream, ds41_index_topk_kernel, dim3(g), dim3(kDsSelThreads), 0, t);
+    if (chain) return R4D_EMIT(stream, ds41_index_topk_kernel<r4dchain>, dim3(g), dim3(kDsSelThreads), 0, t);
+    return R4D_EMIT(stream, ds41_index_topk_kernel<R4dUnchained>, dim3(g), dim3(kDsSelThreads), 0, t);
 }
 
-template <int HG, int DS, bool LF8>
+template <int HG, int DS, bool LF8, class CH>
 int attn_emit(RadStream stream, const DsAttnArgs& s, unsigned gz) {
     const uint32_t lds = (uint32_t)(ds_attn_tile_off(s.nkp, HG) + kDsTileBytes);
     const dim3 grid((unsigned)DS, (unsigned)((s.H + HG - 1) / HG), gz);
-    return R4D_EMIT(stream, (ds41_attn_sparse_sink_kernel<HG, DS, LF8>), grid, dim3(256), lds, s);
+    return R4D_EMIT(stream, (ds41_attn_sparse_sink_kernel<HG, DS, LF8, CH>), grid, dim3(256), lds, s);
 }
 
-template <int HG, int NT, int DPT, bool PVD, bool LF8>
+template <int HG, int NT, int DPT, bool PVD, bool LF8, class CH>
 int attn_dec_go(RadStream stream, const DsAttnArgs& s) {
     constexpr int P = 4;                                /* key tiles in flight in PV */
     const int nkq = (s.nk + 31) / 32 * 32;
     const long lds = ds_dec_lds(nkq, HG, PVD ? 0 : NT).total;
     if (lds > 65536) return RAD_E_UNSUPPORTED;
     const dim3 grid((unsigned)((s.H + HG - 1) / HG), (unsigned)s.M);
-    return R4D_EMIT(stream, (ds41_attn_dec_kernel<HG, NT, DPT, P, PVD, LF8>), grid, dim3(NT), (uint32_t)lds, s);
+    return R4D_EMIT(stream, (ds41_attn_dec_kernel<HG, NT, DPT, P, PVD, LF8, CH>), grid, dim3(NT), (uint32_t)lds, s);
 }
 
 /* The decode band's kernel. The form by how many (row, head) pairs the pass has, any choice giving
  * the same bits: a smaller head group for fewer pairs, a larger one as the pairs grow, each faster
  * at its band than the scalar kernel (by several times at one row). On an LDS refusal (long rows),
  * the next smaller form; the one-head form takes every row this op accepts. */
-template <bool LF8>
+template <bool LF8, class CH>
 int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
     if (s.M > 65535 || (s.H + 0L) > 65535L * 8) return RAD_E_UNSUPPORTED;
     const long hr = (long)s.M * s.H;
@@ -1998,21 +2040,21 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
         int rc = RAD_E_UNSUPPORTED;
         if constexpr (LF8) {
             switch (c) {
-                case 4: rc = attn_dec_go<8, 512, 2, false, true>(stream, s); break;
-                case 5: rc = attn_dec_go<4, 512, 2, false, true>(stream, s); break;
-                case 6: rc = attn_dec_go<2, 512, 2, false, true>(stream, s); break;
-                case 7: rc = attn_dec_go<1, 512, 2, false, true>(stream, s); break;
+                case 4: rc = attn_dec_go<8, 512, 2, false, true, CH>(stream, s); break;
+                case 5: rc = attn_dec_go<4, 512, 2, false, true, CH>(stream, s); break;
+                case 6: rc = attn_dec_go<2, 512, 2, false, true, CH>(stream, s); break;
+                case 7: rc = attn_dec_go<1, 512, 2, false, true, CH>(stream, s); break;
                 default: break;
             }
         } else {
             switch (c) {
-                case 0: rc = attn_dec_go<1, 1024, 2, true, false>(stream, s); break;
-                case 1: rc = attn_dec_go<2, 1024, 2, true, false>(stream, s); break;
-                case 2: rc = attn_dec_go<4, 1024, 2, true, false>(stream, s); break;
-                case 3: rc = attn_dec_go<8, 1024, 2, true, false>(stream, s); break;
-                case 4: rc = attn_dec_go<8, 512, 2, false, false>(stream, s); break;
-                case 5: rc = attn_dec_go<4, 512, 2, false, false>(stream, s); break;
-                case 6: rc = attn_dec_go<2, 512, 2, false, false>(stream, s); break;
+                case 0: rc = attn_dec_go<1, 1024, 2, true, false, CH>(stream, s); break;
+                case 1: rc = attn_dec_go<2, 1024, 2, true, false, CH>(stream, s); break;
+                case 2: rc = attn_dec_go<4, 1024, 2, true, false, CH>(stream, s); break;
+                case 3: rc = attn_dec_go<8, 1024, 2, true, false, CH>(stream, s); break;
+                case 4: rc = attn_dec_go<8, 512, 2, false, false, CH>(stream, s); break;
+                case 5: rc = attn_dec_go<4, 512, 2, false, false, CH>(stream, s); break;
+                case 6: rc = attn_dec_go<2, 512, 2, false, false, CH>(stream, s); break;
                 default: break;
             }
         }
@@ -2023,7 +2065,7 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
 }
 
 /* The scalar kernel's head group and d split by how many workgroups the rows give. */
-template <bool LF8>
+template <bool LF8, class CH>
 int attn_scalar_emit(RadStream stream, const DsAttnArgs& s) {
     const long rows = s.M;
     int HG = 8, DS = 1;
@@ -2033,15 +2075,24 @@ int attn_scalar_emit(RadStream stream, const DsAttnArgs& s) {
     if (ds_attn_tile_off(s.nkp, HG) + kDsTileBytes > 65536) return R4D_NO(RAD_E_UNSUPPORTED);
     const unsigned gz = (unsigned)(s.M < 65535 ? s.M : 65535);
     if (DS == 2) {
-        if (HG == 2) return attn_emit<2, 2, LF8>(stream, s, gz);
-        return attn_emit<1, 2, LF8>(stream, s, gz);
+        if (HG == 2) return attn_emit<2, 2, LF8, CH>(stream, s, gz);
+        return attn_emit<1, 2, LF8, CH>(stream, s, gz);
     }
     switch (HG) {
-        case 8: return attn_emit<8, 1, LF8>(stream, s, gz);
-        case 4: return attn_emit<4, 1, LF8>(stream, s, gz);
-        case 2: return attn_emit<2, 1, LF8>(stream, s, gz);
-        default: return attn_emit<1, 1, LF8>(stream, s, gz);
+        case 8: return attn_emit<8, 1, LF8, CH>(stream, s, gz);
+        case 4: return attn_emit<4, 1, LF8, CH>(stream, s, gz);
+        case 2: return attn_emit<2, 1, LF8, CH>(stream, s, gz);
+        default: return attn_emit<1, 1, LF8, CH>(stream, s, gz);
     }
+}
+
+template <class CH>
+int attn_go(RadStream stream, const DsAttnArgs& s, bool lf8) {
+    if (s.M <= kWmRows) {
+        const int rc = lf8 ? attn_dec_emit<true, CH>(stream, s) : attn_dec_emit<false, CH>(stream, s);
+        if (rc != RAD_E_UNSUPPORTED) return rc;
+    }
+    return lf8 ? attn_scalar_emit<true, CH>(stream, s) : attn_scalar_emit<false, CH>(stream, s);
 }
 
 int attn_body(const RadArgs* a, RadStream stream) {
@@ -2151,12 +2202,7 @@ int attn_body(const RadArgs* a, RadStream stream) {
     }
     /* Head group and d split by how many workgroups the rows give. Every choice sums each output
      * in the same order, so the bits do not depend on it. */
-    const long rows = s.M;
-    if (rows <= kWmRows) {
-        const int rc = lf8 ? attn_dec_emit<true>(stream, s) : attn_dec_emit<false>(stream, s);
-        if (rc != RAD_E_UNSUPPORTED) return rc;
-    }
-    return lf8 ? attn_scalar_emit<true>(stream, s) : attn_scalar_emit<false>(stream, s);
+    return ds_chain(a, s.M) ? attn_go<r4dchain>(stream, s, lf8) : attn_go<R4dUnchained>(stream, s, lf8);
 }
 
 }  // namespace

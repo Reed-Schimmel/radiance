@@ -40,6 +40,7 @@ constexpr int64_t kMaxMib = INT64_MAX / (1 << 20);
 const char* const kServerKeys[] = {
     "host", "port", "api-key", "api-key-env", "allow-host", "trusted-proxy", "http-threads",
     "read-timeout", "write-timeout", "keep-alive-timeout", "max-body-mib", "retry-after", "no-cors",
+    "DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey",
     "live", "radiance-home", "kernels", "download-dir", "proceed-with-incompatible-configuration",
     "debug-accept-reference-kernels",
 };
@@ -865,6 +866,44 @@ int Reader::run(FleetConfig* out) {
             if (const ModelEntry* me = out->find(m); !me || me->name != m)
                 return fail(doc, "models." + v.name + ".pool names '" + m +
                                  "', which is not a model id");
+
+    /* Disaggregated prefill: prefill-model may name another real model or a virtual pool of
+     * data-parallel prefill replicas in the same fleet. */
+    for (const ModelEntry& e : out->models) {
+        if (e.cfg.prefill_model.empty()) continue;
+        std::vector<const ModelEntry*> targets;
+        if (const ModelEntry* pe = out->find(e.cfg.prefill_model)) {
+            targets.push_back(pe);
+        } else {
+            const VirtualEntry* ve = nullptr;
+            for (const VirtualEntry& v : out->virtuals) {
+                if (v.name == e.cfg.prefill_model) { ve = &v; break; }
+                for (const std::string& a : v.aliases)
+                    if (a == e.cfg.prefill_model) { ve = &v; break; }
+                if (ve) break;
+            }
+            if (!ve)
+                return fail(doc, "models." + e.name + ".prefill-model names '" +
+                                 e.cfg.prefill_model +
+                                 "', which is neither a model id nor a virtual pool");
+            for (const std::string& m : ve->members)
+                if (const ModelEntry* me = out->find(m)) targets.push_back(me);
+        }
+        for (const ModelEntry* pe : targets) {
+            if (pe == &e)
+                return fail(doc, "models." + e.name + ".prefill-model cannot name itself");
+            if (pe->cfg.handoff_pool_mib <= 0)
+                RAD_WARN("models.%s.prefill-model names '%s', which has no handoff-pool-mib "
+                         "configured; prompts will be computed on '%s' instead",
+                         e.name.c_str(), pe->name.c_str(), e.name.c_str());
+            if (pe->cfg.max_ctx > 0 && e.cfg.max_ctx > 0 && pe->cfg.max_ctx < e.cfg.max_ctx)
+                RAD_WARN("models.%s.prefill-model '%s' has max-model-len %lld, smaller than "
+                         "'%s''s %lld; prompts past %lld tokens will fall back to '%s'",
+                         e.name.c_str(), pe->name.c_str(), (long long)pe->cfg.max_ctx,
+                         e.name.c_str(), (long long)e.cfg.max_ctx, (long long)pe->cfg.max_ctx,
+                         e.name.c_str());
+        }
+    }
     return RAD_OK;
 }
 

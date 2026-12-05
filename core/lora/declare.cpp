@@ -198,11 +198,13 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
         LoraPool& lp = P.lora_pools[p];
         lp.weight = pool_weights[p];
         lp.R = first->R; lp.K = first->K_r; lp.N = first->N_r; lp.S = S;
-        const int64_t sa[3] = { S, lp.R, lp.K }, sb[3] = { S, lp.N, lp.R }, ss[2] = { S, lp.N };
-        lp.a     = decl_persist(b, "lora." + lp.weight + ".a", RAD_BF16, 3, sa);
-        lp.b     = decl_persist(b, "lora." + lp.weight + ".b", RAD_BF16, 3, sb);
-        lp.scale = decl_persist(b, "lora." + lp.weight + ".scale", RAD_F32, 2, ss);
-        if (!lp.a || !lp.b || !lp.scale) {
+        const int64_t sa[3] = { S, lp.R, lp.K }, sb[3] = { S, lp.N, lp.R };
+        const int64_t ss[2] = { S, lp.N }, sr[2] = { S, lp.R };
+        lp.a       = decl_persist(b, "lora." + lp.weight + ".a", RAD_BF16, 3, sa);
+        lp.b       = decl_persist(b, "lora." + lp.weight + ".b", RAD_BF16, 3, sb);
+        lp.scale   = decl_persist(b, "lora." + lp.weight + ".scale", RAD_F32, 2, ss);
+        lp.r_scale = decl_persist(b, "lora." + lp.weight + ".r_scale", RAD_F32, 2, sr);
+        if (!lp.a || !lp.b || !lp.scale || !lp.r_scale) {
             RAD_ERR("lora: could not declare the pools of '%s'", lp.weight.c_str());
             return RAD_E_STATE;
         }
@@ -222,7 +224,8 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
      * arena plan (and with it what is left for weights and the KV cache) holds them. */
     if (d.sites_out) {
         int64_t slot_bytes = 0;
-        for (const LoraPool& p : P.lora_pools) slot_bytes += 2 * p.R * p.K + 2 * p.N * p.R + 4 * p.N;
+        for (const LoraPool& p : P.lora_pools)
+            slot_bytes += 2 * p.R * p.K + 2 * p.N * p.R + 4 * p.N + 4 * p.R;
         RAD_INFO("lora: %zu weights carry adapters, %d slots of rank %d, %s a slot on this rank, "
                  "%s in all (--max-loras, --max-lora-rank)", P.lora_pools.size(), S, max_rank,
                  humanb(slot_bytes).c_str(), humanb(slot_bytes * S).c_str());

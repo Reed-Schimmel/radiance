@@ -143,6 +143,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * the fleet, which keeps the headroom and knows what the other models hold. The grant is the
      * card as far as this split is concerned: nothing in it is already held, and no headroom comes
      * out of it. It must be free now; the fleet made room before granting it. */
+    const int64_t phys_cap = b.capacity;
     const bool claimed = b.capacity > 0 && cfg.vram_claim > 0;
     if (claimed) {
         if (cfg.vram_claim > freeb) {
@@ -253,14 +254,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     }
 
     /* ---- the static weights come off the top, as a floor ------------------------------------ */
+    const int64_t want_statics = b.statics;
     b.statics = std::min(b.statics, b.claimable);
-    if (b.statics >= b.claimable && b.claimable > 0) {
+    if (want_statics >= b.claimable && b.claimable > 0) {
         /* Not fatal: the planner demotes what does not fit and the model serves slowly. Warn so
          * the slowdown is explained at startup. */
         if (log) RAD_WARN("the static (non-expert) weights alone want %s of the %s this card can "
                           "give, so every expert streams from host memory and the KV cache gets "
                           "nothing; use more cards or a smaller --max-num-batched-tokens",
-                          humanb(b.statics).c_str(), humanb(b.claimable).c_str());
+                          humanb(want_statics).c_str(), humanb(b.claimable).c_str());
     }
     /* An explicit --placement layer_offload keeps one --max-model-len sequence's cache ahead of the
      * static weights: the planner spills the layers that no longer fit to the pinned host pool and
@@ -418,6 +420,11 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * whole MiB a pool short of its own context. */
     if (b.kv_ceiling > 0 && b.kv >= b.kv_ceiling && cfg.vram_kv_mib * kMiB < b.kv_ceiling)
         cfg.vram_kv_mib = to_mib_up(b.kv_ceiling);
+    /* A model with no KV groups (image/video generator in joint layout) still needs a 1 MiB KV
+     * pool from headroom, since Pools::configure treats 0 MiB as an unresolved split and
+     * KVManager::carve_into requires budget_bytes > fixed (0). */
+    if (kv_one == 0 && b.kv_ceiling == 0 && cfg.vram_kv_mib <= 0)
+        cfg.vram_kv_mib = 1;
 
     /* The report: every term in the order spent. `unclaimed` includes what to_mib truncated,
      * which stays beside the headroom. */
@@ -425,9 +432,13 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     const int64_t unclaimed = b.capacity - b.already_held - b.drift - b.arena - b.staging - b.queues -
                               b.prefetch - b.host_pinned - b.stage - granted;
     const double  ela       = b.elastic > 0 ? (double)b.elastic : 1.0;
+    const std::string cap_line = claimed
+        ? fmt("  fleet claim        %10s   (of %s card total; flex grows into free VRAM)\n",
+              humanb(b.capacity).c_str(), humanb(phys_cap).c_str())
+        : fmt("  card total         %10s\n", humanb(b.capacity).c_str());
     b.report = fmt(
         "VRAM budget, per card:\n"
-        "  card total         %10s\n"
+        "%s"
         "  already held       %10s   measured: driver context, code objects, anything else resident\n"
         "  driver drift       %10s   what that moves by after it is read: kept free\n"
         "  activation arena   %10s   computed from the buffer plan\n"
@@ -450,7 +461,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         "  vram_kv            %10s   %s\n"
         "  unclaimed          %10s   the headroom, the unusable above, and what MiB rounding\n"
         "                                  could not place\n",
-        humanb(b.capacity).c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
+        cap_line.c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
         humanb(b.arena).c_str(), humanb(b.staging).c_str(),
         humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(), humanb(b.prefetch).c_str(),
         shared ? "left to the host" : cfg.card_headroom_mib.empty()
@@ -523,7 +534,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     /* Resident weights that fill everything the card gives after the arena leave the cache
      * nothing; with experts the planner streams them instead, so this is a model whose fixed
      * weights alone fill the card. */
-    if (cfg.vram_kv_mib <= 0 && kv_one > 0) {
+    if (cfg.vram_kv_mib <= 0 && (kv_one > 0 || (b.kv_ceiling > 0 && b.statics >= b.claimable))) {
         b.report += fmt(
             "The KV cache gets nothing: the static weights take all %s the card can give after the "
             "activation arena (%s) and the fixed costs. Keep fewer weights on the card (--placement "
@@ -648,6 +659,51 @@ bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64
         if (!progressed) break;
     }
     return true;
+}
+
+int64_t vram_budget_host_pool_headroom(const std::vector<int64_t>& overflow_mib,
+                                       const std::vector<int64_t>& donor_cap_mib,
+                                       int64_t total_host_mib, std::vector<int64_t>* host_mib) {
+    if (!host_mib || host_mib->size() != overflow_mib.size() ||
+        donor_cap_mib.size() != overflow_mib.size() || total_host_mib <= 0)
+        return 0;
+    const size_t n = overflow_mib.size();
+    int64_t sum = 0, over_sum = 0, cap_sum = 0;
+    std::vector<int64_t> cap(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        sum += std::max<int64_t>(0, (*host_mib)[i]);
+        if (overflow_mib[i] > 0 && donor_cap_mib[i] > 0) {
+            cap[i] = donor_cap_mib[i];
+            over_sum += overflow_mib[i];
+            cap_sum += cap[i];
+        }
+    }
+    const int64_t spare = std::min(total_host_mib - sum, cap_sum);
+    if (spare <= 0 || over_sum <= 0) return 0;
+
+    int64_t given = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (cap[i] <= 0) continue;
+        const int64_t add = std::min(cap[i], (int64_t)(((__int128)spare * overflow_mib[i]) / over_sum));
+        (*host_mib)[i] += add;
+        cap[i] -= add;
+        given += add;
+    }
+    int64_t rem = spare - given;
+    while (rem > 0) {
+        bool progressed = false;
+        for (size_t i = 0; i < n && rem > 0; ++i) {
+            if (cap[i] > 0) {
+                ++(*host_mib)[i];
+                --cap[i];
+                ++given;
+                --rem;
+                progressed = true;
+            }
+        }
+        if (!progressed) break;
+    }
+    return given;
 }
 
 }  /* namespace rad */

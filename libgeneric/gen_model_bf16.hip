@@ -257,20 +257,24 @@ __global__ __launch_bounds__(THR) void add_rmsnorm_kernel(
 // ref_rmsnorm_p: y = x * rsqrt(mean(x^2) + eps), rmsnorm with no gain. Gemma's attention applies
 // it to V (llama.cpp's ggml_rms_norm(V, eps)), which has no checkpoint gain. Accumulates exactly as
 // rmsnorm does, so the two agree bit for bit where rmsnorm's gain is one.
+template <class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void rmsnorm_p_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
     uint32_t n, float eps, uint32_t x_ld, uint32_t y_ld, uint32_t M) {
+    if (CH::on) gen_chain_wait_vec();
     __shared__ float lds[kThreads / kWave];
     const uint32_t m = blockIdx.x;
-    if (m >= M) return;   // a row the launch added past the full-card cliff (gen_cliff_rows)
-    const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
-    uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
-    float ss = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n; i += kThreads) { const float v = bf16_to_f32(xr[i]); ss += v * v; }
-    ss = block_sum<kThreads / kWave>(ss, lds);
-    const float s = rsqrtf(ss / (float)n + eps);
-    for (uint32_t i = threadIdx.x; i < n; i += kThreads)
-        yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * s);
+    if (m < M) {   // a row the launch added past the full-card cliff (gen_cliff_rows)
+        const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
+        uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
+        float ss = 0.0f;
+        for (uint32_t i = threadIdx.x; i < n; i += kThreads) { const float v = bf16_to_f32(xr[i]); ss += v * v; }
+        ss = block_sum<kThreads / kWave>(ss, lds);
+        const float s = rsqrtf(ss / (float)n + eps);
+        for (uint32_t i = threadIdx.x; i < n; i += kThreads)
+            yr[i] = f32_to_bf16(bf16_to_f32(xr[i]) * s);
+    }
+    if (CH::on) gen_chain_done();
 }
 
 // ---------------------------------------------------------------------------- add / mul
@@ -303,10 +307,12 @@ __global__ __launch_bounds__(kThreads) void binary_kernel(
 // broadcast rule and `div`. Flat over the M x n extent: a vocoder's last stages are a few channels
 // over a million rows, which a workgroup a row would leave mostly idle. `y` may be `a` (an
 // in-place residual): each element is read before it is written, by the same thread.
+template <class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
     const float* __restrict__ a, const float* __restrict__ b, float* y, uint32_t n,
     uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul, uint32_t b_step, float div,
     uint64_t total) {
+    if (CH::on) gen_chain_wait_vec();
     for (uint64_t t = (uint64_t)blockIdx.x * kThreads + threadIdx.x; t < total;
          t += (uint64_t)gridDim.x * kThreads) {
         const uint64_t m = t / n;
@@ -316,6 +322,7 @@ __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
         if (div != 1.0f) r = r / div;
         y[m * y_ld + i] = r;
     }
+    if (CH::on) gen_chain_done();
 }
 
 // ref_add / ref_mul over int32 (a drafter's ids and positions), computed as libref computes them:
@@ -421,11 +428,12 @@ static __device__ __forceinline__ void multimax_st(uint16_t* p, uint32_t i, floa
     p[i] = f32_to_bf16(v);
 }
 
-template <class T>
+template <class T, class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void multimax_kernel(
     const T* x, const void* __restrict__ r_ptr, uint32_t r_dt,
     const void* __restrict__ t_ptr, uint32_t t_dt,
     T* y, uint32_t n, uint32_t x_ld, uint32_t y_ld) {
+    if (CH::on) gen_chain_wait_vec();
     auto ld4 = [](const void* p, uint32_t dt, int i) -> float {
         return dt == RAD_F32 ? ((const float*)p)[i] : bf16_to_f32(((const uint16_t*)p)[i]);
     };
@@ -444,6 +452,7 @@ __global__ __launch_bounds__(kThreads) void multimax_kernel(
         const float d3 = fmaxf(0.0f, v - r3);
         multimax_st(yr, i, v + t0 * d0 + t1 * d1 + t2 * d2 * d2 + t3 * d3 * d3);
     }
+    if (CH::on) gen_chain_done();
 }
 
 // ---------------------------------------------------------------------------- scale
@@ -736,16 +745,22 @@ static int rmsnorm_mult_launch(long x, long w, long y, int M, int n, float eps, 
     }));
 }
 
-extern "C" int gen_rmsnorm_p_bf16(long x, long y, int M, int n, float eps,
-                                  int x_ld, int y_ld, long stream) {
+static int rmsnorm_p_bf16_emit(long x, long y, int M, int n, float eps,
+                               int x_ld, int y_ld, long stream, bool chain) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!x_ld) x_ld = n;
     if (!y_ld) y_ld = n;
-    return emit_rc(gen_emit((RadStream)(uintptr_t)stream, rmsnorm_p_kernel,
+    return emit_rc(gen_emit((RadStream)(uintptr_t)stream,
+                            chain ? rmsnorm_p_kernel<r4dchain> : rmsnorm_p_kernel<GenUnchained>,
                             dim3(gen_cliff_rows((uint32_t)M, 1, kThreads / kWave)), dim3(kThreads),
                             0, (const uint16_t*)x, (uint16_t*)y, (uint32_t)n, eps, (uint32_t)x_ld,
                             (uint32_t)y_ld, (uint32_t)M));
+}
+
+extern "C" int gen_rmsnorm_p_bf16(long x, long y, int M, int n, float eps,
+                                  int x_ld, int y_ld, long stream) {
+    return rmsnorm_p_bf16_emit(x, y, M, n, eps, x_ld, y_ld, stream, false);
 }
 
 static int binary_bf16_emit(long a, long b, long y, int M, int n, int op, int a_ld, int b_ld,
@@ -1179,8 +1194,9 @@ extern "C" int gen_rad_rmsnorm_p(const RadArgs* a, RadStream s) {
     long long M, n, x_ld, y_ld;
     GEN_NEED(rad_xy_rows(a, x, y, x, true, &M, &n, &x_ld, &y_ld));
     const float eps = (float)gen_getf(a, "eps", 1e-6);
-    return gen_rmsnorm_p_bf16(gen_addr(x), gen_addr(y), (int)M, (int)n, eps, (int)x_ld, (int)y_ld,
-                              (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
+    return rmsnorm_p_bf16_emit(gen_addr(x), gen_addr(y), (int)M, (int)n, eps, (int)x_ld, (int)y_ld,
+                               (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ add / mul */
@@ -1209,10 +1225,12 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
     if (i32 || f32) {
         const uint64_t total = (uint64_t)M * (uint64_t)n;
         const dim3 grid((uint32_t)std::min<uint64_t>((total + kThreads - 1) / kThreads, 65536u));
+        const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
         return i32 ? gen_emit(s, binary_i32_kernel, grid, dim3(kThreads), 0, (const int32_t*)A->data,
                               (const int32_t*)B->data, (int32_t*)Y->data, (uint32_t)n, (uint32_t)a_ld,
                               (uint32_t)b_ld, (uint32_t)y_ld, mul, (float)div, total)
-                   : gen_emit(s, binary_f32_kernel, grid, dim3(kThreads), 0, (const float*)A->data,
+                   : gen_emit(s, chain ? binary_f32_kernel<r4dchain> : binary_f32_kernel<GenUnchained>,
+                              grid, dim3(kThreads), 0, (const float*)A->data,
                               (const float*)B->data, (float*)Y->data, (uint32_t)n, (uint32_t)a_ld,
                               (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u, (float)div, total);
     }
@@ -1323,11 +1341,14 @@ extern "C" int gen_rad_multimax(const RadArgs* a, RadStream s) {
     long long M, n, x_ld, y_ld;
     GEN_NEED(rad_xy_rows(a, x, y, y, true, &M, &n, &x_ld, &y_ld));
     const dim3 grid((uint32_t)M, softcap_blocks_per_row((int)n));
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return leg_f32
-        ? gen_emit(s, multimax_kernel<float>, grid, dim3(kThreads), 0, (const float*)x->data,
+        ? gen_emit(s, chain ? multimax_kernel<float, r4dchain> : multimax_kernel<float, GenUnchained>,
+                   grid, dim3(kThreads), 0, (const float*)x->data,
                    r->data, r->dtype, t->data, t->dtype, (float*)y->data, (uint32_t)n,
                    (uint32_t)x_ld, (uint32_t)y_ld)
-        : gen_emit(s, multimax_kernel<uint16_t>, grid, dim3(kThreads), 0, (const uint16_t*)x->data,
+        : gen_emit(s, chain ? multimax_kernel<uint16_t, r4dchain> : multimax_kernel<uint16_t, GenUnchained>,
+                   grid, dim3(kThreads), 0, (const uint16_t*)x->data,
                    r->data, r->dtype, t->data, t->dtype, (uint16_t*)y->data, (uint32_t)n,
                    (uint32_t)x_ld, (uint32_t)y_ld);
 }

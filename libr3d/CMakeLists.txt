@@ -199,7 +199,10 @@ endforeach()
 # These kernels use the gfx11 wave32 instructions shared by RDNA3 and Strix Halo.
 # Compile the same sources for this target so their attention and norm stay in sync.
 list(APPEND R3D_SRC
-  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_gen.hip")
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_gen.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_dense_bf16.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_conv2d_nhwc.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_lora_bf16.hip")
 
 # The host sources are declaration only: the row table and the operand descriptions. They are pure
 # host C++ that includes neither r3d.h nor hip_runtime.h, so the tables compile and can be inspected

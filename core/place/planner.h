@@ -79,6 +79,9 @@ struct MoveUnit {
     Site    site = Site::Device;
     int32_t slab_slot = -1;
     bool    movable = false;     /* may the heat engine relocate it after load */
+    bool    copy = false;        /* copyless-residents: the pinned pool funded this unit's host
+                                  * copy, so its demotion is a drop. Unfunded units keep full
+                                  * residency but demote the classic way (D2H, donor first). */
     bool    pinned = false;      /* a decode-hot resident --expert-pin-top kept: heat never demotes it */
     bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's,
                                   * the encoder tower's or the draft head's experts' */

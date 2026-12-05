@@ -1,24 +1,29 @@
-// r4d_kv_i4r.h - the rotated int4 KV cache (kv-cache-dtype i4r) on the device: the store's
-// rotate-and-quantise of one head in one wave, and the two transforms an attention over the cache
-// applies once a (token, head) row: the query's rotation and the output's un-rotation.
+// r4d_kv_i4r.h - the rotated KV caches (kv-cache-dtype i4r, i6r) on the device: the store's
+// rotate-and-quantise of one head in one wave, and the two transforms a reader applies once a
+// query half and once an output half.
 //
-// The format is abi/rad_kv_i4r.h's: y = H D x / sqrt(HD), sixteen-level midrise codes against one
-// f16 scale, the scale the least-error of sixteen clipping candidates. rad_kv_i4r_quant fixes every
-// rounding and the order of every sum; r4d_i4r_quant below reproduces them, so the store writes
-// libref's bytes (r4d_selftest holds it to that, byte for byte):
+// The format is abi/rad_kv_i4r.h's: y = H D x / sqrt(HD) at 4 or 6 bits, a midrise code against
+// one f16 scale, the scale the least-error of sixteen clipping candidates. rad_kvr_quant fixes
+// every rounding and the order of every sum; quant<> below reproduces them, so a store built on
+// it writes the host codec's bytes (tests/r4d_emu/test_kvi6r holds the int6 store to
+// rad_kvr_put_rot byte for byte, as r4d_selftest holds the int4 one):
 //
 //   - lane l holds elements l*VPL .. l*VPL + VPL - 1 (VPL = HD / 32), r4d_fwht_wave's map, whose
 //     stages run by ascending stride as rad_kv_i4r_wht's do; a butterfly's two results are the
 //     same bits on either side of a lane exchange;
 //   - the normalisation is one f32 multiply by the host's 1 / sqrtf(HD), passed in;
-//   - a candidate's error is fmaf(c + 0.5, s, -y) squared and added by fmaf in element order within
-//     the lane, then summed over lanes by an xor butterfly 1, 2, 4, 8, 16 (r4d_wave_sum runs it the
-//     other way, so it is not used here); every lane then holds the same total;
+//   - a candidate's error is fmaf(c + 0.5, s, -y) squared and added by fmaf in element order
+//     within the lane, then summed over lanes by an xor butterfly 1, 2, 4, 8, 16 (r4d_wave_sum
+//     runs it the other way, so it is not used here); every lane then holds the same total;
 //   - the scale is f32 -> f16 round-to-nearest-even, its reciprocal one IEEE division, a code
-//     floor(y * inv) clamped to -8..7.
+//     floor(y * inv) clamped to -8..7 at 4 bits and -32..31 at 6.
 //
 // The sign table is abi/rad_kv_i4r.h's RAD_KV_I4R_SIGNS, restated as a constant the device code
-// can index; the selftest's byte equality checks the two agree.
+// can index; the byte equality test is what checks the two agree.
+//
+// A reader holds one half of a latent per sixteen lanes, sixteen contiguous values a lane (the
+// attention map below), where the store holds a whole head per wave, VPL a lane. Both are the
+// same transform: r4d_fwht.h shows why any (VPL, LPG) with the same product gives the same bits.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -311,6 +316,74 @@ __device__ __forceinline__ void unrot_wave(float (&v)[HD / 32], int lane) {
 #pragma unroll
     for (int j = 0; j < VPL; ++j) v[j] = v[j] * nrm;
     flip<VPL>(v, sign_bits(lane * VPL, VPL));
+}
+
+// ---- the reader -------------------------------------------------------------------------------
+//
+// A latent of 512 is two 256-wide halves, each rotated on its own and coded against its own scale;
+// an attention over it holds one half per sixteen lanes, sixteen contiguous values a lane, so a
+// lane's columns are `16 * (lane & 15)` .. + 15 of latent half `lane >> 4`. A 6-bit row puts a
+// half's nibbles in bytes [half * HD/2, half * HD/2 + HD/2) and its high pairs in
+// [HD + half * HD/4, + HD/4), a dword a sixteen-element chunk (rad_kvr_hi_byte / _shift), so a
+// lane reads two nibble dwords and one high-pair dword.
+//
+// Sixteen contiguous elements of a 6-bit half from its two nibble dwords and the chunk's high-pair
+// dword, as rad_kvr_level's value: ((float)c + 0.5f) * s, one rounding.
+__device__ __forceinline__ void get6x16(uint32_t lo0, uint32_t lo1, uint32_t hb, float s,
+                                        float (&v)[16]) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int sh = 8 * (j >> 1) + 2 * (j & 1);
+        const uint32_t u0 = ((lo0 >> (4 * j)) & 15u) | (((hb >> sh) & 3u) << 4);
+        const uint32_t u1 = ((lo1 >> (4 * j)) & 15u) | (((hb >> (sh + 4)) & 3u) << 4);
+        v[j]     = ((float)(u0 >= 32u ? (int)u0 - 64 : (int)u0) + 0.5f) * s;
+        v[8 + j] = ((float)(u1 >= 32u ? (int)u1 - 64 : (int)u1) + 0.5f) * s;
+    }
+}
+
+// y = R x (rad_kv_i4r_fwd) for a block held VPL values a lane over LPG lanes, lane-major, in
+// place; `nrm` is 1 / sqrt(VPL * LPG) as f32 (rad_kv_i4r_norm).
+template <int VPL, int LPG>
+__device__ __forceinline__ void rot_on(float (&v)[VPL], int lane, float nrm) {
+    flip<VPL>(v, sign_bits((lane & (LPG - 1)) * VPL, VPL));
+    r4d_fwht_part<VPL, LPG>(v, lane);
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) v[j] = v[j] * nrm;
+}
+// x = R^T y for the same block (rad_kv_i4r_inv: transform, normalise, flip).
+template <int VPL, int LPG>
+__device__ __forceinline__ void unrot_on(float (&v)[VPL], int lane, float nrm) {
+    r4d_fwht_part<VPL, LPG>(v, lane);
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) v[j] = v[j] * nrm;
+    flip<VPL>(v, sign_bits((lane & (LPG - 1)) * VPL, VPL));
+}
+// The same two transforms under a per-lane bit (`on`): `mask` is the wave's RADIANCE_KV_I4R_ROTATE
+// value, and 3 -- the deployment -- runs the plain path above. Any other mask may rotate one block
+// of a wave and not another (the switch's two bits are K's and V's), so the wave-wide stages run
+// either way and the result is selected per lane: diverging a wave at a lane exchange is undefined.
+template <int VPL, int LPG>
+__device__ __forceinline__ void rot_half(float (&v)[VPL], int lane, float nrm, int mask, int on) {
+    if (mask == 3) { rot_on<VPL, LPG>(v, lane, nrm); return; }
+    float x[VPL];
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) x[j] = v[j];
+    flip<VPL>(v, on ? sign_bits((lane & (LPG - 1)) * VPL, VPL) : 0u);
+    r4d_fwht_part<VPL, LPG>(v, lane);
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) v[j] = on ? v[j] * nrm : x[j];
+}
+template <int VPL, int LPG>
+__device__ __forceinline__ void unrot_half(float (&v)[VPL], int lane, float nrm, int mask, int on) {
+    if (mask == 3) { unrot_on<VPL, LPG>(v, lane, nrm); return; }
+    float x[VPL];
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) x[j] = v[j];
+    r4d_fwht_part<VPL, LPG>(v, lane);
+    for (int j = 0; j < VPL; ++j) v[j] = v[j] * nrm;
+    flip<VPL>(v, on ? sign_bits((lane & (LPG - 1)) * VPL, VPL) : 0u);
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) v[j] = on ? v[j] : x[j];
 }
 
 }  // namespace r4d_i4r

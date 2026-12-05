@@ -369,8 +369,11 @@ TEST(every_shipped_recipe_compiles_and_its_grids_are_accepted) {
     const std::string saved = old ? old : "";
     const char* old_mtp = std::getenv("MTP_CALIB");
     const std::string saved_mtp = old_mtp ? old_mtp : "";
+    const char* old_exp = std::getenv("EXPCALIB");
+    const std::string saved_exp = old_exp ? old_exp : "";
     setenv("CALIB", calib.path.c_str(), 1);
     setenv("MTP_CALIB", calib.path.c_str(), 1);
+    setenv("EXPCALIB", calib.path.c_str(), 1);
 
     int files = 0, rules = 0;
     std::error_code ec;
@@ -425,6 +428,7 @@ TEST(every_shipped_recipe_compiles_and_its_grids_are_accepted) {
     std::filesystem::current_path(cwd, ec);
     if (old) setenv("CALIB", saved.c_str(), 1); else unsetenv("CALIB");
     if (old_mtp) setenv("MTP_CALIB", saved_mtp.c_str(), 1); else unsetenv("MTP_CALIB");
+    if (old_exp) setenv("EXPCALIB", saved_exp.c_str(), 1); else unsetenv("EXPCALIB");
 }
 
 /* ------------------------------------------------------------------ GPTQ against the textbook

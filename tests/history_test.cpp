@@ -215,6 +215,35 @@ TEST(expert_hits_and_moves_need_a_tiered_model) {
     CHECK_EQ(of(r, "expIn"), 2.0);
 }
 
+/* KV given up a second, from /stats `kv_dropped`: one band per tier lost from, `dead` apart from
+ * whichever tier lost it, moves to the host apart from losses; a counter that went back is no
+ * negative rate. Snapshots by why. Without the objects, no figures. */
+TEST(kv_drops_are_rates_by_where_they_went_and_dead_is_its_own_band) {
+    json a = stats(7, 100, 2.2e9, 10), b = stats(7, 150, 3.3e9, 10);
+    CHECK(!has(History::model_row(b, &a, 1.0), "dropVram"));
+    auto drops = [](double vp, double vd, double th, double hp, double hd, double run, double hit) {
+        return json{ { "vram", { { "pressure", vp }, { "reserve", 0 }, { "dead", vd } } },
+                     { "vram_to_host", { { "pressure", th }, { "ttl", th } } },
+                     { "host", { { "pressure", hp }, { "dead", hd } } },
+                     { "running", { { "preempt", run } } },
+                     { "hit", { { "no_snapshot", hit } } } };
+    };
+    a["kv_dropped"] = drops(100, 10, 50, 0, 0, 0, 1000);
+    b["kv_dropped"] = drops(300, 50, 150, 40, 20, 64, 900);   /* `hit` went back */
+    a["snapshots_dropped"] = { { "retention", 1 }, { "store_full", 0 }, { "ttl", 0 }, { "release", 0 }, { "dead", 0 } };
+    b["snapshots_dropped"] = { { "retention", 3 }, { "store_full", 0 }, { "ttl", 0 }, { "release", 0 }, { "dead", 4 } };
+    const History::Row r = History::model_row(b, &a, 2.0);
+    CHECK_EQ(of(r, "dropVram"), 100.0);
+    CHECK_EQ(of(r, "dropDead"), 30.0);      /* (40 from VRAM + 20 from the host) / 2 s */
+    CHECK_EQ(of(r, "dropHost"), 20.0);
+    CHECK_EQ(of(r, "dropToHost"), 100.0);   /* every why of the move */
+    CHECK_EQ(of(r, "dropRun"), 32.0);
+    CHECK_EQ(of(r, "dropHit"), 0.0);
+    CHECK_EQ(of(r, "snapRet"), 1.0);
+    CHECK_EQ(of(r, "snapDead"), 2.0);
+    CHECK_EQ(of(r, "snapFull"), 0.0);
+}
+
 TEST(the_fleet_row_holds_telemetry_states_and_bytes_per_card) {
     const json f = json::parse(R"({"models": [
         {"id": "a", "state": "resident", "cards": [0, 1], "vram_bytes_per_card": 1000},
@@ -314,6 +343,29 @@ TEST(a_request_is_recorded_once_when_it_finishes) {
     CHECK(r[1]["ttft"].is_null());
     /* `since` cuts the requests as it cuts the samples. */
     CHECK_EQ((int)h.model_since("m", 11.5)["requests"].size(), 0);
+}
+
+/* When a finished request stays visible with state "done" carrying its final counters and then
+ * ages out on a later sample, History records the final counters once (issue #793). */
+TEST(done_request_records_final_counters_once_and_ignores_subsequent_aging) {
+    History h;
+    json s = stats(7, 100, 2.2e9, 10);
+    s["requests"] = json::parse(
+        R"([{"id": "r1", "state": "decode", "prompt": 6865, "cached": 0, "output": 78, "ctx": 6943, "ttft_s": 5.56, "prefill_s": 5.56, "tps": 81.92}])");
+    h.model_sample("m", s, 10.0);
+    s["requests"] = json::parse(
+        R"([{"id": "r1", "state": "done", "prompt": 6865, "cached": 0, "output": 128, "ctx": 6993, "ttft_s": 5.56, "prefill_s": 5.56, "tps": 68.4}])");
+    h.model_sample("m", s, 11.0);
+    h.model_sample("m", s, 12.0);   /* still in recent_done_ window */
+    s["requests"] = json::array();
+    h.model_sample("m", s, 16.0);   /* aged out */
+
+    const json out = h.model_since("m", 0);
+    REQUIRE_EQ((int)out["requests"].size(), 1);
+    const json& r = out["requests"][0];
+    CHECK_EQ(r["out"].get<double>(), 128.0);
+    CHECK_EQ(r["ctx"].get<double>(), 6993.0);
+    CHECK_NEAR(r["tps"].get<double>(), 68.4, 1e-3);
 }
 
 /* A page asks for what came after the last sample time it was given. Times are sent to the

@@ -16,7 +16,11 @@ What is padded and why it is exact (fp32-accumulated, zero terms add nothing):
               fused layout, conv1d zero channels, A_log / dt_bias zero heads, out_proj zero columns.
   MoE (gemma-4, --moe-ffn) experts.gate_up_proj [E, 2*ffe, hidden]: the fused gate|up axis is split
               into the two blocks and each gains zero rows (gelu(0)*0 = 0); experts.down_proj
-              [E, hidden, ffe] gains zero columns on the input axis. Rewrites
+              [E, hidden, ffe] gains zero columns on the input axis. Per-expert 2-D naming
+              (Raon/DeepSeek, moe.experts.N.{gate,up,down}_proj.weight) pads rows/columns the same
+              way, with the MXFP8 weight_scale_inv pair travelling along (zero codes, zero e8m0
+              bytes; the scale pads along whichever axis tracks ffe) and the wide shared expert
+              padded too. Rewrites
               text_config.moe_intermediate_size when the key exists.
 Everything with n_embd as its only width (norms, embeddings, lm_head) is untouched. config.json is
 rewritten with the new counts and an explicit head_dim. Dummies go LAST, as tcclaviger's vLLM tp_padding
@@ -163,6 +167,25 @@ def main():
         if n_ffe2 != n_ffe and re.search(r"experts\.down_proj$", name):
             # 3-D stacked [E, hidden, ffe]: zero columns on the input/K axis (last axis).
             return "moe_d", lambda w: pad_cols(w, n_ffe2, axis=2)
+        if n_ffe2 != n_ffe and (mr := re.search(
+                r"moe\.(experts\.\d+|shared_experts)\.(gate|up|down)_proj\.(weight|weight_scale_inv)$", name)):
+            # Per-expert 2-D experts (DeepSeek/Raon naming): gate/up [ffe, hidden] gain zero
+            # rows, down [hidden, ffe] zero columns on the input axis -- silu(0)*0 = 0 and the
+            # padded rows meet zero columns. The MXFP8 pair travels with the weight: codes are
+            # the same zero rows/columns, the e8m0 scales the same zero bytes (byte 0 is
+            # 2^-127; a zero code scales to zero). The scale follows whichever axis of its
+            # weight tracks ffe: down's is [hidden, ffe/32] (one byte per 32 of K), gate/up's
+            # is [ffe, hidden/32] and pads rows. The shared
+            # expert ships wide, so it carries no scale pair.
+            down, scale = mr.group(2) == "down", mr.group(3) == "weight_scale_inv"
+            if mr.group(1) == "shared_experts" and scale: return None, None
+            if scale:
+                assert n_ffe % 32 == 0 and n_ffe2 % 32 == 0, \
+                    f"{name}: e8m0 scales are one per 32 of K; widths {n_ffe} -> {n_ffe2} must be multiples of 32"
+            if down and scale: return "moe_d", lambda w: pad_cols(w, n_ffe2 // 32)
+            if down:           return "moe_d", lambda w: pad_cols(w, n_ffe2)
+            if scale:          return "moe_gu", lambda w: pad_rows(w, n_ffe2)
+            return "moe_gu", lambda w: pad_rows(w, n_ffe2)
         if gk and re.search(r"linear_attn\.", name) and (gk2 != gk or gv2 != gv):
             # Qwen3-Next GDN, both spellings. Fused: in_proj_qkvz rows [q gk*gkd][k gk*gkd][v gv*gvd][z gv*gvd],
             # in_proj_ba [b gv][a gv]. Separate (Qwen3.8-Flash-Next): in_proj_qkv [q][k][v], in_proj_z [z],

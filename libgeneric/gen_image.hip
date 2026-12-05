@@ -425,6 +425,58 @@ __global__ __launch_bounds__(kT) void flow_euler_kernel(
     st[so] = f32_to_bf16(xn);
 }
 
+__global__ __launch_bounds__(kT) void flow_euler_renorm_kernel(
+    const uint16_t* __restrict__ v, const float* __restrict__ sg, const float* __restrict__ sgn,
+    const float* __restrict__ cfg, const int* __restrict__ pair, const int* __restrict__ lane,
+    const int* __restrict__ flags, const uint32_t* __restrict__ seed, const int* __restrict__ cu,
+    const uint16_t* __restrict__ inp, const float* __restrict__ mask, uint16_t* __restrict__ st,
+    uint16_t* __restrict__ pv, int n, int stride, int v_ld, int i_ld, int st_ld, int pv_ld) {
+    const int e = blockIdx.y;
+    const int pr = pair[e];
+    if (pr == -2) return;
+    const int b0 = cu[e];
+    const int64_t len = cu[e + 1] - b0;
+    const int64_t k = (int64_t)blockIdx.x * (kT / 32) + (threadIdx.x >> 5);
+    if (k >= len) return;
+    const int lane_id = (int)threadIdx.x & 31;
+    const int L = lane[e], f = flags[e];
+    const float s = sg[e], sn = sgn[e], dts = bfr(sn - s), w = cfg[e];
+    const int p0 = pr >= 0 ? cu[pr] : 0;
+    float scale = 1.0f;
+    if (pr >= 0) {
+        float nc2 = 0.0f, nm2 = 0.0f;
+        for (int c = lane_id; c < n; c += 32) {
+            const float vc = bf2f(v[(size_t)(b0 + k) * v_ld + c]);
+            const float vn = bf2f(v[(size_t)(p0 + k) * v_ld + c]);
+            const float comb = bfr(vn + bfr(w * bfr(vc - vn)));
+            nc2 += vc * vc;
+            nm2 += comb * comb;
+        }
+        nc2 = gen_wave_sum32(nc2);
+        nm2 = gen_wave_sum32(nm2);
+        scale = sqrtf(nc2) / fmaxf(sqrtf(nm2), 1e-12f);
+    }
+    for (int c = lane_id; c < n; c += 32) {
+        float vv = bf2f(v[(size_t)(b0 + k) * v_ld + c]);
+        if (pr >= 0) {
+            const float vn = bf2f(v[(size_t)(p0 + k) * v_ld + c]);
+            const float comb = bfr(vn + bfr(w * bfr(vv - vn)));
+            vv = bfr(comb * scale);
+        }
+        const size_t so = ((size_t)L * stride + k) * st_ld + c;
+        const float x = bf2f(st[so]);
+        if ((f & 4) && pv) pv[((size_t)L * stride + k) * pv_ld + c] = f32_to_bf16(x - s * vv);
+        float xn = bfr(x + bfr(dts * vv));
+        if ((f & 2) && inp && mask) {
+            const float m = mask[(size_t)L * stride + k];
+            const float src = bf2f(inp[((size_t)L * stride + k) * i_ld + c]);
+            const float nz = rad_philox_normal(seed_of(seed, e), (uint64_t)(k * n + c));
+            xn = bfr(m * xn + (1.0f - m) * ((1.0f - sn) * src + sn * nz));
+        }
+        st[so] = f32_to_bf16(xn);
+    }
+}
+
 // ---------------------------------------------------------------------------- kd_input, kd_step
 // The k-diffusion sampler over a discrete-time denoiser (libref's ref_kd_input / ref_kd_step): the
 // lanes hold x = x0 + sigma eps in f32, a thread one element of one entry, every entry's constants
@@ -1146,6 +1198,8 @@ extern "C" int gen_rad_flow_euler(const RadArgs* a, RadStream s) {
         (mask && mask->dtype != RAD_F32))
         return GEN_NO(RAD_E_DTYPE);
     const long long n = gen_geti_or(a, "n", 0), stride = gen_geti_or(a, "stride", 0);
+    const long long renorm = gen_geti_or(a, "renorm", 0);
+    if (renorm != 0 && renorm != 1) return GEN_NO(RAD_E_INVAL);
     long long rv = 0, rst = 0, rp = 0, ri = 0, n_seq = 0;
     const long long vl = gen_rows_pitch(v, n, &rv), sl = gen_rows_pitch(st, n, &rst);
     const long long pl = pv ? gen_rows_pitch(pv, n, &rp) : 0;
@@ -1154,6 +1208,17 @@ extern "C" int gen_rad_flow_euler(const RadArgs* a, RadStream s) {
     IMG_NEED(check_seq_scalars(n, stride, cu, seed, &n_seq, { sg, sgn, cfg, pair, lane, fl }));
     if (rst < stride || (pv && rp < rst) || (inp && ri < rst) || (mask && gen_numel(mask) < rst))
         return GEN_NO(RAD_E_SHAPE);
+    if (renorm) {
+        const unsigned rblocks = (unsigned)((stride + (kT / 32) - 1) / (kT / 32));
+        return gen_emit(s, flow_euler_renorm_kernel, dim3(rblocks, (unsigned)n_seq), dim3(kT), 0,
+                        (const uint16_t*)v->data, (const float*)sg->data, (const float*)sgn->data,
+                        (const float*)cfg->data, (const int*)pair->data, (const int*)lane->data,
+                        (const int*)fl->data, (const uint32_t*)seed->data, (const int*)cu->data,
+                        inp ? (const uint16_t*)inp->data : nullptr,
+                        mask ? (const float*)mask->data : nullptr, (uint16_t*)st->data,
+                        pv ? (uint16_t*)pv->data : nullptr, (int)n, (int)stride, (int)vl, (int)il,
+                        (int)sl, (int)pl);
+    }
     return gen_emit(s, flow_euler_kernel, dim3(blocks_for(stride * n), (unsigned)n_seq), dim3(kT),
                     0, (const uint16_t*)v->data, (const float*)sg->data, (const float*)sgn->data,
                     (const float*)cfg->data, (const int*)pair->data, (const int*)lane->data,

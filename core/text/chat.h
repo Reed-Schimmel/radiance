@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "util/json.h"
@@ -65,6 +66,10 @@ struct ChatOptions {
 /* Everything the scheduler and the sampler need for one request, produced in one pass. */
 struct ChatPrompt {
     std::string prompt;
+    /* Sorted, disjoint [begin, end) byte ranges in `prompt` that originated from caller-supplied
+     * message/tool content rather than template literals. Control tokens overlapping these ranges
+     * are tokenised as ordinary text so user content cannot inject them. */
+    std::vector<std::pair<size_t, size_t>> input_spans;
     std::string generation_prompt;    /* the assistant prefix already inside `prompt` */
 
     std::string grammar;              /* GBNF; empty when the request is unconstrained */

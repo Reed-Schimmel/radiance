@@ -136,14 +136,15 @@ bool router_select_emit(const float* scores, float* ranked, const bool* kept, in
     return true;
 }
 
-int swiglu_lim(const RadArgs* a, bool post_clamp) {
+int swiglu_lim(const RadArgs* a, bool post_clamp, bool oss = false) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const auto &gu = a->t[0], &y = a->t[1];
     const int64_t n = p_int(a, "n", 0);
     const float limit = p_f32(a, "limit", 0);
-    if (n < 1 || !std::isfinite(limit) || limit <= 0 || gu.rank != 2 || y.rank != 2 || !gu.data ||
-        !y.data || y.shape[0] < 1 || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n ||
-        y.shape[1] != n)
+    const float alpha = oss ? p_f32(a, "alpha", 0) : 1.0f;
+    if (n < 1 || !std::isfinite(limit) || limit <= 0 || !std::isfinite(alpha) || alpha <= 0 ||
+        gu.rank != 2 || y.rank != 2 || !gu.data || !y.data || y.shape[0] < 1 ||
+        gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n || y.shape[1] != n)
         return RAD_E_SHAPE;
     AVX_PARALLEL_FOR_IF(y.shape[0] * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < y.shape[0]; ++r) {
@@ -151,10 +152,16 @@ int swiglu_lim(const RadArgs* a, bool post_clamp) {
         const int64_t yb = rowoff(&y, r, n), ys = laststride(&y);
         for (int64_t i = 0; i < n; ++i) {
             const float x = ldt(&gu, b + i * s);
-            const float g = post_clamp ? std::min(x / (1.0f + std::exp(-x)), limit)
-                                       : std::min(x, limit);
             const float u = std::clamp(ldt(&gu, b + (n + i) * s), -limit, limit);
-            stt(&y, yb + i * ys, (post_clamp ? g : g / (1.0f + std::exp(-g))) * u);
+            float g;
+            if (oss) {
+                const float cg = std::min(x, limit);
+                g = cg / (1.0f + std::exp(-alpha * cg));
+            } else {
+                g = post_clamp ? std::min(x / (1.0f + std::exp(-x)), limit)
+                               : std::min(x, limit) / (1.0f + std::exp(-std::min(x, limit)));
+            }
+            stt(&y, yb + i * ys, g * (oss ? u + 1.0f : u));
         }
     }
     return RAD_OK;
@@ -221,6 +228,38 @@ AVX_KERNEL(router_scored_topk) {
 AVX_KERNEL(swiglu_clamped) { return swiglu_lim(a, false); }
 
 AVX_KERNEL(swiglu_step) { return swiglu_lim(a, true); }
+
+AVX_KERNEL(swiglu_oss) { return swiglu_lim(a, false, true); }
+
+AVX_KERNEL(moe_bias_add) {
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    const auto &y = a->t[0], &bias = a->t[1], &off = a->t[2];
+    const int64_t N = p_int(a, "N", 0), ne = p_int(a, "n_expert", 0);
+    if (N < 1 || ne < 1 || !y.data || !bias.data || !off.data || y.rank != 2 || bias.rank != 2 ||
+        y.shape[0] < 1 || y.shape[1] != N || bias.shape[0] != ne || bias.shape[1] != N ||
+        numel(&off) < ne + 1)
+        return RAD_E_SHAPE;
+    const int64_t rows = y.shape[0];
+    int64_t prev = 0;
+    for (int64_t e = 0; e <= ne; ++e) {
+        const int64_t v = ld_int_dt(off.dtype, off.data, offlin(&off, e));
+        if (v < prev || v > rows) return RAD_E_SHAPE;
+        prev = v;
+    }
+    for (int64_t e = 0; e < ne; ++e) {
+        const int64_t r0 = ld_int_dt(off.dtype, off.data, offlin(&off, e));
+        const int64_t r1 = ld_int_dt(off.dtype, off.data, offlin(&off, e + 1));
+        if (r0 >= r1) continue;
+        const int64_t bb = rowoff(&bias, e, N), bs = laststride(&bias);
+        AVX_PARALLEL_FOR_IF((r1 - r0) * N >= AVX_PAR_MIN)
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t yb = rowoff(&y, r, N), ys = laststride(&y);
+            for (int64_t j = 0; j < N; ++j)
+                stt(&y, yb + j * ys, ldt(&y, yb + j * ys) + ldt(&bias, bb + j * bs));
+        }
+    }
+    return RAD_OK;
+}
 
 AVX_KERNEL(router_sigmoid_group_topk) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
@@ -545,8 +584,9 @@ AVX_KERNEL(kda_update) {
     if (T < 1) return RAD_E_SHAPE;
     if (!headed(q, T, H, K) || !headed(k, T, H, K) || !headed(v, T, H, V) || !headed(g, T, H, K) ||
         !headed(b, T, H, 1) || !headed(out, T, H, V) || numel(&al) != H || numel(&bias) != H * K ||
-        s.rank != 4 || s.dtype != RAD_F32 || s.shape[1] != H || s.shape[2] != V ||
-        s.shape[3] != K || idx.rank != 2 || idx.dtype != RAD_I32 || idx.shape[0] < N ||
+        s.rank != 4 || (s.dtype != RAD_F32 && s.dtype != RAD_F16) || s.shape[1] != H ||
+        s.shape[2] != V || s.shape[3] != K || idx.rank != 2 || idx.dtype != RAD_I32 ||
+        idx.shape[0] < N ||
         idx.shape[1] < 1 || (accepted && (accepted->dtype != RAD_I32 || numel(accepted) < N)) ||
         (init && (init->dtype != RAD_I32 || numel(init) < N)))
         return RAD_E_SHAPE;

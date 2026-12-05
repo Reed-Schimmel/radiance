@@ -765,6 +765,8 @@ struct ReplyFormat::Impl {
     /* reasoning_anywhere: content is also scanned for a later block's opener and a stray close,
      * after the call openers (text_think) or alone when the request has no calls (think_only). */
     Dfa text_think, think_only;
+    /* Harmony (GPT-OSS): header terminator and body terminator automata. */
+    Dfa harmony_hdr, harmony_body;
 };
 
 ReplyFormat::ReplyFormat() : impl_(std::make_unique<Impl>()) {}
@@ -786,6 +788,13 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
     std::shared_ptr<ReplyFormat> r(new ReplyFormat());
     Impl& m = *r->impl_;
     m.f = f;
+    if (f.harmony()) {
+        m.harmony_hdr.build({ "<|message|>", "<|end|>", "<|call|>", "<|return|>" });
+        m.harmony_body.build({ "<|end|>", "<|call|>", "<|return|>", "<|start|>" });
+        m.longest = std::string("<|constrain|>").size();
+        *out = std::move(r);
+        return RAD_OK;
+    }
     split_ws(f.reasoning_open, &m.open_core, &m.open_trail);
     split_ws(f.reasoning_close, &m.close_core, &m.close_trail);
     split_ws(f.name_suffix, &m.ns_core, &m.ns_trail);
@@ -1213,11 +1222,34 @@ int ReplyParser::create(std::shared_ptr<const ReplyFormat> fmt, const ReplyOptio
         return RAD_E_UNSUPPORTED;
     }
     if (want_calls) {
-        const int st = bind_tools(F, *opt.tools, &P, why);
-        if (st < 0) return st;
+        if (F.f.harmony()) {
+            for (const auto& tool : *opt.tools) {
+                if (!chat_function_tool(tool)) continue;
+                try {
+                    const auto& func = tool.at("function");
+                    Tool t;
+                    t.name = func.at("name").get<std::string>();
+                    if (!P.by_name.count(t.name)) P.by_name.emplace(t.name, P.tools.size());
+                    P.tools.push_back(std::move(t));
+                } catch (const std::exception& e) {
+                    *why = std::string("a tool definition could not be read: ") + e.what();
+                    return RAD_E_INVAL;
+                }
+            }
+        } else {
+            const int st = bind_tools(F, *opt.tools, &P, why);
+            if (st < 0) return st;
+        }
     }
     /* A response format replaces the call grammar outright; the calls are not parsed. */
     P.calls  = want_calls && !opt.response_format;
+    if (F.f.harmony()) {
+        for (const std::string& t : opt.terminators)
+            if (!t.empty()) P.terminators.push_back(t);
+        P.terms.build(P.terminators);
+        *out = std::move(r);
+        return RAD_OK;
+    }
     P.breaks = want_calls && F.f.has_reasoning() && !F.f.reasoning_breaks.empty();
     P.pure   = !F.f.has_reasoning() && !want_calls && !opt.response_format &&
                F.f.content_open.empty();
@@ -1308,6 +1340,7 @@ struct ReplyStream::Impl {
         content.init(P.terminators.empty() ? nullptr : &P.terms, &P.terminators);
         st = P.pure ? St::Text : St::LeadWs;
         think_hold_on = P.calls && !F.f.reasoning_breaks.empty();
+        harmony_init();
         frame_init();
         if (P.anywhere) {
             text_dfa = P.calls ? &F.text_think : &F.think_only;
@@ -3611,6 +3644,290 @@ struct ReplyStream::Impl {
         publish(1, true);
         publish(2, true);
     }
+
+    /* ============================================================ Harmony (GPT-OSS) */
+    enum class HSt : uint8_t { Header, Body };
+    enum class HCh : uint8_t { Analysis, Commentary, Final, ToolCall, Drop };
+    bool        harmony_on = false;
+    HSt         hst = HSt::Header;
+    HCh         hch = HCh::Final;
+    uint16_t    hds = 0;
+    std::string hhold;
+    std::string hhdr;
+    size_t      hcall_at = 0;
+
+    void harmony_init() {
+        harmony_on = F.f.harmony();
+        if (!harmony_on) return;
+        hst = HSt::Header;
+        hch = HCh::Final;
+        hds = 0;
+        hhold.clear();
+        hhdr.clear();
+        /* Handle continuation prompts that already opened a channel in generation_prompt. */
+        const std::string& gp = P.opt.generation_prompt;
+        const size_t last_start = gp.rfind("<|start|>");
+        const std::string_view tail = last_start == std::string::npos
+                                          ? std::string_view(gp)
+                                          : std::string_view(gp).substr(last_start);
+        if (tail.find("<|message|>") != std::string_view::npos) {
+            hst = HSt::Body;
+            if (tail.rfind("<|channel|>analysis") != std::string_view::npos &&
+                (tail.rfind("<|channel|>final") == std::string_view::npos ||
+                 tail.rfind("<|channel|>analysis") > tail.rfind("<|channel|>final"))) {
+                hch = HCh::Analysis;
+            } else {
+                hch = HCh::Final;
+            }
+        }
+    }
+
+    static bool harmony_header_prefix_ok(std::string_view s) {
+        size_t i = 0;
+        while (i < s.size() && is_ws((unsigned char)s[i])) ++i;
+        if (i == s.size()) return true;
+        const std::string_view rest = s.substr(i);
+        if (rest[0] == '<') return true;
+        static constexpr std::string_view kTo = "to=";
+        const size_t n = std::min(rest.size(), kTo.size());
+        return rest.substr(0, n) == kTo.substr(0, n);
+    }
+
+    void harmony_emit_body(const char* p, size_t n) {
+        if (n == 0) return;
+        switch (hch) {
+        case HCh::Analysis:
+            if (P.opt.extract_reasoning) {
+                think_out(p, n);
+            } else {
+                touch(1);
+                content.add(p, n, msg.content);
+            }
+            break;
+        case HCh::Commentary:
+        case HCh::Final:
+            touch(1);
+            content.add(p, n, msg.content);
+            break;
+        case HCh::ToolCall:
+            if (!msg.calls.empty()) {
+                touch(2);
+                msg.calls.back().arguments.append(p, n);
+            }
+            break;
+        case HCh::Drop:
+            break;
+        }
+    }
+
+    void harmony_close_call(bool on_eof) {
+        if (hch != HCh::ToolCall || msg.calls.empty() || msg.calls.back().closed) return;
+        ReplyCall& c = msg.calls.back();
+        size_t a = 0, b = c.arguments.size();
+        while (a < b && is_ws((unsigned char)c.arguments[a])) ++a;
+        while (b > a && is_ws((unsigned char)c.arguments[b - 1])) --b;
+        const std::string trimmed = c.arguments.substr(a, b - a);
+        bool valid_json = false;
+        if (trimmed.empty()) {
+            if (!on_eof) {
+                c.arguments = "{}";
+                valid_json = true;
+            }
+        } else {
+            try {
+                (void)ojson::parse(trimmed);
+                valid_json = true;
+            } catch (...) {
+                valid_json = false;
+            }
+        }
+        if (!on_eof || valid_json) {
+            if (trimmed.empty()) c.arguments = "{}";
+            publish(2, true);
+            c.closed = true;
+            event(ReplyEvent::CallEnd, (uint32_t)msg.calls.size() - 1, {});
+        }
+    }
+
+    void harmony_open_channel(std::string_view hdr, size_t start_pos) {
+        /* Extract recipient (`to=NAME`) and the final `<|channel|>NAME` in the header.
+         * Handles both:
+         *   ` to=functions.foo<|channel|>commentary <|constrain|>json`
+         *   `<|channel|>commentary to=functions.foo <|constrain|>json`
+         * and stray `<|channel|>commentary [to=assistant]` before `<|channel|>analysis|final`. */
+        std::string_view recip;
+        size_t search = 0;
+        while (search < hdr.size()) {
+            const size_t pos = hdr.find("to=", search);
+            if (pos == std::string_view::npos) break;
+            if (pos == 0 || is_ws((unsigned char)hdr[pos - 1]) || hdr[pos - 1] == '>') {
+                size_t end = pos + 3;
+                while (end < hdr.size() && !is_ws((unsigned char)hdr[end]) && hdr[end] != '<')
+                    ++end;
+                const std::string_view cand = hdr.substr(pos + 3, end - (pos + 3));
+                if (!cand.empty()) recip = cand;
+                search = end;
+            } else {
+                search = pos + 3;
+            }
+        }
+        std::string_view chan;
+        const size_t ch_pos = hdr.rfind("<|channel|>");
+        if (ch_pos != std::string_view::npos) {
+            size_t s = ch_pos + 11;
+            size_t e = s;
+            while (e < hdr.size() && !is_ws((unsigned char)hdr[e]) && hdr[e] != '<') ++e;
+            chan = hdr.substr(s, e - s);
+        }
+
+        static constexpr std::string_view kFnPrefix = "functions.";
+        if (P.calls && recip.size() > kFnPrefix.size() &&
+            recip.substr(0, kFnPrefix.size()) == kFnPrefix) {
+            hch = HCh::ToolCall;
+            ReplyCall c;
+            c.name = std::string(recip.substr(kFnPrefix.size()));
+            c.at = start_pos;
+            c.content_at = msg.content.size();
+            c.content_held = content.pending();
+            const uint32_t idx = (uint32_t)msg.calls.size();
+            if (cur >= 0) publish(cur, false);
+            msg.calls.push_back(std::move(c));
+            sent_a = 0;
+            cur = 2;
+            event(ReplyEvent::CallBegin, idx, msg.calls.back().name);
+            return;
+        }
+        if (!recip.empty() && recip != "assistant") {
+            /* Unsolicited builtin/tool recipient when tools are off or non-functions namespace. */
+            hch = HCh::Drop;
+            return;
+        }
+        if (chan == "analysis") {
+            hch = HCh::Analysis;
+        } else if (chan == "commentary") {
+            hch = HCh::Commentary;
+        } else if (chan == "final") {
+            hch = HCh::Final;
+        } else {
+            lenient();
+            hch = HCh::Final;
+        }
+    }
+
+    void harmony_feed(std::string_view bytes) {
+        static constexpr size_t kMaxHarmonyHeader = 512;
+        const char* p = bytes.data();
+        const char* const e = p + bytes.size();
+        while (p < e) {
+            if (hst == HSt::Header) {
+                if (hhdr.empty() && hhold.empty()) hcall_at = fed + (size_t)(p - bytes.data());
+                const unsigned char ch = (unsigned char)*p++;
+                hds = F.harmony_hdr.step(hds, ch);
+                hhold.push_back((char)ch);
+                const int w = F.harmony_hdr.word(hds);
+                if (w >= 0) {
+                    const size_t plen = F.harmony_hdr.pattern(w).size();
+                    if (hhold.size() > plen) hhdr.append(hhold, 0, hhold.size() - plen);
+                    hhold.clear();
+                    hds = 0;
+                    if (w == 0) {
+                        /* `<|message|>`: header complete, enter body. */
+                        harmony_open_channel(hhdr, hcall_at);
+                        hhdr.clear();
+                        hst = HSt::Body;
+                    } else {
+                        /* `<|end|>`, `<|call|>`, `<|return|>` in header: reset for next message. */
+                        hhdr.clear();
+                    }
+                    continue;
+                }
+                const size_t keep = F.harmony_hdr.depth(hds);
+                if (hhold.size() > keep) {
+                    hhdr.append(hhold, 0, hhold.size() - keep);
+                    hhold.erase(0, hhold.size() - keep);
+                }
+                const size_t hlen = hhdr.size() + hhold.size();
+                if ((!hhdr.empty() && !harmony_header_prefix_ok(hhdr)) ||
+                    hlen > kMaxHarmonyHeader) {
+                    /* Not a Harmony header (plain text reply): fall back to Final content. */
+                    lenient();
+                    const std::string fallback = hhdr + hhold;
+                    hhdr.clear();
+                    hhold.clear();
+                    hds = 0;
+                    hch = HCh::Final;
+                    hst = HSt::Body;
+                    harmony_emit_body(fallback.data(), fallback.size());
+                }
+            } else {
+                /* HSt::Body: fast-skip bytes that cannot start a terminator when at root. */
+                if (hds == 0) {
+                    const char* q = F.harmony_body.skip(p, e);
+                    if (q > p) {
+                        harmony_emit_body(p, (size_t)(q - p));
+                        p = q;
+                        if (p == e) break;
+                    }
+                }
+                const unsigned char ch = (unsigned char)*p++;
+                hds = F.harmony_body.step(hds, ch);
+                hhold.push_back((char)ch);
+                const int w = F.harmony_body.word(hds);
+                if (w >= 0) {
+                    const size_t plen = F.harmony_body.pattern(w).size();
+                    if (hhold.size() > plen) harmony_emit_body(hhold.data(), hhold.size() - plen);
+                    hhold.clear();
+                    hds = 0;
+                    harmony_close_call(/*on_eof=*/false);
+                    hhdr.clear();
+                    hst = HSt::Header;
+                    if (w == 3) {
+                        /* `<|start|>` directly terminated the body without `<|end|>`. */
+                        hhdr = "<|start|>";
+                        hcall_at = fed + (size_t)(p - bytes.data()) - plen;
+                    }
+                    continue;
+                }
+                const size_t keep = F.harmony_body.depth(hds);
+                if (hhold.size() > keep) {
+                    harmony_emit_body(hhold.data(), hhold.size() - keep);
+                    hhold.erase(0, hhold.size() - keep);
+                }
+            }
+        }
+        fed += bytes.size();
+    }
+
+    void harmony_finish() {
+        if (hst == HSt::Body) {
+            if (!hhold.empty()) {
+                harmony_emit_body(hhold.data(), hhold.size());
+                hhold.clear();
+            }
+            harmony_close_call(/*on_eof=*/true);
+        } else if (!hhdr.empty() || !hhold.empty()) {
+            const std::string rem = hhdr + hhold;
+            hhdr.clear();
+            hhold.clear();
+            size_t a = 0, b = rem.size();
+            while (a < b && is_ws((unsigned char)rem[a])) ++a;
+            while (b > a && is_ws((unsigned char)rem[b - 1])) --b;
+            const std::string_view sv(rem.data() + a, b - a);
+            if (!sv.empty() && sv != "<|start|>assistant" && sv != "<|start|>" &&
+                sv.find("<|channel|>") == std::string_view::npos) {
+                lenient();
+                touch(1);
+                content.add(rem.data(), rem.size(), msg.content);
+            }
+        }
+        hds = 0;
+        if (!think_text) think_pend.clear();
+        content.finish(msg.content);
+        if (cur >= 0) publish(cur, true);
+        publish(0, true);
+        publish(1, true);
+        publish(2, true);
+    }
 };
 
 ReplyStream::ReplyStream() = default;
@@ -3628,7 +3945,8 @@ void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {
     m.out = out;
     m.feed_tail();
     if (!bytes.empty()) {
-        if (m.fr_on) m.frame_feed(bytes);
+        if (m.harmony_on) m.harmony_feed(bytes);
+        else if (m.fr_on) m.frame_feed(bytes);
         else m.feed(bytes);
     }
     if (m.cur >= 0) m.publish(m.cur, false);
@@ -3639,9 +3957,13 @@ void ReplyStream::finish(std::vector<ReplyEvent>* out) {
     Impl& m = *impl_;
     if (m.finished) return;
     m.out = out;
-    m.feed_tail();
-    if (m.fr_on) m.frame_finish();
-    m.finish_all();
+    if (m.harmony_on) {
+        m.harmony_finish();
+    } else {
+        m.feed_tail();
+        if (m.fr_on) m.frame_finish();
+        m.finish_all();
+    }
     m.finished = true;
     m.out = nullptr;
 }
@@ -3672,12 +3994,12 @@ ReplyHeld ReplyStream::held() const {
     h.delimiter = m.hold.size() + lhold + m.val.held() + m.content.held_other() +
                   (m.msg.reasoning.size() - m.sent_r) + (m.msg.content.size() - m.sent_c) +
                   (m.msg.calls.empty() ? 0 : m.msg.calls.back().arguments.size() - m.sent_a) +
-                  m.srun.size() + m.qtail.size() +
+                  m.srun.size() + m.qtail.size() + m.hhold.size() +
                   (m.fr == ReplyStream::Impl::Fr::Scan || m.fr == ReplyStream::Impl::Fr::Head
                        ? m.fh.size() : 0);
     h.space = m.content.held_space() + m.think_pend.size();
     h.structure = m.att.size() + m.name.size() + m.vheld.size() + m.val.held_container() +
-                  m.jhi.size() +
+                  m.jhi.size() + m.hhdr.size() +
                   (m.fr == ReplyStream::Impl::Fr::EnvHead || m.fr == ReplyStream::Impl::Fr::EnvTail
                        ? m.fh.size() : 0);
     return h;

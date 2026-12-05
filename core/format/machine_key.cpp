@@ -8,10 +8,29 @@
 
 namespace rad {
 
-std::string rad_machine_key() {
+std::string rad_machine_key_for(int device, int n_devices) {
+    const int total = rad_dev_count();
+    if (total <= 0) return rad_machine_key_of(0, nullptr);
+    if (device < 0 || device >= total) device = 0;
     RadDeviceProps p{};
-    const int n = rad_dev_count();
-    return rad_machine_key_of(n, n > 0 && rad_dev_props(0, &p) >= 0 ? &p : nullptr);
+    if (rad_dev_props(device, &p) < 0) return rad_machine_key_of(total, nullptr);
+    int n = n_devices;
+    if (n <= 0) {
+        n = 0;
+        for (int i = 0; i < total; ++i) {
+            RadDeviceProps q{};
+            if (rad_dev_props(i, &q) >= 0 &&
+                std::strcmp(p.arch, q.arch) == 0 &&
+                std::strcmp(p.name, q.name) == 0)
+                ++n;
+        }
+        if (n <= 0) n = 1;
+    }
+    return rad_machine_key_of(n, &p);
+}
+
+std::string rad_machine_key() {
+    return rad_machine_key_for(0, 0);
 }
 
 std::string rad_machine_key_of(int n, const RadDeviceProps* dev) {

@@ -31,8 +31,12 @@ struct QsaIndexer {
         int64_t     budget   = 0;   /* indexer_budget       -- 2048 tokens, so 512 blocks */
         int64_t     rot      = 0;   /* the layer's rotary width, shared by the indexer */
         const char* mode     = "neox";
-        /* Checkpoint names. Absent means this layer has no indexer and declare() is a no-op. */
+        /* Checkpoint names. Absent means this layer has no indexer and declare() is a no-op.
+         * `k_proj` is for a container that stores the query and the raw key projections apart
+         * (llama.cpp's `indexer.q_proj` / `indexer.k_proj`); the fused `qk_proj` is then the
+         * query half alone and the two are joined along rows. */
         const char* qk_proj  = nullptr;
+        const char* k_proj   = nullptr;
         const char* q_norm   = nullptr;
         const char* k_norm   = nullptr;
         /* Derived; set by the caller because they size buffers it declares. */
@@ -174,8 +178,12 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     const int64_t nw = (c.heads + 1) * c.head_dim;       /* the projection width */
 
-    RAD_ARCH_TRY(proj.declare(b, nm, g, nm.f("blk.%d.qsa_qk", l), nw, g.n_embd,
-                              RAD_SHARD_NONE, grp_layer(l), { c.qk_proj }, in, w.qk));
+    if (c.k_proj)
+        RAD_ARCH_TRY(proj.declare(b, nm, g, nm.f("blk.%d.qsa_qk", l), nw, g.n_embd,
+                                  RAD_SHARD_NONE, grp_layer(l), { c.qk_proj, c.k_proj }, in, w.qk));
+    else
+        RAD_ARCH_TRY(proj.declare(b, nm, g, nm.f("blk.%d.qsa_qk", l), nw, g.n_embd,
+                                  RAD_SHARD_NONE, grp_layer(l), { c.qk_proj }, in, w.qk));
     RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.qsa_q_norm.weight", l), c.q_norm));
     w_qn = decl_w(b, nm.f("blk.%d.qsa_q_norm.weight", l), RAD_F32, { c.head_dim },
                   RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));

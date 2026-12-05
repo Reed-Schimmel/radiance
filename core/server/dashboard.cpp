@@ -558,6 +558,27 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
                                  { "adopt_failed", m.hit_cut_adopt },
                                  { "resumed_below", m.hit_cut_resumed_below } };
         o["hit_cut_tokens"]  = (double)m.hit_cut_tokens;
+        /* Every token of KV given up, as radiance:kv_dropped_tokens_total names it: from vram and
+         * host lose it, vram_to_host moves it, running is a sequence preempted by recompute, hit
+         * is cached prompt computed again for want of a snapshot. Counters; the sampler turns
+         * them into the Performance page's rates. */
+        {
+            json kd = json::object();
+            for (int f = 0; f < kDropFroms; ++f) {
+                json w = json::object();
+                for (int y = 0; y < kDropWhys; ++y) w[drop_why_name(y)] = (double)m.kv_dropped[f][y];
+                kd[drop_from_name(f)] = std::move(w);
+            }
+            kd["running"] = { { "preempt", (double)m.preempted_tokens } };
+            kd["hit"]     = { { "no_snapshot", (double)m.hit_cut_tokens } };
+            o["kv_dropped"] = std::move(kd);
+        }
+        /* And the snapshots, by why (radiance:kv_snapshots_dropped_total). */
+        o["snapshots_dropped"] = { { "retention", m.prefix_ckpt_retired },
+                                   { "store_full", m.prefix_ckpt_lru },
+                                   { "ttl", m.prefix_ckpt_expired },
+                                   { "release", m.prefix_ckpt_released },
+                                   { "dead", m.prefix_ckpt_dead } };
         o["prefill_tps"]     = m.prefill_tps;
         o["decode_tps"]      = m.decode_tps;
         o["draft_accept"]    = m.draft_acceptance;

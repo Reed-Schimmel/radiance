@@ -427,10 +427,16 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                       &why) < 0)
                 return error_response(err_bad("image", "picture " + std::to_string(i + 1) +
                                                            ": " + why), req.peer);
+            if (f.w <= 0 || f.h <= 0 ||
+                (!info.refs_encoder_only &&
+                 (double)std::max(f.w, f.h) / (double)std::min(f.w, f.h) > 200.0))
+                return error_response(err_bad("image", "picture " + std::to_string(i + 1) +
+                                                           ": aspect ratio exceeds 200:1"),
+                                      req.peer);
             r.images.push_back(std::move(f));
         }
         if (have_mask) {
-            if (info.refs_fit_output)
+            if (info.refs_fit_output || info.vit_ref_area > 0)
                 return error_response(err_unsupported("mask", "masks are not supported for instruction edits"), req.peer);
             std::string why;
             if (mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(), kMaxSourcePixels,
@@ -638,6 +644,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             mm::resize_bilinear_rgba(f, std::max(1, (int32_t)std::lround(f.w * scale)),
                                     std::max(1, (int32_t)std::lround(f.h * scale)), &ground);
             mm::composite_white(ground, &rgb);
+        } else if (info.vit_ref_area > 0) {
+            int32_t vw = 0, vh = 0;
+            dims_for((double)info.vit_ref_area, (double)f.w / (double)f.h, mult, &vw, &vh);
+            mm::FrameRGBA vrs;
+            mm::resize_lanczos_rgba(f, vw, vh, &vrs);
+            mm::composite_white(vrs, &rgb);
         } else {
             mm::composite_white(info.refs_fit_output ? f : rs, &rgb);
         }
@@ -727,7 +739,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             out->media = std::move(pm);
         }
         /* The fixed turn the generator drops; the prompt must start with it. */
-        const auto drop = deps_.tok->encode(info.drop_prefix, false, true);
+        const std::string& dp = (edit && !outfill.w && !info.drop_prefix_edit.empty())
+                                    ? info.drop_prefix_edit
+                                    : info.drop_prefix;
+        const auto drop = deps_.tok->encode(dp, false, true);
         if (drop.size() > out->tokens.size() ||
             !std::equal(drop.begin(), drop.end(), out->tokens.begin())) {
             /* The model's own templates disagree; nothing the request did. */
@@ -898,6 +913,21 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     };
     const int64_t created = (int64_t)std::time(nullptr);
 
+    auto log_stages = [ticket, edit, w = r.w, h = r.h, n = r.n, steps = r.steps > 0 ? r.steps : (int)info.default_steps]() {
+        if (ticket->t_submit_ns > 0 && ticket->t_cond_ns >= ticket->t_submit_ns &&
+            ticket->t_denoised_ns >= ticket->t_cond_ns &&
+            ticket->t_done_ns >= ticket->t_denoised_ns) {
+            auto sec = [](int64_t a, int64_t b) { return (double)(b - a) / 1e9; };
+            RAD_INFO("images: %s %dx%d n=%d steps=%d completed %.3f s: COND %.3f s, "
+                     "DENOISE %.3f s, DECODE %.3f s",
+                     edit ? "edit" : "generation", w, h, n, steps,
+                     sec(ticket->t_submit_ns, ticket->t_done_ns),
+                     sec(ticket->t_submit_ns, ticket->t_cond_ns),
+                     sec(ticket->t_cond_ns, ticket->t_denoised_ns),
+                     sec(ticket->t_denoised_ns, ticket->t_done_ns));
+        }
+    };
+
     if (!r.stream) {
         std::vector<gen::Image> done;
         for (;;) {
@@ -954,6 +984,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         out["quality"] = r.quality;
         out["size"] = size_s;
         out["usage"] = usage();
+        log_stages();
         metrics_.observe_http(200);
         return HttpResponse::json_body(200, json_dump(out));
     }
@@ -965,8 +996,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     auto finished = std::make_shared<bool>(false);
     auto released = std::make_shared<bool>(false);
     const std::string quality = r.quality;
-    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, finished,
-                released](std::string& chunk) mutable -> bool {
+    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, log_stages,
+                finished, released](std::string& chunk) mutable -> bool {
         if (*finished) return false;
         gen::Image im;
         bool to = false;
@@ -998,6 +1029,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             chunk = sse_error_event("error", ticket->status(), ticket->why());
             return true;
         }
+        log_stages();
         chunk.clear();
         return false;
     };

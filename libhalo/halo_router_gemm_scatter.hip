@@ -152,12 +152,83 @@ __device__ __forceinline__ v8f rg_item(const uint16_t* __restrict__ A,
  */
 typedef __bf16 rg_bf162 __attribute__((ext_vector_type(2)));   /* v_dot2_f32_bf16 operand */
 
+template <int MT, int R>
+__device__ __forceinline__ void rg_m16_batch(const uint16_t* __restrict__ A,
+                                             const uint16_t* __restrict__ W, int M, int K,
+                                             int c0, int SK, float* red, uint32_t wave,
+                                             uint32_t lane, uint32_t NW) {
+    /* NW is a multiple of SK and ncol == R * (NW / SK) with c0 + ncol <= N. Each wave holds a
+     * fixed split ks = wave % SK and processes R columns strided by c_stride = NW / SK, loading A
+     * once per K step and issuing all R weight loads in parallel. Bit-identical to the scalar loop. */
+    const uint32_t ks = wave % (uint32_t)SK;
+    const uint32_t j0 = wave / (uint32_t)SK;
+    const uint32_t c_stride = NW / (uint32_t)SK;
+    const int Ks = K / SK;
+    const int kbase = (int)ks * Ks;
+    const int niter = Ks / (32 * 8), rem = Ks - niter * (32 * 8);
+    const bool has_tail = rem > 0 && (int)lane < rem / 8;
+
+    float acc[R][MT];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int i = 0; i < MT; ++i) acc[r][i] = 0.f;
+
+    const uint16_t* Wp[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        Wp[r] = W + (size_t)(c0 + (int)(j0 + (uint32_t)r * c_stride)) * K + kbase + (size_t)lane * 8u;
+
+    auto step = [&](int t) {
+        const int kk = kbase + (int)lane * 8 + t * 32 * 8;
+        rg_u4v av[MT];
+#pragma unroll
+        for (int i = 0; i < MT; ++i)
+            av[i] = ((rg_gu4)(const rg_u4v*)(A + (size_t)(i < M ? i : M - 1) * K + kk))[0];
+        rg_u4v wv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            wv[r] = ((rg_gu4)(const rg_u4v*)(Wp[r] + (size_t)t * 32 * 8))[0];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const rg_bf162* wp = (const rg_bf162*)&wv[r];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                const rg_bf162* ap = (const rg_bf162*)&av[i];
+#pragma unroll
+                for (int p = 0; p < 4; ++p)
+                    acc[r][i] = __builtin_amdgcn_fdot2_f32_bf16(ap[p], wp[p], acc[r][i], false);
+            }
+        }
+    };
+    for (int t = 0; t < niter; ++t) step(t);
+    if (has_tail) step(niter);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const uint32_t it = (j0 + (uint32_t)r * c_stride) * (uint32_t)SK + ks;
+#pragma unroll
+        for (int i = 0; i < MT; ++i) {
+            float v = acc[r][i];
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off);
+            if (lane == 0) red[(size_t)it * MT + i] = v;
+        }
+    }
+}
+
 template <int MT>
 __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
                                             const uint16_t* __restrict__ W, int M, int K, int N,
                                             int c0, int ncol, int SK, float* red, uint16_t* dst,
                                             int ld, int m0, bool gate, uint32_t tid,
                                             uint32_t wave, uint32_t lane, uint32_t NW) {
+    if constexpr (MT <= 8) {
+        if (!gate && (NW % (uint32_t)SK) == 0u && c0 + ncol <= N &&
+            (uint32_t)ncol * (uint32_t)SK == 4u * NW) {
+            rg_m16_batch<MT, 4>(A, W, M, K, c0, SK, red, wave, lane, NW);
+            goto reduce_out;
+        }
+    }
+    {
     const int Ks = K / SK;
     for (uint32_t it = wave; it < (uint32_t)ncol * (uint32_t)SK; it += NW) {
         const uint32_t j = it / (uint32_t)SK, ks = it % (uint32_t)SK;
@@ -202,6 +273,8 @@ __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,
             if (lane == 0) red[(size_t)it * MT + i] = v;
         }
     }
+    }
+reduce_out:
     __syncthreads();
     for (uint32_t idx = tid; idx < (uint32_t)ncol * (uint32_t)MT; idx += NW * kWave) {
         const uint32_t j = idx / (uint32_t)MT, i = idx % (uint32_t)MT;
@@ -554,6 +627,11 @@ extern "C" int halo_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) 
     long long cpb = 16;
     if (m16 && mt <= 8) {
         cpb = std::max(1LL, (long long)nw / skr);
+        /* Pack 4 columns per wave when NW is a multiple of SK and enough blocks remain to saturate
+         * the 40 CUs: cuts arrival-counter & r4dchain atomic contention 4x (257 -> 65 blocks on
+         * Qwen4) and lets each wave reuse A across 4 prefetched weight columns. */
+        if ((nw % (uint32_t)skr) == 0u && n_expert >= 4 * cpb && (n_expert / (4 * cpb)) >= 32)
+            cpb *= 4;
         if (cpb > n_expert) cpb = n_expert;
     }
     const long long nrb = m16 ? (n_expert + cpb - 1) / cpb : (ntiles + tpb - 1) / tpb;

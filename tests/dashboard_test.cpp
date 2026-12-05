@@ -157,6 +157,12 @@ struct Dash {
         sched.m.encode_patches = 12000;
         sched.m.encode_ns = 1500000000;
         sched.m.encode_pending = 1;
+        sched.m.kv_dropped[kDropVram][kDropPressure] = 640;
+        sched.m.kv_dropped[kDropVram][kDropDead] = 320;
+        sched.m.kv_dropped[kDropToHost][kDropPressure] = 1280;
+        sched.m.kv_dropped[kDropHost][kDropTtl] = 160;
+        sched.m.preempted_tokens = 80;
+        sched.m.prefix_ckpt_dead = 5;
         srv.reset(new Server(d, o));
     }
     json get(const char* path) {
@@ -224,6 +230,16 @@ TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     CHECK_EQ(s.value("encode_patches", (int64_t)0), (int64_t)12000);
     CHECK_EQ(s.value("encode_ns", (int64_t)0), (int64_t)1500000000);
     CHECK_EQ(s.value("encode_pending", (int64_t)0), (int64_t)1);
+    /* KV given up, by from and why, as the Prometheus family names them; and the snapshots. */
+    CHECK_NEAR(s["kv_dropped"]["vram"].value("pressure", 0.0), 640.0, 1e-9);
+    CHECK_NEAR(s["kv_dropped"]["vram"].value("dead", 0.0), 320.0, 1e-9);
+    CHECK_NEAR(s["kv_dropped"]["vram_to_host"].value("pressure", 0.0), 1280.0, 1e-9);
+    CHECK_NEAR(s["kv_dropped"]["host"].value("ttl", 0.0), 160.0, 1e-9);
+    CHECK_EQ(s["kv_dropped"]["host"].size(), (size_t)kDropWhys);
+    CHECK_NEAR(s["kv_dropped"]["running"].value("preempt", 0.0), 80.0, 1e-9);
+    CHECK_NEAR(s["kv_dropped"]["hit"].value("no_snapshot", 0.0), 9000.0, 1e-9);
+    CHECK_EQ(s["snapshots_dropped"].value("store_full", (int64_t)0), (int64_t)3);
+    CHECK_EQ(s["snapshots_dropped"].value("dead", (int64_t)0), (int64_t)5);
 
     CHECK_EQ(d.srv->router().call("GET", "/graph").status, 501);
     Dash g(true);
@@ -398,7 +414,9 @@ TEST(the_sampler_yields_every_charted_figure_from_the_stats_route) {
     for (const char* k : { "decode", "prefill", "running", "waiting", "preempted", "flight", "hit", "kvUsed", "kvCap",
                            "kvKept", "kvRead", "jobRun", "jobDone", "prefillRate", "reqRate", "stepAny", "step",
                            "accept", "tokStep", "lkAr", "lkUp", "lkDn", "lkSsd", "lkStream", "expHit", "expIn",
-                           "expOut", "encBusy", "encRate", "encPatch", "encWait" }) {
+                           "expOut", "encBusy", "encRate", "encPatch", "encWait", "dropVram", "dropDead",
+                           "dropHost", "dropToHost", "dropRun", "dropHit", "snapRet", "snapFull", "snapTtl",
+                           "snapRel", "snapDead" }) {
         CHECK(have.count(k) == 1);
         if (!have.count(k)) fprintf(stderr, "    the sampler yields no '%s' from /stats\n", k);
     }

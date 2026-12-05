@@ -6,9 +6,9 @@
  * card only the host rows exist.
  *
  * Its own op, swiglu_clamped_had_quant_i8g, is issued only where a loaded library declares it, and
- * its mla_attn rows serve only `kv_dtype` `i8`, which no other row serves, so putting this library
- * first in `server.kernels` changes no other model's selection. The plugin declines a machine whose
- * cards are all another family's (rad_plugin_open, below).
+ * its mla_attn rows serve only `kv_dtype` `i8` and `i6r`, which no other row serves, so putting
+ * this library first in `server.kernels` changes no other model's selection. The plugin declines a
+ * machine whose cards are all another family's (rad_plugin_open, below).
  */
 #include "glm.h"
 #include "rad_abi_layout.h"
@@ -122,6 +122,7 @@ extern "C" const RadKernelInfo* rad_kernel_at(int i) {
     static const RadKernelInfo dev[RAD_GLM_N_DEV] = {
         rad_glm_row(0, rad_glm_swiglu_quant_launch),
         rad_glm_mla_i8_row(rad_glm_mla_i8_launch, rad_glm_mla_i8_scratch),
+        rad_glm_mla_i6r_row(rad_glm_mla_i6r_launch, rad_glm_mla_i6r_scratch),
     };
     if (i >= 0 && i < RAD_GLM_N_DEV) return &dev[i];
     i -= RAD_GLM_N_DEV;

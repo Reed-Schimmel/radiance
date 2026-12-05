@@ -10,6 +10,7 @@
 #include "tiny_model.h"
 #include "e2e_config.h"
 
+#include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/radfile.h"
 #include "gen_config.h"
@@ -370,8 +371,12 @@ TEST(add_vision_copies_every_text_expert_and_dflash_plane_and_adds_only_the_towe
                  source_bytes(layer + "mlp.gate_proj.linear.weight") +
                  source_bytes(layer + "mlp.up_proj.linear.weight"));
 
-    /* Auto media must redeclare the encoder from the finished container. */
-    rc = tiny::run(radtest::config_argv({RAD_E2E_SERVER, "--model", out, "--kernels", "libref", "--debug-graph"}),
+    /* The finished container's radiance.encoder must make the engine declare the tower. The bound
+     * is explicit: a build with no media decoder leaves the tower out on its own (the cache and the
+     * experts have the memory), so auto sizing would leave it undeclared there. 144 patches is 16
+     * whole output rows of the tower's 3x3 merge. */
+    rc = tiny::run(radtest::config_argv({RAD_E2E_SERVER, "--model", out, "--kernels", "libref",
+                                         "--debug-graph", "--mm-max-patches", "144"}),
                    convert_env(), &log);
     if (rc) std::fprintf(stderr, "%s\n", log.c_str());
     REQUIRE_EQ(rc, 0);
@@ -1485,6 +1490,107 @@ TEST(a_checkpointed_write_resumes_and_keeps_its_finished_weights) {
     const std::vector<std::string> diff = differing_weights(a, b);
     CHECK(diff.empty());
     if (!diff.empty()) fprintf(stderr, "    resumed differs at %s\n", diff[0].c_str());
+}
+
+/* RAD_MAP_PAD weights resolve as trivial+padded and write cleanly through RadFileWriter via
+ * ckpt_plane_rows (un-ruled as-is) and ckpt_rows_f32 (cast dtype=bf16), preserving source values
+ * and zeroing the padded tail. */
+TEST(rad_map_pad_writes_zero_padded_weights_to_radfile) {
+    tiny::TempDir d("convert_pad");
+    const std::string ckdir = d / "ckpt";
+    REQUIRE_EQ(mkdir(ckdir.c_str(), 0755), 0);
+    tiny::Rng rng(0x50ADULL);
+    std::vector<tiny::Tensor> ts = {
+        tiny::noise("mlp.gate_proj.weight", { 5, 4 }, rng, 1.0f, 0.25f, "BF16"),
+        tiny::noise("mlp.gate_proj.bias", { 5 }, rng, 1.0f, -0.5f, "BF16"),
+        tiny::noise("mlp.down_proj.weight", { 4, 5 }, rng, 1.0f, 0.125f, "BF16"),
+    };
+    REQUIRE(tiny::write_safetensors(ckdir + "/model.safetensors", ts));
+    REQUIRE(tiny::write_text(ckdir + "/config.json", R"({"model_type":"qwen2_5_vl"})"));
+
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(ckdir), RAD_OK);
+
+    auto pad_map = [](const char* decl, const char* src, int dim, int64_t target) {
+        RadNameMap m{};
+        m.declared = decl;
+        m.mode = RAD_MAP_PAD;
+        m.n_src = 1;
+        m.src[0] = src;
+        m.concat_dim = dim;
+        m.src_index[0] = -1;
+        m.src_rows[0] = target;
+        return m;
+    };
+    Program prog;
+    prog.name_map.push_back(pad_map("gate.w", "mlp.gate_proj.weight", 0, 8));
+    prog.name_map.push_back(pad_map("gate.b", "mlp.gate_proj.bias", 0, 8));
+    prog.name_map.push_back(pad_map("down.w", "mlp.down_proj.weight", 1, 8));
+
+    CkptWeight gw, gb, dw;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "gate.w", false, &gw, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "gate.b", false, &gb, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "down.w", false, &dw, &why), RAD_OK);
+    CHECK(gw.trivial && gw.padded);
+    CHECK(gb.trivial && gb.padded);
+    CHECK(dw.trivial && dw.padded);
+
+    const std::string radp = d / "padded.rad";
+    RadWriter rw;
+    REQUIRE_EQ(rw.begin(radp.c_str()), RAD_OK);
+    auto add_entry = [&](const CkptWeight& cw, bool via_f32) {
+        RadWriter::Weight w{};
+        w.name = cw.name;
+        w.rank = cw.rank;
+        std::memcpy(w.shape, cw.shape, sizeof(w.shape));
+        w.enc = cw.enc;
+        const int64_t idx = rw.add_weight(w);
+        REQUIRE(idx >= 0);
+        std::vector<uint8_t> buf((size_t)(cw.rows * cw.cols * 2));
+        if (!via_f32) {
+            REQUIRE_EQ(ckpt_plane_rows(cw, 0, 0, cw.rows, buf.data(), &why), RAD_OK);
+        } else {
+            std::vector<float> f((size_t)(cw.rows * cw.cols));
+            REQUIRE_EQ(ckpt_rows_f32(cw, 0, cw.rows, f.data(), &why), RAD_OK);
+            for (int64_t i = 0; i < cw.rows * cw.cols; ++i)
+                rad_store_f32(buf.data(), RAD_BF16, i, f[(size_t)i]);
+        }
+        REQUIRE_EQ(rw.write_plane(idx, 0, 0, buf.data(), (int64_t)buf.size()), RAD_OK);
+    };
+    add_entry(gw, false);
+    add_entry(gb, false);
+    add_entry(dw, true);
+    REQUIRE_EQ(rw.finish(), RAD_OK);
+
+    RadFile rf;
+    REQUIRE_EQ(rf.open(radp.c_str()), RAD_OK);
+    const RadFileEntry* egw = rf.find("gate.w");
+    const RadFileEntry* egb = rf.find("gate.b");
+    const RadFileEntry* edw = rf.find("down.w");
+    REQUIRE(egw != nullptr && egb != nullptr && edw != nullptr);
+    CHECK_EQ(egw->shape[0], (int64_t)8);
+    CHECK_EQ(egw->shape[1], (int64_t)4);
+    CHECK_EQ(egb->rank, (uint32_t)1);
+    CHECK_EQ(egb->shape[0], (int64_t)8);
+    CHECK_EQ(edw->shape[0], (int64_t)4);
+    CHECK_EQ(edw->shape[1], (int64_t)8);
+
+    const auto dgw = decode(rf, *egw);
+    const auto dgb = decode(rf, *egb);
+    const auto ddw = decode(rf, *edw);
+    REQUIRE_EQ((int)dgw.size(), 8 * 4);
+    REQUIRE_EQ((int)dgb.size(), 8);
+    REQUIRE_EQ((int)ddw.size(), 4 * 8);
+    for (int i = 0; i < 5 * 4; ++i) CHECK_EQ(dgw[(size_t)i], rad_load_f32(ts[0].bytes.data(), RAD_BF16, i));
+    for (int i = 5 * 4; i < 8 * 4; ++i) CHECK_EQ(dgw[(size_t)i], 0.0f);
+    for (int i = 0; i < 5; ++i) CHECK_EQ(dgb[(size_t)i], rad_load_f32(ts[1].bytes.data(), RAD_BF16, i));
+    for (int i = 5; i < 8; ++i) CHECK_EQ(dgb[(size_t)i], 0.0f);
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 5; ++c)
+            CHECK_EQ(ddw[(size_t)(r * 8 + c)], rad_load_f32(ts[2].bytes.data(), RAD_BF16, r * 5 + c));
+        for (int c = 5; c < 8; ++c) CHECK_EQ(ddw[(size_t)(r * 8 + c)], 0.0f);
+    }
 }
 
 RAD_TEST_MAIN()

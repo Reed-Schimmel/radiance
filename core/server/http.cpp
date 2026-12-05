@@ -595,10 +595,15 @@ bool HttpRequest::host_is_loopback() const {
  * still tells which page asked for it -- and a localhost TLS proxy puts every remote client
  * behind the loopback socket, carrying the public Host. An attacker at the console of this
  * machine is a local user either way, and stays admitted. Server::local_operator is the member
- * form; the fleet's front calls this one directly (fleet.cpp). */
+ * form; the fleet's front calls this one directly (fleet.cpp).
+ * With `keyless_remote_access` the socket and Host legs are skipped (a trusted LAN, no key): the
+ * foreign-Origin refusal is kept, since it is what stops a page in a LAN user's browser from
+ * posting to the server. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
-                    const std::vector<std::string>& local_hosts) {
-    if (!req.peer_is_loopback() || req.is_cross_origin()) return false;
+                    const std::vector<std::string>& local_hosts, bool keyless_remote_access) {
+    if (req.is_cross_origin()) return false;
+    if (keyless_remote_access) return true;
+    if (!req.peer_is_loopback()) return false;
     if (req.host_is_loopback()) return true;
     const std::string host = req.host_authority();
     if (host.empty()) return false;   /* a socket always carries a Host; the in-process case
@@ -613,6 +618,29 @@ bool local_operator(const HttpRequest& req, const std::string& bind_host,
     if (!bind.empty() && bind != "0.0.0.0" && bind != "::" && bind != "*")
         return bind == host;
     return false;
+}
+
+void warn_keyless_remote_access(const std::string& host, int port) {
+    const bool wide = host.empty() || host == "0.0.0.0" || host == "::" || host == "*";
+    const char* const h = host.c_str();
+    RAD_WARN("server: WARNING ==================================================================");
+    RAD_WARN("server: WARNING DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey is ON");
+    RAD_WARN("server: WARNING Every route is open WITHOUT AUTHENTICATION to any client that can reach port %d.", port);
+    if (wide)
+        RAD_WARN("server: WARNING The server listens on %s: every network this machine is attached to can reach it.",
+                 host.empty() ? "every address" : h);
+    else
+        RAD_WARN("server: WARNING The server listens on %s: any client that can reach that address can use it.", h);
+    RAD_WARN("server: WARNING This must NEVER face the public internet. Use it only on a network you trust.");
+    RAD_WARN("server: WARNING What any client can do:");
+    RAD_WARN("server: WARNING  - load LoRA adapters and switch the control vector from paths on this machine's disk:");
+    RAD_WARN("server: WARNING    an untrusted or malicious adapter file changes what the model says, and the path");
+    RAD_WARN("server: WARNING    reads probe this server's filesystem;");
+    RAD_WARN("server: WARNING  - read this host's diagnostics (kernel, boot parameters, PCI layout, memory limits);");
+    RAD_WARN("server: WARNING  - delete other clients' sessions and the prefix cache.");
+    RAD_WARN("server: WARNING Still refused: a request carrying a foreign Origin header (a web page on another origin).");
+    RAD_WARN("server: WARNING Remove the option, or set server.api-key, to close this.");
+    RAD_WARN("server: WARNING ==================================================================");
 }
 
 /* The API key a browser's socket carries. A browser cannot set a header on a WebSocket, so
@@ -1055,6 +1083,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     impl_->port.store(port);
     RAD_INFO("server: listening on http://%s:%d (%d threads, up to %zu)", o.host.c_str(), port,
              nt, most);
+    if (o.keyless_remote_access) warn_keyless_remote_access(o.host, port);
     return svr.listen_after_bind() ? RAD_OK : RAD_E_IO;
 }
 

@@ -9,6 +9,7 @@ Radiance loads kernel libraries from `$RADIANCE_HOME/kernels/*.so` in alphabetic
 | `libr4d` | AMD RDNA4 (`^gfx12`: `gfx1200`, `gfx1201`, `gfx12-generic`) | Production HIP kernels for RDNA4 |
 | `libhalo` | AMD RDNA 3.5 (`^gfx115`: `gfx1151`, `gfx1152`) | Production WMMA HIP kernels (preferred over `libr3d` on `gfx115x`) |
 | `libr3d` | AMD RDNA3 (`^gfx11`: `gfx1100..1103`, `gfx1150..1151`, `gfx11-generic`) | RDNA3 HIP kernels (libhalo's, ported); the only device library on `gfx110x` |
+| `libcdna` | AMD CDNA1 (`gfx908`: Instinct MI100) | Production MFMA HIP kernels for CDNA1 |
 | `libavx` | x86-64 CPU (AVX-512 / AVX2+FMA / AVX / scalar) | Production host kernels, runtime-dispatched by CPU feature |
 | `libref` | Host C++ | Reference oracle for `rad-kbench` and unit tests |
 | `plugin/glm` | AMD RDNA4 (`^gfx12`) + host ref | Fused GLM-5.3-Flash SwiGLU/quant and int8 MLA kernels |

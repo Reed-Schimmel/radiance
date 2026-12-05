@@ -1,0 +1,26 @@
+# gpt-oss-120b-iq4r-v4.recipe -- OpenAI GPT-OSS 120B (prepared with tools/gptoss_prep.py --pad 3072)
+# with an IQ8R trunk, IQR-V4 four-bit GPTQ trellis experts, and an unrotated int8 lm_head.
+#
+#   python3 tools/gptoss_prep.py <gpt-oss-120b-hf> <gpt-oss-120b-bf16> --pad 3072
+#   CALIB=<calib dir> rad-convert <gpt-oss-120b-bf16> \
+#       --recipe data/recipes/gpt-oss-120b-iq4r-v4.recipe \
+#       -o gpt-oss-120b-iq4r-v4.rad
+#
+#   - Attention linears (q, k, v, o): IQ8R (int8 codes, u8 scale per 256 of K under bf16 row
+#     scale, fwht128 rotated, scale search). All dimensions (3072, 4096) are multiples of 256.
+#   - Routed experts (36 layers x 128 experts, gate_up [6144x3072] and down [3072x3072]): IQR-V4
+#     four-bit computed trellis (tcq=16 tcq_code=mad, fwht128, one f32 scale a row), fitted with
+#     GPTQ in act order against calibration Hessians in $CALIB.
+#   - Output head (`output.weight`): unrotated int8 per 128 of K (logits_gemm_i8).
+#   - Norms, attention sinks, Q/K/V/O/router/expert biases, router weights, and token embeddings
+#     stay bf16/f32 as declared.
+
+blk.*.attn_q.weight                  rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+blk.*.ffn_gate_up_exps.*.weight      gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=64 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+blk.*.ffn_down_exps.*.weight         gptq codes=u4 tcq=16 tcq_code=mad tcq_rows=64 block=1x* scale=f32 transform=fwht128 tcq_gain=1.12 damp=0.01 calib=$CALIB tcq_order=1
+
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search

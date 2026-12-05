@@ -262,12 +262,14 @@ AVX_KERNEL(gate_add) {
 /* Adaptive RMS/Layer/none norm with optional gated residual and shift/scale modulation.
  * Every rounding matches libref's arithmetic; the per-entry modulation rows and gain are built
  * once per launch. */
-AVX_KERNEL(rms_mod) {
-    if (a->n_t < 7) return RAD_E_INVAL;
+static int rms_mod_run(const RadArgs* a, bool had_i8g) {
+    if (a->n_t < (had_i8g ? 8 : 7)) return RAD_E_INVAL;
     const RadTensor *Yv = rad_arg_in(a, 0), *G = rad_arg_in(a, 1), *S = &a->t[2];
-    const RadTensor *W = rad_arg_in(a, 3), *cu = &a->t[4], *X = &a->t[5], *Z = &a->t[6];
-    const RadTensor* cm = rad_arg_in(a, 7);
-    const int64_t n = p_int(a, "n", 0);
+    const RadTensor *W = rad_arg_in(a, 3), *cu = &a->t[4], *X = &a->t[5];
+    const RadTensor *Q = had_i8g ? &a->t[6] : nullptr, *SC = had_i8g ? &a->t[7] : nullptr;
+    const RadTensor* Z = had_i8g ? rad_arg_in(a, 8) : &a->t[6];
+    const RadTensor* cm = rad_arg_in(a, had_i8g ? 9 : 7);
+    const int64_t n = p_int(a, "n", 0), grp = had_i8g ? p_int(a, "group", 0) : 1;
     const bool gated = p_int(a, "gated", 0) != 0;
     const float eps = p_f32(a, "eps", 1e-6f);
     const float wadd = p_f32(a, "wadd", 0.0f);
@@ -275,14 +277,18 @@ AVX_KERNEL(rms_mod) {
     const char* nk = p_str(a, "norm", "rms");
     const bool layer = std::strcmp(nk, "layer") == 0, none = std::strcmp(nk, "none") == 0;
     if ((!layer && !none && std::strcmp(nk, "rms") != 0) || (none && W)) return RAD_E_INVAL;
-    if (n <= 0 || (gated && (!Yv || !G))) return RAD_E_SHAPE;
-    const int64_t rows = rows_of(Z, n), n_seq = numel(cu) - 1;
+    if (n <= 0 || grp <= 0 || n % grp || (had_i8g && !pow2(grp)) || (gated && (!Yv || !G)))
+        return RAD_E_SHAPE;
+    if (had_i8g && Q->dtype != RAD_I8) return RAD_E_DTYPE;
+    if (had_i8g && grp > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
+    const int64_t rows = rows_of(had_i8g ? Q : Z, n), n_seq = numel(cu) - 1, ngrp = n / grp;
     if (cm && (cm->dtype != RAD_I32 || numel(cm) < n_seq)) return RAD_E_SHAPE;
     if (rows <= 0 || n_seq <= 0 || rows_of(X, n) < rows || (W && numel(W) < n) ||
         (!cm && numel(S) < n_seq * 2 * n))
         return RAD_E_SHAPE;
     if (gated && (rows_of(Yv, n) < rows || (!cm && numel(G) < n_seq * n))) return RAD_E_SHAPE;
-    const uint32_t dt = Z->dtype;
+    if (had_i8g && (numel(SC) < rows * ngrp || (Z && rows_of(Z, n) < rows))) return RAD_E_SHAPE;
+    const uint32_t dt = had_i8g ? (Z ? Z->dtype : X->dtype) : Z->dtype;
     /* The tables from one scratch_raw call, [gain | shift | gate] a sequence and the weight row:
      * a second call may reallocate the first. */
     const int64_t tw = gated ? 3 * n : 2 * n;
@@ -342,10 +348,21 @@ AVX_KERNEL(rms_mod) {
         mul_rows(o, ent, n);
         narrow_row(dt, o, n, tmp);
         add_rows(o, ent + n, n);
-        out_row(Z, rowoff(Z, r, n), n, o);
+        if (!had_i8g) {
+            out_row(Z, rowoff(Z, r, n), n, o);
+            continue;
+        }
+        narrow_row(dt, o, n, tmp);
+        if (Z) out_row(Z, rowoff(Z, r, n), n, o);
+        const int64_t rw = grp > 128 ? 128 : grp;
+        fwht_row(o, n, rw);
+        fp8_emit(o, codes, n, grp, Q, SC, nullptr, r);
     }
     return RAD_OK;
 }
+
+AVX_KERNEL(rms_mod) { return rms_mod_run(a, false); }
+AVX_KERNEL(rms_mod_had_quant_i8g) { return rms_mod_run(a, true); }
 /* ------------------------------------------------------------------ timestep_embed */
 /* y[m] = [cos(t' f_0) .. cos(t' f_{h-1}) | sin(t' f_0) .. sin(t' f_{h-1})] with libref's libm
  * calls: a pass embeds one row per entry, so this is a few thousand transcendentals. With
@@ -534,6 +551,8 @@ AVX_KERNEL(flow_euler) {
     const RadTensor *cu = &a->t[8], *inp = rad_arg_in(a, 9), *mask = rad_arg_in(a, 10);
     const RadTensor *st = &a->t[11], *pv = rad_arg_in(a, 12);
     const int64_t n = p_int(a, "n", 0), stride = p_int(a, "stride", 0);
+    const int64_t renorm = p_int(a, "renorm", 0);
+    if (renorm != 0 && renorm != 1) return RAD_E_INVAL;
     if (n <= 0 || stride <= 0) return RAD_E_SHAPE;
     const int64_t n_seq = numel(cu) - 1, st_rows = rows_of(st, n), v_rows = rows_of(V, n);
     if (n_seq <= 0 || cu_at(cu, n_seq) <= cu_at(cu, 0)) return RAD_E_SHAPE;
@@ -573,6 +592,10 @@ AVX_KERNEL(flow_euler) {
             std::memcpy(vv, vin, (size_t)n * sizeof(float));
             if (pr >= 0) {
                 const float* vn = in_row(V, rowoff(V, p0 + k, n), n, u);
+                float nc2 = 0.0f;
+                if (renorm) {
+                    for (int64_t c = 0; c < n; ++c) nc2 += vv[c] * vv[c];
+                }
                 int64_t c = 0;
                 for (; c + VF_N <= n; c += VF_N)
                     vf_storeu(vv + c, vf_sub(vf_loadu(vv + c), vf_loadu(vn + c)));
@@ -585,6 +608,16 @@ AVX_KERNEL(flow_euler) {
                 narrow_row(dt, vv, n, tmp);
                 add_rows(vv, vn, n);
                 narrow_row(dt, vv, n, tmp);
+                if (renorm) {
+                    float nm2 = 0.0f;
+                    for (c = 0; c < n; ++c) nm2 += vv[c] * vv[c];
+                    const float scale = std::sqrt(nc2) / std::fmax(std::sqrt(nm2), 1e-12f);
+                    const vf vsc = vf_set1(scale);
+                    for (c = 0; c + VF_N <= n; c += VF_N)
+                        vf_storeu(vv + c, vf_mul(vsc, vf_loadu(vv + c)));
+                    for (; c < n; ++c) vv[c] *= scale;
+                    narrow_row(dt, vv, n, tmp);
+                }
             }
             const int64_t sb = rowoff(st, L * stride + k, n);
             const float* x = in_row(st, sb, n, xs);

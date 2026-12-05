@@ -180,7 +180,7 @@ int Engine::run_diagnose() {
         if (use_chat) {
             server::ChatRenderOptions o;
             const std::string& def = cfg_.reasoning_effort;
-            if (def == "none" || def == "minimal")
+            if (server::is_off_effort(def))
                 server::apply_off_effort(off_efforts, def, /*replace=*/false, &o);
             else if (!def.empty()) o.template_kwargs.emplace("reasoning_effort", json(def).dump());
             server::ChatRender r;
@@ -717,6 +717,163 @@ int Engine::run_diagnose() {
     }
     RAD_INFO("diagnose: report in %s", (dir / "diagnose.md").c_str());
     return problems.empty() && parity_ok ? RAD_OK : RAD_E_STATE;
+}
+
+int Engine::run_autodiagnose() {
+    RAD_INFO("autodiagnose: starting automated correctness checks");
+    server::TokenizerBridge tok(vocab_);
+    std::vector<int32_t> prompt = tok.encode(
+        "Explain in two short sentences what a hash table is and why average lookup is O(1).",
+        true, /*parse_special=*/false);
+    if (prompt.empty()) {
+        /* Fallback to small valid token ids if the container has no tokenizer text vocab. */
+        const int32_t n_vocab = meta_.n_vocab > 0 ? (int32_t)meta_.n_vocab : 256;
+        for (int32_t i = 1; i <= 16; ++i) prompt.push_back(i % n_vocab);
+    }
+
+    uint64_t next_id = 1;
+    auto wait_idle = [&]() {
+        for (uint64_t last = UINT64_MAX;;) {
+            const uint64_t c = sched_.step_record_count();
+            const SchedMetrics m = sched_.metrics();
+            if (c == last && m.running == 0 && m.queue_depth == 0) break;
+            last = c;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    auto run_greedy = [&](const std::vector<int32_t>& toks_in, int max_toks, bool reset_cache,
+                          std::vector<int32_t>* out, int64_t* cached_out = nullptr) -> int {
+        if (reset_cache && cfg_.prefix_cache) (void)sched_.reset_prefix_cache();
+        server::Sink sink((size_t)max_toks + 64);
+        auto r = std::make_unique<Request>();
+        r->id = next_id++;
+        r->prompt = toks_in;
+        r->max_tokens = max_toks;
+        r->ignore_eos = true;
+        r->sp = sampling_defaults();
+        r->sp.temp = 0.0f;
+        r->sp.seed = 0x5eedull;
+        r->sink = &sink;
+        sink.id = r->id;
+        int rc = RAD_OK;
+        sched_.add_all(&r, 1, &rc);
+        if (rc < 0) return rc;
+        while (!sink.done()) {
+            const int ls = loop_status_.load(std::memory_order_acquire);
+            if (ls < 0) { sched_.reap(sink.id); return ls; }
+            sink.wait(200);
+        }
+        wait_idle();
+        if (cached_out) *cached_out = sink.n_cached();
+        std::vector<server::SinkToken> buf((size_t)std::max<int64_t>(sink.n_produced(), 0) + 1);
+        const size_t got = sink.read(buf.data(), buf.size());
+        out->clear();
+        out->reserve(got);
+        for (size_t k = 0; k < got; ++k) out->push_back(buf[k].token);
+        const server::Finish f = sink.finish_reason();
+        const int st = sink.status();
+        sched_.reap(sink.id);
+        return (f == server::Finish::Length || f == server::Finish::Stop) ? RAD_OK : (st < 0 ? st : RAD_E_STATE);
+    };
+
+    struct Check { std::string name; bool ok; std::string detail; };
+    std::vector<Check> checks;
+    auto record = [&](const std::string& name, bool ok, const std::string& detail) {
+        if (ok) RAD_INFO("autodiagnose: [PASS] %s -- %s", name.c_str(), detail.c_str());
+        else    RAD_ERR ("autodiagnose: [FAIL] %s -- %s", name.c_str(), detail.c_str());
+        checks.push_back({ name, ok, detail });
+    };
+
+    /* 1. Greedy determinism: two cold greedy forwards must agree token-for-token. */
+    std::vector<int32_t> ref_toks, det_toks;
+    {
+        const int rc1 = run_greedy(prompt, 16, /*reset_cache=*/true, &ref_toks);
+        const int rc2 = rc1 == RAD_OK ? run_greedy(prompt, 16, /*reset_cache=*/true, &det_toks) : rc1;
+        const bool ok = rc1 == RAD_OK && rc2 == RAD_OK && !ref_toks.empty() && ref_toks == det_toks;
+        std::string detail;
+        if (rc1 != RAD_OK || rc2 != RAD_OK)
+            detail = std::string("forward failed: ") + rad_strerror(rc1 != RAD_OK ? rc1 : rc2);
+        else if (ref_toks.empty())
+            detail = "produced 0 tokens";
+        else if (ref_toks != det_toks)
+            detail = "two identical greedy runs disagreed";
+        else
+            detail = std::to_string(ref_toks.size()) + " tokens identical across two runs";
+        record("greedy_determinism", ok, detail);
+    }
+
+    /* 2. Op repeat (RADIANCE_OP_REPEAT=*): run device kernels twice on the same bytes. */
+    {
+        const int arm_rc = run_quiet([&] {
+            for (auto& rk : ranks_) rk->ctx.oracle_configure("*", /*repeat=*/true, /*budget=*/256);
+            return RAD_OK;
+        });
+        std::vector<int32_t> rep_toks;
+        const int run_rc = arm_rc == RAD_OK ? run_greedy(prompt, 4, /*reset_cache=*/true, &rep_toks) : arm_rc;
+        Ctx::OracleStats tot{};
+        (void)run_quiet([&] {
+            for (auto& rk : ranks_) {
+                const Ctx::OracleStats st = rk->ctx.oracle_stop();
+                tot.checked += st.checked;
+                tot.differed += st.differed;
+                tot.unchecked += st.unchecked;
+            }
+            return RAD_OK;
+        });
+        const bool ok = arm_rc == RAD_OK && run_rc == RAD_OK && tot.differed == 0;
+        const std::string detail = arm_rc != RAD_OK || run_rc != RAD_OK
+            ? std::string("forward failed: ") + rad_strerror(arm_rc != RAD_OK ? arm_rc : run_rc)
+            : std::to_string(tot.checked) + " op(s) repeated, " + std::to_string(tot.differed) +
+              " differed, " + std::to_string(tot.unchecked) + " skipped over copy cap";
+        record("op_repeat", ok, detail);
+    }
+
+    /* 3. Op oracle (RADIANCE_OP_ORACLE=*): compare device ops against libref on issued shapes. */
+    {
+        const int arm_rc = run_quiet([&] {
+            for (auto& rk : ranks_) rk->ctx.oracle_configure("*", /*repeat=*/false, /*budget=*/64, 2e-2);
+            return RAD_OK;
+        });
+        std::vector<int32_t> ora_toks;
+        const int run_rc = arm_rc == RAD_OK ? run_greedy(prompt, 2, /*reset_cache=*/true, &ora_toks) : arm_rc;
+        Ctx::OracleStats tot{};
+        (void)run_quiet([&] {
+            for (auto& rk : ranks_) {
+                const Ctx::OracleStats st = rk->ctx.oracle_stop();
+                tot.checked += st.checked;
+                tot.differed += st.differed;
+                tot.skipped_nohost += st.skipped_nohost;
+            }
+            return RAD_OK;
+        });
+        const bool ok = arm_rc == RAD_OK && run_rc == RAD_OK && tot.differed == 0;
+        const std::string detail = arm_rc != RAD_OK || run_rc != RAD_OK
+            ? std::string("forward failed: ") + rad_strerror(arm_rc != RAD_OK ? arm_rc : run_rc)
+            : std::to_string(tot.checked) + " op(s) checked vs libref, " +
+              std::to_string(tot.differed) + " mismatched, " +
+              std::to_string(tot.skipped_nohost) + " without reference";
+        record("op_oracle", ok, detail);
+    }
+
+    /* 4. Prefix-cache consistency: cold vs warm cached greedy run must agree token-for-token. */
+    if (cfg_.prefix_cache) {
+        std::vector<int32_t> cold_toks, warm_toks;
+        int64_t cached = 0;
+        const int rc1 = run_greedy(prompt, 8, /*reset_cache=*/true, &cold_toks);
+        const int rc2 = rc1 == RAD_OK ? run_greedy(prompt, 8, /*reset_cache=*/false, &warm_toks, &cached) : rc1;
+        const bool ok = rc1 == RAD_OK && rc2 == RAD_OK && !cold_toks.empty() && cold_toks == warm_toks;
+        const std::string detail = rc1 != RAD_OK || rc2 != RAD_OK
+            ? std::string("forward failed: ") + rad_strerror(rc1 != RAD_OK ? rc1 : rc2)
+            : cold_toks != warm_toks
+                ? "warm prefix-cache run disagreed with cold run (" + std::to_string(cached) + " cached tokens)"
+                : std::to_string(warm_toks.size()) + " tokens identical (" + std::to_string(cached) + " cached)";
+        record("prefix_cache_consistency", ok, detail);
+    }
+
+    int failed = 0;
+    for (const Check& c : checks) if (!c.ok) ++failed;
+    RAD_INFO("autodiagnose: %zu/%zu checks passed", checks.size() - (size_t)failed, checks.size());
+    return failed == 0 ? RAD_OK : RAD_E_STATE;
 }
 
 }  /* namespace rad */

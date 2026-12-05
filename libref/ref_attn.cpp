@@ -941,6 +941,25 @@ int ref_kv_store(const RadArgs* a, RadStream) {
         const int64_t slot = ld_int(sm->dtype, sm->data, offlin(sm, t));
         if (slot >= 0 && n_blocks > 0 && slot / block_size >= n_blocks) return RAD_E_SHAPE;
     }
+    if (i4r) {
+        /* The rotated caches: each head's two halves are the codec's rows, so the bytes are
+         * rad_kvr_put's -- the same function the device store reproduces, and the ablation switch
+         * (RADIANCE_KV_I4R_ROTATE) is the one both read. */
+        if (kv->rank != 4 || kv->stride[3] != 1) return RAD_E_SHAPE;
+        REF_PAR_FOR(M * kv_heads)
+        for (int64_t i = 0; i < M * kv_heads; ++i) {
+            const int64_t t = i / kv_heads, h = i % kv_heads;
+            const int64_t slot = ld_int(sm->dtype, sm->data, offlin(sm, t));
+            if (slot < 0) continue;
+            const int64_t cb = (slot / block_size) * kvv.sb + h * kvv.sh + (slot % block_size) * kvv.so;
+            float x[RAD_KV_I4R_MAX_HD];
+            for (int64_t d = 0; d < head_dim; ++d) x[d] = ldt(k, t * kst.rs + h * kst.hs + d * kst.ds);
+            rad_kvr_put((uint8_t*)kv->data + cb, (int)head_dim, rbits, 0, x);
+            for (int64_t d = 0; d < head_dim; ++d) x[d] = ldt(v, t * vst.rs + h * vst.hs + d * vst.ds);
+            rad_kvr_put((uint8_t*)kv->data + cb, (int)head_dim, rbits, 1, x);
+        }
+        return RAD_OK;
+    }
 
     REF_PAR_FOR(M * kv_heads * head_dim * 2)
     for (int64_t t = 0; t < M; ++t) {
@@ -954,6 +973,61 @@ int ref_kv_store(const RadArgs* a, RadStream) {
         }
     }
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ rmsnorm_kv_store */
+/* The normalized latent store: `rmsnorm` into y, then `kv_store` of y's two head_dim halves, in
+ * one launch. The two calls are the reference's own, so y and the cache bytes are exactly the
+ * unfused pair's; nothing is recomputed in another order. */
+int ref_rmsnorm_kv_store(const RadArgs* a, RadStream) {
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
+    const int64_t n  = p_int(a, "n", 0);
+    const int64_t hd = p_int(a, "head_dim", 0);
+    const int64_t kvh = p_int(a, "n_head_kv", 1);
+    const int64_t M  = a->t[2].rank >= 1 ? a->t[2].shape[0] : 0;
+    if (n <= 0 || hd <= 0 || kvh <= 0 || n != 2 * hd * kvh || M <= 0) return RAD_E_SHAPE;
+    if (!a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[3].data || !a->t[4].data)
+        return RAD_E_INVAL;
+
+    const RadParam np[] = { RAD_INT("M", M), RAD_INT("n", n),
+                            RAD_F64("eps", p_f32(a, "eps", 1e-6f)),
+                            RAD_F64("wadd", p_f32(a, "wadd", 0.0f)),
+                            RAD_STR("dtype", p_str(a, "dtype", "bf16")) };
+    const RadTensor nt[] = { a->t[0], a->t[1], a->t[2] };
+    RadArgs na{};
+    na.t = nt;
+    na.n_t = 3;
+    na.p = np;
+    na.n_p = (int)(sizeof np / sizeof np[0]);
+    na.rank = a->rank;
+    na.world_size = a->world_size;
+    const int rc = ref_rmsnorm(&na, nullptr);
+    if (rc < 0) return rc;
+
+    const RadTensor& y = a->t[2];
+    RadTensor k = y, v = y;
+    k.rank = v.rank = 2;
+    k.shape[0] = v.shape[0] = M;
+    k.shape[1] = v.shape[1] = kvh * hd;
+    k.stride[0] = v.stride[0] = y.stride[0];
+    k.stride[1] = v.stride[1] = 1;
+    v.data = (uint8_t*)y.data + rad_dtype_bytes(y.dtype, kvh * hd);
+
+    const RadParam sp[] = { RAD_INT("M", M), RAD_INT("head_dim", hd),
+                            RAD_INT("n_head_kv", kvh),
+                            RAD_INT("block_size", p_int(a, "block_size", 0)),
+                            RAD_STR("kv_dtype", p_str(a, "kv_dtype", "bf16")),
+                            RAD_F64("k_scale", p_f32(a, "k_scale", 1.0f)),
+                            RAD_F64("v_scale", p_f32(a, "v_scale", 1.0f)) };
+    const RadTensor st[] = { k, v, a->t[3], a->t[4] };
+    RadArgs sa{};
+    sa.t = st;
+    sa.n_t = 4;
+    sa.p = sp;
+    sa.n_p = (int)(sizeof sp / sizeof sp[0]);
+    sa.rank = a->rank;
+    sa.world_size = a->world_size;
+    return ref_kv_store(&sa, nullptr);
 }
 
 /* ------------------------------------------------------------------ kv_store_streamed */
@@ -977,9 +1051,10 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
     if (k->dtype != RAD_BF16 || v->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (sm->dtype != RAD_I32 || res->dtype != RAD_I32) return RAD_E_DTYPE;
     if (host->dtype != RAD_U8) return RAD_E_DTYPE;
-    /* The int8 cache, bf16 or E4M3: a bf16 group stores the value itself, as kv_store_bf16 does,
-     * the int8 one each head's codes and scale, an E4M3 one (GLM-5.3's latent attention) the
-     * value over the reader's descale. */
+    /* The int8 cache, bf16, E4M3 or the rotated caches: a bf16 group stores the value itself, as
+     * kv_store_bf16 does, the int8 one each head's codes and scale, an E4M3 one (GLM-5.3's latent
+     * attention) the value over the reader's descale, a rotated one the codec's two coded halves
+     * (abi/rad_kv_i4r.h). */
     const bool i8 = kv->dtype == RAD_I8, fp8 = kv->dtype == RAD_F8E4M3;
     const int rbits = rad_kvr_bits(kv->dtype);   /* the rotated int4 / int6 caches */
     const bool i4r = rbits != 0;

@@ -72,6 +72,7 @@ struct ShrinkArgs {
     const int32_t*  slot; long long slot_st;
     const uint16_t* la;   long long la_s0, la_s1, la_s2;
     float*          t;    long long t_rs, t_cs;
+    const float*    rs;   long long rs_rs, rs_cs;      /* null: no per-rank scale */
     int             K, group, R, S;                  /* K < 2^31: 32-bit k and k / group */
 };
 
@@ -202,7 +203,10 @@ __global__ __launch_bounds__(256) void lora_shrink_kernel(ShrinkArgs A) {
             acc += x * bf2f(arow[(long long)k * A.la_s2]);
         }
         acc = wave_sum(acc, lane);
-        if (lane == 0) A.t[m * A.t_rs + (long long)j * A.t_cs] = acc;
+        if (lane == 0) {
+            if (A.rs) acc *= A.rs[(long long)s * A.rs_rs + (long long)j * A.rs_cs];
+            A.t[m * A.t_rs + (long long)j * A.t_cs] = acc;
+        }
     }
 }
 
@@ -378,6 +382,15 @@ static int shrink_operands(const RadArgs* a, ShrinkArgs* out, int* adt_out, int6
     P.la = (const uint16_t*)LA->data;
     pool3(LA, R, K, &P.la_s0, &P.la_s1, &P.la_s2);
     P.t = (float*)T->data; P.t_rs = t_rs; P.t_cs = t_cs;
+    const RadTensor* RS = a->n_t >= 6 ? rad_arg_in(a, 5) : nullptr;
+    if (RS && RS->dtype == RAD_DT_INVALID) RS = nullptr;
+    if (RS) {
+        if (RS->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (rad_tensor_numel(RS) < S * R) return RAD_E_SHAPE;
+        P.rs = (const float*)RS->data;
+        P.rs_rs = RS->rank >= 2 ? RS->stride[RS->rank - 2] : R;
+        P.rs_cs = RS->rank >= 2 ? RS->stride[RS->rank - 1] : 1;
+    }
     P.K = (int)K; P.R = (int)R; P.S = (int)S;
     if (!P.as) P.group = (int)K;
     *out = P;
@@ -683,10 +696,12 @@ __global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArg
             float v = red[0][i];
             for (int w = 1; w < kShWaves; ++w) v = v + red[w][i];
             if (sh_slot[mm] != s || jg >= A.R) continue;
-            if (T.ks == 1)
+            if (T.ks == 1) {
+                if (A.rs) v *= A.rs[(long long)s * A.rs_rs + (long long)jg * A.rs_cs];
                 A.t[(long long)(m0 + mm) * A.t_rs + (long long)jg * A.t_cs] = v;
-            else
+            } else {
                 T.part[((long long)ks * T.M + m0 + mm) * A.R + jg] = v;
+            }
         }
         __syncthreads();
     }
@@ -713,6 +728,7 @@ __global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArg
         const long long o = (long long)(m0 + mm) * A.R + jg, pl = (long long)T.M * A.R;
         float v = T.part[o];
         for (int q = 1; q < T.ks; ++q) v = v + T.part[(long long)q * pl + o];
+        if (A.rs) v *= A.rs[(long long)s * A.rs_rs + (long long)jg * A.rs_cs];
         A.t[(long long)(m0 + mm) * A.t_rs + (long long)jg * A.t_cs] = v;
     }
 }

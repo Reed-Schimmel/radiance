@@ -179,6 +179,7 @@ void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, 
 struct StagedMedia {
     int64_t n_patch = 0, n_seg = 0, n_rows = 0;
     int32_t max_seg = 0;
+    std::vector<int32_t> seg_h, seg_w;
 };
 StagedMedia stage_media(const mm::PromptMedia& pm, int64_t patch_dim, uint16_t* pixels,
                         int32_t* coords, int32_t* cu, int32_t* rows);

@@ -1,0 +1,24 @@
+# raon-1-mini-bf16.recipe -- KRAFTON Raon-1-mini from its MXFP8 release, expanded to plain
+# bf16: the served checkpoint's own numbers, the baseline a quantised container is measured
+# against. Served by arch/raon1mini.
+#
+#   rad-convert <Raon-1-mini MXFP8 checkpoint> --recipe data/recipes/raon-1-mini-bf16.recipe \
+#       --max-spec 0 -o raon-1-mini-bf16.rad
+#
+# The expansion is exact. The release quantises only the routed experts, as MXFP8: e4m3 codes
+# at an e8m0 (power-of-two) exponent per 32 of K. A 3-bit-mantissa code times a power of two is
+# exactly a bf16 number -- the cast moves the value to a wider exponent field and rounds nothing
+# -- and every other tensor is already bf16, copied as it is.
+#
+# The rules: the routed experts' two declared projections cast out of MXFP8 -- the plugin
+# declares them as the stacked gate|up and the down, one name a checkpoint expert -- and the
+# fused mHC fn planes, which the import rebuilds as f32 from the release's bf16, back to the
+# declared bf16 at nearest even -- exact, the values are bf16 already. Everything else keeps the
+# checkpoint's own encoding: a weight no rule matches is copied as it is. bf16 reads no scale
+# grid, so no rule carries a group.
+
+*blk.*.ffn_gate_up_exps.*.weight   cast dtype=bf16
+*blk.*.ffn_down_exps.*.weight      cast dtype=bf16
+
+*blk.*.hc_attn.fn                        cast dtype=bf16
+*blk.*.hc_ffn.fn                         cast dtype=bf16

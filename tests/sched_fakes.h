@@ -75,6 +75,12 @@ __attribute__((weak)) int  rad_event_record(RadEvent, RadStream) { return RAD_OK
 __attribute__((weak)) int  rad_event_sync(RadEvent) { return RAD_OK; }
 
 }  /* extern "C" */
+
+namespace rad {
+/* Stubbed for the same reason as rad_dev_set above: P2PParcelArena saves/restores dev_current()
+ * and must not pull dispatch.cpp.o into sched_test. */
+__attribute__((weak)) int dev_current() { return 0; }
+}
 #endif  /* SCHED_FAKES_KV_ONLY */
 
 /* ================================================================== fake core/mem */
@@ -324,6 +330,12 @@ struct FakeKV : IKVManager {
     int64_t available_blocks(int32_t g) const override {
         return g >= 0 && g < (int32_t)freelist.size() ? (int64_t)freelist[(size_t)g].size() : 0;
     }
+    /* What an eviction could free, per paged group; negative leaves it unbounded (the default
+     * every older test was written against). */
+    int64_t cache_only = -1;
+    int64_t cache_only_blocks(int32_t) const override {
+        return cache_only < 0 ? INT64_MAX / 4 : cache_only;
+    }
 
     const std::vector<int32_t>& block_table(uint64_t id, int32_t g) const override {
         auto it = seqs.find(id);
@@ -497,6 +509,21 @@ struct FakePC : IPrefixCache {
                         if ((int64_t)b.size() > a / 16) b.resize((size_t)(a / 16));
             }
         }
+        return h;
+    }
+    /* What probe() (the throughput policy's queue score) reports per request id: the attention
+     * hit and the tokens the idle tiers would restore past it. A request not named probes as no
+     * hit at all, whatever lookup() would hand an admission. */
+    std::unordered_map<uint64_t, std::pair<int32_t, int64_t>> probes;
+    mutable int64_t probe_calls = 0;
+    CacheHit probe(const Request& r, int64_t* off_device) const override {
+        ++probe_calls;
+        const auto it = probes.find(r.id);
+        CacheHit h;
+        *off_device = 0;
+        if (it == probes.end()) return h;
+        h.n_attn_tokens = h.n_linear_tokens = it->second.first;
+        *off_device = it->second.second;
         return h;
     }
     const std::vector<int32_t>& cached_groups() const override { return groups; }

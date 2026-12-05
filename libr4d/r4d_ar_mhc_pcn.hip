@@ -1,5 +1,6 @@
 // r4d_ar_mhc_pcn.hip -- ar_mhc_post_collapse_rmsnorm: four-rank exact all-reduce fused with
 // DeepSeek-V4.1's mhc_post_collapse_rmsnorm (`mhc_post -> mhc_collapse -> rmsnorm`) in one launch.
+// The exact-wire form also runs at three ranks (r4d_ar_mhc_pcn_3rank), same kernels at WS = 3.
 //
 // Why this exists: DeepSeek-V4.1 runs `all_reduce(x)` immediately before `mhc_post_collapse_rmsnorm`
 // 84 times per forward pass (after attention and after MoE in every layer). `out` ([M, hc*n]) is
@@ -554,19 +555,22 @@ __global__ __launch_bounds__(512) void r4dchain_ar_mhc_pcn_ti8(
 
 }  // namespace
 
-extern "C" int r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
-                                    long peer_flags0, long peer_flags1, long peer_flags2,
-                                    long my_scratch, long my_flags, long seq_ctrs,
-                                    long slot_stride16, long x, long h, long hp, long post,
-                                    long ptp, long comb, long cbp, long out, long op, long pre,
-                                    long pp, long pst, long xc, long xc_ld, long w, int w_f32,
-                                    long y, long y_ld, int M, int n, int hc, float eps, float wadd,
-                                    float mult, int rank, long stream, int nblocks, int drain,
-                                    int acq, int pub, long gate, long gate_ctr, long tail_ctr,
-                                    int tail_nbt, int chain) {
-    constexpr int WS = 4, NPEERS = WS - 1;
-    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
-    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+#define R4D_AMP_REST_DECL                                                                          \
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16, long x, long h, long hp,    \
+    long post, long ptp, long comb, long cbp, long out, long op, long pre, long pp, long pst,      \
+    long xc, long xc_ld, long w, int w_f32, long y, long y_ld, int M, int n, int hc, float eps,    \
+    float wadd, float mult, int rank, long stream, int nblocks, int drain, int acq, int pub,       \
+    long gate, long gate_ctr, long tail_ctr, int tail_nbt, int chain
+#define R4D_AMP_REST_PASS                                                                          \
+    my_scratch, my_flags, seq_ctrs, slot_stride16, x, h, hp, post, ptp, comb, cbp, out, op, pre,   \
+    pp, pst, xc, xc_ld, w, w_f32, y, y_ld, M, n, hc, eps, wadd, mult, rank, stream, nblocks,       \
+    drain, acq, pub, gate, gate_ctr, tail_ctr, tail_nbt, chain
+
+/* The exact launcher at WS ranks: `ps` / `pf` are the WS - 1 peers in ascending global rank with
+ * this rank removed. */
+template <int WS>
+static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) {
+    constexpr int NPEERS = WS - 1;
     if (!x || !h || !post || !comb || !out || !pre || !xc || !w || !y) return -1;
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
@@ -670,6 +674,23 @@ extern "C" int r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long
 #undef R4D_AMPW_L
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
+
+extern "C" int r4d_ar_mhc_pcn_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                    long peer_flags0, long peer_flags1, long peer_flags2,
+                                    R4D_AMP_REST_DECL) {
+    const long ps[3] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[3] = { peer_flags0, peer_flags1, peer_flags2 };
+    return ar_mhc_pcn_launch<4>(ps, pf, R4D_AMP_REST_PASS);
+}
+
+extern "C" int r4d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                                    long peer_flags1, R4D_AMP_REST_DECL) {
+    const long ps[2] = { peer_scratch0, peer_scratch1 };
+    const long pf[2] = { peer_flags0, peer_flags1 };
+    return ar_mhc_pcn_launch<3>(ps, pf, R4D_AMP_REST_PASS);
+}
+#undef R4D_AMP_REST_PASS
+#undef R4D_AMP_REST_DECL
 
 extern "C" int r4d_ar_mhc_pcn_4rank_ti8(long peer_scratch0, long peer_scratch1, long peer_scratch2,
                                         long peer_flags0, long peer_flags1, long peer_flags2,
@@ -1083,17 +1104,14 @@ __global__ __launch_bounds__(512) void r4dchain_ar_mhc_post_4rank_ti8(
 
 }  // namespace
 
-extern "C" int r4d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
-                                     long peer_flags0, long peer_flags1, long peer_flags2,
-                                     long my_scratch, long my_flags, long seq_ctrs,
-                                     long slot_stride16, long x, long h, long hp, long post,
-                                     long ptp, long comb, long cbp, long out, long op, int M,
-                                     int n, int hc, int rank, long stream, int nblocks,
-                                     int drain, int acq, int pub, long gate, long gate_ctr,
-                                     long tail_ctr, int tail_nbt, int chain) {
-    constexpr int WS = 4, NPEERS = WS - 1;
-    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
-    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+template <int WS>
+static int ar_mhc_post_wide_impl(const long* ps, const long* pf, long my_scratch, long my_flags,
+                                 long seq_ctrs, long slot_stride16, long x, long h, long hp,
+                                 long post, long ptp, long comb, long cbp, long out, long op,
+                                 int M, int n, int hc, int rank, long stream, int nblocks,
+                                 int drain, int acq, int pub, long gate, long gate_ctr,
+                                 long tail_ctr, int tail_nbt, int chain) {
+    constexpr int NPEERS = WS - 1;
     if (!x || !h || !post || !comb || !out) return -1;
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
@@ -1187,6 +1205,37 @@ extern "C" int r4d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, lon
 #undef R4D_POSTW_K
 #undef R4D_POSTW_L
     return hipGetLastError() == hipSuccess ? 0 : -4;
+}
+
+extern "C" int r4d_ar_mhc_post_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                     long peer_flags0, long peer_flags1, long peer_flags2,
+                                     long my_scratch, long my_flags, long seq_ctrs,
+                                     long slot_stride16, long x, long h, long hp, long post,
+                                     long ptp, long comb, long cbp, long out, long op, int M,
+                                     int n, int hc, int rank, long stream, int nblocks,
+                                     int drain, int acq, int pub, long gate, long gate_ctr,
+                                     long tail_ctr, int tail_nbt, int chain) {
+    const long ps[3] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[3] = { peer_flags0, peer_flags1, peer_flags2 };
+    return ar_mhc_post_wide_impl<4>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, x, h,
+                                    hp, post, ptp, comb, cbp, out, op, M, n, hc, rank, stream,
+                                    nblocks, drain, acq, pub, gate, gate_ctr, tail_ctr, tail_nbt,
+                                    chain);
+}
+
+extern "C" int r4d_ar_mhc_post_3rank(long peer_scratch0, long peer_scratch1, long peer_flags0,
+                                     long peer_flags1, long my_scratch, long my_flags,
+                                     long seq_ctrs, long slot_stride16, long x, long h, long hp,
+                                     long post, long ptp, long comb, long cbp, long out, long op,
+                                     int M, int n, int hc, int rank, long stream, int nblocks,
+                                     int drain, int acq, int pub, long gate, long gate_ctr,
+                                     long tail_ctr, int tail_nbt, int chain) {
+    const long ps[2] = { peer_scratch0, peer_scratch1 };
+    const long pf[2] = { peer_flags0, peer_flags1 };
+    return ar_mhc_post_wide_impl<3>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, x, h,
+                                    hp, post, ptp, comb, cbp, out, op, M, n, hc, rank, stream,
+                                    nblocks, drain, acq, pub, gate, gate_ctr, tail_ctr, tail_nbt,
+                                    chain);
 }
 
 extern "C" int r4d_ar_mhc_post_4rank_ti8(long peer_scratch0, long peer_scratch1,

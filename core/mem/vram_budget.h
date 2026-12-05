@@ -203,4 +203,11 @@ RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t e
 bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,
                                  std::vector<int64_t>* out_mib);
 
+/* Distribute unused pinned host-pool budget (`total_host_mib - sum(*host_mib)`) across overflowing
+ * ranks proportional to `overflow_mib`, capped by each rank's `donor_cap_mib` (initial-VRAM units
+ * that lack a host slot until demoted under active KV/arena loans). Returns the MiB added. */
+int64_t vram_budget_host_pool_headroom(const std::vector<int64_t>& overflow_mib,
+                                       const std::vector<int64_t>& donor_cap_mib,
+                                       int64_t total_host_mib, std::vector<int64_t>* host_mib);
+
 }  /* namespace rad */

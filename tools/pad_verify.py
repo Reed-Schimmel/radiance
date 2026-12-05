@@ -59,6 +59,12 @@ def main():
         return ok and o == old.shape[0]
     def pad_rows_ok(new, old, n2): return new.shape[0] == n2 and np.array_equal(new[:old.shape[0]], old) and not new[old.shape[0]:].any()
     def pad_cols_ok(new, old, n2): return new.shape[1] == n2 and np.array_equal(new[:, :old.shape[1]], old) and not new[:, old.shape[1]:].any()
+    def segs_axis1(new, old, sizes, news):
+        o = n = 0; ok = new.shape[1] == sum(news)
+        for sz, s2 in zip(sizes, news):
+            ok &= bool(np.array_equal(new[:, n:n+sz], old[:, o:o+sz])) and not new[:, n+sz:n+s2].any(); o += sz; n += s2
+        return ok and o == old.shape[1]
+    def pad_axis2_ok(new, old, n2): return new.shape[2] == n2 and np.array_equal(new[:, :, :old.shape[2]], old) and not new[:, :, old.shape[2]:].any()
 
     for name in sorted(S):
         if name not in P: print("MISSING in padded:", name); bad += 1; continue
@@ -71,6 +77,16 @@ def main():
         elif re.search(r"self_attn\.o_proj\.weight$", name):          ok = blocks_cols(b, a, qmap, hd)
         elif f["ff"] and f["ff"] != t["ff"] and re.search(r"mlp\.(gate|up)_proj\.weight$", name): ok = pad_rows_ok(b, a, t["ff"])
         elif f["ff"] and f["ff"] != t["ff"] and re.search(r"mlp\.down_proj\.weight$", name):      ok = pad_cols_ok(b, a, t["ff"])
+        elif f["moe_ff"] and f["moe_ff"] != t["moe_ff"] and re.search(r"experts\.gate_up_proj$", name):
+            ok = segs_axis1(b, a, [f["moe_ff"], f["moe_ff"]], [t["moe_ff"], t["moe_ff"]])
+        elif f["moe_ff"] and f["moe_ff"] != t["moe_ff"] and re.search(r"experts\.down_proj$", name):
+            ok = pad_axis2_ok(b, a, t["moe_ff"])
+        elif f["moe_ff"] and f["moe_ff"] != t["moe_ff"] and re.search(r"moe\.experts\.\d+\.gate_proj\.|moe\.experts\.\d+\.up_proj\.|moe\.shared_experts\.(gate|up)_proj\.", name):
+            ok = pad_rows_ok(b, a, t["moe_ff"])
+        elif f["moe_ff"] and f["moe_ff"] != t["moe_ff"] and re.search(r"moe\.(experts\.\d+|shared_experts)\.down_proj\.weight$", name):
+            ok = pad_cols_ok(b, a, t["moe_ff"])
+        elif f["moe_ff"] and f["moe_ff"] != t["moe_ff"] and re.search(r"moe\.experts\.\d+\.down_proj\.weight_scale_inv$", name):
+            ok = pad_cols_ok(b, a, t["moe_ff"] // 32)
         elif gk and (gk2 != gk or gv2 != gv) and re.search(r"linear_attn\.", name):
             qs, qn = [gk*gkd, gk*gkd, gv*gvd], [gk2*gkd, gk2*gkd, gv2*gvd]
             if re.search(r"in_proj_qkvz\.weight$", name):  ok = segs_rows(b, a, qs + [gv*gvd], qn + [gv2*gvd])

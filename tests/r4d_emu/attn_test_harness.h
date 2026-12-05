@@ -43,6 +43,8 @@ struct Case {
     int q_len_cap = 0;                   /* > 0: clamp q_len param to this row bound */
     bool always_pass_max_ctx = false;    /* pass maxb * 16 when max_ctx == 0 */
     double vscale = 1.0;                 /* absolute error floor multiplier */
+    int entry = 0;                       /* 0: the window unit, 1: the prefill unit (h256 gqa1) */
+    int alpha = 0;                       /* 0: nrm() data, 1: the card selftest's 2001-value alphabet */
 };
 
 inline int run(const Case& c, Fn fn, std::mt19937& rng, ScratchFn scratch_hook = nullptr) {
@@ -51,6 +53,7 @@ inline int run(const Case& c, Fn fn, std::mt19937& rng, ScratchFn scratch_hook =
         static std::normal_distribution<float> d(0.f, 1.f);
         return d(rng);
     };
+    auto gen = [&]() { return c.alpha ? (float)((int)(rng() % 2001) - 1000) / 250.0f : nrm(); };
     const bool is_i8 = c.kv_fmt == KvFmt::I8;
     const bool is_fp8 = c.kv_fmt == KvFmt::FP8;
     const int n_seq = (int)c.qlen.size(), HD = c.hd, kvh = c.kvh, qh = kvh * c.gqa;
@@ -82,7 +85,7 @@ inline int run(const Case& c, Fn fn, std::mt19937& rng, ScratchFn scratch_hook =
         }
     } else {
         for (int64_t i = 0; i < nel; ++i) {
-            kvb[i] = rad_f32_to_bf16(nrm());
+            kvb[i] = rad_f32_to_bf16(gen());
             kvf[i] = rad_bf16_to_f32(kvb[i]);
         }
     }
@@ -146,7 +149,7 @@ inline int run(const Case& c, Fn fn, std::mt19937& rng, ScratchFn scratch_hook =
     std::vector<uint16_t> qb((size_t)rows * qcols);
     std::vector<float> qf(qb.size());
     for (size_t i = 0; i < qb.size(); ++i) {
-        qb[i] = rad_f32_to_bf16(nrm());
+        qb[i] = rad_f32_to_bf16(gen());
         qf[i] = rad_bf16_to_f32(qb[i]);
     }
     std::vector<int> su(c.ctx), cu(n_seq + 1, 0);

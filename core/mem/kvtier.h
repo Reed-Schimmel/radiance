@@ -304,6 +304,9 @@ public:
     int64_t      entry_bytes() const { return cfg_.entry_bytes; }
 
 private:
+    /* save() and load() (prefix_file.cpp) read and rebuild the records and rows directly. */
+    friend class PrefixCache;
+
     /* The host list's order, least valuable first: least recently used, and among entries used
      * at the same moment (a chain is stamped with one clock) the deepest. */
     struct LruKey {

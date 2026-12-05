@@ -39,10 +39,18 @@ __global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, lo
 }
 int query_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
-    const auto &x = a->t[0], &q = a->t[1], &s = a->t[2];
+    RadTensor x = a->t[0];
+    const auto &q = a->t[1], &s = a->t[2];
     if (x.dtype != RAD_BF16 || q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32) return RAD_E_DTYPE;
     if (!x.data || !q.data || !s.data) return RAD_E_INVAL;
-    if (gen_geti_or(a, "n", 0) != 128 || x.rank != 2 || q.rank != 2 || s.rank != 2 ||
+    if (gen_geti_or(a, "n", 0) != 128) return RAD_E_SHAPE;
+    if (x.rank == 2 && x.shape[1] > 128 && x.shape[1] % 128 == 0 && x.stride[1] == 1 &&
+        x.stride[0] == x.shape[1]) {
+        x.shape[0] *= x.shape[1] / 128;
+        x.shape[1] = 128;
+        x.stride[0] = 128;
+    }
+    if (x.rank != 2 || q.rank != 2 || s.rank != 2 ||
         x.shape[0] < 1 || x.shape[0] > INT_MAX - 3 || x.shape[1] != 128 ||
         q.shape[0] != x.shape[0] || q.shape[1] != 128 || s.shape[0] != x.shape[0] ||
         s.shape[1] != 1 || x.stride[1] != 1 || q.stride[1] != 1 || s.stride[1] != 1 ||

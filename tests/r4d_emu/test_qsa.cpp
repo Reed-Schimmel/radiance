@@ -610,7 +610,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i) fixtures.push_back([i] { return as_signed(fix_random(i), -1.0f, true); });
     } else {
         fixtures = { fix_decode, fix_prefill, fix_few_live, fix_wide_launch,
-                     [] { return fix_split(1, 4); }, [] { return fix_split(2, 4); }, fix_split_sparse, fix_big_topk,
+                     [] { return fix_split(1, 4); }, [] { return fix_split(2, 4); },
+                     [] { return fix_split(4, 8); }, fix_split_sparse, fix_big_topk,
                      [] { return fix_no_split(true); }, [] { return fix_no_split(false); } };
         for (int d = 0; d < 5; ++d) fixtures.push_back([d] { return fix_wide(d); });
         for (int i = 0; i < 150; ++i) fixtures.push_back([i] { return fix_sweep(i); });

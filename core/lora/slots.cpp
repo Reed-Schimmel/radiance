@@ -18,27 +18,31 @@ int SlotTable::size() const {
 }
 
 
+int SlotTable::check_name_free(const std::string& name, std::string* err) const {
+    for (const Slot& x : slots_) {
+        if (x.uid == 0 || x.name != name) continue;
+        if (!x.draining) {
+            if (err) *err = "an adapter named '" + name + "' is already loaded";
+            return RAD_E_INVAL;
+        }
+        /* The old adapter's requests still run on its slot; the name loads again once they
+         * are gone (POST /v1/unload_lora_adapter says how many remain). */
+        const auto it = refs_.find(x.uid);
+        const int n = it == refs_.end() ? 0 : it->second;
+        if (err)
+            *err = fmt("an adapter named '%s' is being unloaded: %d request%s still use%s it",
+                       name.c_str(), n, n == 1 ? "" : "s", n == 1 ? "s" : "");
+        return RAD_E_STATE;
+    }
+    return RAD_OK;
+}
+
 int SlotTable::reserve(const std::string& name, int* slot, bool* cooling, std::string* err) {
     std::lock_guard<std::mutex> lk(mu_);
     *slot = -1;
     *cooling = false;
+    RAD_TRY(check_name_free(name, err));
     const uint64_t t = now();
-    for (size_t i = 0; i < slots_.size(); ++i) {
-        const Slot& x = slots_[i];
-        if (x.uid != 0 && x.name == name) {
-            if (!x.draining) {
-                *err = "an adapter named '" + name + "' is already loaded";
-                return RAD_E_INVAL;
-            }
-            /* The old adapter's requests still run on its slot; the name loads again once they
-             * are gone (POST /v1/unload_lora_adapter says how many remain). */
-            const auto it = refs_.find(x.uid);
-            const int n = it == refs_.end() ? 0 : it->second;
-            *err = fmt("an adapter named '%s' is being unloaded: %d request%s still use%s it", name.c_str(),
-                       n, n == 1 ? "" : "s", n == 1 ? "s" : "");
-            return RAD_E_STATE;
-        }
-    }
     for (size_t i = 0; i < slots_.size(); ++i) {
         const Slot& x = slots_[i];
         if (x.uid != 0) continue;
@@ -144,6 +148,47 @@ int SlotTable::evict_idle(std::string* evicted) {
     if (!best) return RAD_E_FULL;
     if (evicted) *evicted = best->name;
     free_slot(*best, " to make room");
+    return RAD_OK;
+}
+
+int SlotTable::reclaim_idle_slot(const std::string& name, const std::string& new_name,
+                                 int* slot, std::string* err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    *slot = -1;
+    RAD_TRY(check_name_free(new_name, err));
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        Slot& x = slots_[i];
+        if (x.uid == 0 || x.name != name) continue;
+        if (x.draining || refs_.count(x.uid)) {
+            if (err) *err = "adapter '" + name + "' is currently in use";
+            return RAD_E_STATE;
+        }
+        *slot = (int)i;
+        free_slot(x, " for in-place r_scale update");
+        return RAD_OK;
+    }
+    if (err) *err = "no adapter named '" + name + "' is loaded";
+    return RAD_E_NOTFOUND;
+}
+
+int SlotTable::reserve_slot(int slot, const std::string& name, bool* cooling, std::string* err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    *cooling = false;
+    if (slot < 0 || (size_t)slot >= slots_.size()) {
+        if (err) *err = "invalid adapter slot";
+        return RAD_E_INVAL;
+    }
+    RAD_TRY(check_name_free(name, err));
+    const Slot& x = slots_[(size_t)slot];
+    if (x.uid != 0) {
+        if (err) *err = fmt("adapter slot %d is already occupied", slot);
+        return RAD_E_FULL;
+    }
+    if (x.used && now() < x.freed_at + kSlotCoolRounds) {
+        *cooling = true;
+        if (err) *err = "the free slot was unloaded a moment ago and a step on the card may still read it; retry";
+        return RAD_E_FULL;
+    }
     return RAD_OK;
 }
 

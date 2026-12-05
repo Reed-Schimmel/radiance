@@ -29,6 +29,7 @@
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
 
+#include <numeric>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -44,6 +45,8 @@
 #include <utility>
 #include <vector>
 #include <thread>
+
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -65,6 +68,8 @@ Engine::Engine(Config cfg)
  * a range just unbacked is a GPU memory fault. The compute stream goes first because the copy is
  * ordered after it. */
 int Engine::drain_streams() {
+    drain_export_pump();
+    drain_p2p_snaps();
     const int device = dev_current();
     int status = RAD_OK;
     for (auto& rank : ranks_) {
@@ -95,6 +100,22 @@ int Engine::drain_tier_streams() {
         const int rc = rank->tierx.quiesce();
         if (rc < 0) {
             RAD_ERR("KV ownership handoff: rank %d transfer did not drain: %s", rank->index,
+                    rad_strerror(rc));
+            if (status >= 0) status = rc;
+        }
+    }
+    if (device >= 0 && rad_dev_set(device) < 0 && status >= 0) status = RAD_E_DEVICE;
+    if (status < 0) memory_fence_status_.store(status, std::memory_order_release);
+    return status;
+}
+
+int Engine::drain_restore_events() {
+    const int device = dev_current();
+    int status = RAD_OK;
+    for (auto& rank : ranks_) {
+        const int rc = rank->tierx.quiesce_restore();
+        if (rc < 0) {
+            RAD_ERR("KV handoff restore: rank %d restore event did not complete: %s", rank->index,
                     rad_strerror(rc));
             if (status >= 0) status = rc;
         }
@@ -290,7 +311,18 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     if (!spare.empty()) dev_page_discard(owner_, spare);
     xflex_restore_.clear();
     (void)xflex_settle();
-    if (cfg_.prefix_cache) (void)sched_.reset_prefix_cache();
+    if (cfg_.prefix_cache) {
+        /* Finish any in-flight or waiting VRAM->host writebacks while the VRAM KV blocks are
+         * still intact, then drop only VRAM residency so host-tiered entries and reachable
+         * linear-state snapshots survive across park/unpark. */
+        if (pump_ && !ranks_.empty() && ranks_[0]->tierx.enabled() &&
+            rad_dev_set(ranks_[0]->device) >= 0) {
+            const auto lk = sched_.hold();
+            if (!pump_->copy.empty()) (void)flush_copies();
+            while (ranks_[0]->tiers.writeback_waiting() && flush_copies()) {}
+        }
+        (void)sched_.drop_vram_prefix_cache();
+    }
     const auto t2 = clk::now();
     const int rc = page_out();
     got->quiet_s = secs(t0, t1);
@@ -618,18 +650,31 @@ void Engine::flex_room_tick(uint64_t now_ns) {
 int64_t Engine::release_host_spare() {
     if (!parked_.load() || ck_released_.load() || !ck_store_.enabled() || ck_store_.used_slots() > 0) return 0;
     EngineScope es(owner_, cfg_.served_model_name.c_str());
-    ck_slot_ = ck_store_.slot_bytes();
-    ck_cap_ = ck_store_.cap_bytes();
+    ck_slot_   = ck_store_.slot_bytes();
+    ck_cap_    = ck_store_.cap_bytes();
+    ck_slots_  = ck_store_.capacity();
+    ck_pinned_ = ck_store_.pinned_bytes();
     ck_store_.close();
     ck_released_.store(true, std::memory_order_release);
-    return ck_cap_;
+    return ck_pinned_;
 }
 
 int Engine::repin_host_spare(std::string* why) {
     if (!ck_released_.load()) return RAD_OK;
-    if (ck_store_.open(ck_slot_, ck_cap_) != RAD_OK) {
-        *why = "the checkpoint slots' " + humanb(ck_cap_) + " of pinned host memory could not be pinned again";
-        return RAD_E_NOMEM;
+    const bool force_buffered = cfg_.checkpoint_io == "buffered";
+    const int rc = cfg_.checkpoint_dir.empty()
+                       ? ck_store_.open(ck_slot_, ck_cap_)
+                       : ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), ck_slot_, ck_slots_,
+                                             CheckpointStore::kDefaultStagingSlots,
+                                             /*allow_buffered=*/true, force_buffered);
+    if (rc != RAD_OK) {
+        *why = cfg_.checkpoint_dir.empty()
+                   ? "the checkpoint slots' " + humanb(ck_pinned_) +
+                         " of pinned host memory could not be pinned again: " + rad_strerror(rc)
+                   : "the disk checkpoint store in " + cfg_.checkpoint_dir + " (" +
+                         humanb(ck_pinned_) + " pinned staging) could not be reopened: " +
+                         rad_strerror(rc);
+        return rc;
     }
     ck_released_.store(false, std::memory_order_release);
     return RAD_OK;
@@ -778,12 +823,86 @@ Engine::Readback::~Readback() {
     if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
 }
 
+static void destroy_dev_events(const std::vector<RadEvent>& ev, const std::vector<int>& dev) {
+    const int prev = dev_current();
+    bool switched = false;
+    for (size_t i = 0; i < ev.size(); ++i) {
+        if (!ev[i]) continue;
+        if (i < dev.size() && dev[i] >= 0) { (void)rad_dev_set(dev[i]); switched = true; }
+        rad_event_destroy(ev[i]);
+    }
+    if (switched && prev >= 0) (void)rad_dev_set(prev);
+}
+
+static int sync_dev_events(const std::vector<RadEvent>& ev, const std::vector<int>& dev) {
+    const int prev = dev_current();
+    bool switched = false;
+    int st = RAD_OK;
+    for (size_t i = 0; i < ev.size(); ++i) {
+        if (!ev[i]) continue;
+        if (i < dev.size() && dev[i] >= 0) { (void)rad_dev_set(dev[i]); switched = true; }
+        const int es = rad_event_sync(ev[i]);
+        if (es < 0 && st >= 0) st = es;
+    }
+    if (switched && prev >= 0) (void)rad_dev_set(prev);
+    return st;
+}
+
+Engine::ExportEvents::~ExportEvents() { destroy_dev_events(ev, dev); }
+
+Engine::P2PSnapPending::~P2PSnapPending() { destroy_dev_events(d2h_ev, d2h_dev); }
+
+void Engine::poll_p2p_snaps_locked() {
+    if (p2p_snap_pending_.empty()) return;
+    const int prev = dev_current();
+    bool switched = false;
+    for (auto it = p2p_snap_pending_.begin(); it != p2p_snap_pending_.end(); ) {
+        bool all_done = true;
+        for (size_t i = 0; i < it->second.d2h_ev.size(); ++i) {
+            if (!it->second.d2h_ev[i]) continue;
+            if (i < it->second.d2h_dev.size() && it->second.d2h_dev[i] >= 0) {
+                (void)rad_dev_set(it->second.d2h_dev[i]);
+                switched = true;
+            }
+            if (rad_event_query(it->second.d2h_ev[i]) == 0) { all_done = false; break; }
+        }
+        if (all_done) it = p2p_snap_pending_.erase(it);
+        else ++it;
+    }
+    if (switched && prev >= 0) (void)rad_dev_set(prev);
+}
+
+void Engine::fence_p2p_snap_locked(int32_t ck_slot) {
+    auto it = p2p_snap_pending_.find(ck_slot);
+    if (it == p2p_snap_pending_.end()) return;
+    (void)sync_dev_events(it->second.d2h_ev, it->second.d2h_dev);
+    p2p_snap_pending_.erase(it);
+}
+
+void Engine::drain_p2p_snaps() {
+    std::unordered_map<int32_t, P2PSnapPending> pending;
+    {
+        const auto lk = sched_.hold();
+        pending.swap(p2p_snap_pending_);
+    }
+    for (auto& kv : pending) (void)sync_dev_events(kv.second.d2h_ev, kv.second.d2h_dev);
+}
+
 Engine::~Engine() {
+    export_pump_stop();
+    if (p2p_stream_sink_) p2p_stream_sink_->close();
+    {
+        std::lock_guard<std::mutex> lk(p2p_peers_mu_);
+        for (auto& pr : p2p_arena_wakes_)
+            if (auto a = pr.first.lock()) a->remove_wake(pr.second);
+        p2p_arena_wakes_.clear();
+    }
     /* A destructor cannot retain ownership for a retry. Do not unwind through allocations
      * the device might still use: the established device-fault policy is a process restart. */
     if (!producers_stopped() || drain_streams() < 0)
         fatal("model %s: refusing to free memory after a failed device fence; exiting for restart",
               cfg_.served_model_name.c_str());
+    export_ev_pool_.clear();
     depth_log_stats("final");
     /* The control vector's per-rank direction copies. Uploaded at declare, outside any arena, so
      * nothing else frees them; each rank's copy is freed with that rank's device bound, since the
@@ -829,6 +948,9 @@ Engine::~Engine() {
      * destroys the rank streams that BatchBuilder::free_media() may sync, and while the ranks' KV
      * managers the scheduler releases sequences into still exist. */
     sched_.fini();
+    /* Drain and close the checkpoint store before destroying rank streams/contexts so any
+     * in-flight disk writes and RadEvents complete cleanly while the device layer is alive. */
+    ck_store_.close();
     for (auto& r : ranks_) r->ctx.shutdown();
     if (cards_claimed_) {
         const std::vector<int> cards = rank_devices();
@@ -1050,17 +1172,25 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      *
      * Fill after the swaps: swaps are the policy's decisions, fills only use spare memory, and a
      * fill must not take a move record the next swap needs. The turnover slots stay free behind
-     * a staged pass as behind any other, since its swaps use them. */
-    std::vector<Swap> swaps;
-    if (r.heat.step(&swaps) < 0) return;
-    /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
-    r.mover.swap_demand((int64_t)swaps.size());
-    for (const Swap& s : swaps) {
-        /* Contract: every proposed unit is busy until `issue` takes it or `abandon` returns it;
-         * a dropped proposal stays busy forever. */
-        if (r.mover.issue(s, &r.heat) < 0) r.heat.abandon(s);
+     * a staged pass as behind any other, since its swaps use them.
+     *
+     * Rate-limit the full heat sweep + balance during steady decode (every 2 steps, or whenever a
+     * histogram was observed on a warm-up boundary) so host scheduling does not scan thousands of
+     * units and re-balance unchanged slabs on every decode token. */
+    if (!rows.empty() || (step & 1) == 0) {
+        if ((step & 1) == 0) {
+            std::vector<Swap> swaps;
+            if (r.heat.step(&swaps) < 0) return;
+            /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
+            r.mover.swap_demand((int64_t)swaps.size());
+            for (const Swap& s : swaps) {
+                /* Contract: every proposed unit is busy until `issue` takes it or `abandon`
+                 * returns it; a dropped proposal stays busy forever. */
+                if (r.mover.issue(s, &r.heat) < 0) r.heat.abandon(s);
+            }
+        }
+        (void)r.mover.balance(&r.heat);
     }
-    (void)r.mover.balance(&r.heat);
 }
 
 /* ------------------------------------------------------------------ --expert-stats
@@ -1245,8 +1375,12 @@ int Engine::issue_ahead(const RadBatch** out) {
         /* --draft-depth adaptive: the row's own chain (Engine::depth_row_nodes); else the rounds
          * every row ran. */
         sched_.expect_draft(serial_row_[(size_t)i].seq, depth_row_nodes(i));
-    for (int i = 0; i < block_rows_; ++i)
-        sched_.expect_draft(block_row_[(size_t)i].seq, block_steps_);
+    for (int i = 0; i < block_rows_; ++i) {
+        const int k_exp = (depth_cfg_.on && !tree_ && (size_t)i < depth_of_.size() && depth_of_[(size_t)i] > 0)
+                              ? std::min(depth_of_[(size_t)i], block_steps_)
+                              : block_steps_;
+        sched_.expect_draft(block_row_[(size_t)i].seq, k_exp);
+    }
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
@@ -1349,6 +1483,7 @@ int Engine::step_loop() {
             step_batch_.store(nullptr, std::memory_order_release);
             drain_completed();
             sched_.publish(/*idle=*/true);
+            for (auto& rk : ranks_) rk->ctx.ct_idle();   /* the CPU tail's workers may sleep */
             /* Work is waiting only on the encoder: loop immediately. */
             if (sched_.encodes_pending()) { idle = 0; continue; }
             /* Release deferred by the last step. A request cancelled while a drafter pass was being
@@ -1359,7 +1494,24 @@ int Engine::step_loop() {
             if (sched_.has_deferred()) {
                 if (const int rc = release_deferred_quietly(); rc < 0) return fail_loop(rc);
             }
+            /* Parcels imported on a step that did not wait on the device (e.g. a non-final prefill
+             * chunk or a refused admission) stay held until the transfer streams drain here. */
+            if (!import_hold_.empty()) {
+                if (const int rc = drain_tier_streams(); rc < 0) return fail_loop(rc);
+                import_hold_.clear();
+            }
             tier_tick();
+            /* A handoff's copy out is in flight or waiting (or a streamed P2P chunk arrived on
+             * decode): look again at the transfer's pace, not the idle wait's (up to 20 ms). */
+            if (p2p_stream_sink_ && p2p_stream_sink_->pending()) {
+                idle = 0;
+                continue;
+            }
+            if (sched_.exports_pending() > 0) {
+                idle = 0;
+                continue;
+            }
+            if (!p2p_snap_pending_.empty() && idle > 20) idle = 20;
             /* A park waits here once the tiers' copies have landed, before the idle work that
              * would touch the card (the loan's fills). */
             if (hold_req_.load(std::memory_order_acquire) && !(pump_ && !pump_->copy.empty())) {
@@ -1476,37 +1628,92 @@ int Engine::step_loop() {
         bool any_restore = false;
         for (const StepEntry& e : plan.e) if (e.ckpt_restore >= 0) { any_restore = true; break; }
         if (any_restore) {
-            const int rs = sched_.locked([&]() -> int {
+            auto restore_one = [&](const StepEntry& e,
+                                   const CheckpointStore::RestoreHandle* rh) -> int {
+                if (!state_slots_of(e.seq, &ckpt_slots_)) return RAD_OK;
+                /* The window behind the hit, in the blocks admit_one seeded. */
+                if (ranks_[0]->kv.has_window_snapshot() &&
+                    !ranks_[0]->kv.window_rows(e.seq, e.ctx_len, &ckpt_win_)) {
+                    RAD_ERR("sequence %llu: no window rows at %d to restore into",
+                            (unsigned long long)e.seq, (int)e.ctx_len);
+                    return RAD_E_STATE;
+                }
+                auto pit = p2p_snap_pending_.find(e.ckpt_restore);
+                const bool use_p2p_snap =
+                    pit != p2p_snap_pending_.end() && pit->second.parcel &&
+                    pit->second.parcel->p2p_arena &&
+                    pit->second.parcel->p2p_snap_slot.load(std::memory_order_acquire) >= 0;
+                const int32_t p2p_slot = use_p2p_snap
+                    ? pit->second.parcel->p2p_snap_slot.load(std::memory_order_acquire)
+                    : -1;
+                if (use_p2p_snap) import_hold_.push_back(pit->second.parcel);
+                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                    auto& rk = ranks_[ri];
+                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                    if (use_p2p_snap) rad_dev_host_wrote();
+                    int s = use_p2p_snap
+                        ? rk->kv.checkpoint_restore_from_raw(
+                              ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                              pit->second.parcel->p2p_arena->snap_at((int)ri, p2p_slot),
+                              rk->ctx.stream(), &ckpt_win_)
+                        : rk->kv.checkpoint_restore(ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                                    e.ckpt_restore, rk->ctx.stream(), &ckpt_win_,
+                                                    rh ? rh->ptr : nullptr);
+                    if (s >= 0 && rh && !use_p2p_snap)
+                        s = ck_store_.record_restore_event(*rh, ri, rk->ctx.stream());
+                    if (s < 0) {
+                        RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
+                                "rank %d: %s", (unsigned long long)e.seq,
+                                (int)e.ckpt_restore, (int)ri, rad_strerror(s));
+                        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                        return s;
+                    }
+                }
+                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                return RAD_OK;
+            };
+            if (ck_store_.disk_mode()) {
+                /* Disk-backed store: hoist NVMe reads outside sched_.locked(...) so HTTP/cancel
+                 * threads never stall behind disk I/O. */
                 for (const StepEntry& e : plan.e) {
                     if (e.ckpt_restore < 0) continue;
-                    if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
-                    /* The window behind the hit, in the blocks admit_one seeded. */
-                    if (ranks_[0]->kv.has_window_snapshot() &&
-                        !ranks_[0]->kv.window_rows(e.seq, e.ctx_len, &ckpt_win_)) {
-                        RAD_ERR("sequence %llu: no window rows at %d to restore into",
-                                (unsigned long long)e.seq, (int)e.ctx_len);
-                        return RAD_E_STATE;
+                    const bool alive = sched_.locked([&]() -> bool {
+                        return state_slots_of(e.seq, &ckpt_slots_);
+                    });
+                    if (!alive) continue;
+                    CheckpointStore::RestoreHandle rh;
+                    const int ar = ck_store_.acquire_restore(e.ckpt_restore, &rh);
+                    if (ar == RAD_E_INVAL || ar == RAD_E_IO) {
+                        RAD_WARN("checkpoint restore skipped for sequence %llu (slot %d): %s; "
+                                 "cancelling request", (unsigned long long)e.seq,
+                                 (int)e.ckpt_restore, rad_strerror(ar));
+                        if (ar == RAD_E_IO) sched_.retire_ckpt_slot(e.ckpt_restore);
+                        if (e.req) cancel.push_back(e.req->id);
+                        continue;
                     }
-                    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
-                        auto& rk = ranks_[ri];
-                        if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-                        const int s = rk->kv.checkpoint_restore(ckpt_slots_.data(),
-                                                                (int)ckpt_slots_.size(),
-                                                                e.ckpt_restore, rk->ctx.stream(),
-                                                                &ckpt_win_);
-                        if (s < 0) {
-                            RAD_ERR("could not restore sequence %llu from checkpoint slot %d on "
-                                    "rank %d: %s", (unsigned long long)e.seq,
-                                    (int)e.ckpt_restore, (int)ri, rad_strerror(s));
-                            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
-                            return s;
-                        }
+                    if (ar < 0) {
+                        RAD_ERR("could not read checkpoint slot %d for sequence %llu from disk: %s",
+                                (int)e.ckpt_restore, (unsigned long long)e.seq, rad_strerror(ar));
+                        return fail_loop(ar);
                     }
-                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+                    const int rs = sched_.locked([&]() -> int {
+                        const int s = restore_one(e, &rh);
+                        ck_store_.finish_restore(rh);
+                        return s;
+                    });
+                    if (rs < 0) return fail_loop(rs);
                 }
-                return RAD_OK;
-            });
-            if (rs < 0) return fail_loop(rs);
+            } else {
+                const int rs = sched_.locked([&]() -> int {
+                    for (const StepEntry& e : plan.e) {
+                        if (e.ckpt_restore < 0) continue;
+                        const int s = restore_one(e, nullptr);
+                        if (s < 0) return s;
+                    }
+                    return RAD_OK;
+                });
+                if (rs < 0) return fail_loop(rs);
+            }
         }
 
         /* Host time before the release, with the device idle; time between the two arrivals is
@@ -1594,6 +1801,9 @@ int Engine::step_loop() {
         st = issue_ahead(&ahead);
         if (st < 0) return fail_loop(st);
         st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
+        /* The CPU tail (core/runtime/cputail.h): merges that ran past the watchdog (the card
+         * recomputed them, the output is correct) and the switch-off, logged. */
+        for (auto& rk : ranks_) rk->ctx.ct_poll();
         if (t_on) phase_mark(PH_COLLECT);
         if (st < 0) return fail_loop(st);
         /* The step's sampler chain, verify op included, has returned: one line at the first
@@ -1668,6 +1878,11 @@ int Engine::step_loop() {
                                   rad_strerror(st)); return fail_loop(st); }
             so.early = false;
         }
+        /* Every scatter out of a parcel an admission took in ran ahead of this step, so once a
+         * step has actually waited on the device (so.n_rows > 0 or embedding_) those host slots
+         * are no longer read. A chunk that produced no row did not wait; keep holding until a
+         * later step drains or the idle loop drains the transfer streams. */
+        if (so.n_rows > 0 || embedding_) import_hold_.clear();
 
         /* The drafter for the next step already ran on the card; what remains is to check its
          * acceptance against the host's and publish its proposals. Each driver returns
@@ -1997,15 +2212,39 @@ int Engine::save_checkpoints() {
                 }
                 /* A checkpoint inside the step is in the stage already (rad_ckpt_snap) and goes
                  * to the host slot from there in one copy; one at the chunk's end is copied from
-                 * the live slots. */
+                 * the live slots. Fence any async P2P snapshot persistence still writing this slot. */
+                fence_p2p_snap_locked(e.ckpt_slot);
                 const bool inside = e.ckpt_tok + 1 < e.n_tokens && !ck_stage_off_.empty();
+                const bool disk = ck_store_.disk_mode();
+                CheckpointStore::SaveHandle sh;
+                if (disk) {
+                    const int bs = ck_store_.begin_save(e.ckpt_slot, &sh);
+                    if (bs == RAD_E_FULL) {
+                        /* Staging-ring backpressure: skip this checkpoint cleanly so decode never
+                         * stalls waiting on NVMe writes. */
+                        const int n_busy = ++ckpt_disk_busy_;
+                        if (n_busy <= 4 || n_busy % 64 == 0)
+                            RAD_WARN("sequence %llu: disk checkpoint staging ring busy at pos %d; "
+                                     "checkpoint not committed (occurrence %d; first 4, then every "
+                                     "64th)", (unsigned long long)e.seq,
+                                     (int)(e.ctx_len + e.ckpt_tok + 1), n_busy);
+                        sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                        continue;
+                    }
+                    if (bs < 0) {
+                        RAD_ERR("could not stage sequence %llu into disk checkpoint slot %d: %s",
+                                (unsigned long long)e.seq, (int)e.ckpt_slot, rad_strerror(bs));
+                        return bs;
+                    }
+                }
                 for (size_t ri = 0; ri < ranks_.size(); ++ri) {
                     auto& rk = ranks_[ri];
                     if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                     int s = RAD_OK;
                     if (!inside) {
                         s = rk->kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(),
-                                                   e.ckpt_slot, rk->ctx.stream(), &ckpt_win_);
+                                                   e.ckpt_slot, rk->ctx.stream(), &ckpt_win_,
+                                                   disk ? sh.ptr : nullptr);
                     } else {
                         /* The layers the step did not snapshot (rad_ckpt_snap) are the ones it did
                          * not change: a drafter head's state, which moves only in the drafter's
@@ -2013,9 +2252,14 @@ int Engine::save_checkpoints() {
                         s = rk->kv.checkpoint_stage_rest(
                             ckpt_slots_.data(), (int)ckpt_slots_.size(), rk->ctx.stream(),
                             [&](size_t g, int64_t li) { return rk->ctx.ckpt_snapped(g, li); });
-                        if (s >= 0) s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream());
+                        if (s >= 0)
+                            s = rk->kv.checkpoint_stage_out(e.ckpt_slot, rk->ctx.stream(),
+                                                            disk ? sh.ptr : nullptr);
                     }
+                    if (s >= 0 && disk)
+                        s = ck_store_.record_save_event(sh, ri, rk->ctx.stream());
                     if (s < 0) {
+                        if (disk) ck_store_.abort_save(sh);
                         RAD_ERR("rank %d could not snapshot sequence %llu into checkpoint slot "
                                 "%d: %s", rk->index, (unsigned long long)e.seq,
                                 (int)e.ckpt_slot, rad_strerror(s));
@@ -2025,8 +2269,11 @@ int Engine::save_checkpoints() {
                 }
                 if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 /* RADIANCE_DEBUG_CKPT_HASH=1: wait for the snapshot and log a digest of each
-                 * rank's shard, to compare two builds' snapshots byte for byte. A debugging aid:
-                 * it drains the streams. */
+                 * rank's shard, to compare two builds' snapshots byte for byte, and the range of
+                 * each group the slot stores at f32 (the largest magnitude, and how many nonzero
+                 * elements lie below f16's least normal or above its largest finite value), which
+                 * says what --checkpoint-dtype f16 would do to it. A debugging aid: it drains the
+                 * streams. */
                 static const bool hash_on = [] {
                     const char* h = std::getenv("RADIANCE_DEBUG_CKPT_HASH");
                     return h && h[0] == '1';
@@ -2036,7 +2283,9 @@ int Engine::save_checkpoints() {
                         auto& rk = ranks_[ri];
                         if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
                         (void)rad_stream_sync(rk->ctx.stream());
-                        const unsigned char* p = (const unsigned char*)rk->kv.checkpoint_ptr(e.ckpt_slot);
+                        const unsigned char* p = disk
+                            ? (const unsigned char*)sh.ptr + rk->kv.checkpoint_rank_off()
+                            : (const unsigned char*)rk->kv.checkpoint_ptr(e.ckpt_slot);
                         uint64_t h = 0xcbf29ce484222325ull;
                         const int64_t nb = rk->kv.checkpoint_bytes();
                         for (int64_t j = 0; p && j < nb; ++j) { h ^= p[j]; h *= 0x100000001b3ull; }
@@ -2045,9 +2294,33 @@ int Engine::save_checkpoints() {
                                  (long long)(e.ctx_len + e.ckpt_tok + 1), ri,
                                  (int)(e.ckpt_tok + 1 < e.n_tokens), (long long)nb,
                                  (unsigned long long)h);
+                        int64_t off = 0;
+                        for (const KVGroupPlan& gp : rk->kv.plans()) {
+                            if (!gp.stateful()) continue;
+                            const int64_t gb = gp.ck_layer_bytes_per_state() * gp.n_layers;
+                            if (p && gp.ck_dtype == RAD_F32 && off + gb <= nb) {
+                                const float* x = (const float*)(p + off);
+                                float mx = 0.0f;
+                                int64_t tiny = 0, over = 0, nz = 0;
+                                for (int64_t j = 0; j < gb / 4; ++j) {
+                                    const float a = std::fabs(x[j]);
+                                    if (a > mx) mx = a;
+                                    if (a != 0.0f) ++nz;
+                                    if (a != 0.0f && a < 6.103515625e-05f) ++tiny;
+                                    if (a > 65504.0f) ++over;
+                                }
+                                RAD_INFO("ckpt-range seq=%llu rank=%zu group=%s elements=%lld "
+                                         "nonzero=%lld max_abs=%g below_f16_normal=%lld "
+                                         "above_f16_max=%lld", (unsigned long long)e.seq, ri,
+                                         gp.name.c_str(), (long long)(gb / 4), (long long)nz,
+                                         (double)mx, (long long)tiny, (long long)over);
+                            }
+                            off += gb;
+                        }
                     }
                     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
                 }
+                if (disk) ck_store_.commit_save(sh);
             }
             return RAD_OK;
         });
@@ -2491,6 +2764,7 @@ int Engine::arena_step(const RadBatch* b) {
 /* Starts the planned tier copy on every rank's transfer stream; a rank that fails to start keeps
  * its error in copy_st. */
 void Engine::issue_planned_copy(TierPump& P) {
+    std::lock_guard<std::mutex> tlk(tierx_mu_);
     P.copy_st.assign(ranks_.size(), 0);
     for (size_t i = 0; i < ranks_.size(); ++i) {
         const int st = ranks_[i]->tierx.issue_copy(P.copy, ranks_[i]->ctx.stream());
@@ -2532,50 +2806,200 @@ void Engine::arena_tick(uint64_t now_ns) {
  * of that, and a transfer's records stay pending while it is out. */
 void Engine::tier_tick() {
     Rank& lead = *ranks_[0];
-    if (!pump_ || !lead.tierx.enabled()) return;
+    if (!pump_ || !lead.tierx.enabled()) {
+        /* A prefill-only request on an engine with no transfer to copy it out with: no server of
+         * this tree sends one (parcel_take hands out nothing here), but one that came some other
+         * way would wait for a copy that never starts. */
+        if (sched_.exporting() > 0 || sched_.exports_pending() > 0) {
+            export_due_.clear();
+            sched_.take_exports(&export_due_);
+            for (const Scheduler::ExportDue& d : export_due_)
+                sched_.finish_export(d.id, d.gen, RAD_E_UNSUPPORTED, true, d.is_final);
+            export_due_.clear();
+        }
+        return;
+    }
+    if (p2p_stream_sink_ && p2p_stream_sink_->pending()) drain_stream_imports();
+    if (!p2p_snap_pending_.empty()) {
+        const auto lk = sched_.hold();
+        poll_p2p_snaps_locked();
+    }
+
     TierPump& P = *pump_;
     const uint64_t now = rad_mono_ns();
 
-    /* ---- a copy that has landed on every rank is reported ---------------------------------- */
-    if (!P.copy.empty()) {
+    auto finish_idle_copy = [&](bool wait) -> int {
+        if (P.copy.empty()) return RAD_OK;
         bool all = true, good = true;
         for (size_t i = 0; i < ranks_.size(); ++i) {
-            if (P.copy_st[i] == 0) P.copy_st[i] = ranks_[i]->tierx.copy_state();
+            if (P.copy_st[i] == 0)
+                P.copy_st[i] = wait ? ranks_[i]->tierx.wait_copy() : ranks_[i]->tierx.copy_state();
             if (P.copy_st[i] == 0) all = false;
             else if (P.copy_st[i] < 0) good = false;
         }
         if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
-        if (all) {
-            /* RADIANCE_DEBUG_TIER_VERIFY: now that every rank's window has landed, each
-             * follower's hash of the replicated groups it gathered is held against the window
-             * the leader wrote (rad_kv_group_replicated's claim). The sums are taken either way,
-             * so a failed batch leaves none behind. */
-            if (lead.tierx.verifying_replicated()) {
-                for (size_t i = 1; i < ranks_.size(); ++i)
-                    for (const TierJob& j : P.copy) {
-                        uint64_t sum = 0;
-                        if (ranks_[i]->tierx.take_replicated_sum(j.key, &sum) && good)
-                            (void)lead.tierx.verify_replicated(j, (int)i, sum);
-                    }
-            }
-            /* A copy is good only if every rank's shard landed; otherwise the host copy is
-             * partly stale, so the whole batch fails and every slot goes back. */
-            const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
-            {
+        if (!all) return RAD_OK;
+        if (lead.tierx.verifying_replicated()) {
+            for (size_t i = 1; i < ranks_.size(); ++i)
+                for (const TierJob& j : P.copy) {
+                    uint64_t sum = 0;
+                    if (ranks_[i]->tierx.take_replicated_sum(j.key, &sum) && good)
+                        (void)lead.tierx.verify_replicated(j, (int)i, sum);
+                }
+        }
+        const std::vector<char> ok(P.copy.size(), good ? 1 : 0);
+        int st = RAD_OK;
+        {
+            const auto lk = sched_.hold();
+            st = report_tier_jobs(P.copy, ok, now);
+        }
+        P.copy.clear();
+        return st;
+    };
+
+    /* ---- prefill-only requests (and streaming chunks) handed off to async export_thread_ ---- */
+    if (sched_.exports_pending() > 0) {
+        /* If an idle writeback is currently using tierx, finish & report it right here so
+         * export_thread_ takes exclusive ownership of tierx copy-out with zero lock contention. */
+        if (export_inflight_.load(std::memory_order_acquire) == 0) (void)finish_idle_copy(true);
+        export_pump_start();
+        export_due_.clear();
+        sched_.take_exports(&export_due_);
+        std::vector<Export> batch;
+        for (Scheduler::ExportDue& d : export_due_) {
+            int snap_err = RAD_OK;
+            bool snap_queued = false;
+            if (d.is_final && d.parcel && d.parcel->snap_slot >= 0) {
                 const auto lk = sched_.hold();
-                if (report_tier_jobs(P.copy, ok, now) < 0) return;
+                if (sched_.export_live_locked(d.id, d.gen, /*is_final=*/true)) {
+                    d.parcel->has_snapshot = false;
+                    if (!state_slots_of(d.id, &ckpt_slots_) ||
+                        (lead.kv.has_window_snapshot() &&
+                         !lead.kv.window_rows(d.id, d.parcel->n_tokens, &ckpt_win_))) {
+                        snap_err = RAD_E_STATE;
+                    } else {
+                        int32_t ps = -1;
+                        if (d.parcel->is_p2p() && d.parcel->p2p_arena &&
+                            d.parcel->p2p_arena->snaps_enabled())
+                            ps = d.parcel->p2p_arena->alloc_snap();
+                        if (ps >= 0) {
+                            d.parcel->p2p_snap_slot.store(ps, std::memory_order_release);
+                            const bool exact = parcel_layout_.geom_matches(d.parcel->p2p_target_layout);
+                            for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                                auto& rk = ranks_[ri];
+                                if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                                snap_queued = true;
+                                snap_err = exact
+                                    ? rk->kv.checkpoint_save_to_raw(
+                                          ckpt_slots_.data(), (int)ckpt_slots_.size(),
+                                          d.parcel->p2p_arena->snap_at((int)ri, ps),
+                                          rk->ctx.stream(), &ckpt_win_)
+                                    : rk->kv.checkpoint_save_to_p2p_sliced(
+                                          ckpt_slots_.data(), (int)ckpt_slots_.size(), (int32_t)ri,
+                                          parcel_layout_, d.parcel->p2p_target_layout,
+                                          *d.parcel->p2p_arena, ps, rk->ctx.stream(), &ckpt_win_);
+                                if (snap_err < 0) break;
+                            }
+                            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+                            if (snap_err == RAD_OK) {
+                                d.parcel->has_snapshot = true;
+                                d.parcel->p2p_snap_ready = true;
+                            }
+                        } else {
+                            for (auto& rk : ranks_) {
+                                if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                                snap_queued = true;
+                                snap_err = rk->kv.checkpoint_save_to(ckpt_slots_.data(),
+                                                                     (int)ckpt_slots_.size(),
+                                                                     d.parcel->snapshot(),
+                                                                     rk->ctx.stream(), &ckpt_win_);
+                                if (snap_err < 0) break;
+                            }
+                            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+                            if (snap_err == RAD_OK) d.parcel->has_snapshot = true;
+                        }
+                    }
+                }
             }
-            P.copy.clear();
+            /* Record per-rank completion events on ctx.stream() right here on step_loop (after
+             * the chunk compute and any final snapshot save) so export_thread_ never touches
+             * ctx.stream(). */
+            std::shared_ptr<ExportEvents> evs;
+            {
+                std::lock_guard<std::mutex> qlk(export_q_mu_);
+                if (!export_ev_pool_.empty()) {
+                    evs = std::move(export_ev_pool_.back());
+                    export_ev_pool_.pop_back();
+                }
+            }
+            if (!evs) {
+                evs = std::make_shared<ExportEvents>();
+                evs->ev.assign(ranks_.size(), nullptr);
+                evs->dev.assign(ranks_.size(), -1);
+                for (size_t i = 0; i < ranks_.size(); ++i) {
+                    evs->dev[i] = ranks_[i]->device;
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[i]->device);
+                    if (rad_event_create(&evs->ev[i]) != RAD_OK) {
+                        evs->ev[i] = nullptr;
+                        if (snap_err == RAD_OK) snap_err = RAD_E_DEVICE;
+                    }
+                }
+            }
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                if (!evs->ev[i]) continue;
+                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[i]->device);
+                if (rad_event_record(evs->ev[i], ranks_[i]->ctx.stream()) != RAD_OK &&
+                    snap_err == RAD_OK)
+                    snap_err = RAD_E_DEVICE;
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+
+            int64_t cur = d.from_entry;
+            if (d.parcel && d.parcel->p2p_streaming && d.parcel->p2p_arena) {
+                const int64_t cap = d.parcel->p2p_arena->capacity_slots();
+                /* Cap sub-chunks at cap/4 (when cap >= 8) so multiple DP prefill producers share
+                 * one decode P2P ring simultaneously without backpressure stalls. */
+                const int64_t ring_share = cap >= 8 ? (cap / 4) : std::max<int64_t>(1, cap / 2);
+                const int64_t max_sub = std::min<int64_t>(ring_share,
+                                                          std::max<int64_t>(1, P.max_copy));
+                while (d.to_entry - cur > max_sub) {
+                    Export x;
+                    x.id = d.id; x.gen = d.gen; x.parcel = d.parcel;
+                    x.from_entry = cur; x.to_entry = cur + max_sub;
+                    x.is_final = false; x.ready_ev = evs; x.t0 = now;
+                    batch.push_back(std::move(x));
+                    cur += max_sub;
+                }
+            }
+            Export x;
+            x.id = d.id; x.gen = d.gen; x.parcel = std::move(d.parcel);
+            x.from_entry = cur; x.to_entry = d.to_entry;
+            x.is_final = d.is_final; x.snap_queued = snap_queued; x.snap_err = snap_err;
+            x.ready_ev = std::move(evs); x.t0 = now;
+            batch.push_back(std::move(x));
+        }
+        if (!batch.empty()) {
+            {
+                std::lock_guard<std::mutex> qlk(export_q_mu_);
+                export_inflight_.fetch_add((int64_t)batch.size(), std::memory_order_acq_rel);
+                for (Export& x : batch) export_q_.push_back(std::move(x));
+            }
+            export_q_cv_.notify_one();
         }
     }
 
-    /* ---- the next copy ---------------------------------------------------------------------- */
-    if (P.copy.empty() && lead.tiers.writeback_waiting()) {
-        {
-            const auto lk = sched_.hold();
-            lead.tiers.plan_writeback(P.max_copy, &P.copy);
+    /* While export_thread_ owns tierx for handoff exports, skip idle writebacks on step_loop. */
+    if (export_inflight_.load(std::memory_order_acquire) == 0) {
+        if (finish_idle_copy(false) < 0) return;
+
+        /* ---- the next idle writeback copy -------------------------------------------------- */
+        if (P.copy.empty() && lead.tiers.writeback_waiting()) {
+            {
+                const auto lk = sched_.hold();
+                lead.tiers.plan_writeback(P.max_copy, &P.copy);
+            }
+            if (!P.copy.empty()) issue_planned_copy(P);
         }
-        if (!P.copy.empty()) issue_planned_copy(P);
     }
 
     /* ---- what is not live leaves VRAM -------------------------------------------------------- */
@@ -2617,6 +3041,7 @@ void Engine::expire_tick(uint64_t now_ns) {
 
 bool Engine::flush_copies() {
     if (!pump_ || !ranks_[0]->tierx.enabled()) return false;
+    if (export_inflight_.load(std::memory_order_acquire) > 0) return false;
     TierPump& P = *pump_;
     Rank& lead = *ranks_[0];
     bool landed = false;
@@ -2648,6 +3073,124 @@ bool Engine::flush_copies() {
         issue_planned_copy(P);
     }
     return landed;
+}
+
+/* ------------------------------------------------------------------ --prefix-cache-save */
+/* Everything that decides whether saved bytes still mean what they meant: the container (path,
+ * size and change time, as table_share keys a file), the build, and the KV layout the slots were
+ * cut from. Any release starts cold: a kernel change can round the KV differently. Empty when
+ * the weights are not one file this can stat (a Hugging Face directory): then nothing is saved. */
+std::string Engine::prefix_file_identity() const {
+    struct stat st{};
+    char real[PATH_MAX];
+    if (!file_ || !::realpath(file_->path(), real) || ::stat(real, &st) != 0) return std::string();
+    std::string id = fmt("radiance %s; model %s %lld bytes, changed %lld.%09lld", RAD_VERSION, real,
+                         (long long)st.st_size, (long long)st.st_mtim.tv_sec,
+                         (long long)st.st_mtim.tv_nsec);
+    id += fmt("; %s %s; tp %d; kv %s, state %s; interval %lld", meta_.name ? meta_.name : "",
+              meta_.quant ? meta_.quant : "", cfg_.tp, cfg_.kv_cache_dtype.c_str(),
+              cfg_.state_cache_dtype.c_str(), (long long)geo_.checkpoint_interval);
+    for (const KVGroupPlan& p : ranks_[0]->kv.plans())
+        id += fmt("; %s kind %d block %lld bytes %lld state %lld layers %lld", p.name.c_str(),
+                  p.kind, (long long)p.block_size, (long long)p.bytes_per_block,
+                  (long long)p.bytes_per_state, (long long)p.n_layers);
+    return id;
+}
+
+static void note_prefix_file(const char* did, const std::string& path,
+                             const PrefixCache::FileStats& st, int64_t block, uint64_t t0) {
+    RAD_INFO("prefix cache: %s %lld entries (%lld tokens), %lld snapshot(s) and %lld session(s), "
+             "%s in %.1f s (%s)", did, (long long)st.entries, (long long)(st.entries * block),
+             (long long)st.snapshots, (long long)st.sessions, humanb(st.bytes).c_str(),
+             (double)(rad_mono_ns() - t0) * 1e-9, path.c_str());
+}
+
+void Engine::prefix_file_load() {
+    if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
+    const std::string id = prefix_file_identity();
+    if (id.empty()) {
+        RAD_WARN("prefix cache: --prefix-cache-save needs a .rad container to tell a saved cache's "
+                 "model by; it is off for %s", cfg_.model.c_str());
+        return;
+    }
+    const uint64_t t0 = rad_mono_ns();
+    PrefixCache::FileStats st;
+    const auto lk = sched_.hold();   /* a session release from an HTTP thread waits */
+    const int rc = ranks_[0]->prefix.load(cfg_.prefix_cache_save, id, ck_store_.mem_arena(), &st);
+    if (rc == RAD_E_NOTFOUND) {
+        RAD_INFO("prefix cache: no %s to load, starting cold", cfg_.prefix_cache_save.c_str());
+    } else if (rc == RAD_OK) {
+        note_prefix_file("loaded", cfg_.prefix_cache_save, st, ranks_[0]->prefix.block_size(), t0);
+    } else if (rc != RAD_E_FORMAT) {
+        RAD_WARN("prefix cache: reading %s failed (%s), starting cold",
+                 cfg_.prefix_cache_save.c_str(), rad_strerror(rc));
+    }
+}
+
+/* After the step loop and every rank thread have stopped: what is still waiting for a host copy
+ * is copied first, so the last turns served are in the file too. */
+void Engine::prefix_file_save() {
+    if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
+    const std::string id = prefix_file_identity();
+    if (id.empty()) return;
+    const uint64_t t0 = rad_mono_ns();
+    if (rad_dev_set(ranks_[0]->device) < 0) return;
+    const auto lk = sched_.hold();
+    /* flush_copies lands at most 64 batches a call. */
+    while (ranks_[0]->tiers.writeback_waiting() && flush_copies()) {}
+    PrefixCache::FileStats st;
+    const int rc = ranks_[0]->prefix.save(cfg_.prefix_cache_save, id, ck_store_.mem_arena(), &st);
+    if (rc == RAD_OK)
+        note_prefix_file("saved", cfg_.prefix_cache_save, st, ranks_[0]->prefix.block_size(), t0);
+    else if (rc == RAD_E_UNSUPPORTED)
+        RAD_WARN("prefix cache: --prefix-cache-save without a host tier (--prefix-cache-mib) "
+                 "saves nothing");
+}
+
+/* On-demand save from an HTTP thread (POST /admin/prefix-cache/save, #655). Saves what is already
+ * in the host tier under the scheduler's lock without touching the step loop's device copy pump. */
+int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why) {
+    const std::string target = path.empty() ? cfg_.prefix_cache_save : path;
+    if (target.empty()) {
+        if (why) *why = "no path given and --prefix-cache-save is not configured";
+        return RAD_E_INVAL;
+    }
+    if (ranks_.empty()) {
+        if (why) *why = "engine has no active ranks";
+        return RAD_E_UNSUPPORTED;
+    }
+    const std::string id = prefix_file_identity();
+    if (id.empty()) {
+        if (why) *why = "prefix cache save requires a .rad container to identify the model";
+        return RAD_E_UNSUPPORTED;
+    }
+    const uint64_t t0 = rad_mono_ns();
+    PrefixCache::FileStats st;
+    int rc = RAD_OK;
+    int64_t block = 0;
+    {
+        const auto lk = sched_.hold();
+        block = ranks_[0]->prefix.block_size();
+        rc = ranks_[0]->prefix.save(target, id, ck_store_.mem_arena(), &st);
+    }
+    if (rc == RAD_E_UNSUPPORTED) {
+        if (why) *why = "prefix cache save requires a host tier (--prefix-cache-mib)";
+        return rc;
+    }
+    if (rc < 0) {
+        if (why) *why = fmt("writing %s failed (%s)", target.c_str(), rad_strerror(rc));
+        return rc;
+    }
+    note_prefix_file("saved", target, st, block, t0);
+    if (out) {
+        out->path      = target;
+        out->entries   = st.entries;
+        out->tokens    = st.entries * block;
+        out->snapshots = st.snapshots;
+        out->sessions  = st.sessions;
+        out->bytes     = st.bytes;
+    }
+    return RAD_OK;
 }
 
 /* Drop the sampler's per-request state for requests that reached a terminal state. The server
@@ -2808,6 +3351,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         /* Called inside Scheduler::step() under its lock, which makes touching the cache and rank
          * 0's manager safe; nothing here may call back into the scheduler. */
         b->restore_fn = [this, b](const Request& req, bool whole_only) -> RestoreResult {
+            /* A prefix the prefill end computed comes in first (docs/DISAGG.md): what it leaves
+             * in the cache is found by the restore and the lookup like anything else there. */
+            if (req.parcel_in) handoff_import(req);
             const uint64_t t0 = rad_mono_ns();
             PrefixCache& pc = ranks_[0]->prefix;
             /* Room is made before anything is planned (PCBinding::restore_plan): a chain the free
@@ -2831,13 +3377,16 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (jobs.size() < want.size()) res = RestoreResult::Cut;
             if (jobs.empty()) return res;
             std::vector<char> ok(jobs.size(), 1);
-            for (auto& r : ranks_) {
-                std::vector<char> mine;
-                (void)r->tierx.issue_restore(jobs, r->ctx.stream(), &mine);
-                for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
+            {
+                std::lock_guard<std::mutex> tlk(tierx_mu_);
+                for (auto& r : ranks_) {
+                    std::vector<char> mine;
+                    (void)r->tierx.issue_restore(jobs, r->ctx.stream(), &mine);
+                    for (size_t i = 0; i < ok.size(); ++i) ok[i] = ok[i] && i < mine.size() && mine[i];
+                }
+                /* Back to rank 0's device: the admission continues by growing rank 0's pool. */
+                if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
             }
-            /* Back to rank 0's device: the admission continues by growing rank 0's pool. */
-            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
             if (report_tier_jobs(jobs, ok, rad_mono_ns()) < 0)
                 return RestoreResult::Cut;
             /* Rebind every entry that came back, not only the leading run: the tiers already
@@ -2948,6 +3497,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     if (const int xs = xstats_open(); xs < 0) return xs;
 
+    /* Before the step loop, so no request is admitted against a half-loaded cache. */
+    const bool serving = !cfg_.kld() && !cfg_.calib() && !cfg_.diagnose_mode() && !cfg_.autodiagnose_mode();
+    if (serving) prefix_file_load();
+
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
@@ -2968,14 +3521,15 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         stepped.store(true, std::memory_order_release);
     });
 
-    if (cfg_.kld() || cfg_.calib() || cfg_.diagnose_mode()) {
+    if (cfg_.kld() || cfg_.calib() || cfg_.diagnose_mode() || cfg_.autodiagnose_mode()) {
         print_startup_report(RAD_OK);
         startup_watch_.reset();
     }
-    int s = cfg_.diagnose_mode() ? run_diagnose()
-          : cfg_.kld()           ? run_kld()
-          : cfg_.calib()         ? run_calib()
-                                 : run_server();
+    int s = cfg_.autodiagnose_mode() ? run_autodiagnose()
+          : cfg_.diagnose_mode()     ? run_diagnose()
+          : cfg_.kld()               ? run_kld()
+          : cfg_.calib()             ? run_calib()
+                                     : run_server();
     startup_watch_.reset();
 
     /* Stop the step loop before the server's storage is destroyed: Request::sink points into it,
@@ -2999,12 +3553,1194 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     xstats_close();
     /* A step-loop error takes precedence over the transport's status. */
     const int ls = loop_status_.load(std::memory_order_acquire);
+    /* Only a clean stop: after an error the device or the cache may be in any state. */
+    if (serving && ls >= 0 && s >= 0) {
+        drain_p2p_snaps();
+        prefix_file_save();
+    }
     return ls < 0 ? ls : s;
 }
 
 /* The state slots a sequence owns, one per KV group, -1 where the group is not stateful. Read from
  * rank 0 and applied to every rank: only rank 0's KVManager tracks sequences (kv_iface_), and
  * every rank's pool has identical geometry, so a slot index means the same offset everywhere. */
+/* ------------------------------------------------------------------ disaggregated prefill */
+/* docs/DISAGG.md. The prefill end's half is a copy out that belongs to a request instead of to the
+ * idle tiers; the decode end's half is a restore whose bytes come from a parcel instead of the
+ * tiers' arena. Both run on the step thread through the tiers' own TierExec, so they inherit its
+ * ordering: a copy out waits for everything the compute stream had been given, and the step that
+ * reads restored blocks waits for the restore. */
+
+int64_t Engine::handoff_point(int64_t n_prompt) const {
+    if (!parcel_layout_.valid() || !cfg_.prefix_cache || ranks_.empty()) return 0;
+    /* State with no snapshot store: a hit resumes nowhere, with or without a parcel. */
+    if (ranks_[0]->kv.checkpoint_bytes() > 0 && parcel_layout_.snap_bytes <= 0) return 0;
+    /* --prefix-resume exact with nothing to snapshot: a hit steps back to the cold run's chunk
+     * grid (Scheduler::admit_one), so this engine would compute up to a chunk again. */
+    if (geo_.exact && parcel_layout_.snap_bytes <= 0) return 0;
+    const int64_t q = std::lcm(std::max<int64_t>(geo_.quantum, 1), parcel_layout_.block_tokens);
+    const int64_t own = std::max<int64_t>(1, sched_.draft_refill());
+    const int64_t h = (n_prompt - own) / q * q;
+    return h >= std::max<int64_t>(cfg_.handoff_min_tokens, q) ? h : 0;
+}
+
+bool Engine::handoff_range(const std::vector<int32_t>& prompt, int64_t* from, int64_t* to) {
+    const int64_t h = handoff_point((int64_t)prompt.size());
+    if (h <= 0) return false;
+    static const std::vector<MMContentKey> kNoMedia;
+    int64_t held = 0, reuse = 0;
+    {
+        const auto lk = sched_.hold();
+        reuse = ranks_[0]->prefix.probe(prompt, kNoMedia, h, &held);
+    }
+    if (h - reuse < cfg_.handoff_min_tokens) return false;
+    *from = std::min(held, h);
+    *to = h;
+    return true;
+}
+
+bool Engine::enable_handoff_p2p(const ParcelLayout& want) {
+    if (!want.p2p_arena || !want.p2p_arena->enabled()) return false;
+    if ((int32_t)parcel_layout_.devices.size() != parcel_layout_.tp ||
+        (int32_t)want.devices.size() != want.tp ||
+        want.p2p_arena->tp() != want.tp)
+        return false;
+    bool exact_paged = parcel_layout_.paged_exact_match(want);
+    if (exact_paged) {
+        for (int32_t r = 0; r < want.tp; ++r) {
+            if ((size_t)r >= ranks_.size() ||
+                want.p2p_arena->rank_entry_bytes(r) != ranks_[(size_t)r]->tierx.entry_bytes()) {
+                exact_paged = false;
+                break;
+            }
+        }
+    }
+    if (!exact_paged) {
+        if (parcel_layout_.paged_groups.size() != want.paged_groups.size()) return false;
+        for (size_t gi = 0; gi < want.paged_groups.size(); ++gi) {
+            if ((int32_t)parcel_layout_.paged_groups[gi].rank_group_off.size() != parcel_layout_.tp ||
+                (int32_t)want.paged_groups[gi].rank_group_off.size() != want.tp ||
+                (int32_t)want.paged_groups[gi].rank_layer_off.size() != want.tp ||
+                (int32_t)want.paged_groups[gi].rank_layer_bytes.size() != want.tp)
+                return false;
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(p2p_peers_mu_);
+    auto ensure_pair = [&](int pre_dev, int dec_dev) -> bool {
+        if (pre_dev < 0 || dec_dev < 0 || pre_dev == dec_dev) return false;
+        for (const auto& pr : p2p_peers_ok_)
+            if (pr.first == pre_dev && pr.second == dec_dev) return true;
+        if (dev_peer_access(pre_dev, dec_dev) != 1) return false;
+        if (rad_dev_enable_peer(pre_dev, dec_dev) != RAD_OK) return false;
+        p2p_peers_ok_.emplace_back(pre_dev, dec_dev);
+        return true;
+    };
+    const bool exact_snap = parcel_layout_.geom_matches(want);
+    std::vector<std::pair<int32_t, int32_t>> needed;
+    auto add_pair = [&](int32_t pr, int32_t dr) {
+        for (const auto& kv : needed) if (kv.first == pr && kv.second == dr) return;
+        needed.emplace_back(pr, dr);
+    };
+    std::vector<ParcelSliceSpan> spans;
+    if (exact_paged) {
+        for (int32_t r = 0; r < want.tp; ++r) add_pair(r, r);
+    } else {
+        for (size_t gi = 0; gi < want.paged_groups.size(); ++gi) {
+            const auto& pg = parcel_layout_.paged_groups[gi];
+            const auto& dg = want.paged_groups[gi];
+            for (int32_t dr = 0; dr < want.tp; ++dr) {
+                if (!parcel_intersect_intervals(pg.rank_layer_off, pg.rank_layer_bytes,
+                                                dg.rank_layer_off[(size_t)dr],
+                                                dg.rank_layer_bytes[(size_t)dr], &spans))
+                    return false;
+                for (const ParcelSliceSpan& sp : spans) add_pair(sp.pre_rank, dr);
+            }
+        }
+    }
+    /* Whenever snapshots take the sliced P2P path (!geom_matches, including same-TP conv padding
+     * where replicated snap groups are pushed by rank 0 to all decode ranks), enable every
+     * (pre_rank, dec_rank) pair that exchanges snapshot bytes. */
+    if (!exact_snap && parcel_layout_.snap_groups.size() == want.snap_groups.size()) {
+        std::vector<ParcelSnapSpan> s_spans;
+        for (size_t gi = 0; gi < want.snap_groups.size(); ++gi) {
+            const auto& pg = parcel_layout_.snap_groups[gi];
+            const auto& dg = want.snap_groups[gi];
+            const bool ok = dg.kind == RAD_KV_CONV
+                ? ParcelLayout::conv_slice_spans(pg, parcel_layout_.tp, dg, want.tp, &s_spans)
+                : ParcelLayout::snap_slice_spans(pg, parcel_layout_.tp, dg, want.tp, &s_spans);
+            if (ok)
+                for (const ParcelSnapSpan& sp : s_spans) add_pair(sp.pre_rank, sp.dec_rank);
+        }
+    }
+    if (needed.empty()) return false;
+    for (const auto& kv : needed)
+        if (!ensure_pair(parcel_layout_.devices[(size_t)kv.first],
+                         want.devices[(size_t)kv.second]))
+            return false;
+    /* Register a wake callback on decode's P2P arena once so prefill wakes immediately when
+     * decode recycles staging slots instead of polling under backpressure. Unregistered in
+     * ~Engine() before sched_ is destroyed. */
+    bool have_wake = false;
+    for (auto it = p2p_arena_wakes_.begin(); it != p2p_arena_wakes_.end(); ) {
+        auto a = it->first.lock();
+        if (!a) { it = p2p_arena_wakes_.erase(it); continue; }
+        if (a.get() == want.p2p_arena.get()) { have_wake = true; break; }
+        ++it;
+    }
+    if (!have_wake) {
+        const uint64_t wid = want.p2p_arena->add_wake([this] {
+            notify_export_pump();
+            sched_.wake();
+        });
+        if (wid != 0) p2p_arena_wakes_.emplace_back(want.p2p_arena, wid);
+    }
+    return true;
+}
+
+std::shared_ptr<KVParcel> Engine::parcel_take(int64_t first_token, int64_t n_tokens,
+                                              const ParcelLayout& want) {
+    if (!parcel_pool_ || !parcel_layout_.valid()) return nullptr;
+    if (!parcel_layout_.matches(want, want.mixed_quant)) {
+        hand_.import_refused.fetch_add(1);
+        if (parcel_layout_.compatible_with(want)) {
+            if (!take_mixed_warned_.exchange(true)) {
+                RAD_WARN("handoff: the prefill and decode ends serve different containers with the "
+                         "same architecture, vocabulary and KV/state layout; set --handoff-mixed-quant "
+                         "(handoff-mixed-quant: true) on the decode end to enable disaggregated "
+                         "quantization across containers. Prompts are computed on the decode end. "
+                         "Said once.");
+            }
+        } else if (!take_warned_.exchange(true)) {
+            RAD_WARN("handoff: a decode end asked for a parcel of another layout than this "
+                     "prefill end's (TP=%d %s a slot for %lld tokens and %s of state, here TP=%d "
+                     "%s, %lld and %s): the two ends must match on architecture, vocabulary, "
+                     "cache dtypes, rotary scaling and state layout (same --tp, or TP=1 prefill "
+                     "-> TP=N decode). Its prompts are computed on the decode end. Said once.",
+                     (int)want.tp,
+                     humanb(want.slot_bytes).c_str(), (long long)want.block_tokens,
+                     humanb(want.snap_bytes).c_str(),
+                     (int)parcel_layout_.tp,
+                     humanb(parcel_layout_.slot_bytes).c_str(),
+                     (long long)parcel_layout_.block_tokens,
+                     humanb(parcel_layout_.snap_bytes).c_str());
+        }
+        return nullptr;
+    }
+    if (enable_handoff_p2p(want)) {
+        if (auto p = parcel_pool_->take_p2p(want, first_token, n_tokens)) {
+            if (!take_p2p_noted_.exchange(true)) {
+                RAD_INFO("handoff: direct GPU-to-GPU P2P VRAM push active (TP=%d prefill -> "
+                         "TP=%d decode, %s/card decode staging)",
+                         (int)parcel_layout_.tp, (int)want.tp,
+                         humanb(want.p2p_arena->cap_bytes_per_card()).c_str());
+            }
+            return p;
+        }
+    }
+    return parcel_pool_->take(first_token, n_tokens);
+}
+
+Engine::HandoffStats Engine::handoff_stats() const {
+    HandoffStats s;
+    s.exports = hand_.exports.load();
+    s.export_failed = hand_.export_failed.load();
+    s.export_bytes = hand_.export_bytes.load();
+    s.export_ns = hand_.export_ns.load();
+    s.imports = hand_.imports.load();
+    s.import_entries = hand_.import_entries.load();
+    s.import_bytes = hand_.import_bytes.load();
+    s.import_ns = hand_.import_ns.load();
+    s.import_refused = hand_.import_refused.load();
+    s.import_short = hand_.import_short.load();
+    s.import_failed = hand_.import_failed.load();
+    s.p2p_stream_chunks_out = hand_.p2p_stream_chunks_out.load();
+    s.p2p_stream_chunks_in = hand_.p2p_stream_chunks_in.load();
+    s.p2p_backpressure_ns = hand_.p2p_backpressure_ns.load();
+    if (p2p_parcel_arena_ && p2p_parcel_arena_->enabled()) {
+        s.p2p_ring_cap_slots = p2p_parcel_arena_->capacity_slots();
+        s.p2p_ring_free_slots = p2p_parcel_arena_->free_slots_count();
+    }
+    if (parcel_pool_) s.pool = parcel_pool_->stats();
+    return s;
+}
+
+void Engine::export_pump_start() {
+    if (export_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> qlk(export_q_mu_);
+        export_stop_ = false;
+    }
+    export_thread_ = std::thread([this] { export_pump_loop(); });
+}
+
+void Engine::export_pump_stop() {
+    if (!export_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> qlk(export_q_mu_);
+        export_stop_ = true;
+    }
+    export_q_cv_.notify_all();
+    export_thread_.join();
+}
+
+void Engine::drain_export_pump() {
+    if (!export_thread_.joinable()) return;
+    std::unique_lock<std::mutex> qlk(export_q_mu_);
+    export_done_cv_.wait(qlk, [&] {
+        return export_inflight_.load(std::memory_order_acquire) == 0;
+    });
+}
+
+void Engine::notify_export_pump() {
+    {
+        std::lock_guard<std::mutex> qlk(export_q_mu_);
+    }
+    export_q_cv_.notify_all();
+}
+
+void Engine::export_pump_loop() {
+    EngineScope es(owner_, cfg_.served_model_name.c_str());
+    for (;;) {
+        Export x;
+        {
+            std::unique_lock<std::mutex> qlk(export_q_mu_);
+            export_q_cv_.wait(qlk, [&] { return export_stop_ || !export_q_.empty(); });
+            if (export_q_.empty()) {
+                if (export_stop_) break;
+                continue;
+            }
+            x = std::move(export_q_.front());
+            export_q_.pop_front();
+        }
+        export_run_one(x);
+        /* Recycle ExportEvents once this is the final sub-chunk holding it (FIFO single worker). */
+        if (x.ready_ev && x.ready_ev.use_count() == 1) {
+            std::lock_guard<std::mutex> qlk(export_q_mu_);
+            if (export_ev_pool_.size() < 16)
+                export_ev_pool_.push_back(std::move(x.ready_ev));
+        }
+        x.ready_ev.reset();
+        const int64_t rem = export_inflight_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (rem == 0) {
+            {
+                std::lock_guard<std::mutex> qlk(export_q_mu_);
+            }
+            export_done_cv_.notify_all();
+            sched_.wake();
+        }
+    }
+}
+
+int Engine::export_plan_kv_locked(const Export& x, std::vector<TierJob>* jobs) {
+    KVParcel& p = *x.parcel;
+    Rank& lead = *ranks_[0];
+    const PrefixCache& pc = lead.prefix;
+    if (p.layout != parcel_layout_ || (!p.arena() && !p.p2p_arena)) return RAD_E_SHAPE;
+    const std::vector<int32_t>& cg = pc.cached_groups();
+    const int64_t from_e = x.from_entry, to_e = x.to_entry;
+    const int64_t n = to_e - from_e;
+    if (n < 0 || cg.empty() || from_e < p.first_entry() || to_e > p.end_entry() ||
+        p.end_entry() * pc.block_size() != p.n_tokens)
+        return RAD_E_INVAL;
+    if (p.p2p_streaming) {
+        if ((int64_t)x.chunk_slots.size() != n) return RAD_E_STATE;
+    } else {
+        if ((int64_t)p.slots.size() < (to_e - p.first_entry())) return RAD_E_STATE;
+    }
+
+    /* The chunk's entries from the sequence's own tables, in the entry's block order
+     * (PrefixCache::entry_groups). The sequence holds these blocks until the copy has landed, so
+     * nothing is asked of the cache: it may not have published the prompt yet. */
+    jobs->assign((size_t)n, TierJob{});
+    for (int64_t e = 0; e < n; ++e) {
+        TierJob& j = (*jobs)[(size_t)e];
+        j.kind = TierJob::Kind::WriteBack;
+        j.host_slot = p.p2p_streaming
+            ? x.chunk_slots[(size_t)e]
+            : p.slots[(size_t)((from_e - p.first_entry()) + e)];
+        j.bytes = p.layout.slot_bytes;
+    }
+    for (size_t g = 0; g < cg.size(); ++g) {
+        const int64_t per = pc.blocks_per_entry(g);
+        if (lead.kv.first_block_pos(x.id, cg[g]) != 0) return RAD_E_STATE;
+        const std::vector<int32_t>& bt = lead.kv.block_table(x.id, cg[g]);
+        if ((int64_t)bt.size() < to_e * per) return RAD_E_STATE;
+        for (int64_t e = 0; e < n; ++e)
+            for (int64_t k = 0; k < per; ++k)
+                (*jobs)[(size_t)e].blocks.push_back(bt[(size_t)((from_e + e) * per + k)]);
+    }
+    return RAD_OK;
+}
+
+bool Engine::export_fence_async(const Export& x, bool wait_snap) {
+    int st = (wait_snap && x.ready_ev) ? sync_dev_events(x.ready_ev->ev, x.ready_ev->dev) : RAD_OK;
+    const int ts = drain_tier_streams();
+    if (ts < 0 && st >= 0) st = ts;
+    if (st >= 0) return true;
+    RAD_ERR("handoff: a failed copy out could not be stopped (%s); its parcel of %s stays out of "
+            "the pool", rad_strerror(st),
+            x.parcel ? humanb(x.parcel->bytes()).c_str() : "0 B");
+    if (x.parcel) {
+        std::lock_guard<std::mutex> qlk(export_q_mu_);
+        parcel_kept_.push_back(x.parcel);
+    }
+    return false;
+}
+
+void Engine::export_run_one(Export& x) {
+    auto count_export_fail = [&](KVParcel* p) {
+        if (!p || !p->export_failed_counted.exchange(true, std::memory_order_acq_rel))
+            hand_.export_failed.fetch_add(1);
+    };
+    auto sync_ready_events = [&]() -> int {
+        return x.ready_ev ? sync_dev_events(x.ready_ev->ev, x.ready_ev->dev) : RAD_OK;
+    };
+
+    const bool snap_active = x.is_final && (x.snap_queued || (x.parcel && x.parcel->has_snapshot));
+
+    if (x.parcel && x.parcel->p2p_streaming) {
+        if (x.parcel->stream_failed.load(std::memory_order_acquire)) {
+            const bool f = snap_active ? (sync_ready_events() >= 0) : true;
+            if (!x.chunk_slots.empty() && x.parcel->p2p_arena) {
+                x.parcel->p2p_arena->free_slots(x.chunk_slots);
+                x.chunk_slots.clear();
+            }
+            if (!f) (void)export_fence_async(x, /*wait_snap=*/true);
+            count_export_fail(x.parcel.get());
+            sched_.finish_export(x.id, x.gen, RAD_E_FULL, /*fenced=*/f, x.is_final);
+            return;
+        }
+        const int64_t n_chunk = x.to_entry - x.from_entry;
+        if (n_chunk > 0 && x.chunk_slots.empty()) {
+            uint64_t wait_t0 = 0;
+            for (;;) {
+                if (x.parcel->p2p_arena &&
+                    x.parcel->p2p_arena->alloc_runs(n_chunk, &x.chunk_slots))
+                    break;
+                bool still_live = true;
+                {
+                    const auto lk = sched_.hold();
+                    still_live = sched_.export_live_locked(x.id, x.gen, x.is_final);
+                }
+                if (!still_live) {
+                    if (snap_active) (void)export_fence_async(x, /*wait_snap=*/true);
+                    return;
+                }
+                if (x.parcel->stream_failed.load(std::memory_order_acquire)) {
+                    const bool f = snap_active ? export_fence_async(x, /*wait_snap=*/true) : true;
+                    count_export_fail(x.parcel.get());
+                    sched_.finish_export(x.id, x.gen, RAD_E_FULL, /*fenced=*/f, x.is_final);
+                    return;
+                }
+                bool stopped = stopping_.load(std::memory_order_acquire);
+                if (!stopped) {
+                    std::lock_guard<std::mutex> qlk(export_q_mu_);
+                    stopped = export_stop_;
+                }
+                const uint64_t now = rad_mono_ns();
+                if (wait_t0 == 0) wait_t0 = now;
+                if (stopped || now - wait_t0 >= 5000000000ull) {
+                    if (!stopped) {
+                        RAD_WARN("handoff: P2P streaming timed out waiting for %lld staging slot(s) "
+                                 "on decode card(s)", (long long)n_chunk);
+                    }
+                    const bool f = snap_active ? export_fence_async(x, /*wait_snap=*/true) : true;
+                    x.parcel->stream_failed.store(true, std::memory_order_release);
+                    count_export_fail(x.parcel.get());
+                    sched_.finish_export(x.id, x.gen, stopped ? RAD_E_CANCELLED : RAD_E_FULL,
+                                         /*fenced=*/f, x.is_final);
+                    return;
+                }
+                const uint64_t w0 = rad_mono_ns();
+                {
+                    std::unique_lock<std::mutex> qlk(export_q_mu_);
+                    export_q_cv_.wait_for(qlk, std::chrono::milliseconds(10));
+                }
+                hand_.p2p_backpressure_ns.fetch_add((int64_t)(rad_mono_ns() - w0),
+                                                    std::memory_order_relaxed);
+            }
+        }
+    }
+
+    std::vector<TierJob> jobs;
+    int st = RAD_OK;
+    bool live = true;
+    {
+        const auto lk = sched_.hold();
+        live = sched_.begin_export_locked(x.id, x.gen, x.is_final);
+        if (live) {
+            if (x.snap_err < 0) st = x.snap_err;
+            else st = export_plan_kv_locked(x, &jobs);
+        }
+    }
+    if (!live) {
+        if (snap_active) (void)export_fence_async(x, /*wait_snap=*/true);
+        if (!x.chunk_slots.empty() && x.parcel && x.parcel->p2p_arena) {
+            x.parcel->p2p_arena->free_slots(x.chunk_slots);
+            x.chunk_slots.clear();
+        }
+        return; /* preempted or closed meanwhile */
+    }
+
+    int res = 0;
+    bool fenced = true;
+    if (st == RAD_OK && jobs.empty()) {
+        if (snap_active) st = sync_ready_events();
+        if (st == RAD_OK) {
+            res = 1;
+            fenced = true;
+        }
+    } else if (st == RAD_OK) {
+        std::vector<TierExec::P2PPush> p2p_push;
+        if (x.parcel->is_p2p()) {
+            const ParcelLayout& dec = x.parcel->p2p_target_layout;
+            P2PParcelArena* pa = x.parcel->p2p_arena.get();
+            p2p_push.resize(ranks_.size());
+            if (parcel_layout_.paged_exact_match(dec)) {
+                for (size_t i = 0; i < ranks_.size(); ++i) {
+                    TierExec::P2PPush::Target t;
+                    t.arena = pa;
+                    t.dec_rank = (int)i;
+                    t.dec_entry_bytes = pa->rank_entry_bytes((int)i);
+                    p2p_push[i].targets.push_back(std::move(t));
+                }
+            } else {
+                /* Arbitrary heterogeneous M -> N TP slicing: each prefill rank `pr` pushes its
+                 * exact disjoint byte intervals directly into each overlapping decode rank `dr`'s
+                 * VRAM staging slab via 2D strided P2P posted writes. */
+                std::vector<ParcelSliceSpan> spans;
+                for (size_t pr = 0; pr < ranks_.size(); ++pr) {
+                    for (int32_t dr = 0; dr < dec.tp; ++dr) {
+                        TierExec::P2PPush::Target t;
+                        t.arena = pa;
+                        t.dec_rank = dr;
+                        t.dec_entry_bytes = pa->rank_entry_bytes(dr);
+                        for (size_t gi = 0; gi < dec.paged_groups.size(); ++gi) {
+                            const ParcelLayout::PagedGroup& pg = parcel_layout_.paged_groups[gi];
+                            const ParcelLayout::PagedGroup& dg = dec.paged_groups[gi];
+                            const int64_t dlb = dg.rank_layer_bytes[(size_t)dr];
+                            if (dlb <= 0) continue;
+                            if (!parcel_intersect_intervals(pg.rank_layer_off, pg.rank_layer_bytes,
+                                                            dg.rank_layer_off[(size_t)dr], dlb,
+                                                            &spans))
+                                continue;
+                            for (const ParcelSliceSpan& sp : spans) {
+                                if (sp.pre_rank != (int32_t)pr) continue;
+                                TierExec::P2PPush::Group g;
+                                g.pre_group_off   = pg.rank_group_off[pr];
+                                g.pre_layer_bytes = pg.rank_layer_bytes[pr];
+                                g.pre_slice_off   = sp.pre_off;
+                                g.dec_group_off   = dg.rank_group_off[(size_t)dr];
+                                g.dec_layer_bytes = dlb;
+                                g.dec_slice_off   = sp.dec_off;
+                                g.slice_bytes     = sp.len;
+                                g.n_layers        = dg.n_layers;
+                                t.groups.push_back(g);
+                            }
+                        }
+                        if (!t.groups.empty()) p2p_push[pr].targets.push_back(std::move(t));
+                    }
+                }
+            }
+        }
+        std::vector<int> copy_st(ranks_.size(), 0);
+        {
+            std::lock_guard<std::mutex> tlk(tierx_mu_);
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                if (!p2p_push.empty() && p2p_push[i].targets.empty()) {
+                    copy_st[i] = 2;
+                    continue;
+                }
+                const TierExec::P2PPush* pp = p2p_push.empty() ? nullptr : &p2p_push[i];
+                RadEvent cev = (x.ready_ev && i < x.ready_ev->ev.size()) ? x.ready_ev->ev[i] : nullptr;
+                const int cs = ranks_[i]->tierx.issue_copy(jobs, nullptr, x.parcel->arena(), pp, cev);
+                if (cs < 0) copy_st[i] = cs;
+            }
+        }
+        bool good = true;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (copy_st[i] == 2) {
+                if (snap_active && x.ready_ev && i < x.ready_ev->ev.size() && x.ready_ev->ev[i]) {
+                    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[i]->device);
+                    const int es = rad_event_sync(x.ready_ev->ev[i]);
+                    copy_st[i] = es < 0 ? es : 1;
+                } else {
+                    copy_st[i] = 1;
+                }
+            } else if (copy_st[i] == 0) {
+                copy_st[i] = ranks_[i]->tierx.wait_copy();
+            }
+            if (copy_st[i] < 0) good = false;
+        }
+        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+        if (good) {
+            res = 1;
+            fenced = true;
+        } else {
+            st = RAD_E_DEVICE;
+            fenced = export_fence_async(x, /*wait_snap=*/snap_active);
+        }
+    }
+
+    if (res <= 0 && st != RAD_OK) {
+        RAD_WARN("handoff: request %llu's %s of %lld tokens could not be copied out: %s",
+                 (unsigned long long)x.id, x.is_final ? "prefix" : "streamed chunk",
+                 (long long)x.parcel->n_tokens, rad_strerror(st));
+        if (jobs.empty() && snap_active)
+            fenced = export_fence_async(x, /*wait_snap=*/true);
+        res = st;
+    }
+
+    const int64_t chunk_n = std::max<int64_t>(0, x.to_entry - x.from_entry);
+    if (!x.is_final) {
+        int fin_st = res > 0 ? RAD_OK : (res < 0 ? res : RAD_E_DEVICE);
+        if (res > 0 && x.parcel && x.parcel->p2p_stream_sink && !x.chunk_slots.empty()) {
+            hand_.export_bytes.fetch_add(chunk_n * x.parcel->layout.slot_bytes);
+            hand_.p2p_stream_chunks_out.fetch_add(1, std::memory_order_relaxed);
+            x.parcel->streamed_entries.fetch_add(chunk_n, std::memory_order_relaxed);
+            x.parcel->streamed_chunks.fetch_add(1, std::memory_order_relaxed);
+            P2PStreamChunk sc;
+            sc.parcel = x.parcel;
+            sc.from_entry = x.from_entry;
+            sc.to_entry = x.to_entry;
+            sc.slots = std::move(x.chunk_slots);
+            sc.prompt = x.parcel->stream_prompt;
+            if (!x.parcel->p2p_stream_sink->push(std::move(sc))) {
+                x.parcel->stream_failed.store(true, std::memory_order_release);
+                count_export_fail(x.parcel.get());
+                fin_st = RAD_E_FULL;
+            }
+        } else {
+            if (fenced && !x.chunk_slots.empty() && x.parcel && x.parcel->p2p_arena) {
+                x.parcel->p2p_arena->free_slots(x.chunk_slots);
+                x.chunk_slots.clear();
+            }
+            if (res <= 0 && x.parcel) {
+                x.parcel->stream_failed.store(true, std::memory_order_release);
+                count_export_fail(x.parcel.get());
+            }
+        }
+        sched_.finish_export(x.id, x.gen, fin_st, fenced, /*is_final=*/false);
+        return;
+    }
+
+    if (x.parcel->p2p_streaming) {
+        x.parcel->tail_first_entry = x.from_entry;
+        x.parcel->slots = std::move(x.chunk_slots);
+    }
+    x.parcel->export_ns = rad_mono_ns() - x.t0;
+    if (res > 0) {
+        hand_.exports.fetch_add(1);
+        const int64_t tail_bytes = chunk_n * x.parcel->layout.slot_bytes +
+                                   (x.parcel->has_snapshot ? x.parcel->layout.snap_bytes : 0);
+        hand_.export_bytes.fetch_add(tail_bytes);
+        hand_.export_ns.fetch_add((int64_t)x.parcel->export_ns);
+    } else {
+        count_export_fail(x.parcel.get());
+    }
+    sched_.finish_export(x.id, x.gen, res > 0 ? RAD_OK : res, fenced, /*is_final=*/true);
+}
+
+/* A snapshot is hundreds of MiB (409 on the Gemma 4 31B at two ranks), and this copy runs on the
+ * step thread under the scheduler's lock, where every sequence decoding on this engine waits for
+ * it. One thread took about 30 ms over the 31B's (21 handoffs that brought the snapshot alone,
+ * 0.66 s, on an EPYC 7543P). The pieces are disjoint and the memory channels carry several, so a
+ * few short-lived threads cut it by their number, up to where the channels are the bound. Not
+ * yet timed on that host. */
+static void copy_wide(void* dst, const void* src, size_t n) {
+    constexpr size_t kPiece = (size_t)32 << 20;
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t want = std::min<size_t>({ (size_t)8, hw, n / kPiece });
+    if (want <= 1) {
+        std::memcpy(dst, src, n);
+        return;
+    }
+    const size_t each = n / want;
+    std::vector<std::thread> th;
+    th.reserve(want - 1);
+    for (size_t i = 1; i < want; ++i) {
+        const size_t off = i * each, len = i + 1 == want ? n - off : each;
+        th.emplace_back([=] { std::memcpy((char*)dst + off, (const char*)src + off, len); });
+    }
+    std::memcpy(dst, src, each);
+    for (std::thread& t : th) t.join();
+}
+
+/* Reserve all KV block ids for an imported chunk/parcel, or none: a cut reservation is given back
+ * and retried after trimming/evicting idle cache entries (up to 3 rounds). Returns false if
+ * `rescan()` reports the prompt's own chain was broken; otherwise sets `*got_out` to the reserved
+ * count (equals `jobs->size()` on success). */
+static bool reserve_import_jobs(TierExec& tierx, PrefixCache& pc,
+                                const std::vector<int32_t>& prompt,
+                                const std::vector<MMContentKey>& no_media,
+                                const std::vector<int32_t>& slots, int64_t base_entry,
+                                int64_t slot_bytes, std::vector<int64_t>& at,
+                                std::vector<TierJob>* jobs, size_t* got_out,
+                                const std::function<bool()>& rescan) {
+    constexpr int kRounds = 3;
+    size_t got = 0;
+    for (int round = 0; round < kRounds; ++round) {
+        jobs->assign(at.size(), TierJob{});
+        for (size_t i = 0; i < at.size(); ++i) {
+            (*jobs)[i].kind = TierJob::Kind::ToDevice;
+            (*jobs)[i].host_slot = slots[(size_t)(at[i] - base_entry)];
+            (*jobs)[i].bytes = slot_bytes;
+        }
+        tierx.reserve_restore(*jobs);
+        got = 0;
+        while (got < jobs->size() && !(*jobs)[got].blocks.empty()) ++got;
+        if (got == jobs->size()) break;
+        const int64_t lack = (int64_t)(jobs->size() - got);
+        tierx.unreserve(*jobs);
+        if (round + 1 == kRounds) break;
+        int64_t freed = pc.trim_for(prompt, no_media, lack);
+        if (freed < lack) freed += pc.evict_for(prompt, no_media, lack - freed);
+        if (freed <= 0) break;
+        if (!rescan()) return false;
+        if (at.empty()) { got = 0; jobs->clear(); break; }
+    }
+    *got_out = got;
+    return true;
+}
+
+void Engine::drain_stream_imports() {
+    if (!p2p_stream_sink_ || !p2p_stream_sink_->pending()) return;
+    const auto lk = sched_.hold();
+    drain_stream_imports_locked();
+}
+
+void Engine::drain_stream_imports_locked() {
+    if (!p2p_stream_sink_ || !p2p_stream_sink_->pending()) return;
+    std::vector<P2PStreamChunk> chunks;
+    p2p_stream_sink_->take_all(&chunks);
+    if (chunks.empty()) return;
+
+    Rank& lead = *ranks_[0];
+    PrefixCache& pc = lead.prefix;
+    static const std::vector<MMContentKey> kNoMedia;
+
+    struct LaunchedChunk {
+        P2PStreamChunk ch;
+        std::vector<int64_t> at;
+        std::vector<TierJob> jobs;
+        std::vector<std::vector<char>> mine;
+    };
+    std::vector<LaunchedChunk> launched;
+    launched.reserve(chunks.size());
+    /* Earliest from_entry already launched in this batch per parcel (not yet indexed in pc). */
+    std::vector<std::pair<const KVParcel*, int64_t>> batch_from;
+    auto floor_for = [&](const KVParcel* p, int64_t from_e) {
+        for (const auto& pr : batch_from)
+            if (pr.first == p) return std::min(pr.second, from_e);
+        return from_e;
+    };
+    auto note_batch = [&](const KVParcel* p, int64_t from_e) {
+        for (auto& pr : batch_from)
+            if (pr.first == p) { pr.second = std::min(pr.second, from_e); return; }
+        batch_from.emplace_back(p, from_e);
+    };
+    auto recycle_chunk = [](P2PStreamChunk& c) {
+        if (c.parcel && c.parcel->p2p_arena && !c.slots.empty()) {
+            c.parcel->p2p_arena->free_slots(c.slots);
+            c.slots.clear();
+        }
+    };
+
+    for (P2PStreamChunk& ch : chunks) {
+        if (!ch.parcel || !ch.parcel->p2p_arena || !ch.prompt || ch.slots.empty()) {
+            recycle_chunk(ch);
+            continue;
+        }
+        KVParcel& p = *ch.parcel;
+        if (p.stream_failed.load(std::memory_order_acquire) ||
+            !lead.tierx.enabled() || !pc.enabled() ||
+            !p.layout.matches(parcel_layout_, cfg_.handoff_mixed_quant) ||
+            ch.to_entry <= ch.from_entry ||
+            (int64_t)ch.slots.size() != (ch.to_entry - ch.from_entry) ||
+            ch.to_entry * pc.block_size() > (int64_t)ch.prompt->size()) {
+            p.stream_failed.store(true, std::memory_order_release);
+            recycle_chunk(ch);
+            continue;
+        }
+        if (!import_stream_noted_) {
+            import_stream_noted_ = true;
+            RAD_INFO("handoff: chunk-level P2P KV streaming active (local HBM scatter + immediate "
+                     "staging recycle on %zu decode rank(s), %s/card ring)", ranks_.size(),
+                     humanb(p.p2p_arena->cap_bytes_per_card()).c_str());
+        }
+
+        const int64_t chain_floor = floor_for(&p, ch.from_entry);
+        std::vector<int64_t> all_at, at;
+        auto scan_absent = [&]() -> bool {
+            all_at.clear();
+            at.clear();
+            pc.absent(*ch.prompt, kNoMedia, ch.to_entry, &all_at);
+            if (!all_at.empty() && all_at.front() < chain_floor) return false;
+            for (int64_t b : all_at)
+                if (b >= ch.from_entry && b < ch.to_entry) at.push_back(b);
+            return true;
+        };
+        if (!scan_absent()) {
+            p.stream_failed.store(true, std::memory_order_release);
+            recycle_chunk(ch);
+            continue;
+        }
+        if (at.empty()) {
+            recycle_chunk(ch);
+            continue;
+        }
+
+        int64_t need = (int64_t)at.size() - pc.restore_room();
+        if (need > 0) {
+            const int64_t k = pc.trim_for(*ch.prompt, kNoMedia, need);
+            if (k < need && flush_copies()) (void)pc.trim_for(*ch.prompt, kNoMedia, need - k);
+            need = (int64_t)at.size() - pc.restore_room();
+        }
+        if (need > 0) {
+            (void)pc.evict_for(*ch.prompt, kNoMedia, need);
+            if (!scan_absent()) {
+                p.stream_failed.store(true, std::memory_order_release);
+                recycle_chunk(ch);
+                continue;
+            }
+            if (at.empty()) {
+                recycle_chunk(ch);
+                continue;
+            }
+            need = (int64_t)at.size() - pc.restore_room();
+        }
+        if (need > 0) {
+            p.stream_failed.store(true, std::memory_order_release);
+            recycle_chunk(ch);
+            continue;
+        }
+
+        std::vector<TierJob> jobs;
+        size_t got = 0;
+        const bool chain_ok = reserve_import_jobs(lead.tierx, pc, *ch.prompt, kNoMedia, ch.slots,
+                                                  ch.from_entry, p.layout.slot_bytes, at, &jobs,
+                                                  &got, scan_absent);
+        if (!chain_ok || (!jobs.empty() && got < jobs.size())) {
+            p.stream_failed.store(true, std::memory_order_release);
+            recycle_chunk(ch);
+            continue;
+        }
+        if (jobs.empty()) {
+            recycle_chunk(ch);
+            continue;
+        }
+
+        /* Enqueue fast local HBM scatter on each decode rank without spawning per-chunk OS
+         * threads; all chunks in this batch share one ev_restore_ sync below. */
+        const P2PParcelArena* p2p_in = p.p2p_arena.get();
+        std::vector<std::vector<char>> mine(ranks_.size());
+        {
+            std::lock_guard<std::mutex> tlk(tierx_mu_);
+            (void)lead.tierx.issue_restore(jobs, lead.ctx.stream(), &mine[0], nullptr,
+                                           /*reserved=*/true, nullptr, p2p_in, 0);
+            for (size_t i = 1; i < ranks_.size(); ++i) {
+                std::vector<TierJob> copy_jobs = jobs;
+                (void)ranks_[i]->tierx.issue_restore(copy_jobs, ranks_[i]->ctx.stream(), &mine[i],
+                                                     nullptr, /*reserved=*/true, nullptr,
+                                                     p2p_in, (int)i);
+            }
+            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+        }
+
+        note_batch(&p, ch.from_entry);
+        LaunchedChunk lc;
+        lc.ch = std::move(ch);
+        lc.at = std::move(at);
+        lc.jobs = std::move(jobs);
+        lc.mine = std::move(mine);
+        launched.push_back(std::move(lc));
+    }
+
+    if (launched.empty()) return;
+
+    /* Wait once for ev_restore_ across all decode ranks (~0.1 ms, independent of unrelated
+     * Mover / writeback transfers on the shared stream) before indexing and recycling slots. */
+    const int ds = drain_restore_events();
+    for (LaunchedChunk& lc : launched) {
+        KVParcel& p = *lc.ch.parcel;
+        if (ds < 0) {
+            /* Unfenced GPU scatter: never free reserved blocks or staging slots while any rank's
+             * transfer might still read/write them. */
+            p.stream_failed.store(true, std::memory_order_release);
+            continue;
+        }
+        bool failed = false;
+        for (size_t r = 0; r < ranks_.size() && !failed; ++r) {
+            for (size_t i = 0; i < lc.jobs.size(); ++i) {
+                if (i >= lc.mine[r].size() || !lc.mine[r][i]) { failed = true; break; }
+            }
+        }
+        if (failed) {
+            /* ev_restore_ completed on all ranks (ds >= 0): safe to release ALL reserved blocks
+             * (none are imported) and recycle staging slots. */
+            lead.tierx.unreserve(lc.jobs);
+            p.stream_failed.store(true, std::memory_order_release);
+            recycle_chunk(lc.ch);
+            continue;
+        }
+        std::vector<std::vector<int32_t>> blocks(lc.at.size());
+        for (size_t i = 0; i < lc.jobs.size(); ++i) blocks[i] = std::move(lc.jobs[i].blocks);
+        const int64_t took = pc.import_entries(*lc.ch.prompt, kNoMedia, lc.at, blocks);
+        hand_.import_entries.fetch_add(took);
+        hand_.import_bytes.fetch_add(took * parcel_layout_.slot_bytes);
+        hand_.p2p_stream_chunks_in.fetch_add(1);
+        recycle_chunk(lc.ch);
+    }
+}
+
+void Engine::handoff_import(const Request& req) {
+    KVParcel& p = *req.parcel_in;
+    /* One attempt, whatever it brings: a refused admission asks again, and so does a second choice
+     * of the same prompt. */
+    if (p.imported) return;
+    if (p.state.load(std::memory_order_acquire) != KVParcel::Ready) return;
+    if (p2p_stream_sink_ && p2p_stream_sink_->pending()) drain_stream_imports_locked();
+    p.imported = true;
+    if (p.stream_failed.load(std::memory_order_acquire)) {
+        hand_.import_failed.fetch_add(1);
+        return;
+    }
+    const uint64_t t0 = rad_mono_ns();
+    Rank& lead = *ranks_[0];
+    PrefixCache& pc = lead.prefix;
+    if (!lead.tierx.enabled() || !pc.enabled() ||
+        !p.layout.matches(parcel_layout_, cfg_.handoff_mixed_quant) ||
+        (!p.arena() && !p.p2p_arena)) {
+        hand_.import_refused.fetch_add(1);
+        if (!import_warned_) {
+            import_warned_ = true;
+            RAD_WARN("handoff: a parcel of another layout than this engine's was not taken in "
+                     "(TP=%d %s a slot for %lld tokens and %s of state, here TP=%d %s, %lld and "
+                     "%s): the two ends must match on architecture, vocabulary, cache dtypes and "
+                     "state layout (same --tp, or heterogeneous TP=M prefill -> TP=N decode, and the "
+                     "same container unless --handoff-mixed-quant is set). Its prompt is computed here. "
+                     "Said once.",
+                     (int)p.layout.tp,
+                     humanb(p.layout.slot_bytes).c_str(), (long long)p.layout.block_tokens,
+                     humanb(p.layout.snap_bytes).c_str(),
+                     (int)parcel_layout_.tp,
+                     humanb(parcel_layout_.slot_bytes).c_str(),
+                     (long long)parcel_layout_.block_tokens,
+                     humanb(parcel_layout_.snap_bytes).c_str());
+        }
+        return;
+    }
+    if (p.layout.container_sig != parcel_layout_.container_sig && !import_mixed_noted_) {
+        import_mixed_noted_ = true;
+        RAD_INFO("handoff: disaggregated quantization active -- taking prefixes from another "
+                 "container with matching architecture, vocabulary and KV/state layout");
+    }
+    if (!p.layout.geom_matches(parcel_layout_) && !import_asym_noted_) {
+        import_asym_noted_ = true;
+        RAD_INFO("handoff: asymmetric parcel slicing active (TP=%d prefill -> TP=%d decode, "
+                 "slot %s -> %s, snap %s -> %s)",
+                 (int)p.layout.tp, (int)parcel_layout_.tp,
+                 humanb(p.layout.slot_bytes).c_str(), humanb(parcel_layout_.slot_bytes).c_str(),
+                 humanb(p.layout.snap_bytes).c_str(), humanb(parcel_layout_.snap_bytes).c_str());
+    }
+    if (p.is_p2p() && !import_p2p_noted_) {
+        import_p2p_noted_ = true;
+        RAD_INFO("handoff: direct P2P VRAM import active (local HBM scatter on %zu decode rank(s), "
+                 "%s/card staging)", ranks_.size(),
+                 humanb(p.p2p_arena->cap_bytes_per_card()).c_str());
+    }
+    /* The chain is keyed by the tokens and by whatever else changes what a block holds (an
+     * adapter, a control vector, a picture). The prefill end computed plain text. */
+    if (req.lora_uid != 0 || req.media || req.sp.use_control_vector) return;
+    const int64_t n = p.end_entry(), e0 = p.first_entry();
+    const int64_t tail_e0 = p.p2p_streaming ? p.tail_first_entry : e0;
+    if (n <= 0 || p.n_tokens != n * pc.block_size() || p.n_tokens >= (int64_t)req.prompt.size())
+        return;
+
+    static const std::vector<MMContentKey> kNoMedia;
+    std::vector<int64_t> at;
+    pc.absent(req.prompt, kNoMedia, n, &at);
+    /* The parcel starts where this cache held the prompt when it was asked for (or at
+     * tail_first_entry for streaming P2P parcels whose earlier chunks were already imported into
+     * PrefixCache). Any missing entry below tail_e0 is a gap nothing here fills. */
+    if (!at.empty() && at.front() < tail_e0) {
+        hand_.import_short.fetch_add(1);
+        return;
+    }
+    const BlockHash key = pc.prefix_key(req.prompt, kNoMedia, p.n_tokens);
+    const bool want_snap = p.has_snapshot && p.snapshot() && ck_store_.enabled() &&
+                           ck_store_.slot_bytes() == parcel_layout_.snap_bytes &&
+                           !pc.has_checkpoint(key);
+    if (at.empty() && !want_snap) return;          /* this engine already holds all of it */
+
+    /* Room, first as a restore makes it: entries with a landed host copy leave VRAM, then pending
+     * copies are landed and those leave too. Then as an admission makes it for a sequence it has
+     * no room for: the conversations idle longest are given up (this prompt's own chain last).
+     * Without the parcel the request would take that room anyway, and compute the whole prompt
+     * here, chunk by chunk, in front of every sequence decoding: one such prompt of 14.5K tokens
+     * was a 0.7 s gap for four streams (two R9700s, the 31B), where the host tier was full and no
+     * entry could leave for free. */
+    int64_t need = (int64_t)at.size() - pc.restore_room();
+    if (need > 0) {
+        const int64_t k = pc.trim_for(req.prompt, kNoMedia, need);
+        if (k < need && flush_copies()) (void)pc.trim_for(req.prompt, kNoMedia, need - k);
+        need = (int64_t)at.size() - pc.restore_room();
+    }
+    if (need > 0) {
+        (void)pc.evict_for(req.prompt, kNoMedia, need);
+        need = (int64_t)at.size() - pc.restore_room();
+        /* The eviction may have reached this prompt's own entries, when nothing else was left. */
+        pc.absent(req.prompt, kNoMedia, n, &at);
+        if (!at.empty() && at.front() < tail_e0) {
+            hand_.import_short.fetch_add(1);
+            return;
+        }
+        need = (int64_t)at.size() - pc.restore_room();
+    }
+    if (need > 0) {
+        /* The admission this runs in is about to be refused for the same room, and is tried
+         * again next step: so is the parcel, a bounded number of times. */
+        if (++p.import_tries < KVParcel::kImportTries) {
+            p.imported = false;
+            return;
+        }
+        hand_.import_short.fetch_add(1);
+        RAD_DEBUG("handoff: request %llu's parcel of %lld tokens is not taken in -- the pool is "
+                  "%lld entries short after %d attempts; its prompt is computed here",
+                  (unsigned long long)req.id, (long long)p.n_tokens, (long long)need,
+                  p.import_tries);
+        return;
+    }
+
+    std::vector<std::vector<int32_t>> blocks;
+    bool whole = true;
+    const uint64_t t_scatter = rad_mono_ns();
+    if (!at.empty()) {
+        /* The ids first, and all of them or none. restore_room above counts the pool's addresses,
+         * and a pool laid out for more context than its card can back (--max-num-seqs times
+         * --max-model-len past the VRAM left beside the weights) hands out fewer blocks than it
+         * counts: the reservation comes back cut. A regular restore keeps a cut chain, since a
+         * shorter prefix still hits. A parcel's is worth nothing: its one snapshot stands at the
+         * prefix's end, so the hit is cut to nothing and a prompt the prefill end computed is
+         * computed here again (five of eight 48K-token prompts on two R9700s with 16 sequences
+         * of 65536: 39 s to the first token against 20). So a cut reservation is given back,
+         * what it was short of is taken from the idle conversations as an admission takes it,
+         * and it is asked for again. */
+        std::vector<TierJob> jobs;
+        size_t got = 0;
+        const bool chain_ok = reserve_import_jobs(
+            lead.tierx, pc, req.prompt, kNoMedia, p.slots, tail_e0, p.layout.slot_bytes, at, &jobs,
+            &got, [&] {
+                pc.absent(req.prompt, kNoMedia, n, &at);
+                return !at.empty() && at.front() >= tail_e0;
+            });
+        if (!chain_ok) {
+            hand_.import_short.fetch_add(1);
+            return;
+        }
+        if (got < jobs.size()) {
+            /* Running sequences hold the rest. The admission this runs in takes what room it
+             * needs its own way and may go ahead, so this is the parcel's last word. */
+            hand_.import_short.fetch_add(1);
+            if (!import_room_warned_) {
+                import_room_warned_ = true;
+                RAD_WARN("handoff: a parcel of %lld tokens found no room in the KV pool (%zu of "
+                         "%zu blocks could be had, the idle conversations given up) and its "
+                         "prompt is computed here, after the prefill end computed it. Said once; "
+                         "radiance:handoff_failed_total{why=\"room\"} counts them. A smaller "
+                         "--max-num-seqs or --max-model-len leaves the pool what the card can "
+                         "back.",
+                         (long long)p.n_tokens, got, jobs.size());
+            }
+            return;
+        }
+        blocks.resize(at.size());
+        /* Then every rank's enqueue beside the others: an enqueue of this length waits on its
+         * card's queue for most of the transfer, and rank after rank the wait was the sum (two
+         * R9700s, 907 entries of the 31B: about 65 ms of a 98 ms import). A follower works on
+         * its own copy of the jobs, since the leader's pass edits them (a cut, the started
+         * marks); what is kept afterwards is the leader's. */
+        std::vector<TierExec::SliceMap> slices;
+        const P2PParcelArena* p2p_in = p.is_p2p() ? p.p2p_arena.get() : nullptr;
+        const bool need_host_slice = !p2p_in &&
+            (p.layout.slot_bytes != parcel_layout_.slot_bytes ||
+             !p.layout.paged_exact_match(parcel_layout_));
+        if (need_host_slice) {
+            slices.resize(ranks_.size());
+            std::vector<ParcelSliceSpan> spans;
+            for (size_t r = 0; r < ranks_.size(); ++r) {
+                slices[r].pre_slot_bytes = p.layout.slot_bytes;
+                slices[r].groups.resize(parcel_layout_.paged_groups.size());
+                for (size_t gi = 0; gi < parcel_layout_.paged_groups.size(); ++gi) {
+                    const ParcelLayout::PagedGroup& pg = p.layout.paged_groups[gi];
+                    const ParcelLayout::PagedGroup& dg = parcel_layout_.paged_groups[gi];
+                    const int64_t dlb = dg.rank_layer_bytes[r];
+                    if (dlb <= 0) continue;
+                    if (!parcel_intersect_intervals(pg.rank_layer_off, pg.rank_layer_bytes,
+                                                    dg.rank_layer_off[r], dlb, &spans))
+                        continue;
+                    for (const ParcelSliceSpan& sp : spans) {
+                        TierExec::SliceMap::Piece pc_sp;
+                        pc_sp.pre_group_off = (size_t)sp.pre_rank < pg.rank_host_off.size()
+                            ? pg.rank_host_off[(size_t)sp.pre_rank]
+                            : pg.pre_group_off;
+                        pc_sp.pre_layer_bytes = pg.rank_layer_bytes[(size_t)sp.pre_rank];
+                        pc_sp.pre_slice_off   = sp.pre_off;
+                        pc_sp.dec_slice_off   = sp.dec_off;
+                        pc_sp.bytes           = sp.len;
+                        slices[r].groups[gi].pieces.push_back(pc_sp);
+                    }
+                }
+            }
+        }
+        std::vector<std::vector<char>> mine(ranks_.size());
+        std::vector<std::vector<TierJob>> theirs(ranks_.size());
+        {
+            std::lock_guard<std::mutex> tlk(tierx_mu_);
+            std::vector<std::thread> side;
+            for (size_t i = 1; i < ranks_.size(); ++i) {
+                theirs[i] = jobs;
+                const TierExec::SliceMap* sm = slices.empty() ? nullptr : &slices[i];
+                side.emplace_back([this, i, &theirs, &mine, &p, sm, p2p_in] {
+                    EngineScope es(owner_, cfg_.served_model_name.c_str());
+                    (void)ranks_[i]->tierx.issue_restore(theirs[i], ranks_[i]->ctx.stream(), &mine[i],
+                                                         p.arena(), /*reserved=*/true, sm,
+                                                         p2p_in, p2p_in ? (int)i : -1);
+                });
+            }
+            (void)lead.tierx.issue_restore(jobs, lead.ctx.stream(), &mine[0], p.arena(),
+                                           /*reserved=*/true,
+                                           slices.empty() ? nullptr : &slices[0],
+                                           p2p_in, p2p_in ? 0 : -1);
+            for (std::thread& t : side) t.join();
+            if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+        }
+        std::vector<char> ok(jobs.size(), 1);
+        for (size_t r = 0; r < ranks_.size(); ++r)
+            for (size_t i = 0; i < ok.size(); ++i)
+                ok[i] = ok[i] && i < mine[r].size() && mine[r][i];
+        /* A rank that failed may have left another's scatter queued against the same ids, so
+         * none goes back before every rank's transfer has stopped (report_tier_jobs). Where one
+         * does not stop, the ids stay taken and nothing of the parcel is used. */
+        bool failed = false;
+        for (char g : ok) failed = failed || !g;
+        if (failed) {
+            import_hold_.push_back(req.parcel_in);
+            if (drain_tier_streams() < 0 || lead.tierx.release_jobs(jobs, ok) < 0) {
+                hand_.import_failed.fetch_add(1);
+                return;
+            }
+        } else if (p.p2p_streaming) {
+            /* Streaming P2P tail: wait for the fast local HBM scatter (~0.1 ms) and immediately
+             * recycle tail staging slots back to P2PParcelArena (waking prefill right away)
+             * instead of pinning the ring until the decode step finishes. */
+            if (drain_restore_events() >= 0) {
+                p.release_p2p_slots();
+            } else {
+                import_hold_.push_back(req.parcel_in);
+                hand_.import_failed.fetch_add(1);
+                return;
+            }
+        } else {
+            /* A scatter may be queued against this parcel's slots until the step that reads the
+             * blocks has run. */
+            import_hold_.push_back(req.parcel_in);
+        }
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if (ok[i]) blocks[i] = std::move(jobs[i].blocks);
+            else whole = false;
+        }
+        const int64_t took = pc.import_entries(req.prompt, kNoMedia, at, blocks);
+        p.imported_entries = took;
+        hand_.import_entries.fetch_add(took);
+        hand_.import_bytes.fetch_add(took * parcel_layout_.slot_bytes);
+    }
+
+    /* The state at the prefix's end, into a slot of this engine's store: the bytes are a store
+     * slot's already (KVManager::checkpoint_save_to), every rank's shard where this engine's
+     * restore reads it (or sliced/adapted from a TP=1 / narrower-conv-window parcel). Without
+     * every entry in front of it no hit reaches it. */
+    const uint64_t t_snap = rad_mono_ns();
+    bool snapped = false;
+    if (want_snap && whole) {
+        int32_t slot = -1;
+        if (pc_iface_->reserve_checkpoint(req, p.n_tokens, &slot) == RAD_OK && slot >= 0 &&
+            ck_store_.at(slot)) {
+            fence_p2p_snap_locked(slot);
+            const int32_t ps = p.p2p_snap_ready
+                ? p.p2p_snap_slot.load(std::memory_order_acquire)
+                : -1;
+            if (ps >= 0 && p.p2p_arena && p.p2p_arena->snaps_enabled()) {
+                P2PSnapPending pend;
+                pend.parcel = req.parcel_in;
+                pend.d2h_ev.assign(ranks_.size(), nullptr);
+                pend.d2h_dev.assign(ranks_.size(), -1);
+                int dst = RAD_OK;
+                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                    auto& rk = ranks_[ri];
+                    const int64_t bytes = rk->kv.checkpoint_bytes();
+                    if (bytes <= 0) continue;
+                    pend.d2h_dev[ri] = rk->device;
+                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                    if (rad_event_create(&pend.d2h_ev[ri]) != RAD_OK) {
+                        pend.d2h_ev[ri] = nullptr;
+                        dst = RAD_E_DEVICE;
+                        break;
+                    }
+                    dst = rk->tierx.copy_d2h_async(
+                        (char*)ck_store_.at(slot) + rk->kv.checkpoint_rank_off(),
+                        p.p2p_arena->snap_at((int)ri, ps), bytes, pend.d2h_ev[ri]);
+                    if (dst < 0) break;
+                }
+                if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
+                if (dst == RAD_OK) {
+                    if (!import_p2p_snap_noted_) {
+                        import_p2p_snap_noted_ = true;
+                        RAD_INFO("handoff: direct P2P VRAM snapshot active (local HBM restore + "
+                                 "async host persistence on %zu decode rank(s), %s/card snap ring)",
+                                 ranks_.size(),
+                                 humanb(p.p2p_arena->snap_bytes_per_card()).c_str());
+                    }
+                    import_hold_.push_back(req.parcel_in);
+                    p2p_snap_pending_[slot] = std::move(pend);
+                    pc_iface_->commit_checkpoint(req, p.n_tokens);
+                    hand_.import_bytes.fetch_add(parcel_layout_.snap_bytes);
+                    snapped = true;
+                } else {
+                    (void)drain_tier_streams();
+                }
+            } else {
+                if (p.layout.geom_matches(parcel_layout_)) {
+                    copy_wide(ck_store_.at(slot), p.snapshot(), (size_t)p.layout.snap_bytes);
+                } else {
+                    slice_parcel_snapshot(ck_store_.at(slot), parcel_layout_, p.snapshot(), p.layout);
+                }
+                pc_iface_->commit_checkpoint(req, p.n_tokens);
+                hand_.import_bytes.fetch_add(parcel_layout_.snap_bytes);
+                snapped = true;
+            }
+        }
+    }
+    const uint64_t t1 = rad_mono_ns();
+    p.import_ns = t1 - t0;
+    hand_.import_ns.fetch_add((int64_t)p.import_ns);
+    /* Taken in means the request can hit it: every entry and, where the model resumes from
+     * state, the snapshot. Anything less and the prompt is computed here. */
+    if (!whole) hand_.import_failed.fetch_add(1);
+    else if (want_snap && !snapped) hand_.import_short.fetch_add(1);
+    else hand_.imports.fetch_add(1);
+    RAD_DEBUG("handoff: request %llu took in %lld of %lld entries%s in %.2f ms (room and the "
+              "chain %.2f, the scatter's issue %.2f, the snapshot's copy %.2f; streamed %lld "
+              "entries in %lld chunk(s))",
+              (unsigned long long)req.id, (long long)p.imported_entries, (long long)(n - e0),
+              snapped ? " and a snapshot" : "", (double)(t1 - t0) * 1e-6,
+              (double)(t_scatter - t0) * 1e-6, (double)(t_snap - t_scatter) * 1e-6,
+              (double)(t1 - t_snap) * 1e-6,
+              (long long)p.streamed_entries.load(std::memory_order_relaxed),
+              (long long)p.streamed_chunks.load(std::memory_order_relaxed));
+}
+
 bool Engine::state_slots_of(uint64_t seq, std::vector<int32_t>* out) const {
     const KVManager& kv = ranks_[0]->kv;
     out->assign((size_t)kv.n_groups(), -1);
@@ -3208,6 +4944,10 @@ std::string Engine::engine_info() const {
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["control_vector"]         = Json::parse(cvec_json());
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
+    if (!cfg_.checkpoint_dir.empty()) {
+        e["checkpoint_dir"]     = cfg_.checkpoint_dir;
+        e["checkpoint_io"]      = cfg_.checkpoint_io;
+    }
     e["deterministic"]          = cfg_.deterministic;
 
     Json devs = Json::array();
@@ -3653,10 +5393,69 @@ int Engine::run_server() {
     d.sched = &sched_bridge;
     d.background = &background_jobs_;
     d.front = front_;
+    /* Disaggregated prefill (docs/DISAGG.md): either end only with the tiers' transfer on, which
+     * is what gives the engine a parcel layout. */
+    if (!gen_ && parcel_layout_.valid() &&
+        (!cfg_.prefill_model.empty() || parcel_pool_)) {
+        d.handoff.stats = [this] {
+            const HandoffStats s = handoff_stats();
+            server::HandoffCounters c;
+            c.on = true;
+            c.exports = s.exports;             c.export_failed = s.export_failed;
+            c.export_bytes = s.export_bytes;   c.export_ns = s.export_ns;
+            c.pool_bytes = s.pool.cap_bytes;   c.pool_in_use_bytes = s.pool.in_use_bytes;
+            c.pool_refused = s.pool.refused;
+            c.imports = s.imports;             c.import_entries = s.import_entries;
+            c.import_bytes = s.import_bytes;   c.import_ns = s.import_ns;
+            c.import_refused = s.import_refused; c.import_short = s.import_short;
+            c.import_failed = s.import_failed;
+            c.p2p_stream_chunks_out = s.p2p_stream_chunks_out;
+            c.p2p_stream_chunks_in = s.p2p_stream_chunks_in;
+            c.p2p_backpressure_ns = s.p2p_backpressure_ns;
+            c.p2p_ring_cap_slots = s.p2p_ring_cap_slots;
+            c.p2p_ring_free_slots = s.p2p_ring_free_slots;
+            return c;
+        };
+    }
+    if (!gen_ && parcel_layout_.valid()) {
+        d.handoff.layout = [this] { return parcel_layout(); };
+        if (!cfg_.prefill_model.empty()) {
+            d.handoff.prefill_model = cfg_.prefill_model;
+            d.handoff.range = [this](const std::vector<int32_t>& prompt, int64_t* from,
+                                     int64_t* to) { return handoff_range(prompt, from, to); };
+        }
+        if (parcel_pool_) {
+            d.handoff.take = [this](int64_t from, int64_t to, const ParcelLayout& want) {
+                return parcel_take(from, to, want);
+            };
+            d.handoff.probe_prefix = [this](const std::vector<int32_t>& prompt) -> int64_t {
+                if (ranks_.empty() || !ranks_[0]->prefix.enabled() || prompt.empty()) return 0;
+                static const std::vector<MMContentKey> kNoMedia;
+                const auto lk = sched_.hold();
+                const CacheHit hit = ranks_[0]->prefix.lookup(prompt, kNoMedia);
+                return ranks_[0]->kv.checkpoint_bytes() > 0 ? hit.n_linear_tokens : hit.n_attn_tokens;
+            };
+        }
+    }
     d.tok   = &tok_bridge;
     d.grammar = &grammar_bridge;
     d.live  = snap;
     d.stuck_ms = [] { return dev_stuck_ms(); };
+    d.save_prefix_cache = [this](const std::string& path,
+                                 server::Deps::PrefixCacheSaveResult* out,
+                                 std::string* why) -> int {
+        PrefixSaveStats st;
+        const int rc = save_prefix_cache(path, &st, why);
+        if (rc == RAD_OK && out) {
+            out->path      = std::move(st.path);
+            out->entries   = st.entries;
+            out->tokens    = st.tokens;
+            out->snapshots = st.snapshots;
+            out->sessions  = st.sessions;
+            out->bytes     = st.bytes;
+        }
+        return rc;
+    };
     /* The control vector, when one was found. The admin endpoint flips the
      * default through this; nothing rebuilds a graph, so a toggle takes effect on the next request
      * and leaves the running ones alone. */
@@ -3798,6 +5597,7 @@ int Engine::run_server() {
     o.port     = cfg_.port;
     o.api_key  = cfg_.api_key;
     o.local_hosts = cfg_.allow_hosts;
+    o.keyless_remote_access = cfg_.keyless_remote_access;
     o.trusted_proxies = cfg_.trusted_proxies;
     o.max_seqs = cfg_.max_seqs;
     /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
@@ -4272,6 +6072,7 @@ int Engine::run_server() {
         in.tmpl_image = pg.gen_str.tmpl_image;
         in.tmpl_image_sep = pg.gen_str.tmpl_image_sep;
         in.drop_prefix = pg.gen_str.drop_prefix;
+        in.drop_prefix_edit = pg.gen_str.drop_prefix_edit;
         in.tmpl_transparent = pg.gen_str.tmpl_transparent;
         in.latent_scale = gd.latent_scale;
         in.size_multiple = gd.size_multiple;
@@ -4280,12 +6081,14 @@ int Engine::run_server() {
         /* Edits need the conditioning network to read pictures, unless only the generator's
          * own encoder reads them. */
         in.refs_encoder_only = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && in.tmpl_image.empty();
-        // A JOINT_STEP image template declares grounded vision plus latent references (Krea).
-        // Other JOINT_STEP generators keep their encoder-only reference preparation.
-        in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only;
+        // A JOINT_STEP image template declares grounded vision plus latent references (Krea)
+        // unless vit_ref_area selects dual-resolution independent reference sizing (Qwen-Image-Edit).
+        in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only &&
+                             gd.vit_ref_area <= 0;
         in.max_refs = mm_proc || in.refs_encoder_only ? gd.max_refs : 0;
         in.ref_shrink_only = gd.ref_shrink_only != 0;
         in.ref_area = gd.ref_area;
+        in.vit_ref_area = gd.vit_ref_area;
         in.default_width = gd.default_width;
         in.default_height = gd.default_height;
         in.default_steps = gd.default_steps;

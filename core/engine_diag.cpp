@@ -76,6 +76,11 @@ diag::Facts Engine::hardware_facts(bool serving) const {
             c.name = id.name;
             c.device = id.device;
             c.integrated = id.integrated;
+            if (c.integrated) {
+                RadDeviceProps dp{};
+                if (rad_dev_props(id.device, &dp) == RAD_OK && dp.vram_bytes > c.vram_total)
+                    c.vram_total = dp.vram_bytes;
+            }
             for (const auto& r : ranks_)
                 if (r->device == id.device) c.rank = r->index;
             if (c.rank >= 0) c.dma = dev_dma_lane(id.device);

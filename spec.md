@@ -1161,6 +1161,16 @@ never) leaves whichever tier holds it. A hit or a publish stamps every block of 
 conversation expires from its tip inwards and a shared system prompt lives as long as any user of
 it. A snapshot expires with the entry it is keyed by.
 
+**A graceful restart keeps the cache** with `prefix-cache-save FILE` (default off). After the step
+loop stops (SIGTERM, SIGINT, an unload), waiting host copies land and the host tier's entries, the
+valid snapshots on their chains and the session rows go to `FILE.tmp`, fsynced and renamed. The
+next start loads the file before the first step if its identity matches (the container's path,
+size and change time, the build, the KV layout), then deletes it; a mismatch, a short file or a bad
+checksum deletes it and starts cold. Nothing is written while serving and a load writes nothing, so
+the write volume is at most one host tier plus one snapshot store per stop. Rows served under a
+runtime LoRA adapter are not saved, nor their blocks: an adapter's load uid is part of every
+block's key, and the next process loads it under a new uid.
+
 **The pool is layer-major.** A logical block is `n_layers` fragments of a few hundred bytes, so
 moving blocks one at a time would be all dispatch cost. Within a layer blocks are dense rows, so
 packing a set is `gather_rows` and restoring is `scatter_rows` (`docs/OPS.md`): one launch per
@@ -1549,13 +1559,13 @@ states.
 ## 14. Server
 
 OpenAI's API: `/v1/chat/completions` (streaming and not, plus `/input_tokens`), `/v1/completions`,
-`/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/images/generations` and
-`/v1/images/edits`, `/v1/audio/speech` (plus `/v1/audio/speech/stream` WebSocket),
-`/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and `/v1/videos` (`GET`/`POST`/`DELETE`
-and `/content`), with tool calls in and out and logprobs. `/v1/systemone` (alias `/v1/decisions`)
-serves decision models when the container declares it; `/generate`, `/send` and `/status/:uid`
-serve 3D shape generation (Hunyuan3D-2). A Prometheus `/metrics` endpoint uses vLLM's metric names,
-so existing dashboards work.
+`/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify` (vLLM's, for
+sequence classifiers), `/v1/images/generations` and `/v1/images/edits`, `/v1/audio/speech` (plus
+`/v1/audio/speech/stream` WebSocket), `/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and
+`/v1/videos` (`GET`/`POST`/`DELETE` and `/content`), with tool calls in and out and logprobs.
+`/v1/systemone` (alias `/v1/decisions`) serves decision models when the container declares it;
+`/generate`, `/send` and `/status/:uid` serve 3D shape generation (Hunyuan3D-2). A Prometheus
+`/metrics` endpoint uses vLLM's metric names, so existing dashboards work.
 
 Other clients' APIs are translated onto the same chat request rather than served by a second path:
 Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`), OpenAI's `/v1/responses`, and

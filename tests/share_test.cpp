@@ -422,6 +422,22 @@ TEST(a_row_order_reads_the_rows_in_that_order) {
     CHECK_EQ(s[0].rects[1].bytes, (int64_t)(3 * 4));
     CHECK_EQ(s[0].rows * s[0].cols, (int64_t)4);
 
+    /* A multi-plane block-quantized matrix (i8 codes + bf16 group-128 scales) maps row runs on
+     * every plane. */
+    const RadEncoding i8g = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    WeightInfo q = decl(i8g, { 0, 1 }, 6, 256, RAD_SHARD_NONE, 1);
+    q.row_order = { 4, 5, 0, 3, 1, 2 };
+    const int64_t qshape[2] = { 6, 256 };
+    REQUIRE_EQ(weight_share(q, i8g, 2, qshape, 3, 0, s, nullptr), RAD_OK);
+    for (int k = 0; k < 2; ++k) {
+        REQUIRE_EQ(s[k].rects.size(), (size_t)4);
+        for (int i = 0; i < 4; ++i) {
+            CHECK_EQ(s[k].rects[(size_t)i].row0, r0[i]);
+            CHECK_EQ(s[k].rects[(size_t)i].rows, n[i]);
+            CHECK_EQ(s[k].rects[(size_t)i].bytes, k == 0 ? (int64_t)256 : (int64_t)(2 * 2));
+        }
+    }
+
     /* An order of another length than the entry's rows is refused. */
     w.row_order = { 1, 0 };
     std::string why;

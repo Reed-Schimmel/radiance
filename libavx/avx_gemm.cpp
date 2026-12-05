@@ -1078,6 +1078,44 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
 
 AVX_KERNEL(gemm_nt)        { return gemm_nt_impl(a, false, "N", "K"); }
 AVX_KERNEL(gemm_nt_bias)   { return gemm_nt_impl(a, true,  "N", "K"); }
+/* Up to three gemm_nt at one M, K and dtype in one launch: each slice goes through the same
+ * gemm_nt_impl over its own weight, output and activation (a0, or a1 when src<i> is 1), so its
+ * bytes are gemm_nt's for that linear. */
+AVX_KERNEL(gemm_nt_multi) {
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
+    const int64_t K = p_int(a, "K", 0), M = p_int(a, "M", 0);
+    const char* dtype = p_str(a, "dtype", nullptr);
+    if (K <= 0 || M <= 0 || !dtype) return RAD_E_SHAPE;
+    int64_t n_out[3] = { 0, 0, 0 };
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const char* key = i == 0 ? "N0" : i == 1 ? "N1" : "N2";
+        n_out[i] = p_int(a, key, 0);
+        if (n_out[i] <= 0) break;
+        if (!rad_arg_in(a, 1 + i) || !rad_arg_in(a, 4 + i)) return RAD_E_INVAL;
+        ++n;
+    }
+    if (n == 0) return RAD_E_SHAPE;
+    const RadTensor* in[2] = { rad_arg_in(a, 0), rad_arg_in(a, 7) };
+    for (int i = 0; i < n; ++i) {
+        const char* key = i == 0 ? "src0" : i == 1 ? "src1" : "src2";
+        const int src = (int)p_int(a, key, 0);
+        if (src < 0 || src > 1 || !in[src]) return RAD_E_INVAL;
+        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("N", n_out[i]), RAD_INT("K", K),
+                                RAD_STR("dtype", dtype) };
+        const RadTensor ts[] = { *in[src], *rad_arg_in(a, 1 + i), *rad_arg_in(a, 4 + i) };
+        RadArgs sub{};
+        sub.t = ts;
+        sub.n_t = 3;
+        sub.p = ps;
+        sub.n_p = (int)(sizeof ps / sizeof ps[0]);
+        sub.rank = a->rank;
+        sub.world_size = a->world_size;
+        const int rc = gemm_nt_impl(&sub, false, "N", "K");
+        if (rc < 0) return rc;
+    }
+    return RAD_OK;
+}
 AVX_KERNEL(gemm_nt_q)      { return gemm_ntq_impl(a, false); }
 AVX_KERNEL(gemm_nt_q_bias) { return gemm_ntq_impl(a, true); }
 

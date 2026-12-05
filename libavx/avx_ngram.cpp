@@ -87,11 +87,12 @@ struct Gather {
      * and the slot word it was read under. */
     std::vector<const uint8_t*> src;
     std::vector<uint16_t*>      dst;
-    std::vector<long long>      dm;
+    std::vector<int64_t>        dm;
     std::vector<uint64_t>       dw;
-    /* Sources and destinations for rows decoded from a read's bounce buffer. */
+    /* Sources, destinations and call indices for rows decoded from a read's bounce buffer. */
     std::vector<const uint8_t*> bsrc;
     std::vector<uint16_t*>      bdst;
+    std::vector<int64_t>        bdm;
     uint8_t*              bounce = nullptr;
     size_t                bounce_bytes = 0;
     size_t                bounce_align = 0;
@@ -204,11 +205,21 @@ long long direct_granule(const TableFile& t, const uint8_t* p, long long n, unsi
  * file (madvise on a sub-range splits a mapping). Looked up once per table and kept for the life of
  * the process; rank threads share the entry and fd (reads use explicit offsets). */
 const TableFile* table_file(const uint8_t* p, long long n, int* err) {
+    /* TableFile entries live for the process lifetime, so each thread caches the raw pointers
+     * it has seen and avoids the global mutex on every steady-state gather. */
+    static thread_local std::vector<const TableFile*> tl_known;
+    for (const TableFile* t : tl_known)
+        if (p >= t->lo && p + n <= t->hi) return t;
+
     static std::mutex mu;
     static std::vector<std::unique_ptr<TableFile>> known;
     std::lock_guard<std::mutex> lk(mu);
-    for (const auto& t : known)
-        if (p >= t->lo && p + n <= t->hi) return t.get();
+    for (const auto& t : known) {
+        if (p >= t->lo && p + n <= t->hi) {
+            tl_known.push_back(t.get());
+            return t.get();
+        }
+    }
 
     auto t = std::make_unique<TableFile>();
     t->lo = p;
@@ -265,7 +276,9 @@ const TableFile* table_file(const uint8_t* p, long long n, int* err) {
         }
     }
     known.push_back(std::move(t));
-    return known.back().get();
+    const TableFile* res = known.back().get();
+    tl_known.push_back(res);
+    return res;
 }
 
 /* ============================== the row cache ==============================
@@ -296,6 +309,21 @@ struct RowCache {
     std::atomic<uint8_t>*  hand     = nullptr;
     uint8_t*               data     = nullptr;
     std::atomic<uint32_t>  published{0};    /* bumped (and waited on) as each batch lands */
+    std::atomic<uint32_t>  waiters{0};      /* threads currently blocked in wait_published() */
+
+    /* Dekker-ordered publish/wait so notify_all() (futex wake syscall) is skipped when nobody
+     * is waiting. */
+    void notify_published() {
+        published.fetch_add(1, std::memory_order_seq_cst);
+        if (waiters.load(std::memory_order_seq_cst) > 0) published.notify_all();
+    }
+
+    void wait_published(uint32_t e) {
+        waiters.fetch_add(1, std::memory_order_seq_cst);
+        if (published.load(std::memory_order_seq_cst) == e)
+            published.wait(e, std::memory_order_acquire);
+        waiters.fetch_sub(1, std::memory_order_relaxed);
+    }
 
     static uint64_t ready(uint64_t key) { return key << 10 | READY; }
 
@@ -382,11 +410,21 @@ T* anon_array(size_t count) {
 
 /* The cache for `n`-byte rows of `tf`, created on first use and kept for the process lifetime. */
 RowCache* row_cache(const TableFile* tf, long long n) {
+    /* RowCache entries live for the process lifetime; cache pointers per thread to avoid the
+     * global mutex on every steady-state gather. */
+    static thread_local std::vector<RowCache*> tl_caches;
+    for (RowCache* c : tl_caches)
+        if (c->tf == tf && c->n == n) return c;
+
     static std::mutex mu;
     static std::vector<std::unique_ptr<RowCache>> caches;
     std::lock_guard<std::mutex> lk(mu);
-    for (const auto& c : caches)
-        if (c->tf == tf && c->n == n) return c.get();
+    for (const auto& c : caches) {
+        if (c->tf == tf && c->n == n) {
+            tl_caches.push_back(c.get());
+            return c.get();
+        }
+    }
     auto c = std::make_unique<RowCache>();
     c->tf       = tf;
     c->n        = n;
@@ -397,7 +435,9 @@ RowCache* row_cache(const TableFile* tf, long long n) {
     c->data     = anon_array<uint8_t>(RowCache::kRows * (size_t)n);
     if (!c->word || !c->ref || !c->hand || !c->data) return nullptr;
     caches.push_back(std::move(c));
-    return caches.back().get();
+    RowCache* res = caches.back().get();
+    tl_caches.push_back(res);
+    return res;
 }
 
 /* This thread's owner tag for LOADING words, 1..255, or 0 while 255 live threads hold one (such a
@@ -626,28 +666,29 @@ int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             for (size_t i = b; i < total; ++i)
                 if (reads[i].slot >= 0)
                     rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            rc.notify_published();
             return rs;
         }
         g_rows_read.fetch_add(cnt, std::memory_order_relaxed);
         g.bsrc.clear();
         g.bdst.clear();
+        g.bdm.clear();
         for (unsigned i = 0; i < cnt; ++i) {
             const SpanRead& r = reads[b + i];
             const uint8_t* row = bounce + (size_t)i * stride + (r.key & (uint64_t)(A - 1));
             if (r.slot < 0) {
                 g.bsrc.push_back(row);
                 g.bdst.push_back(out + r.m * x_ld);
+                g.bdm.push_back(r.m);
                 continue;
             }
             std::memcpy(rc.data + (size_t)r.slot * (size_t)n, row, (size_t)n);
             rc.ref[r.slot].store(1, std::memory_order_relaxed);
             rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
         }
-        rc.published.fetch_add(1, std::memory_order_release);
-        rc.published.notify_all();
-        if (!g.bsrc.empty()) decode(g.bsrc.data(), g.bdst.data(), (int64_t)g.bsrc.size(), ne, lut);
+        rc.notify_published();
+        if (!g.bsrc.empty())
+            decode(g.bsrc.data(), g.bdst.data(), (int64_t)g.bsrc.size(), ne, lut);
         b += cnt;
     }
     return RAD_OK;
@@ -792,7 +833,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
             g.again.push_back(m);
         }
         g.waits.resize(keep);
-        if (keep) rc.published.wait(e, std::memory_order_acquire);
+        if (keep) rc.wait_published(e);
     }
     if (!g.src.empty()) {
         /* The seqlock, as gather_rows reads it: a row whose word changed during the decode was
@@ -872,7 +913,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
             g.kind[m] = Gather::DONE;
         }
         g.waits.resize(keep);
-        if (keep) rc.published.wait(e, std::memory_order_acquire);
+        if (keep) rc.wait_published(e);
     }
 
     /* Decode all READY rows in one batch: each word is read before the bytes and again after the
@@ -894,7 +935,8 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         g.dm.push_back(m);
         g.dw.push_back(w1);
     }
-    if (!g.src.empty()) decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), ne, lut);
+    if (!g.src.empty())
+        decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), ne, lut);
     std::atomic_thread_fence(std::memory_order_acquire);
     for (size_t i = 0; i < g.dm.size(); ++i)
         if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -982,15 +1024,13 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             rc.word[r.slot].store(RowCache::ready(r.key), std::memory_order_release);
             landed[i] = 1;
             g_rows_read.fetch_add(1, std::memory_order_relaxed);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            rc.notify_published();
         }
         if (status != RAD_OK) {
             for (size_t i = 0; i < total; ++i)
                 if (!landed[i])
                     rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            rc.notify_published();
         }
         return status;
     }
@@ -1056,8 +1096,7 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         __atomic_store_n(rr.cq_head, h, __ATOMIC_RELEASE);
         if (got) {
             g_rows_read.fetch_add(got, std::memory_order_relaxed);
-            rc.published.fetch_add(1, std::memory_order_release);
-            rc.published.notify_all();
+            rc.notify_published();
         }
     }
     /* After an error, drain what is still in flight so the ring is clean for the next job. */
@@ -1075,8 +1114,7 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         for (size_t i = 0; i < total; ++i)
             if (!landed[i])
                 rc.word[reads[i].slot].store(RowCache::EMPTY, std::memory_order_release);
-        rc.published.fetch_add(1, std::memory_order_release);
-        rc.published.notify_all();
+        rc.notify_published();
     }
     return status;
 }
@@ -1192,7 +1230,8 @@ void read_ahead(const TableFile& tf, RowCache& rc, const avx::RowGather& q) {
     const int32_t*  w    = q.ahead;
     /* Keys before the lock; a padding id has none. */
     constexpr uint64_t kPad = ~0ull;
-    std::vector<uint64_t> keys((size_t)na);
+    static thread_local std::vector<uint64_t> keys;
+    keys.resize((size_t)na);
     for (long long m = 0; m < na; ++m) {
         const long long id = (long long)w[m] - q.voff;
         keys[(size_t)m] = id < 0 || id >= q.n_vocab ? kPad : (uint64_t)(base + id * q.row_bytes);
@@ -1306,6 +1345,7 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
     Gather& g = gather_state();
     g.src.clear();
     g.dst.clear();
+    g.dm.clear();
     for (long long m = 0; m < q.M; ++m) {
         const long long id = (long long)q.ids[m] - q.voff;
         uint16_t* dst = q.out + m * q.x_ld;
@@ -1315,8 +1355,10 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
         }
         g.src.push_back(q.tab + id * q.row_bytes);
         g.dst.push_back(dst);
+        g.dm.push_back(m);
     }
-    if (!g.src.empty()) decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), q.n_embd, lut);
+    if (!g.src.empty())
+        decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), q.n_embd, lut);
     return RAD_OK;
 }
 

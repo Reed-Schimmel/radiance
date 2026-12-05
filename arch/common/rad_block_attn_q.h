@@ -49,9 +49,13 @@ struct AttnQ {
     struct Src {
         const char* norm   = nullptr;
         const char* q      = nullptr;
+        const char* q_bias = nullptr; /* optional projection biases (split_qkv for q/k/v) */
         const char* k      = nullptr;
+        const char* k_bias = nullptr;
         const char* v      = nullptr;
+        const char* v_bias = nullptr;
         const char* o      = nullptr;
+        const char* o_bias = nullptr;
         const char* q_norm = nullptr; /* both gains, or neither; Qwen3-style head norms */
         const char* k_norm = nullptr;
         const char* sink   = nullptr; /* optional learned per-head softmax offset */
@@ -69,9 +73,11 @@ struct AttnQ {
     const char* mode  = "neox";
 
     rad_weight w_norm = 0, w_sink = 0;
+    rad_weight w_q_bias = 0, w_k_bias = 0, w_v_bias = 0, w_o_bias = 0;
     LinearQ  qkv{}, q{}, k{}, v{}, o{};
     NormQuant nq_h{};
     QuantAct     q_attn{};
+    rad_op     op_q_bias = 0, op_k_bias = 0, op_v_bias = 0, op_o_bias = 0;
     rad_op     op_rope = 0, op_qlift = 0, op_attn = 0, op_kv_store = 0;
     rad_op     op_ar = 0, op_add = 0;
     bool       ar_out = false;
@@ -136,6 +142,23 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
     /* Norm and quantise in one op (rad_linear.h: NormQuant). */
     RAD_ARCH_TRY(nq_h.declare(b, g, w_norm, fold ? w.h.x : w.x, w.h, g.n_embd,
                               fold ? w.x : 0, 0, ar_in));
+    auto decl_bias = [&](const char* name, const char* ckpt, int64_t n, int shard, rad_buf buf,
+                         rad_weight* out_w, rad_op* out_op, bool emit_op) -> int {
+        if (!ckpt) return RAD_OK;
+        RAD_ARCH_TRY(map_copy(b, name, ckpt));
+        *out_w = decl_w(b, name, RAD_BF16, {n}, RAD_ACCESS_PER_TOKEN, shard, grp_layer(l));
+        if (!*out_w) return RAD_E_INVAL;
+        if (emit_op) {
+            *out_op = rw(b, RAD_OP(b, "table_add",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", n),
+                                              RAD_INT("L", 1), RAD_STR("dtype", g.dtype)),
+                                   RAD_WEIGHTS(*out_w)),
+                         {buf}, {buf});
+            if (!*out_op) return RAD_E_INVAL;
+        }
+        return RAD_OK;
+    };
+
     if (split_qkv) {
         RAD_ARCH_TRY(q.declare(b, nm, g, nm.f("blk.%d.attn_q", l), q_dim, g.n_embd,
                                RAD_SHARD_ROW, grp_layer(l), { src.q }, w.h, w.q));
@@ -143,7 +166,14 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
                                RAD_SHARD_ROW, grp_layer(l), { src.k }, w.h, w.k));
         RAD_ARCH_TRY(v.declare(b, nm, g, nm.f("blk.%d.attn_v", l), kv_dim, g.n_embd,
                                RAD_SHARD_ROW, grp_layer(l), { src.v }, w.h, w.v));
+        RAD_ARCH_TRY(decl_bias(nm.f("blk.%d.attn_q.bias", l), src.q_bias, q_dim, RAD_SHARD_ROW,
+                               w.q, &w_q_bias, &op_q_bias, true));
+        RAD_ARCH_TRY(decl_bias(nm.f("blk.%d.attn_k.bias", l), src.k_bias, kv_dim, RAD_SHARD_ROW,
+                               w.k, &w_k_bias, &op_k_bias, true));
+        RAD_ARCH_TRY(decl_bias(nm.f("blk.%d.attn_v.bias", l), src.v_bias, kv_dim, RAD_SHARD_ROW,
+                               w.v, &w_v_bias, &op_v_bias, true));
     } else {
+        if (src.q_bias || src.k_bias || src.v_bias) return RAD_E_UNSUPPORTED;
         RAD_ARCH_TRY(qkv.declare(b, nm, g, nm.f("blk.%d.attn_qkv", l), q_dim + 2 * kv_dim, g.n_embd,
                                  RAD_SHARD_ROW, grp_layer(l), { src.q, src.k, src.v }, w.h, w.qkv,
                                  0, { q_dim, kv_dim, kv_dim }));
@@ -256,6 +286,9 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
     if (w.attn.cq() || w.attn.q8_fed) RAD_ARCH_TRY(q_attn.declare(b, g, w.attn, q_dim));
     RAD_ARCH_TRY(o.declare(b, nm, g, nm.f("blk.%d.attn_output", l), g.n_embd, q_dim,
                            RAD_SHARD_COL, grp_layer(l), { src.o }, w.attn, w.h.x));
+    /* Under TP > 1, o_proj is column-sharded and reduced across ranks; add bias only on rank 0. */
+    RAD_ARCH_TRY(decl_bias(nm.f("blk.%d.attn_output.bias", l), src.o_bias, g.n_embd,
+                           RAD_SHARD_NONE, w.h.x, &w_o_bias, &op_o_bias, g.rank == 0));
 
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h.x);
@@ -283,6 +316,9 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
         q.step(c, w.h, w.q, T);
         k.step(c, w.h, w.k, T);
         v.step(c, w.h, w.v, T);
+        if (op_q_bias) RAD_ISSUE_N(c, op_q_bias, T, brows(w.q, T), RAD_W(w_q_bias), brows(w.q, T));
+        if (op_k_bias) RAD_ISSUE_N(c, op_k_bias, T, brows(w.k, T), RAD_W(w_k_bias), brows(w.k, T));
+        if (op_v_bias) RAD_ISSUE_N(c, op_v_bias, T, brows(w.v, T), RAD_W(w_v_bias), brows(w.v, T));
         if (op_qkr_store && T <= qkr_rows) {
             RAD_ISSUE_N(c, op_qkr_store, T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         rope_posmc(g, batch, T), RAD_W(w_q_norm), RAD_W(w_k_norm),
@@ -339,6 +375,8 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
 
     q_attn.step(c, T);
     o.step(c, w.attn, w.h.x, T);
+    if (op_o_bias)
+        RAD_ISSUE_N(c, op_o_bias, T, brows(w.h.x, T), RAD_W(w_o_bias), brows(w.h.x, T));
     if (op_ar && !(ar_out && ar_fused_ok(g, T)))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));

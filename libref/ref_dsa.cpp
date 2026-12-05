@@ -9,9 +9,17 @@ using namespace ref;
 
 int ref_dsa_query(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
-    const auto &x = a->t[0], &q = a->t[1], &s = a->t[2];
+    RadTensor x = a->t[0];
+    const auto &q = a->t[1], &s = a->t[2];
     const int64_t n = p_int(a, "n", 0);
-    if (n < 1 || n > 256 || (n & (n - 1)) || x.rank != 2 || q.rank != 2 || s.rank != 2 ||
+    if (n < 1 || n > 256 || (n & (n - 1))) return RAD_E_SHAPE;
+    if (x.rank == 2 && x.shape[1] > n && x.shape[1] % n == 0 && x.stride[1] == 1 &&
+        x.stride[0] == x.shape[1]) {
+        x.shape[0] *= x.shape[1] / n;
+        x.shape[1] = n;
+        x.stride[0] = n;
+    }
+    if (x.rank != 2 || q.rank != 2 || s.rank != 2 ||
         x.shape[0] < 1 || q.shape[0] != x.shape[0] || x.shape[1] != n || q.shape[1] != n ||
         s.shape[0] != x.shape[0] || s.shape[1] != 1)
         return RAD_E_SHAPE;

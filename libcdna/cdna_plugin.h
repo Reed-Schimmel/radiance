@@ -1,0 +1,192 @@
+/* cdna_plugin.h -- declarations shared between cdna_rows.cpp, cdna_shapes.cpp, and the .hip shims.
+ *
+ * Host C++ only: does not include hip_runtime.h.
+ */
+#ifndef CDNA_PLUGIN_H
+#define CDNA_PLUGIN_H
+
+#include "rad_abi.h"
+#include "rad_plugin.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+    CDNA_PRIO_ONLY            = 10,
+    CDNA_PRIO_ATTN_PREFILL    = 10,
+    CDNA_PRIO_ATTN_DECODE     = 20,
+    CDNA_PRIO_GEMM_TILED      = 10,
+    CDNA_PRIO_GEMM_M16        = 20,
+    CDNA_PRIO_GEMM_SKINNY     = 20,
+    CDNA_PRIO_GEMM_FP8_TILED  = 10,
+    CDNA_PRIO_GEMM_FP8_M16    = 20,
+};
+
+enum {
+    CDNA_FP8_BLOCK     = 128,
+    CDNA_I8_GROUP      = 128,
+    CDNA_I8_GROUP_WIDE = 256,
+    CDNA_W2_GROUP      = 128,
+    CDNA_W4_GROUP      = 128,
+};
+
+struct CdnaGemmCfg  { int sk, kb, nt, impl; };
+struct CdnaSplitCfg { int splits; };
+struct CdnaMvCfg    { int rb; };
+
+void cdna_cfg_gemm (const RadArgs* a, CdnaGemmCfg*  out);
+void cdna_cfg_split(const RadArgs* a, CdnaSplitCfg* out);
+void cdna_cfg_mv   (const RadArgs* a, CdnaMvCfg*    out);
+
+/* ---- RadLaunchFn / RadScratchFn / RadLayoutFn / RadRelayoutFn entry points ------------------ */
+
+/* cdna_model_bf16.hip */
+int cdna_rad_rmsnorm_quant_fp8    (const RadArgs*, RadStream);
+int cdna_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
+
+/* cdna_gdn_*.hip */
+int cdna_rad_gdn_conv_update           (const RadArgs*, RadStream);
+int cdna_rad_gdn_kkt_solve             (const RadArgs*, RadStream);
+int cdna_rad_gdn_chunk_scan            (const RadArgs*, RadStream);
+int cdna_rad_gdn_recurrent_update      (const RadArgs*, RadStream);
+int cdna_rad_gdn_conv_recurrent_update (const RadArgs*, RadStream);
+int64_t cdna_rad_gdn_conv_recurrent_update_scratch(const RadArgs*);
+
+/* cdna_quant.hip */
+int cdna_rad_quant_act_fp8      (const RadArgs*, RadStream);
+int cdna_rad_quant_act_i8g      (const RadArgs*, RadStream);
+int cdna_rad_gated_quant_fp8    (const RadArgs*, RadStream);
+int cdna_rad_had_quant_act_i8g  (const RadArgs*, RadStream);
+int cdna_rad_gated_had_quant_i8g(const RadArgs*, RadStream);
+int cdna_rad_dequant            (const RadArgs*, RadStream);
+int cdna_layout_dequant         (const RadParam*, int, int, const RadEncoding*, const int*,
+                                 const RadTensor*, int, RadLayout*);
+int cdna_relayout_dequant       (const RadParam*, int, int, const RadEncoding*, const int*,
+                                 const RadTensor*, int, void*, int64_t);
+
+/* cdna_vocab_bf16.hip & cdna_gemm_bf16.hip */
+int cdna_rad_logits_gemm_bf16  (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_bf16_m16  (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_bf16_tiled(const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_bias      (const RadArgs*, RadStream);
+int64_t cdna_rad_gemm_nt_bf16_m16_scratch(const RadArgs*);
+int cdna_layout_logits_head    (const RadParam*, int, int, const RadEncoding*, const int*,
+                                const RadTensor*, int, RadLayout*);
+int cdna_relayout_logits_head  (const RadParam*, int, int, const RadEncoding*, const int*,
+                                const RadTensor*, int, void*, int64_t);
+
+/* cdna_gemm_q.hip */
+int cdna_rad_gemm_nt_q_fp8a16_m1  (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_fp8a8_m16  (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_fp8a8_tiled(const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_i8a8_m16   (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_i8a8_tiled (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_w4a16_m64  (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_w4a8i8     (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_w2a8       (const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_mxfp4a8   (const RadArgs*, RadStream);
+int cdna_layout_gemm_nt_q_mxfp4  (const RadParam*, int, int, const RadEncoding*, const int*,
+                                  const RadTensor*, int, RadLayout*);
+int64_t cdna_rad_gemm_nt_q_fp8a8_m16_scratch(const RadArgs*);
+int cdna_layout_gemm_nt_q_fp8_rowmajor  (const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, RadLayout*);
+int cdna_layout_gemm_nt_q_i8_rowmajor   (const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, RadLayout*);
+int cdna_relayout_gemm_nt_q_i8_rowmajor (const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, void*, int64_t);
+int cdna_layout_gemm_nt_q_w4            (const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, RadLayout*);
+int cdna_relayout_gemm_nt_q_w4          (const RadParam*, int, int, const RadEncoding*, const int*,
+                                         const RadTensor*, int, void*, int64_t);
+
+/* cdna_vae2d.hip */
+int cdna_rad_conv2d_nhwc (const RadArgs*, RadStream);
+int cdna_shape_conv2d_nhwc(const RadParam*, int, int, RadOpdDesc*);
+
+/* cdna_attn_cross.hip */
+int cdna_rad_attn_cross(const RadArgs*, RadStream);
+int cdna_rad_attn_dense_mfma(const RadArgs*, RadStream);
+
+/* cdna_gemm_iqr.hip */
+int cdna_rad_gemm_nt_q_iqr        (const RadArgs*, RadStream);
+int64_t cdna_rad_gemm_nt_q_iqr_scratch(const RadArgs*);
+int cdna_layout_gemm_nt_q_iqr     (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, RadLayout*);
+int cdna_relayout_gemm_nt_q_iqr   (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, void*, int64_t);
+int cdna_unrelayout_gemm_nt_q_iqr (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const void*, int64_t, const RadTensor*, int);
+int cdna_rad_embed_lookup_iqr     (const RadArgs*, RadStream);
+int cdna_layout_embed_iqr         (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, RadLayout*);
+int cdna_relayout_embed_iqr       (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, void*, int64_t);
+int cdna_unrelayout_embed_iqr     (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const void*, int64_t, const RadTensor*, int);
+int cdna_rad_logits_gemm_vocab_iqr(const RadArgs*, RadStream);
+int cdna_rad_gemm_nt_q_gated_iqr  (const RadArgs*, RadStream);
+int64_t cdna_rad_gemm_nt_q_gated_iqr_scratch(const RadArgs*);
+int64_t cdna_rad_logits_gemm_vocab_iqr_scratch(const RadArgs*);
+int cdna_layout_vocab_iqr         (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, RadLayout*);
+int cdna_relayout_vocab_iqr       (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const RadTensor*, int, void*, int64_t);
+int cdna_unrelayout_vocab_iqr     (const RadParam*, int, int, const RadEncoding*, const int*,
+                                   const void*, int64_t, const RadTensor*, int);
+
+/* cdna_attn_paged.hip */
+#define CDNA_WIN_DECL(hd, gqa)                                                                 \
+    int     cdna_rad_attn_win_h##hd##_gqa##gqa        (const RadArgs*, RadStream);             \
+    int     cdna_rad_attn_qrow_h##hd##_gqa##gqa       (const RadArgs*, RadStream);             \
+    int     cdna_rad_attn_ahead_h##hd##_gqa##gqa      (const RadArgs*, RadStream);             \
+    int     cdna_rad_attn_qrow_ahead_h##hd##_gqa##gqa (const RadArgs*, RadStream);             \
+    int64_t cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch(const RadArgs*);
+
+CDNA_WIN_DECL(128, 1)
+CDNA_WIN_DECL(128, 2)
+CDNA_WIN_DECL(128, 4)
+CDNA_WIN_DECL(128, 8)
+CDNA_WIN_DECL(128, 6)
+CDNA_WIN_DECL(128, 12)
+CDNA_WIN_DECL(128, 16)
+CDNA_WIN_DECL(256, 1)
+CDNA_WIN_DECL(256, 2)
+CDNA_WIN_DECL(256, 4)
+CDNA_WIN_DECL(256, 8)
+CDNA_WIN_DECL(256, 6)
+CDNA_WIN_DECL(256, 12)
+CDNA_WIN_DECL(256, 16)
+CDNA_WIN_DECL(512, 1)
+CDNA_WIN_DECL(512, 2)
+CDNA_WIN_DECL(512, 4)
+CDNA_WIN_DECL(512, 8)
+CDNA_WIN_DECL(512, 16)
+
+#undef CDNA_WIN_DECL
+
+int cdna_rad_attn_dense(const RadArgs*, RadStream);
+
+/* ---- RadShapeFn declarations (cdna_shapes.cpp) ---------------------------------------------- */
+int cdna_shape_rmsnorm_quant_fp8    (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_rmsnorm_had_quant_i8g(const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_embed_lookup         (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_gemm_nt_bias         (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_attn_dense           (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_attn_cross           (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_quant_act_fp8        (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_quant_act_i8g        (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_gated_quant_fp8      (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_gated_had_quant_i8g  (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_dequant              (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_logits_gemm          (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_gemm_nt              (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_gemm_nt_q_fp8        (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_gemm_nt_q_i8a8       (const RadParam*, int, int, RadOpdDesc*);
+int cdna_shape_attn_paged           (const RadParam*, int, int, RadOpdDesc*);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CDNA_PLUGIN_H */

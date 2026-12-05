@@ -44,6 +44,9 @@ set(R4D_UNITS
   # Gemma 4 dense sliding window: head_dim 256, 2 queries per KV head, windowed decode and
   # prefill.
   "r4d_attn_paged_h256_gqa2|"
+  # Plain MHA at head_dim 256: 1 query per KV head, paged block 16 (Ling's geometry).
+  # Prefill only; the decode leg keeps its MLA rows.
+  "r4d_attn_paged_h256_gqa1|"
   # Gemma 3 sliding window: head_dim 128, 2 queries per KV head, windowed decode and prefill.
   "r4d_attn_paged_h128_gqa2w|"
   # A DFlash2 drafter's sliding window at head_dim 128, 8 queries per KV head (Qwen4-35B-A3B's,

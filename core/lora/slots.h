@@ -68,6 +68,16 @@ public:
      * none free; its name in *evicted. RAD_E_FULL when every loaded slot is held. */
     int  evict_idle(std::string* evicted);
 
+    /* Atomically unpublish `name` if it is loaded, not draining, has no in-flight requests, AND
+     * `new_name` is not already loaded or draining (so we never destroy an idle slot when
+     * `reserve_slot()` would reject `new_name`). Returns RAD_OK with `*slot` set on success. */
+    int  reclaim_idle_slot(const std::string& name, const std::string& new_name,
+                           int* slot, std::string* err);
+
+    /* Reserve a specific free `slot` for `name` (used after reclaim_idle_slot). Checks that `name`
+     * is not already loaded/draining and that `slot` is free and past kSlotCoolRounds. */
+    int  reserve_slot(int slot, const std::string& name, bool* cooling, std::string* err);
+
     /* The loaded adapters a request may name, in slot order: not the draining ones. */
     std::vector<std::string> names() const;
     /* Requests holding the adapter `name` (draining or not), 0 for none or no such adapter. */
@@ -82,6 +92,7 @@ private:
         uint64_t    freed_at = 0;       /* `epoch` when it was last freed */
         uint64_t    last_use = 0;       /* acquire counter at its last acquire or publish */
     };
+    int  check_name_free(const std::string& name, std::string* err) const; /* under mu_ */
     void free_slot(Slot& s, const char* how);   /* under mu_ */
     void release(uint64_t uid);                 /* a hold's deleter */
     uint64_t now() const { return epoch_ ? epoch_->load(std::memory_order_acquire) : 0; }

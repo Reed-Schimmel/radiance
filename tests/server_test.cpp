@@ -1144,6 +1144,12 @@ TEST(an_effort_the_template_refuses_is_answered_with_the_set_it_takes) {
     }
     chat_with(f, lim, R"("reasoning_effort":"xhigh")");
     chat_with(f, lim, R"("reasoning_effort":"none")");
+    chat_with(f, lim, R"("reasoning_effort":"off")");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+    chat_with(f, lim, R"("reasoning":{"effort":"off"})");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
 
     const json j = json::parse(f.srv->router().call("GET", "/server_info").body);
     const json& caps = j["capabilities"]["reasoning_efforts"];
@@ -1203,7 +1209,8 @@ TEST(none_reaches_a_template_that_has_it_as_a_level) {
     lim.template_off_efforts = off;
     /* Every spelling of the effort; enable_thinking stays as it was, since "minimal" may still
      * reason and the reply is parsed by that field. */
-    for (const char* extra : { R"("reasoning_effort":"none")", R"("reasoning":{"effort":"none"})" }) {
+    for (const char* extra : { R"("reasoning_effort":"none")", R"("reasoning":{"effort":"none"})",
+                               R"("reasoning_effort":"off")", R"("reasoning":{"effort":"off"})" }) {
         const OaiRequest r = chat_with(f, lim, extra);
         CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"none\""));
         CHECK(f.tmpl.last_opt.enable_thinking);
@@ -3162,7 +3169,7 @@ TEST(local_operator_reads_all_three_legs) {
         q.peer = q.raw_peer = peer;
         if (host) q.headers["Host"] = host;
         if (origin) q.headers["Origin"] = origin;
-        return local_operator(q, bind, pinned);
+        return local_operator(q, bind, pinned, false);
     };
     /* The machine dialling itself: loopback socket, loopback Host. */
     CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, "0.0.0.0"));
@@ -3179,6 +3186,83 @@ TEST(local_operator_reads_all_three_legs) {
     CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", "0.0.0.0"));
     /* A remote socket is no operator, however it names itself. */
     CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, "0.0.0.0"));
+}
+
+/* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs at the one
+ * predicate every guard reads, and keeps the Origin leg: a page in a LAN user's browser is still
+ * refused, curl and the same-origin dashboard are not. */
+TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_origin) {
+    const std::vector<std::string> pinned = {};
+    auto ask = [&](const char* peer, const char* host, const char* origin, bool remote_ok) {
+        HttpRequest q;
+        q.peer = q.raw_peer = peer;
+        if (host) q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        return local_operator(q, "0.0.0.0", pinned, remote_ok);
+    };
+    /* Off: unchanged. A LAN client is no operator, whatever it sends. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, false));
+    CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, false));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, false));
+    CHECK(!ask("127.0.0.1:50122", "box.lan:8000", nullptr, false));
+    /* On: a LAN client with no Origin (curl, a script) and one whose Origin is its own Host (the
+     * dashboard served by this server) pass, under any Host. */
+    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true));
+    CHECK(ask("192.168.1.20:50122", "192.168.1.5:8000", "http://192.168.1.5:8000", true));
+    CHECK(ask("127.0.0.1:50122", "public.example:8000", nullptr, true));   /* the localhost proxy */
+    /* On: a foreign Origin is still refused, from the LAN and from loopback alike. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", "http://evil.test", true));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", true));
+}
+
+/* The same switch through a real guarded route: /diagnostics, off and on. */
+TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    ServerOptions o;
+    o.model_id = "test-model";
+    o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
+    auto from = [](Server& s, const char* peer, const char* host, const char* origin = nullptr) {
+        HttpRequest q;
+        q.path = "/diagnostics";
+        q.peer = peer;
+        q.raw_peer = peer;
+        q.headers["Host"] = host;
+        if (origin) q.headers["Origin"] = origin;
+        return s.router().dispatch(q).status;
+    };
+    Server off(d, o);
+    CHECK_EQ(from(off, "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(from(off, "127.0.0.1:50122", "localhost:8000"), 200);
+    o.keyless_remote_access = true;
+    Server on(d, o);
+    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000"), 200);
+    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000", "http://box.lan:8000"), 200);
+    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000", "http://evil.test"), 403);
+}
+
+/* The warning names the switch, the bind address and each concrete risk, and is logged at warn
+ * level so it is found in the engine's normal log. */
+TEST(the_keyless_remote_access_warning_names_the_risks_and_the_bind_address) {
+    const Log saved = log_level();
+    log_set_level(Log::Warn);
+    const std::string wide = stderr_of([] { warn_keyless_remote_access("0.0.0.0", 8000); });
+    const std::string one = stderr_of([] { warn_keyless_remote_access("192.168.1.5", 8000); });
+    log_set_level(saved);
+    CHECK(has(wide, "DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey"));
+    CHECK(has(wide, "WITHOUT AUTHENTICATION"));
+    CHECK(has(wide, "port 8000"));
+    CHECK(has(wide, "listens on 0.0.0.0"));
+    CHECK(has(wide, "NEVER face the public internet"));
+    CHECK(has(wide, "load LoRA adapters and switch the control vector"));
+    CHECK(has(wide, "malicious adapter file"));
+    CHECK(has(wide, "kernel, boot parameters, PCI layout, memory limits"));
+    CHECK(has(wide, "delete other clients' sessions and the prefix cache"));
+    CHECK(has(wide, "foreign Origin"));
+    CHECK(has(one, "listens on 192.168.1.5"));
 }
 
 TEST(the_model_entry_and_server_info_report_the_same_capabilities) {
@@ -7009,6 +7093,121 @@ TEST(rerank_pair_context_includes_prefixes_and_accepts_the_exact_boundary) {
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
+/* ================================================================== /classify */
+
+namespace {
+/* A sequence classifier's config: three labels, one logit each in the pooled row. */
+struct ClassifierInfo final : IEmbedder {
+    const char* keys[5] = {"architectures", "problem_type", "id2label.0", "id2label.1",
+                           "id2label.2"};
+    const char* values[5] = {"ModernBertForSequenceClassification", "multi_label_classification",
+                             "neg", "neu", "pos"};
+    RadModelMeta meta{};
+    ClassifierInfo() {
+        meta.n_kv = 5;
+        meta.kv_key = keys;
+        meta.kv_val = values;
+        meta.n_vocab = 256;
+        meta.n_ctx_train = 16;
+    }
+    int64_t dim() const override { return 3; }
+    int64_t max_input() const override { return 16; }
+    const RadModelMeta* metadata() const override { return &meta; }
+};
+} // namespace
+
+TEST(classify_answers_vllms_shape_with_labels_probabilities_and_usage) {
+    ClassifierInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 4096;
+    }});
+    CHECK(json::parse(f.get("/server_info").body)["capabilities"]["classify"].get<bool>());
+    f.sched.embedding = {0.f, 2.f, -1.f};
+    for (const char* route : {"/classify", "/v1/classify"}) {
+        auto r = f.post(route, R"({"model":"m","input":[5,6,7]})");
+        f.sched.join_all();
+        REQUIRE_EQ(r.status, 200);
+        const auto b = json::parse(r.body);
+        CHECK_EQ(b["object"].get<std::string>(), "list");
+        CHECK(b["id"].get<std::string>().rfind("classify-", 0) == 0);
+        REQUIRE_EQ(b["data"].size(), (size_t)1);
+        const auto& d = b["data"][0];
+        CHECK_EQ(d["index"].get<int>(), 0);
+        CHECK_EQ(d["label"].get<std::string>(), "neu");
+        CHECK_EQ(d["num_classes"].get<int>(), 3);
+        /* multi_label_classification: a sigmoid each */
+        CHECK_NEAR(d["probs"][0].get<double>(), 0.5, 1e-6);
+        CHECK_NEAR(d["probs"][1].get<double>(), 1.0 / (1.0 + std::exp(-2.0)), 1e-6);
+        CHECK_NEAR(d["probs"][2].get<double>(), 1.0 / (1.0 + std::exp(1.0)), 1e-6);
+        CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(), 3);
+        CHECK_EQ(b["usage"]["total_tokens"].get<int>(), 3);
+    }
+    /* Several inputs answer in order; use_activation false gives the logits (the fake's first
+     * logit is the input's token count, one token a byte). */
+    f.sched.embed_mark_length = true;
+    auto r = f.post("/classify", R"({"input":["abcd","ab"],"use_activation":false})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    auto b = json::parse(r.body);
+    REQUIRE_EQ(b["data"].size(), (size_t)2);
+    CHECK_EQ(b["data"][0]["probs"][0].get<double>(), 4.0);
+    CHECK_EQ(b["data"][1]["probs"][0].get<double>(), 2.0);
+    CHECK_EQ(b["data"][1]["index"].get<int>(), 1);
+    CHECK_EQ(b["usage"]["prompt_tokens"].get<int>(), 6);
+    /* Any other problem type with several labels: a softmax. */
+    f.sched.embed_mark_length = false;
+    info.values[1] = "single_label_classification";
+    r = f.post("/classify", R"({"input":"abc"})");
+    f.sched.join_all();
+    REQUIRE_EQ(r.status, 200);
+    b = json::parse(r.body);
+    double sum = 0;
+    for (const auto& p : b["data"][0]["probs"]) sum += p.get<double>();
+    CHECK_NEAR(sum, 1.0, 1e-6);
+    CHECK_EQ(b["data"][0]["label"].get<std::string>(), "neu");
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+TEST(classify_refuses_long_inputs_unsupported_options_nonfinite_logits_and_other_models) {
+    ClassifierInfo info;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.embed = &info;
+        o.max_ctx = 4096;
+    }});
+    f.sched.embedding = {0.f, 0.f, 0.f};
+    /* The model's 16 tokens fit; 17 are refused, never truncated. */
+    CHECK_EQ(f.post("/classify", json({{"input", std::string(16, 'a')}}).dump()).status, 200);
+    f.sched.join_all();
+    auto r = f.post("/classify", json({{"input", {"ok", std::string(17, 'a')}}}).dump());
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(json::parse(r.body)["error"]["code"].get<std::string>(), "context_length_exceeded");
+    for (const char* body :
+         {R"({"input":[]})", R"({"input":1})", R"({"input":["a",[]]})", R"({"input":[300]})",
+          R"({"input":"a","truncate_prompt_tokens":8})", R"({"input":"a","messages":[]})",
+          R"({"input":"a","use_activation":1})"})
+        CHECK_EQ(f.post("/classify", body).status, 400);
+    /* vLLM's defaults are accepted. */
+    CHECK_EQ(f.post("/classify", R"({"input":"a","add_special_tokens":true,"priority":0})").status,
+             200);
+    f.sched.join_all();
+    /* A non-finite logit fails the request rather than answering null probabilities. */
+    f.sched.embedding = {0.f, std::numeric_limits<float>::quiet_NaN(), 0.f};
+    CHECK_EQ(f.post("/classify", R"({"input":"a"})").status, 500);
+    f.sched.join_all();
+    CHECK_EQ(f.srv->in_flight(), 0);
+    /* Not a classifier: an embedding model, a reranker, a generator. */
+    FakeEmbedder embedder;
+    Fixture e(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.embed = &embedder; }});
+    CHECK_EQ(e.post("/classify", R"({"input":"a"})").status, 501);
+    CHECK(!json::parse(e.get("/server_info").body)["capabilities"].contains("classify"));
+    RerankInfo reranker;
+    Fixture rr(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.embed = &reranker; }});
+    CHECK_EQ(rr.post("/classify", R"({"input":"a"})").status, 501);
+    Fixture generation;
+    CHECK_EQ(generation.post("/classify", R"({"input":"a"})").status, 501);
+}
+
 /* ------------------------------------------------------------------ control-vector slots */
 namespace {
 
@@ -7608,6 +7807,95 @@ TEST(stats_requests_echo_session_id_only_when_set) {
     CHECK_EQ(stats["requests"][0]["session_id"].get<std::string>(), "conv-42");
     CHECK_EQ(stats["requests"][1]["id"].get<uint64_t>(), 11u);
     CHECK(!stats["requests"][1].contains("session_id"));
+}
+
+/* POST /admin/prefix-cache/save: on-demand prefix-cache dump (#655). */
+TEST(admin_prefix_cache_save) {
+    /* Without a callback wired, the route answers 501. */
+    {
+        Fixture f;
+        const HttpResponse r = f.post("/admin/prefix-cache/save", "{}");
+        CHECK_EQ(r.status, 501);
+    }
+
+    std::string last_path;
+    int next_rc = RAD_OK;
+    std::string next_why;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+        d.save_prefix_cache = [&](const std::string& path,
+                                  Deps::PrefixCacheSaveResult* out,
+                                  std::string* why) -> int {
+            last_path = path;
+            if (next_rc != RAD_OK) {
+                if (why) *why = next_why;
+                return next_rc;
+            }
+            if (out) {
+                out->path      = path.empty() ? "/var/cache/default.pcs" : path;
+                out->entries   = 12;
+                out->tokens    = 192;
+                out->snapshots = 2;
+                out->sessions  = 1;
+                out->bytes     = 65536;
+            }
+            return RAD_OK;
+        };
+    } });
+
+    /* Empty body saves to the configured --prefix-cache-save path. */
+    {
+        const HttpResponse r = f.post("/admin/prefix-cache/save", "");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(last_path, "");
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["path"].get<std::string>(), "/var/cache/default.pcs");
+        CHECK_EQ(j["entries"].get<int64_t>(), 12);
+        CHECK_EQ(j["tokens"].get<int64_t>(), 192);
+        CHECK_EQ(j["snapshots"].get<int64_t>(), 2);
+        CHECK_EQ(j["sessions"].get<int64_t>(), 1);
+        CHECK_EQ(j["bytes"].get<int64_t>(), 65536);
+    }
+
+    /* Explicit path (and optional model field) passes through. */
+    {
+        const HttpResponse r = f.post("/admin/prefix-cache/save",
+                                      R"({"model":"test","path":"/tmp/on-demand.pcs"})");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(last_path, "/tmp/on-demand.pcs");
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["path"].get<std::string>(), "/tmp/on-demand.pcs");
+    }
+
+    /* Bad body and non-string path return 400. */
+    {
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "not-json").status, 400);
+        CHECK_EQ(f.post("/admin/prefix-cache/save", R"({"path":123})").status, 400);
+    }
+
+    /* Error code mapping: RAD_E_INVAL -> 400, RAD_E_UNSUPPORTED -> 501, RAD_E_IO -> 500. */
+    {
+        next_rc = RAD_E_INVAL;
+        next_why = "no path given";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 400);
+        next_rc = RAD_E_UNSUPPORTED;
+        next_why = "no host tier";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 501);
+        next_rc = RAD_E_IO;
+        next_why = "disk full";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 500);
+        next_rc = RAD_OK;
+    }
+
+    /* Non-loopback keyless request is refused with 403. */
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/admin/prefix-cache/save";
+        q.body = "{}";
+        q.peer = "192.0.2.10";
+        const HttpResponse r = f.srv->router().dispatch(q);
+        CHECK_EQ(r.status, 403);
+    }
 }
 
 RAD_TEST_MAIN()

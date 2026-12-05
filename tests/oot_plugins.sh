@@ -62,14 +62,15 @@ dirs="libref libquant"
 [ -d "$S/libavx" ] && [ -f "$B/radiance_home/kernels/libavx.so" ] && dirs="$dirs libavx"
 # The device libraries: built out of tree only with the tree's HIP compiler, and left out of every
 # comparison below without it. Each declares the family it serves, so a tree built for one family
-# produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11, and
-# the checks below compare the two builds of the same list, not a fixed list.
+# produces one of them: libr3d returns without a target when RAD_GPU_TARGETS holds no gfx11,
+# libcdna without gfx908, and the checks below compare the two builds of the same list, not a fixed
+# list.
 # A device library by name; dir_of gives its directory under the source and build trees.
 dir_of() {
   echo "$1"
 }
 devlibs=""
-for d in libr4d libr3d libhalo; do
+for d in libr4d libr3d libhalo libcdna; do
   [ -f "$S/$(dir_of $d)/CMakeLists.txt" ] && [ -f "$B/radiance_home/kernels/$d.so" ] && devlibs="$devlibs $d"
 done
 devdirs=""

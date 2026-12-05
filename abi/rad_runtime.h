@@ -1062,6 +1062,25 @@ int rad_expert_prefetch_mark(RadCtx* c);
 /* Ahead of `layer`'s routed GEMMs, on every routed layer of every pass. */
 int rad_expert_prefetch_step(RadCtx* c, int layer);
 
+/* The CPU tail (core/runtime/cputail.h, RADIANCE_CPU_TAIL=1): at a decode pass of a routed layer
+ * with int8 rotated experts, the experts the step reads from the pinned host pool are computed on
+ * the CPU while the card computes the rest. rad_cpu_tail_post goes after the scatter and the
+ * routed input's quantiser and before the grouped GEMMs; it returns 1 when it issued its kernel,
+ * and then rad_cpu_tail_merge must follow the down GEMM. `parts` is [n_reg * 4] by place: gate_up
+ * codes and scales, down codes and scales. `wq` are the two parity classes' widths on this rank,
+ * `wmax` the widest. The arrays must outlive the call. Additive; RAD_ABI_VERSION does not move. */
+typedef struct RadCpuTail {
+    int32_t           layer;
+    int32_t           pad;
+    int64_t           r0, rows, top_k, n_reg, n_embd, a_group;
+    int64_t           wq[2], wmax;
+    const rad_weight* parts;
+    rad_buf           sorted, eoff, aq, as;
+} RadCpuTail;
+int rad_cpu_tail_on(RadCtx* c);
+int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
+int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
+
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */
 void* rad_weight_ptr(RadCtx* c, rad_weight w);

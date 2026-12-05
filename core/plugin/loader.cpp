@@ -207,6 +207,8 @@ int Registry::commit_(Staged& s, int order) {
     p.build_target = or_empty(s.info->build_target);
     p.kind         = s.info->kind;
     p.reference    = s.reference;
+    p.code_from    = s.code_from;
+    p.code_to      = s.code_to;
     p.order        = order;
     p.handle       = s.handle;
     p.close        = dl_fn<RadPluginCloseFn>(s.handle, "rad_plugin_close");
@@ -463,33 +465,21 @@ int Registry::commit_(Staged& s, int order) {
             staged_rows.emplace_back(k, i);
         }
 
-        /* A kernel library with no code for this card has its device rows dropped: constraints
-         * do not say which card a row was compiled for, so the rows would resolve and then fail
-         * to launch, and an installation with libraries for several cards would serve only the
-         * first. Coverage is read from the fat binaries its dlopen registered, which the launch
-         * consults (core/device/aql_code.cpp), not from build_target. Host rows stay. On the host
-         * backend no GPU code runs at all (set_no_device_code). */
+        /* On the host backend (set_no_device_code) no GPU code runs at all in this process, so
+         * device rows are dropped once here and host rows stay. On a GPU backend, every plugin's
+         * fat-binary range [code_from, code_to) is kept on its Plugin entry and checked per
+         * Registry against that engine's own code_device_ (rebuild_device_filter_ / select.cpp),
+         * so one process can serve engines on cards of different architectures from a single
+         * loaded plugin set. */
         int n_device = 0;
         for (const auto& r : staged_rows) n_device += r.first->domain == RAD_DOMAIN_DEVICE;
-        std::string why;
-        if (set_->no_device_code)
-            why = "no card is visible, so this process runs on the host backend and no GPU code "
-                  "object runs here";
-        /* The code range decides only the per-card test: on the host backend the rows go even when
-         * this dlopen registered no fat binary (no HIP in the build, or the library already
-         * mapped by another registry). */
-        const bool no_code_here =
-            n_device > 0 &&
-            (set_->no_device_code ||
-             (s.code_to > s.code_from &&
-              rad::dev_code_runs(s.code_from, s.code_to, set_->code_device, &why) == 0));
-        if (no_code_here) {
+        if (n_device > 0 && set_->no_device_code) {
             std::vector<std::pair<const RadKernelInfo*, int>> keep;
             for (const auto& r : staged_rows)
                 if (r.first->domain != RAD_DOMAIN_DEVICE) keep.push_back(r);
-            RAD_WARN("kernel plugin '%s' has no device code for device %d: %s. Its %d device "
-                     "kernel(s) are left out of selection here%s.", p.name.c_str(), set_->code_device,
-                     why.c_str(), n_device,
+            RAD_WARN("kernel plugin '%s' has no device code on this host-only backend: "
+                     "no card is visible, so no GPU code object runs here. Its %d device "
+                     "kernel(s) are left out of selection here%s.", p.name.c_str(), n_device,
                      keep.empty() ? "" : fmt(" and its %zu host kernel(s) stay", keep.size()).c_str());
             staged_rows.swap(keep);
             p.device_code_absent = true;
@@ -596,9 +586,9 @@ int Registry::commit_(Staged& s, int order) {
      * from the binary, so it cannot justify a refusal. "host" (CPU kernels) and "" (no claim) say
      * nothing about a device. Applies to libraries whose dlopen registered no fat binaries. */
     if (p.kind == RAD_PLUGIN_KERNEL && s.code_to == s.code_from && !p.build_target.empty() &&
-        p.build_target != "host") {
+        p.build_target != "host" && code_device_ >= 0) {
         RadDeviceProps dp{};
-        if (rad_dev_count() > set_->code_device && rad_dev_props(set_->code_device, &dp) == RAD_OK &&
+        if (rad_dev_count() > code_device_ && rad_dev_props(code_device_, &dp) == RAD_OK &&
             dp.arch[0] && !target_covers(p.build_target, dp.arch))
             RAD_WARN("kernel plugin '%s' declares it was built for %s and this machine reports %s. "
                      "Its kernels will fail to launch; build it for %s, or leave it out with "
@@ -610,8 +600,25 @@ int Registry::commit_(Staged& s, int order) {
               p.name.c_str(), p.version.c_str(), p.path.c_str(), p.n_kernels, p.n_schemas,
               s.code_to - s.code_from, p.build_target.empty() ? "portable" : p.build_target.c_str());
     if (p.freed) rad_dev_on_free(p.freed);
+    const size_t new_idx = set_->plugins.size();
+    set_->plugin_idx[p.name] = new_idx;
     set_->plugins.push_back(std::move(p));
     index_rows_();
+    if (code_device_ >= 0) {
+        rebuild_device_filter_(false);
+        std::string why;
+        if (!probe_plugin_device_(set_->plugins[new_idx], code_device_, &why)) {
+            int n_dev = 0, n_host = 0;
+            for (const KernelRow& r : set_->rows)
+                if (r.plugin == set_->plugins[new_idx].name && r.info)
+                    (r.info->domain == RAD_DOMAIN_DEVICE ? n_dev : n_host) += 1;
+            if (n_dev > 0)
+                RAD_WARN("kernel plugin '%s' has no device code for device %d: %s. Its %d device "
+                         "kernel(s) are left out of selection here%s.",
+                         set_->plugins[new_idx].name.c_str(), code_device_, why.c_str(), n_dev,
+                         n_host == 0 ? "" : fmt(" and its %d host kernel(s) stay", n_host).c_str());
+        }
+    }
     s.handle = nullptr;   /* the Plugin owns it now */
     return RAD_OK;
 }
@@ -631,11 +638,114 @@ void Registry::index_rows_() {
     }
 }
 
+bool Registry::probe_plugin_device_(const Plugin& p, int device, std::string* why) const {
+    if (device < 0 || p.kind != RAD_PLUGIN_KERNEL) return true;
+    if (set_->code_probe) return set_->code_probe(p, device, why);
+    if (p.code_to <= p.code_from) return true;
+    return rad::dev_code_runs(p.code_from, p.code_to, device, why) != 0;
+}
+
+void Registry::rebuild_device_filter_(bool log_absent) {
+    plugin_runs_.clear();
+    by_op_filtered_.clear();
+    device_filter_active_ = false;
+    if (code_device_ < 0) return;
+
+    plugin_runs_.assign(set_->plugins.size(), 1);
+    for (size_t i = 0; i < set_->plugins.size(); ++i) {
+        const Plugin& p = set_->plugins[i];
+        std::string why;
+        if (!probe_plugin_device_(p, code_device_, &why)) {
+            plugin_runs_[i] = 0;
+            device_filter_active_ = true;
+            if (log_absent) {
+                int n_dev = 0, n_host = 0;
+                for (const KernelRow& r : set_->rows)
+                    if (r.plugin == p.name && r.info)
+                        (r.info->domain == RAD_DOMAIN_DEVICE ? n_dev : n_host) += 1;
+                if (n_dev > 0)
+                    RAD_WARN("kernel plugin '%s' has no device code for device %d: %s. Its %d "
+                             "device kernel(s) are left out of selection here%s.",
+                             p.name.c_str(), code_device_, why.c_str(), n_dev,
+                             n_host == 0 ? "" : fmt(" and its %d host kernel(s) stay", n_host).c_str());
+            }
+        } else if (log_absent && p.kind == RAD_PLUGIN_KERNEL && p.code_to == p.code_from &&
+                   !p.build_target.empty() && p.build_target != "host") {
+            RadDeviceProps dp{};
+            if (rad_dev_count() > code_device_ && rad_dev_props(code_device_, &dp) == RAD_OK &&
+                dp.arch[0] && !target_covers(p.build_target, dp.arch))
+                RAD_WARN("kernel plugin '%s' declares it was built for %s and this machine reports "
+                         "%s. Its kernels will fail to launch; build it for %s, or leave it out "
+                         "with --kernels.",
+                         p.name.c_str(), p.build_target.c_str(), dp.arch, dp.arch);
+        }
+    }
+
+    if (!device_filter_active_) return;
+    for (const auto& kv : set_->by_op) {
+        std::vector<const KernelRow*> kept;
+        kept.reserve(kv.second.size());
+        for (const KernelRow* r : kv.second) {
+            if (!r || !r->info) continue;
+            if (r->info->domain == RAD_DOMAIN_DEVICE) {
+                auto it = set_->plugin_idx.find(r->plugin);
+                if (it != set_->plugin_idx.end() && !plugin_runs_on_device((int)it->second))
+                    continue;
+            }
+            kept.push_back(r);
+        }
+        by_op_filtered_.emplace(kv.first, std::move(kept));
+    }
+}
+
+void Registry::set_code_device(int device) {
+    if (code_device_ != device) {
+        code_device_ = device;
+        /* Isolate per-engine tuning rows when binding a shared Registry to a card so another
+         * architecture's cache never leaks across engines; callers load this card's cache via
+         * load_tune(). */
+        if (device >= 0 && shared()) {
+            own_tune_ = TuneCache{};
+            has_own_tune_ = true;
+        }
+    }
+    rebuild_device_filter_(true);
+}
+
+void Registry::set_device_code_probe(DeviceCodeProbe fn) {
+    set_->code_probe = std::move(fn);
+    if (code_device_ >= 0) rebuild_device_filter_(false);
+}
+
+bool Registry::plugin_runs_on_device(int plugin_idx) const {
+    if (code_device_ < 0 || plugin_idx < 0 || (size_t)plugin_idx >= set_->plugins.size())
+        return true;
+    if ((size_t)plugin_idx < plugin_runs_.size())
+        return plugin_runs_[(size_t)plugin_idx] != 0;
+    return probe_plugin_device_(set_->plugins[(size_t)plugin_idx], code_device_, nullptr);
+}
+
+bool Registry::row_runs_on_device(const KernelRow& r) const {
+    if (!r.info || r.info->domain != RAD_DOMAIN_DEVICE) return true;
+    if (set_->no_device_code) return false;
+    if (code_device_ < 0) return true;
+    auto it = set_->plugin_idx.find(r.plugin);
+    if (it == set_->plugin_idx.end()) return true;
+    return plugin_runs_on_device((int)it->second);
+}
+
 /* ------------------------------------------------------------------ the public loading API */
 Registry::Registry() : set_(std::make_shared<Set>()) {}
 
 std::unique_ptr<Registry> Registry::share() const {
-    return std::unique_ptr<Registry>(new Registry(set_));
+    auto r = std::unique_ptr<Registry>(new Registry(set_));
+    r->code_device_ = code_device_;
+    if (has_own_tune_) {
+        r->own_tune_ = own_tune_;
+        r->has_own_tune_ = true;
+    }
+    if (r->code_device_ >= 0) r->rebuild_device_filter_(false);
+    return r;
 }
 
 int Registry::load_plugin(const std::string& path, int order) {
@@ -818,12 +928,20 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
 
 /* ------------------------------------------------------------------ the tuning cache (§15) */
 int Registry::load_tune(const std::string& radiance_home, const std::string& machine) {
-    const std::string key = machine.empty() ? rad_machine_key() : machine;
-    const int s = set_->tune.load(radiance_home, key);
+    const std::string key = machine.empty()
+        ? (code_device_ >= 0 ? rad_machine_key_for(code_device_) : rad_machine_key())
+        : machine;
+    const bool per_reg = shared() || code_device_ >= 0;
+    TuneCache& dst = per_reg ? own_tune_ : set_->tune;
+    if (per_reg) {
+        own_tune_ = TuneCache{};
+        has_own_tune_ = true;
+    }
+    const int s = dst.load(radiance_home, key);
     if (s < 0) return s;
     /* `load` refuses a file whose machine key (line 2, tunecache.h) is another machine's, so
-     * these rows are this machine's. */
-    return (int)set_->tune.rows().size();
+     * these rows are this card's. */
+    return (int)dst.rows().size();
 }
 
 /* A row whose op has no schema in the loaded set cannot have its parameters checked, so a typo
@@ -855,14 +973,21 @@ const Registry::QuantRow* Registry::quantizer(std::string_view name) const {
 }
 
 const std::vector<const KernelRow*>* Registry::rows_for(std::string_view op) const {
-    auto it = set_->by_op.find(std::string(op));
-    return it == set_->by_op.end() ? nullptr : &it->second;
+    const auto& by_op = device_filter_active_ ? by_op_filtered_ : set_->by_op;
+    auto it = by_op.find(std::string(op));
+    return it == by_op.end() ? nullptr : &it->second;
 }
 
 void Registry::close() {
     fini_instances();
     clear_selections();
     device_facts_ = Geometry{};
+    code_device_ = -1;
+    plugin_runs_.clear();
+    device_filter_active_ = false;
+    by_op_filtered_.clear();
+    has_own_tune_ = false;
+    own_tune_ = TuneCache{};
     /* Another registry still selects from the set: leave it loaded and take an empty one. Engines
      * are created and destroyed by one thread (the fleet), so the count cannot race a share(). */
     if (shared()) {
@@ -878,11 +1003,13 @@ void Registry::close() {
         if (it->handle) dlclose(it->handle);
     }
     set_->plugins.clear();
+    set_->plugin_idx.clear();
     set_->rows.clear();
     set_->quants.clear();
     set_->by_op.clear();
     set_->schemas.clear();
     set_->load_errors.clear();
+    set_->code_probe = nullptr;
 }
 
 Registry::~Registry() { close(); }

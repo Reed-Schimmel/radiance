@@ -8,6 +8,7 @@
  */
 #include "r4d_common.h"
 #include "r4d_args.h"
+#include "r4d_chain.h"
 #include "r4d_plugin.h"
 #include "rad_yarn.h"
 #include "r4d_emit.h"
@@ -71,13 +72,98 @@ constexpr int kVhaTile = 16;
 constexpr int kVhaRows = 8;      /* rows a block at prefill: the mix is formed once for them */
 constexpr int kVhaRowsSmall = 1; /* a verify or decode step (M <= 16): a block a row */
 constexpr int kVhaThreads = 256;
+constexpr int kVhaRK = 17;       /* the f32 u/v stage's padded row stride: rank <= 16 */
+constexpr int kVhaXJ = 65;       /* the f32 x stage's row stride, one x column a row: head_dim's j */
 
+/* The decode form's kernel: the same block tiling as above, but every stage is f32 and converted
+ * ONCE on load, the mix widened back out of bf16 after the reference's rounding (lossless, so the
+ * bits are the block form's), and `x` staged transposed so both operands of the output's j-loop
+ * stream forward through LDS. HEADS/RANK are template parameters at the served shape (64/16 - the
+ * entry dispatches it there and nowhere else): with them runtime values, neither the rank-16 mix
+ * dot nor the 64-term output sum unrolls and every thread walks ~1000 DEPENDENT LDS loads (~65
+ * cycles each) - 43.7 us at M = 1, on 132 KB of traffic. Templatized, the loads overlap: 8.9 us
+ * (kbench, real weights, 2026-12-02; M = 2/4/8: 11.1/16.3/43.2 vs 50.3/59.3/89.1). The order of
+ * the arithmetic is untouched, so the bits are the block form's - selftest and libref agree. */
+template <int HEADS, int RANK, class CH = R4dUnchained>
+__global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
+    const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
+    int M, int rows_per_block, int heads, int hd, int rank,
+    long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
+    long o_rs, long o_hs) {
+    const int m0   = (int)blockIdx.y * rows_per_block;
+    const int col0 = (int)blockIdx.x * kVhaTile;
+    const int tid  = (int)threadIdx.x;
+    if (CH::on) r4d_chain_wait();
+
+    const int nh = HEADS > 0 ? HEADS : heads;   /* folded away when templated */
+    const int nr = RANK  > 0 ? RANK  : rank;
+
+    __shared__ float sm_u[64 * kVhaRK], sm_v[64 * kVhaRK];
+    __shared__ float sm_mix[64 * 64];
+    __shared__ float sm_x[kVhaTile * kVhaXJ];
+
+    const int n_uv = nh * nr;
+    for (int idx = tid; idx < n_uv; idx += kVhaThreads) {
+        const int h = idx / nr;
+        const int k = idx % nr;
+        sm_u[h * kVhaRK + k] = bf16_to_f32(u[(long)h * u_rs + (long)k * u_ds]);
+        sm_v[h * kVhaRK + k] = bf16_to_f32(v[(long)h * v_rs + (long)k * v_ds]);
+    }
+    __syncthreads();
+
+    const int n_mix = nh * nh;
+    for (int idx = tid; idx < n_mix; idx += kVhaThreads) {
+        const int i = idx / nh;
+        const int j = idx % nh;
+        float acc = (i == j) ? 1.0f : 0.0f;
+        const float* vp = sm_v + i * kVhaRK;
+        const float* up = sm_u + j * kVhaRK;
+#pragma unroll
+        for (int k = 0; k < nr; ++k)
+            acc += vp[k] * up[k];
+        sm_mix[idx] = bf16_to_f32(f32_to_bf16(acc)); /* the reference's rounding, kept */
+    }
+
+    const int n_x = nh * kVhaTile;
+    const int m_end = min(M, m0 + rows_per_block);
+    for (int m = m0; m < m_end; ++m) {
+        for (int idx = tid; idx < n_x; idx += kVhaThreads) {
+            const int j = idx / kVhaTile;
+            const int c = idx % kVhaTile;
+            sm_x[c * kVhaXJ + j] = (col0 + c < hd)
+                ? bf16_to_f32(x[(long)m * x_rs + (long)j * x_hs + col0 + c])
+                : 0.0f;
+        }
+
+        __syncthreads();
+
+        for (int idx = tid; idx < n_x; idx += kVhaThreads) {
+            const int i = idx / kVhaTile;
+            const int c = idx % kVhaTile;
+            if (col0 + c >= hd) continue;
+            const float* mp = sm_mix + i * nh;
+            const float* xp = sm_x + c * kVhaXJ;
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < nh; ++j)
+                acc += mp[j] * xp[j];
+            out[(long)m * o_rs + (long)i * o_hs + col0 + c] = f32_to_bf16(acc);
+        }
+
+        __syncthreads();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+template <class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
     int M, int rows_per_block, int heads, int hd, int rank,
     long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
     long o_rs, long o_hs) {
+    if (CH::on) r4d_chain_wait();
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaTile;
     const int tid  = (int)threadIdx.x;
@@ -133,9 +219,10 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
 
         __syncthreads();
     }
+    if (CH::on) r4d_chain_done();
 }
 
-/* The prefill form (M >= kVhaWmmaMinRows, 64 heads, head_dim a multiple of 64): out^T = x^T mix^T
+/* The prefill form (M >= kVhaWmmaMinRows, 16/32/64 heads, head_dim a multiple of 64): out^T = x^T mix^T
  * a row on v_wmma_f32_16x16x16_bf16, the same bf16 mix (formed as above) and f32 sums, in the
  * WMMA's order instead of j order, so not bit-identical to the kernel above (which keeps decode
  * and verify steps). A block: 64 columns of 16 rows, a wave 16 columns; the mix^T fragments stay in
@@ -143,23 +230,26 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
 constexpr int kVhaWmmaMinRows = 64;
 constexpr int kVhaWRows = 16;
 constexpr int kVhaWCols = 64;
-constexpr int kVhaWPitch = 72;   /* bf16 an LDS row: 64 heads + pad, rows 16-byte aligned */
+constexpr int kVhaWPitch = 72;   /* bf16 an LDS row: up to 64 heads + pad, rows 16-byte aligned */
 
 typedef short vha_v8s __attribute__((ext_vector_type(8)));
 typedef float vha_v8f __attribute__((ext_vector_type(8)));
 
+template <int H>
 __global__ __launch_bounds__(128) void vha_postmix_wmma(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
     int M, int hd, int rank, long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
     long o_rs, long o_hs) {
-    constexpr int H = 64;
+    static_assert(H == 16 || H == 32 || H == 64, "H must be 16, 32 or 64");
+    constexpr int kHG = H / 16;
+    constexpr int kIt = (4 * H + 127) / 128;
     const int m0   = (int)blockIdx.y * kVhaWRows;
     const int col0 = (int)blockIdx.x * kVhaWCols;
     const int tid  = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int n = lane & 15, hh = lane >> 4;
 
-    __shared__ uint16_t sm_u[64 * 64], sm_v[64 * 64];
+    __shared__ uint16_t sm_u[H * 64], sm_v[H * 64];
     __shared__ __align__(16) uint16_t s_mix[H * kVhaWPitch];
     __shared__ __align__(16) uint16_t s_xt[kVhaWCols * kVhaWPitch];
 
@@ -184,59 +274,63 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
     __syncthreads();
 
     /* B = mix^T [j][i]: lane L column i = 16 ic + L % 16, heads j = 16 kc + 8 (L / 16) .. + 7 */
-    vha_v8s mf[4][4];
+    vha_v8s mf[kHG][kHG];
 #pragma unroll
-    for (int ic = 0; ic < 4; ++ic)
+    for (int ic = 0; ic < kHG; ++ic)
 #pragma unroll
-        for (int kc = 0; kc < 4; ++kc)
+        for (int kc = 0; kc < kHG; ++kc)
             mf[ic][kc] = __builtin_bit_cast(
                 vha_v8s, *(const uint4*)(s_mix + (ic * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
 
     /* x items: (head pair jp, 8-column chunk q), q fastest so 8 lanes read a head's 128 bytes */
     const int m_end = min(M, m0 + kVhaWRows);
-    uint4 pa[2], pb[2];
+    uint4 pa[kIt], pb[kIt];
     auto fetch = [&](int m) __attribute__((always_inline)) {
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
+        for (int it = 0; it < kIt; ++it) {
             const int idx = tid + it * 128;
-            const int q = idx & 7, jp = idx >> 3;
-            const uint16_t* xp = x + (long)m * x_rs + (long)(2 * jp) * x_hs + col0 + 8 * q;
-            pa[it] = *(const uint4*)xp;
-            pb[it] = *(const uint4*)(xp + x_hs);
+            if (idx < 4 * H) {
+                const int q = idx & 7, jp = idx >> 3;
+                const uint16_t* xp = x + (long)m * x_rs + (long)(2 * jp) * x_hs + col0 + 8 * q;
+                pa[it] = *(const uint4*)xp;
+                pb[it] = *(const uint4*)(xp + x_hs);
+            }
         }
     };
     if (m0 < m_end) fetch(m0);
     for (int m = m0; m < m_end; ++m) {
         __syncthreads();                     /* the previous row's tile is consumed */
 #pragma unroll
-        for (int it = 0; it < 2; ++it) {
+        for (int it = 0; it < kIt; ++it) {
             const int idx = tid + it * 128;
-            const int q = idx & 7, jp = idx >> 3;
-            const unsigned a4[4] = {pa[it].x, pa[it].y, pa[it].z, pa[it].w};
-            const unsigned b4[4] = {pb[it].x, pb[it].y, pb[it].z, pb[it].w};
-            unsigned* col = (unsigned*)s_xt + (8 * q) * (kVhaWPitch / 2) + jp;
+            if (idx < 4 * H) {
+                const int q = idx & 7, jp = idx >> 3;
+                const unsigned a4[4] = {pa[it].x, pa[it].y, pa[it].z, pa[it].w};
+                const unsigned b4[4] = {pb[it].x, pb[it].y, pb[it].z, pb[it].w};
+                unsigned* col = (unsigned*)s_xt + (8 * q) * (kVhaWPitch / 2) + jp;
 #pragma unroll
-            for (int w = 0; w < 4; ++w) {
-                col[(2 * w) * (kVhaWPitch / 2)]     = (a4[w] & 0xffffu) | (b4[w] << 16);
-                col[(2 * w + 1) * (kVhaWPitch / 2)] = (a4[w] >> 16) | (b4[w] & 0xffff0000u);
+                for (int w = 0; w < 4; ++w) {
+                    col[(2 * w) * (kVhaWPitch / 2)]     = (a4[w] & 0xffffu) | (b4[w] << 16);
+                    col[(2 * w + 1) * (kVhaWPitch / 2)] = (a4[w] >> 16) | (b4[w] & 0xffff0000u);
+                }
             }
         }
         __syncthreads();
         if (m + 1 < m_end) fetch(m + 1);
 
         /* A = x^T [column][head]: lane L column 16 wave + L % 16, heads 16 kc + 8 (L / 16) .. */
-        vha_v8s xf[4];
+        vha_v8s xf[kHG];
 #pragma unroll
-        for (int kc = 0; kc < 4; ++kc)
+        for (int kc = 0; kc < kHG; ++kc)
             xf[kc] = __builtin_bit_cast(
                 vha_v8s, *(const uint4*)(s_xt + (wave * 16 + n) * kVhaWPitch + kc * 16 + 8 * hh));
 #pragma unroll
-        for (int ic = 0; ic < 4; ++ic) {
+        for (int ic = 0; ic < kHG; ++ic) {
             vha_v8f acc;
 #pragma unroll
             for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
 #pragma unroll
-            for (int kc = 0; kc < 4; ++kc)
+            for (int kc = 0; kc < kHG; ++kc)
                 acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(xf[kc], mf[ic][kc], acc);
             /* lane L: head 16 ic + L % 16, columns 16 wave + 8 (L / 16) .. + 7 */
             uint16_t* op = out + (long)m * o_rs + (long)(ic * 16 + n) * o_hs + col0 + wave * 16 + 8 * hh;
@@ -580,6 +674,11 @@ struct HcaSrc {
 
 } /* namespace */
 
+static int vha_rows_per_block(long M, long hd) {
+    if (M <= 2) return kVhaRowsSmall;
+    return (M <= 16 && hd < 512) ? 4 : kVhaRows;
+}
+
 extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
     const RadTensor* x   = r4d_opt(a, 0);
     const RadTensor* u   = r4d_opt(a, 1);
@@ -611,24 +710,228 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
         v->stride[0] < rank * v->stride[1])
         return R4D_NO(RAD_E_SHAPE);
 
-    if (M >= kVhaWmmaMinRows && heads == 64 && hd % kVhaWCols == 0 &&
-        r4d_lmqa::aligned16(x->data, x_rs, x_hs) && r4d_lmqa::aligned16(out->data, o_rs, o_hs))
-        return R4D_EMIT(s, vha_postmix_wmma,
-                        dim3((unsigned)(hd / kVhaWCols), (unsigned)((M + kVhaWRows - 1) / kVhaWRows)),
-                        dim3(128), 0, (const uint16_t*)x->data, (const uint16_t*)u->data,
-                        (const uint16_t*)v->data, (uint16_t*)out->data, (int)M, (int)hd, (int)rank,
-                        x_rs, x_hs, (long)u->stride[0], (long)u->stride[1], (long)v->stride[0],
-                        (long)v->stride[1], o_rs, o_hs);
+    if (M >= kVhaWmmaMinRows && (heads == 16 || heads == 32 || heads == 64) &&
+        hd % kVhaWCols == 0 && r4d_lmqa::aligned16(x->data, x_rs, x_hs) &&
+        r4d_lmqa::aligned16(out->data, o_rs, o_hs)) {
+        const dim3 wgrid((unsigned)(hd / kVhaWCols), (unsigned)((M + kVhaWRows - 1) / kVhaWRows));
+        auto wl = [&](auto hh) {
+            constexpr int HH = decltype(hh)::value;
+            return R4D_EMIT(s, (vha_postmix_wmma<HH>), wgrid, dim3(128), 0,
+                            (const uint16_t*)x->data, (const uint16_t*)u->data,
+                            (const uint16_t*)v->data, (uint16_t*)out->data, (int)M, (int)hd,
+                            (int)rank, x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],
+                            (long)v->stride[0], (long)v->stride[1], o_rs, o_hs);
+        };
+        if (heads == 16) return wl(std::integral_constant<int, 16>{});
+        if (heads == 32) return wl(std::integral_constant<int, 32>{});
+        return wl(std::integral_constant<int, 64>{});
+    }
 
-    const int rows_per_block = M <= 16 ? kVhaRowsSmall : kVhaRows;
+    const int rows_per_block = vha_rows_per_block(M, hd);
     const dim3 grid((unsigned)((hd + kVhaTile - 1) / kVhaTile),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
-    hipLaunchKernelGGL(vha_postmix_kernel, grid, dim3(kVhaThreads), 0, (hipStream_t)s,
-                       (const uint16_t*)x->data, (const uint16_t*)u->data,
-                       (const uint16_t*)v->data, (uint16_t*)out->data,
-                       (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,
-                       x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],
-                       (long)v->stride[0], (long)v->stride[1], o_rs, o_hs);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+#define R4D_VHA_L(K_)                                                                             \
+    hipLaunchKernelGGL(K_, grid, dim3(kVhaThreads), 0, (hipStream_t)s,                            \
+                       (const uint16_t*)x->data, (const uint16_t*)u->data,                        \
+                       (const uint16_t*)v->data, (uint16_t*)out->data,                            \
+                       (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,                    \
+                       x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],                        \
+                       (long)v->stride[0], (long)v->stride[1], o_rs, o_hs)
+    /* The served shape (64 heads, rank 16) takes the templated f32 form, chained or not: the
+     * mix dots and the 64-term output sums unroll (kbench: 8.9 us vs 43.7 at M=1) and the CH
+     * parameter brackets that with the chain wait and completion like every other decode row. */
+    if (chain && heads == 64 && rank == 16)     R4D_VHA_L((vha_postmix_f32<64, 16, r4dchain>));
+    else if (chain)                             R4D_VHA_L(vha_postmix_kernel<r4dchain>);
+    else if (heads == 64 && rank == 16)         R4D_VHA_L((vha_postmix_f32<64, 16>));
+    else                                        R4D_VHA_L(vha_postmix_kernel<R4dUnchained>);
+#undef R4D_VHA_L
+    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+}
+
+/* Split value-head mix across attention ranks: partial outputs f32 for exact world reduce. */
+constexpr int kVhaHalf = 16;
+constexpr int kVhaHalfThreads = 256;
+
+static bool parse_head_mat_f32(const RadTensor* t, long rows, long heads, long dim,
+                               long* rs, long* hs) {
+    if (!is_f32(t) || t->shape[0] < rows) return false;
+    if (t->rank == 3) {
+        if (t->shape[1] != heads || t->shape[2] != dim) return false;
+        if (t->stride[2] != 1 || t->stride[1] < dim || t->stride[0] < heads * t->stride[1])
+            return false;
+        *rs = (long)t->stride[0];
+        *hs = (long)t->stride[1];
+        return true;
+    }
+    if (t->rank == 2) {
+        if (t->shape[1] != heads * dim) return false;
+        if (t->stride[1] != 1 || t->stride[0] < heads * dim) return false;
+        *rs = (long)t->stride[0];
+        *hs = dim;
+        return true;
+    }
+    return false;
+}
+
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ u, float* __restrict__ part,
+    int M, int rows_per_block, int heads, int hd, int rank,
+    long x_rs, long x_hs, long u_rs, long u_ds, long p_rs, long p_hs) {
+    if (CH::on) r4d_chain_wait();
+    const int m0   = (int)blockIdx.y * rows_per_block;
+    const int col0 = (int)blockIdx.x * kVhaHalf;
+    const int tid  = (int)threadIdx.x;
+    __shared__ uint16_t sm_x[64 * kVhaHalf];
+    __shared__ uint16_t sm_u[64 * 64];
+    for (int idx = tid; idx < heads * rank; idx += kVhaHalfThreads) {
+        const int h = idx / rank, k = idx % rank;
+        sm_u[idx] = u[(long)h * u_rs + (long)k * u_ds];
+    }
+    const int m_end = min(M, m0 + rows_per_block);
+    const int n_out = rank * kVhaHalf;
+    for (int m = m0; m < m_end; ++m) {
+        for (int idx = tid; idx < heads * kVhaHalf; idx += kVhaHalfThreads) {
+            const int j = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
+            sm_x[idx] = d < hd ? x[(long)m * x_rs + (long)j * x_hs + d] : (uint16_t)0;
+        }
+        __syncthreads();
+        for (int idx = tid; idx < n_out; idx += kVhaHalfThreads) {
+            const int k = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
+            if (d >= hd) continue;
+            float acc = 0.0f;
+            for (int j = 0; j < heads; ++j)
+                acc += bf16_to_f32(sm_x[j * kVhaHalf + c]) * bf16_to_f32(sm_u[j * rank + k]);
+            part[(long)m * p_rs + (long)k * p_hs + d] = acc;
+        }
+        if (m + 1 < m_end) __syncthreads();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ v, const float* __restrict__ part,
+    uint16_t* __restrict__ out, int M, int rows_per_block, int heads, int hd, int rank,
+    long x_rs, long x_hs, long v_rs, long v_ds, long p_rs, long p_hs, long o_rs, long o_hs) {
+    if (CH::on) r4d_chain_wait();
+    const int m0   = (int)blockIdx.y * rows_per_block;
+    const int col0 = (int)blockIdx.x * kVhaHalf;
+    const int tid  = (int)threadIdx.x;
+    __shared__ float sm_p[64 * kVhaHalf];
+    __shared__ uint16_t sm_v[64 * 64];
+    for (int idx = tid; idx < heads * rank; idx += kVhaHalfThreads) {
+        const int h = idx / rank, k = idx % rank;
+        sm_v[idx] = v[(long)h * v_rs + (long)k * v_ds];
+    }
+    const int m_end = min(M, m0 + rows_per_block);
+    const int n_out = heads * kVhaHalf;
+    for (int m = m0; m < m_end; ++m) {
+        for (int idx = tid; idx < rank * kVhaHalf; idx += kVhaHalfThreads) {
+            const int k = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
+            sm_p[idx] = d < hd ? part[(long)m * p_rs + (long)k * p_hs + d] : 0.0f;
+        }
+        __syncthreads();
+        for (int idx = tid; idx < n_out; idx += kVhaHalfThreads) {
+            const int i = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
+            if (d >= hd) continue;
+            float acc = bf16_to_f32(x[(long)m * x_rs + (long)i * x_hs + d]);
+            const uint16_t* vp = sm_v + i * rank;
+            for (int k = 0; k < rank; ++k)
+                acc += bf16_to_f32(vp[k]) * sm_p[k * kVhaHalf + c];
+            out[(long)m * o_rs + (long)i * o_hs + d] = f32_to_bf16(acc);
+        }
+        if (m + 1 < m_end) __syncthreads();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+/* Both forms share the geometry checks; `part` is the f32 slab the world adds. */
+static int vha_split_geom(const RadArgs* a, const RadTensor* x, const RadTensor* uv,
+                          const RadTensor* part, bool out_bf16, const RadTensor* out,
+                          long* M, long x_rs[2], long x_hs[2], long uv_rs[2], long uv_ds[2],
+                          long p_rs[2], long p_hs[2], long o_rs[2], long o_hs[2]) {
+    const long M_t = x->rank >= 2 ? (long)x->shape[0] : 0;
+    const long M_p = (long)r4d_geti_or(a, "M", M_t);
+    const long heads = (long)r4d_geti_or(a, "heads", 0);
+    const long hd    = (long)r4d_geti_or(a, "head_dim", 0);
+    const long rank  = (long)r4d_geti_or(a, "rank", 0);
+    *M = std::min(M_t, M_p);
+    if (M_t < 1 || M_p < 1 || *M < 1 || *M > 65535 || heads < 1 || heads > 64 || hd < 1 ||
+        rank < 1 || rank > 64)
+        return R4D_NO(RAD_E_SHAPE);
+    if (!parse_head_mat_bf16(x, *M, heads, hd, x_rs, x_hs)) return R4D_NO(RAD_E_SHAPE);
+    if (!parse_head_mat_f32(part, *M, rank, hd, p_rs, p_hs)) return R4D_NO(RAD_E_SHAPE);
+    if (uv->rank != 2 || uv->shape[0] != heads || uv->shape[1] != rank || uv->stride[1] < 1 ||
+        uv->stride[0] < rank * uv->stride[1])
+        return R4D_NO(RAD_E_SHAPE);
+    *uv_rs = (long)uv->stride[0];
+    *uv_ds = (long)uv->stride[1];
+    if (out_bf16) {
+        if (!parse_head_mat_bf16(out, *M, heads, hd, o_rs, o_hs)) return R4D_NO(RAD_E_SHAPE);
+        if (x->data == out->data) return R4D_NO(RAD_E_INVAL);
+    }
+    (void)heads; (void)hd;
+    return RAD_OK;
+}
+
+extern "C" int r4d_rad_vha_postmix_partial(const RadArgs* a, RadStream s) {
+    const RadTensor* x    = r4d_opt(a, 0);
+    const RadTensor* u    = r4d_opt(a, 1);
+    const RadTensor* part = r4d_opt(a, 2);
+    if (!x || !u || !part) return R4D_NO(RAD_E_INVAL);
+    if (!is_bf16(x) || !is_bf16(u) || !is_f32(part)) return R4D_NO(RAD_E_DTYPE);
+    long M, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs, o_rs, o_hs;
+    const int st = vha_split_geom(a, x, u, part, false, nullptr, &M, &x_rs, &x_hs, &u_rs, &u_ds,
+                                  &p_rs, &p_hs, &o_rs, &o_hs);
+    if (st != RAD_OK) return st;
+    const long hd = (long)r4d_geti_or(a, "head_dim", 0);
+    const int rows_per_block = vha_rows_per_block(M, hd);
+    const dim3 grid((unsigned)((hd + kVhaHalf - 1) / kVhaHalf),
+                    (unsigned)((M + rows_per_block - 1) / rows_per_block));
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+#define R4D_VHAP_L(K_)                                                       \
+    hipLaunchKernelGGL(K_, grid, dim3(kVhaHalfThreads), 0, (hipStream_t)s,     \
+                       (const uint16_t*)x->data, (const uint16_t*)u->data,     \
+                       (float*)part->data, (int)M, rows_per_block,             \
+                       (int)r4d_geti_or(a, "heads", 0),                        \
+                       (int)r4d_geti_or(a, "head_dim", 0),                      \
+                       (int)r4d_geti_or(a, "rank", 0), x_rs, x_hs, u_rs, u_ds, p_rs, p_hs)
+    if (chain) R4D_VHAP_L(vha_postmix_partial_kernel<r4dchain>);
+    else       R4D_VHAP_L(vha_postmix_partial_kernel<R4dUnchained>);
+#undef R4D_VHAP_L
+    return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
+}
+
+extern "C" int r4d_rad_vha_postmix_finish(const RadArgs* a, RadStream s) {
+    const RadTensor* x    = r4d_opt(a, 0);
+    const RadTensor* v    = r4d_opt(a, 1);
+    const RadTensor* part = r4d_opt(a, 2);
+    const RadTensor* out  = r4d_opt(a, 3);
+    if (!x || !v || !part || !out) return R4D_NO(RAD_E_INVAL);
+    if (!is_bf16(x) || !is_bf16(v) || !is_bf16(out) || !is_f32(part))
+        return R4D_NO(RAD_E_DTYPE);
+    long M, x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs;
+    const int st = vha_split_geom(a, x, v, part, true, out, &M, &x_rs, &x_hs, &v_rs, &v_ds,
+                                  &p_rs, &p_hs, &o_rs, &o_hs);
+    if (st != RAD_OK) return st;
+    const long hd = (long)r4d_geti_or(a, "head_dim", 0);
+    const int rows_per_block = vha_rows_per_block(M, hd);
+    const dim3 grid((unsigned)((hd + kVhaHalf - 1) / kVhaHalf),
+                    (unsigned)((M + rows_per_block - 1) / rows_per_block));
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+#define R4D_VHAF_L(K_)                                                       \
+    hipLaunchKernelGGL(K_, grid, dim3(kVhaHalfThreads), 0, (hipStream_t)s,     \
+                       (const uint16_t*)x->data, (const uint16_t*)v->data,     \
+                       (const float*)part->data, (uint16_t*)out->data, (int)M,  \
+                       rows_per_block, (int)r4d_geti_or(a, "heads", 0),        \
+                       (int)r4d_geti_or(a, "head_dim", 0),                      \
+                       (int)r4d_geti_or(a, "rank", 0), x_rs, x_hs, v_rs, v_ds,  \
+                       p_rs, p_hs, o_rs, o_hs)
+    if (chain) R4D_VHAF_L(vha_postmix_finish_kernel<r4dchain>);
+    else       R4D_VHAF_L(vha_postmix_finish_kernel<R4dUnchained>);
+#undef R4D_VHAF_L
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
@@ -837,8 +1140,8 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
 
     const bool sink_bf16 = is_bf16(sinks);
 
-    /* A prefill chunk: one 64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
-    if (M >= r4d_lmqa::kMinRows && heads == r4d_lmqa::kHeads && anchor == 0 &&
+    /* A prefill chunk: one 16/32/48/64-head WMMA workgroup a row (r4d_latent_mqa_wmma.h). */
+    if (M >= r4d_lmqa::kMinRows && r4d_lmqa::heads_ok(heads) && anchor == 0 &&
         r4d_lmqa::aligned16(q->data, q_r, q_h) && r4d_lmqa::aligned16(out->data, o_r, o_h) &&
         r4d_lmqa::aligned16(raw_kv->data, m.raw_p, m.raw_t) &&
         (!comp || r4d_lmqa::aligned16(comp_kv->data, comp_p))) {
@@ -857,11 +1160,19 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         w.comp_pages = m.comp_pages; w.raw_pages = m.raw_pages; w.comp_p = m.comp_p;
         w.raw_p = m.raw_p; w.raw_t = m.raw_t; w.cbt_r = m.cbt_r; w.cbt_c = m.cbt_c;
         w.rbt_r = m.rbt_r; w.rbt_c = m.rbt_c; w.pos_s = m.pos_s; w.used_s = m.used_s;
-        if (sink_bf16)
-            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, 0, 2>), dim3((unsigned)M),
-                            dim3(r4d_lmqa::kThreads), 0, w);
-        return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, 0, 1>), dim3((unsigned)M),
-                        dim3(r4d_lmqa::kThreads), 0, w);
+        auto wl = [&](auto hh, auto sk) {
+            constexpr int HH = decltype(hh)::value, SK = decltype(sk)::value;
+            return R4D_EMIT(s, (r4d_lmqa::latent_mqa_wmma<HcaSrc, HH, 0, SK>), dim3((unsigned)M),
+                            dim3(r4d_lmqa::wmma_threads(HH)), 0, w);
+        };
+        auto wh = [&](auto sk) {
+            if (heads == 16) return wl(std::integral_constant<int, 16>{}, sk);
+            if (heads == 32) return wl(std::integral_constant<int, 32>{}, sk);
+            if (heads == 48) return wl(std::integral_constant<int, 48>{}, sk);
+            return wl(std::integral_constant<int, 64>{}, sk);
+        };
+        if (sink_bf16) return wh(std::integral_constant<int, 2>{});
+        return wh(std::integral_constant<int, 1>{});
     }
 
     const dim3 agrid((unsigned)M, (unsigned)((heads + 3) / 4), (unsigned)splits);

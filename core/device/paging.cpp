@@ -1417,6 +1417,27 @@ int64_t dev_page_drop_copies(int owner) {
     return n;
 }
 
+int64_t dev_page_trim_scratch() {
+    std::vector<void*> stage;
+    {
+        std::lock_guard<std::mutex> lk(g_stage_mu);
+        stage.swap(g_stage_free);
+    }
+    int64_t freed = 0;
+    for (void* p : stage) {
+        rad_dev_free(p, RAD_MEM_HOST_PINNED);
+        freed += kChunk;
+    }
+    std::map<int64_t, std::vector<void*>> scr;
+    {
+        std::lock_guard<std::mutex> lk(g_scr_mu);
+        scr.swap(g_scr_free);
+    }
+    for (auto& [n, v] : scr)
+        for (void* p : v) std::free(p);
+    return freed;
+}
+
 int64_t dev_page_spill(int owner, const std::string& dir, const std::function<int()>& gate) {
     struct Pick { Page* pg; size_t i; char* at; };
     std::vector<Pick> picks;
@@ -1597,7 +1618,16 @@ void dev_page_fill_end(int owner, const std::vector<PageSpan>& chunks, bool fill
         }
     }
     release_all(gone);
-    if (!filled) (void)dev_settle_maps();
+    if (filled) {
+        const int cur = dev_current();
+        for (const PageSpan& c : chunks) {
+            (void)rad_dev_set(c.device);
+            rad_dev_host_wrote();
+        }
+        (void)rad_dev_set(cur);
+    } else {
+        (void)dev_settle_maps();
+    }
 }
 
 int64_t dev_page_fill_host(int owner, int64_t max_bytes) {
@@ -1640,6 +1670,14 @@ int64_t dev_page_fill_host(int owner, int64_t max_bytes) {
         undo();
         (void)dev_settle_maps();
         return rc;
+    }
+    {
+        const int cur = dev_current();
+        for (const InPick& p : picks) {
+            (void)rad_dev_set(p.pg->device);
+            rad_dev_host_wrote();
+        }
+        (void)rad_dev_set(cur);
     }
     std::lock_guard<std::mutex> lk(g_mu);
     for (const InPick& p : picks) p.pg->ch[p.i].hloc = kAtBase;

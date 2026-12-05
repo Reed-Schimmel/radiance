@@ -61,7 +61,11 @@ enum {
 
     /* libhalo P2P all-reduce ladder (HALO_PRIO_AR_TWOSHOT / HALO_PRIO_AR_ONESHOT). */
     R3DH_PRIO_AR_TWOSHOT = 70,
-    R3DH_PRIO_AR_ONESHOT = 60
+    R3DH_PRIO_AR_ONESHOT = 60,
+
+    /* Runtime LoRA (halo_lora_bf16.hip): tiled/WMMA outranks scalar fallback. */
+    R3D_PRIO_LORA_SCALAR = 50,
+    R3D_PRIO_LORA_TILED  = 60
 };
 
 /* ================================================================== the dtype codes a C
@@ -127,6 +131,15 @@ extern "C" {
 int r3d_rad_rope_mc       (const RadArgs* a, RadStream s);
 /* rope / rope_rows / rope_mc: the per-instance frequency ladder, built once at declare. */
 int halo_rad_attn_dense_h128(const RadArgs* a, RadStream s);
+int halo_rad_attn_dense(const RadArgs* a, RadStream s);
+int halo_rad_attn_dense_wide(const RadArgs* a, RadStream s);
+int halo_rad_conv2d_nhwc(const RadArgs* a, RadStream s);
+int halo_rad_lora_shrink(const RadArgs* a, RadStream s);
+int halo_rad_lora_expand(const RadArgs* a, RadStream s);
+int halo_rad_lora_shrink_wmma(const RadArgs* a, RadStream s);
+int64_t halo_rad_lora_shrink_wmma_scratch(const RadArgs* a);
+int halo_rad_lora_expand_tiled(const RadArgs* a, RadStream s);
+int halo_rad_lora_expand_mm(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_attn_vit(const RadArgs* a, RadStream s);   /* r3dh_attn_vit_h72.hip */
 
 /* --- r3d_quant_fp8.hip --- */

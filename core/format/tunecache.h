@@ -98,6 +98,10 @@ private:
 /* The machine half of the key, from the device layer (machine_key.cpp), kept apart so the cache
  * stays pure file I/O. */
 std::string rad_machine_key();
+/* The key for a specific `device` (defaulting `n_devices` to the count of visible devices sharing
+ * its arch and model name, so each card group in a heterogeneous fleet matches a cache built by
+ * rad-tune against just those cards). */
+std::string rad_machine_key_for(int device, int n_devices = 0);
 /* The key for `n` devices, the first described by `dev` (null when there is none to describe). */
 std::string rad_machine_key_of(int n, const RadDeviceProps* dev);
 

@@ -934,7 +934,7 @@ __device__ __forceinline__ RunTake run_take(const uint32_t* __restrict__ key, in
     const int32_t* __restrict__ nc, const int32_t* __restrict__ pos,                            \
     const int32_t* __restrict__ cu,                                                             \
     uint32_t* __restrict__ ck, int32_t* __restrict__ ci, int32_t* __restrict__ cc,              \
-    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk
+    int nb, int topk, int ratio, int nseq, int s_ld, int t_ld, int chunk, int nchunk
 template <bool Signed, int LT>
 __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
 
@@ -943,7 +943,11 @@ __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
     __shared__ int      sh_seq;
     GEN_DYN_LDS(uint32_t, sh_key);
 
-    const int m = (int)blockIdx.y, c = (int)blockIdx.x;
+    /* 1D flattened grid (M * nchunk): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM omits
+     * the 16-bit mask when blockIdx.z is unused and upper bits from trap/CWSR state can leak into
+     * `m`, shifting `score`/`ci` addresses by +0x100000 * row_stride). */
+    const int bid = (int)blockIdx.x;
+    const int m = bid / nchunk, c = bid - m * nchunk;
     const int t = (int)threadIdx.x, lane = t & (kWave - 1), wave = t >> 5;
 
     if (t == 0) { sh_seq = 0; cc[(size_t)m * kParWMax + c] = 0; }
@@ -1019,7 +1023,7 @@ template <bool Signed, int LT, class CH>
 __global__ __launch_bounds__(LT) void qsa_local_kernel(QSA_LOCAL_PARAMS) {
     if (CH::on) gen_chain_wait();
     qsa_local_body<Signed, LT>(score, bt, nc, pos, cu, ck, ci, cc, nb, topk, ratio, nseq, s_ld,
-                               t_ld, chunk);
+                               t_ld, chunk, nchunk);
     if (CH::on) gen_chain_done();
 }
 #undef QSA_LOCAL_PARAMS
@@ -1191,11 +1195,11 @@ static int gen_qsa_select_bf16_emit(long score, long bt, long nc, long pos, long
         /* Each form named at its own launch, as below. */
 #define GEN_QLOC(LT_, CH_)                                                                      \
         GEN_EMIT(stream, (qsa_local_kernel<Signed, LT_, CH_>),                                  \
-                 dim3((unsigned)nchunk, (unsigned)M), dim3(LT_),                                \
+                 dim3((unsigned)(M * nchunk)), dim3(LT_),                                       \
                  (size_t)chunk * sizeof(uint32_t),                                              \
                  (const float*)score, (const int32_t*)bt, (const int32_t*)nc,                   \
                  (const int32_t*)pos, (const int32_t*)cu, ck, ci, cc, nb, topk,                 \
-                 ratio, nseq, s_ld, t_ld, chunk)
+                 ratio, nseq, s_ld, t_ld, chunk, nchunk)
 #define GEN_QMRG(CH_)                                                                           \
         GEN_EMIT(stream, (qsa_merge_kernel<Signed, CH_>), dim3((unsigned)M),                    \
                  dim3(kMergeThreads), (size_t)nchunk * topk * sizeof(uint32_t),                 \

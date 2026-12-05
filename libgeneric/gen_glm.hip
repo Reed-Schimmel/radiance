@@ -240,6 +240,81 @@ int clamped_quant_body(const RadArgs* a, RadStream stream) {
                     q.stride[0], sc.stride[0], (int)n, (int)nkb, limit);
 }
 
+__global__ void swiglu_oss_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
+                                  float alpha, float limit, long rows) {
+    const int i = blockIdx.y * 256 + threadIdx.x;
+    if (i >= n) return;
+    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+        const float g = fminf(bf16_to_f32(gu[r * gp + i]), limit);
+        const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
+        y[r * yp + i] = f32_to_bf16((g / (1.0f + expf(-alpha * g))) * (u + 1.0f));
+    }
+}
+
+__device__ __forceinline__ float bias_f32(float v)    { return v; }
+__device__ __forceinline__ float bias_f32(uint16_t v) { return bf16_to_f32(v); }
+
+template <typename BiasT>
+__global__ void moe_bias_add_kernel(uint16_t* y, const BiasT* bias, const int32_t* off,
+                                    long yp, long bp, int N, int ne, long rows) {
+    const int j = (int)blockIdx.y * 256 + (int)threadIdx.x;
+    if (j >= N) return;
+    const int off0 = off[0], offN = off[ne];
+    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+        if (r < off0 || r >= offN) continue;
+        int lo = 0, hi = ne;
+        while (lo + 1 < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (off[mid] <= r) lo = mid;
+            else hi = mid;
+        }
+        y[r * yp + j] = f32_to_bf16(bf16_to_f32(y[r * yp + j]) + bias_f32(bias[(long)lo * bp + j]));
+    }
+}
+
+int swiglu_oss_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 2) return RAD_E_INVAL;
+    const auto &gu = a->t[0], &y = a->t[1];
+    const long n = gen_geti_or(a, "n", 0);
+    const float alpha = (float)gen_getf(a, "alpha", 0);
+    const float limit = (float)gen_getf(a, "limit", 0);
+    if (gu.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (n < 1 || n > INT_MAX / 2 || !std::isfinite(alpha) || alpha <= 0 || !std::isfinite(limit) ||
+        limit <= 0 || !gu.data || !y.data || gu.rank != 2 || y.rank != 2 || y.shape[0] < 1 ||
+        y.shape[0] > INT_MAX || gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n ||
+        y.shape[1] != n || gu.stride[1] != 1 || y.stride[1] != 1 || gu.stride[0] < 2 * n ||
+        y.stride[0] < n || (n + 255) / 256 > 65535)
+        return RAD_E_SHAPE;
+    const long rows = y.shape[0];
+    const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid), (unsigned)((n + 255) / 256));
+    return GEN_EMIT(stream, swiglu_oss_kernel, grid, dim3(256), 0, (const uint16_t*)gu.data,
+                    (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n, alpha, limit, rows);
+}
+
+int moe_bias_add_body(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const auto &y = a->t[0], &bias = a->t[1], &off = a->t[2];
+    const long N = gen_geti_or(a, "N", 0), ne = gen_geti_or(a, "n_expert", 0);
+    if (y.dtype != RAD_BF16 || (bias.dtype != RAD_F32 && bias.dtype != RAD_BF16) ||
+        off.dtype != RAD_I32)
+        return RAD_E_DTYPE;
+    if (N < 1 || N > INT_MAX || ne < 1 || ne > 65536 || !y.data || !bias.data || !off.data ||
+        y.rank != 2 || bias.rank != 2 || y.shape[0] < 1 || y.shape[0] > INT_MAX ||
+        y.shape[1] != N || bias.shape[0] != ne || bias.shape[1] != N || y.stride[1] != 1 ||
+        bias.stride[1] != 1 || y.stride[0] < N || bias.stride[0] < N || off.rank != 1 ||
+        off.shape[0] < ne + 1 || (N + 255) / 256 > 65535)
+        return RAD_E_SHAPE;
+    const long rows = y.shape[0];
+    const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid), (unsigned)((N + 255) / 256));
+    if (bias.dtype == RAD_F32)
+        return GEN_EMIT(stream, moe_bias_add_kernel<float>, grid, dim3(256), 0, (uint16_t*)y.data,
+                        (const float*)bias.data, (const int32_t*)off.data, y.stride[0],
+                        bias.stride[0], (int)N, (int)ne, rows);
+    return GEN_EMIT(stream, moe_bias_add_kernel<uint16_t>, grid, dim3(256), 0, (uint16_t*)y.data,
+                    (const uint16_t*)bias.data, (const int32_t*)off.data, y.stride[0],
+                    bias.stride[0], (int)N, (int)ne, rows);
+}
+
 }  // namespace
 
 extern "C" int gen_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
@@ -250,6 +325,12 @@ extern "C" int gen_rad_swiglu_clamped(const RadArgs* a, RadStream stream) {
 }
 extern "C" int gen_rad_swiglu_step(const RadArgs* a, RadStream stream) {
     return clamped_body(a, stream, true);
+}
+extern "C" int gen_rad_swiglu_oss(const RadArgs* a, RadStream stream) {
+    return swiglu_oss_body(a, stream);
+}
+extern "C" int gen_rad_moe_bias_add(const RadArgs* a, RadStream stream) {
+    return moe_bias_add_body(a, stream);
 }
 extern "C" int gen_rad_swiglu_clamped_quant_fp8(const RadArgs* a, RadStream stream) {
     return clamped_quant_body(a, stream);

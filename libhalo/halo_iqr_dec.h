@@ -85,25 +85,36 @@ __device__ __forceinline__ uint32_t pack4(uint32_t p01, uint32_t p23) {
     return __builtin_amdgcn_perm(p23, p01, 0x05040100u);
 }
 
+/* Weight loads through the global address space (halo_common.h's halo_ldg). */
+template <class T>
+__device__ __forceinline__ T ldg_dw(const T* p) { return halo_ldg(p); }
+template <class T>
+__device__ __forceinline__ T ldg_dw4(const void* p) {
+    typedef T __attribute__((aligned(4))) a4_t;
+    return halo_ldg((const a4_t*)p);
+}
 template <uint32_t N>
 __device__ __forceinline__ void load_dw(uint32_t (&d)[N], const uint8_t* p, bool live) {
+    typedef uint32_t v4u __attribute__((ext_vector_type(4)));
+    typedef uint32_t v3u __attribute__((ext_vector_type(3)));
+    typedef uint32_t v2u __attribute__((ext_vector_type(2)));
 #pragma unroll
     for (uint32_t i = 0; i < N; ++i) d[i] = 0u;
     if (!live) return;
     uint32_t i = 0;
 #pragma unroll
     for (; i + 4u <= N; i += 4u) {
-        const uint4 v = *(const uint4*)(p + 4 * i);
+        const v4u v = ldg_dw4<v4u>(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z; d[i + 3] = v.w;
     }
     if constexpr (N % 4u == 3u) {
-        const uint3 v = *(const uint3*)(p + 4 * i);
+        const v3u v = ldg_dw4<v3u>(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y; d[i + 2] = v.z;
     } else if constexpr (N % 4u == 2u) {
-        const uint2 v = *(const uint2*)(p + 4 * i);
+        const v2u v = ldg_dw4<v2u>(p + 4 * i);
         d[i] = v.x; d[i + 1] = v.y;
     } else if constexpr (N % 4u == 1u) {
-        d[i] = *(const uint32_t*)(p + 4 * i);
+        d[i] = ldg_dw((const uint32_t*)(p + 4 * i));
     }
 }
 
@@ -144,7 +155,7 @@ __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb)
     if constexpr (F::SC == kRowF32) {
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         (void)r;
-        return ((const float*)(c.S + cf_off(f, c.N, (int64_t)c.nkb * 128)))[kb];
+        return ldg_dw((const float*)(c.S + cf_off(f, c.N, (int64_t)c.nkb * 128)) + kb);
     } else {
         return bscale(fold_scale<F>(c, r, kb));
     }
@@ -152,7 +163,7 @@ __device__ __forceinline__ float fold_f32(const Ctx& c, uint32_t r, uint32_t kb)
 /* The factor row r's sums take in the epilogue: its kRowF32 scale, else 1. */
 template <class F>
 __device__ __forceinline__ float row_scale(const Ctx& c, uint32_t r) {
-    if constexpr (F::SC == kRowF32) return ((const float*)c.S)[r];
+    if constexpr (F::SC == kRowF32) return ldg_dw((const float*)c.S + r);
     else { (void)c; (void)r; return 1.0f; }
 }
 
@@ -283,7 +294,7 @@ struct Dec {
             const uint32_t* up = (const uint32_t*)(c.W + ((size_t)rp * c.nkb + kb) * ub +
                                                    (size_t)lane * (LANE_BITS / 8u));
 #pragma unroll
-            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? up[pdw(e)] : 0u;
+            for (uint32_t e = 0; e < 4; ++e) r.p[e] = live ? ldg_dw(up + pdw(e)) : 0u;
         } else {
             r.p[0] = 0u;
         }
@@ -313,7 +324,7 @@ struct Dec {
                  * 24-bit multiply is the full product mod 2^32 */
                 constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
                 const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
-                const uint32_t A = ab[0], Bc = ab[1];
+                const uint32_t A = ldg_dw(ab), Bc = ldg_dw(ab + 1);
 #pragma unroll
                 for (uint32_t i = 0; i < 64; ++i) {
                     /* the byte sum less the code's bias, in the dot's own accumulator */
@@ -390,7 +401,7 @@ struct Dec {
         static_assert(MAD, "hashes: a computed trellis");
         constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
         const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
-        const uint32_t A = ab[0], Bc = ab[1];
+        const uint32_t A = ldg_dw(ab), Bc = ldg_dw(ab + 1);
         uint32_t cw[4][NW], mw[4][NW];
         columns(r, cw);
         mids(cw, mw);

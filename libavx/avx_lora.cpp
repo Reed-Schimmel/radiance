@@ -96,7 +96,7 @@ static inline const float* x_row(const RadTensor* X, const Mat& mx, const Scales
 
 }  /* namespace */
 
-/* operands: a, a_scale?, slot, lora_a, t */
+/* operands: a, a_scale?, slot, lora_a, t, r_scale? */
 AVX_KERNEL(lora_shrink) {
     if (a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 2) || !rad_arg_in(a, 3) ||
         !rad_arg_in(a, 4))
@@ -104,6 +104,8 @@ AVX_KERNEL(lora_shrink) {
     const RadTensor *X = &a->t[0], *SL = &a->t[2], *LA = &a->t[3], *T = &a->t[4];
     const RadTensor* XS = rad_arg_in(a, 1);
     if (XS && XS->dtype == RAD_DT_INVALID) XS = nullptr;     /* absent, as libref */
+    const RadTensor* RS = a->n_t >= 6 ? rad_arg_in(a, 5) : nullptr;
+    if (RS && RS->dtype == RAD_DT_INVALID) RS = nullptr;
     const int64_t K = p_int(a, "K", 0), R = p_int(a, "R", 0), S = p_int(a, "S", 0);
     if (K <= 0 || R <= 0 || S <= 0) return RAD_E_SHAPE;
     const int64_t M = band_rows(numel(T) / R, p_int(a, "M", 0));
@@ -112,6 +114,10 @@ AVX_KERNEL(lora_shrink) {
     if (!float_act(X->dtype) && !coded_act(X->dtype)) return RAD_E_DTYPE;
     if (coded_act(X->dtype) && !XS) return RAD_E_INVAL;
     if (T->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (RS) {
+        if (RS->dtype != RAD_F32) return RAD_E_DTYPE;
+        if (numel(RS) < S * R) return RAD_E_SHAPE;
+    }
     const Scales SA = make_scales(XS, M, K);
     const int64_t gp = p_int(a, "group", 0);
     if (gp > 0 && SA.p && (K + gp - 1) / gp != (K + SA.group - 1) / SA.group) return RAD_E_SHAPE;
@@ -119,6 +125,9 @@ AVX_KERNEL(lora_shrink) {
     const Mat mx = as_mat(X, K), mt = as_mat(T, R);
     const Pool3 pa = pool3(LA, R, K);
     float* const td = (float*)T->data;
+    const float* const rsd = RS ? (const float*)RS->data : nullptr;
+    const int64_t rs_r = RS && RS->rank >= 2 ? RS->stride[RS->rank - 2] : R;
+    const int64_t rs_c = RS && RS->rank >= 2 ? laststride(RS) : 1;
 
     if (M >= 8) {
         AVX_PARALLEL_FOR_IF(M * R * K >= AVX_PAR_MIN)
@@ -130,7 +139,9 @@ AVX_KERNEL(lora_shrink) {
             const float* xv = x_row(X, mx, SA, m, K, xb);
             for (int64_t j = 0; j < R; ++j) {
                 const float* av = in_row(LA, s * pa.s0 + j * pa.s1, K, ab);
-                td[m * mt.rs + j * mt.cs] = dotf(xv, av, K);
+                float v = dotf(xv, av, K);
+                if (rsd) v *= rsd[s * rs_r + j * rs_c];
+                td[m * mt.rs + j * mt.cs] = v;
             }
         }
         return RAD_OK;
@@ -144,7 +155,9 @@ AVX_KERNEL(lora_shrink) {
         AVX_PARALLEL_FOR_IF(R * K >= AVX_PAR_MIN)
         for (int64_t j = 0; j < R; ++j) {
             const float* av = in_row(LA, s * pa.s0 + j * pa.s1, K, scratch_f32_b((size_t)K));
-            td[m * mt.rs + j * mt.cs] = dotf(xv, av, K);
+            float v = dotf(xv, av, K);
+            if (rsd) v *= rsd[s * rs_r + j * rs_c];
+            td[m * mt.rs + j * mt.cs] = v;
         }
     }
     return RAD_OK;

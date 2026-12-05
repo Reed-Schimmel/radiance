@@ -14,8 +14,11 @@
  *   1. ADECODE, then each VDECODE chunk in order, of a lane whose denoising is done: they finish
  *      a request and free its lane.
  *   2. VENCODE or AENCODE of an admitted request's reference media, one per reference, so the
- *      video and audio VAE latents are in the lane's slots before its prompt runs.
- *   3. VCOND of an admitted request, so its steps can follow the current request's without a gap.
+ *      video and audio VAE latents are in the encoder's slots before its prompt runs. The
+ *      encoder's persistent slots are shared across lanes, so a later request with media waits
+ *      until every older request with media has finished denoising.
+ *   3. VCOND of an admitted request whose pre-prompt encodes are done, so its steps can follow
+ *      the current request's without a gap.
  *   4. VSTEP of the oldest lane with steps left, or its VUPSCALE once its small steps are done,
  *      then its keyframes' VENCODEs at the full size (an upscaled request's keyframes are encoded
  *      at the small size in 2). Requests are denoised one after another, not in turns: a pass is

@@ -297,12 +297,10 @@ __global__ void __launch_bounds__(NW * 32)
 }
 
 template <int OWN>
-__global__ void __launch_bounds__(128)
-    router_ernie_wave_kernel(const float* logits, const float* bias, const float* scale, int* ids,
-                             float* weights, long lp, long bp, long sp, long ip, long wp, int m,
-                             int ne, int k, int norm) {
-    const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (r >= m) return;
+__device__ __forceinline__ int router_ernie_row(const float* logits, const float* bias,
+                                                const float* scale, int* ids, float* weights,
+                                                long lp, long bp, long sp, long ip, long wp,
+                                                int r, int ne, int k, int norm, int lane) {
     float p[OWN];
     unsigned long long key[OWN];
 #pragma unroll
@@ -339,6 +337,130 @@ __global__ void __launch_bounds__(128)
         ids[(long)r * ip + lane] = e;
         weights[(long)r * wp + lane] = base * scale[(long)e * sp];
     }
+    return e;
+}
+
+template <int OWN, class CH>
+__global__ void __launch_bounds__(128)
+    router_ernie_wave_kernel(const float* logits, const float* bias, const float* scale, int* ids,
+                             float* weights, long lp, long bp, long sp, long ip, long wp, int m,
+                             int ne, int k, int norm) {
+    if (CH::on) gen_chain_wait();
+    const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r < m)
+        (void)router_ernie_row<OWN>(logits, bias, scale, ids, weights, lp, bp, sp, ip, wp, r, ne,
+                                    k, norm, lane);
+    if (CH::on) gen_chain_done();
+}
+
+// router_ernie_topk then moe_scatter over its ids in one workgroup (M * top_k <= 1024).
+template <int OWN, uint32_t NW, bool INV, class CH = GenUnchained>
+__global__ void __launch_bounds__(NW * 32)
+    router_ernie_scatter_kernel(const float* logits, const float* bias, const float* scale,
+                                int* ids, float* weights, int32_t* sorted, int32_t* off,
+                                int32_t* cnt, int32_t* inv, long lp, long bp, long sp, long ip,
+                                long wp, int m, int ne, int n_local, int k, int norm, int base,
+                                Protect prot) {
+    if (CH::on) gen_chain_wait();
+    __shared__ ScatterLds<NW> sl;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    for (int e = threadIdx.x; e < n_local; e += (int)(NW * 32)) sl.cnt[e] = 0;
+    for (int r = wave; r < m; r += (int)NW) {
+        const int e = router_ernie_row<OWN>(logits, bias, scale, ids, weights, lp, bp, sp, ip, wp,
+                                            r, ne, k, norm, lane) -
+                      base;
+        if (lane < k)
+            sl.e[r * k + lane] =
+                e >= 0 && e < n_local ? sort_place(e, (uint32_t)n_local, prot) : -1;
+    }
+    __syncthreads();
+    scatter_small_place<NW, INV>(sorted, off, cnt, (uint32_t)(m * k), (uint32_t)n_local, sl, inv);
+    if (CH::on) gen_chain_done();
+}
+
+__device__ __forceinline__ int router_ernie_block_row(
+    const float* logits, const float* bias, const float* scale, int* ids, float* weights, long lp,
+    long bp, long sp, long ip, long wp, int r, int ne, int k, int norm, int tid, int lane,
+    int wid, unsigned long long (*s_best)[8], float* s_chosen) {
+    const int e0 = tid, e1 = tid + 256;
+    const int s0 = e0 < ne ? e0 : 0, s1 = e1 < ne ? e1 : 0;
+    const float l00 = logits[(long)r * lp + s0];
+    const float l01 = logits[(long)r * lp + ne + s0];
+    const float p0 = 1.0f / (1.0f + expf(-l00)) + 1.0f / (1.0f + expf(-l01));
+    const unsigned long long key0 = e0 < ne ? router_rank_key(p0 + bias[(long)s0 * bp], e0) : 0ull;
+    const float l10 = logits[(long)r * lp + s1];
+    const float l11 = logits[(long)r * lp + ne + s1];
+    const float p1 = 1.0f / (1.0f + expf(-l10)) + 1.0f / (1.0f + expf(-l11));
+    const unsigned long long key1 = e1 < ne ? router_rank_key(p1 + bias[(long)s1 * bp], e1) : 0ull;
+
+    unsigned long long below = ~0ull;
+    int mine_e = 0;
+    for (int j = 0; j < k; ++j) {
+        unsigned long long best = key0 < below ? key0 : 0ull;
+        const unsigned long long c1 = key1 < below ? key1 : 0ull;
+        if (c1 > best) best = c1;
+        best = router_wave_max(best);
+        if (lane == 0) s_best[j][wid] = best;
+        __syncthreads();
+        unsigned long long wb = lane < 8 ? s_best[j][lane] : 0ull;
+        wb = router_wave_max(wb);
+        const int win_e = wb ? (int)~(uint32_t)wb : 0;
+        if (e0 < ne && e0 == win_e) s_chosen[j] = p0;
+        else if (e1 < ne && e1 == win_e) s_chosen[j] = p1;
+        if (tid == j) mine_e = win_e;
+        below = wb;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float total = 0.0f;
+        for (int j = 0; j < k; ++j) total += s_chosen[j];
+        if (tid < k) {
+            const float base = norm ? s_chosen[tid] / (total + 1e-20f) : s_chosen[tid];
+            ids[(long)r * ip + tid] = mine_e;
+            weights[(long)r * wp + tid] = base * scale[(long)mine_e * sp];
+        }
+    }
+    return mine_e;
+}
+
+template <class CH>
+__global__ void __launch_bounds__(256)
+    router_ernie_block_kernel(const float* logits, const float* bias, const float* scale, int* ids,
+                              float* weights, long lp, long bp, long sp, long ip, long wp, int ne,
+                              int k, int norm) {
+    if (CH::on) gen_chain_wait();
+    __shared__ unsigned long long s_best[32][8];
+    __shared__ float s_chosen[32];
+    const int r = (int)blockIdx.x, tid = (int)threadIdx.x;
+    (void)router_ernie_block_row(logits, bias, scale, ids, weights, lp, bp, sp, ip, wp, r, ne, k,
+                                 norm, tid, tid & 31, tid >> 5, s_best, s_chosen);
+    if (CH::on) gen_chain_done();
+}
+
+// Collaborative single-row ERNIE router + scatter in one 256-thread workgroup (2 experts/thread).
+template <bool INV, class CH = GenUnchained>
+__global__ void __launch_bounds__(256)
+    router_ernie_block_scatter_kernel(const float* logits, const float* bias, const float* scale,
+                                      int* ids, float* weights, int32_t* sorted, int32_t* off,
+                                      int32_t* cnt, int32_t* inv, long lp, long bp, long sp,
+                                      long ip, long wp, int ne, int n_local, int k, int norm,
+                                      int base, Protect prot) {
+    if (CH::on) gen_chain_wait();
+    __shared__ ScatterLds<8u> sl;
+    __shared__ unsigned long long s_best[32][8];
+    __shared__ float s_chosen[32];
+    const int tid = (int)threadIdx.x;
+    for (int e = tid; e < n_local; e += 256) sl.cnt[e] = 0;
+    const int mine_e =
+        router_ernie_block_row(logits, bias, scale, ids, weights, lp, bp, sp, ip, wp, 0, ne, k,
+                               norm, tid, tid & 31, tid >> 5, s_best, s_chosen) -
+        base;
+    if (tid < k)
+        sl.e[tid] =
+            mine_e >= 0 && mine_e < n_local ? sort_place(mine_e, (uint32_t)n_local, prot) : -1;
+    __syncthreads();
+    scatter_small_place<8u, INV>(sorted, off, cnt, (uint32_t)k, (uint32_t)n_local, sl, inv);
+    if (CH::on) gen_chain_done();
 }
 
 /* ---- softmax routing (bf16 logits) ---- */
@@ -547,16 +669,105 @@ extern "C" int gen_rad_router_ernie_topk(const RadArgs* a, RadStream stream) {
         w.stride[0] < k || bias.stride[0] < 1 || sc.stride[0] < 1)
         return RAD_E_SHAPE;
     const int norm = (int)(gen_geti_or(a, "norm", 0) != 0);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(lg.shape[0]);
+    if (ne > 9 * 32 && lg.shape[0] <= 16)
+        return GEN_EMIT(stream,
+                        (chain ? router_ernie_block_kernel<r4dchain>
+                               : router_ernie_block_kernel<GenUnchained>),
+                        dim3((unsigned)lg.shape[0]), dim3(256), 0,
+                        (const float*)lg.data, (const float*)bias.data, (const float*)sc.data,
+                        (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], sc.stride[0],
+                        ids.stride[0], w.stride[0], (int)ne, (int)k, norm);
     const dim3 grid((unsigned)((lg.shape[0] + 3) / 4));
     if (ne <= 9 * 32)
-        return GEN_EMIT(stream, router_ernie_wave_kernel<9>, grid, dim3(128), 0,
+        return GEN_EMIT(stream,
+                        (chain ? router_ernie_wave_kernel<9, r4dchain>
+                               : router_ernie_wave_kernel<9, GenUnchained>),
+                        grid, dim3(128), 0,
                         (const float*)lg.data, (const float*)bias.data, (const float*)sc.data,
                         (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], sc.stride[0],
                         ids.stride[0], w.stride[0], (int)lg.shape[0], (int)ne, (int)k, norm);
-    return GEN_EMIT(stream, router_ernie_wave_kernel<16>, grid, dim3(128), 0,
+    return GEN_EMIT(stream,
+                    (chain ? router_ernie_wave_kernel<16, r4dchain>
+                           : router_ernie_wave_kernel<16, GenUnchained>),
+                    grid, dim3(128), 0,
                     (const float*)lg.data, (const float*)bias.data, (const float*)sc.data,
                     (int*)ids.data, (float*)w.data, lg.stride[0], bias.stride[0], sc.stride[0],
                     ids.stride[0], w.stride[0], (int)lg.shape[0], (int)ne, (int)k, norm);
+}
+
+extern "C" int gen_rad_router_ernie_topk_scatter(const RadArgs* a, RadStream stream) {
+    if (!a || a->n_t < 8) return RAD_E_INVAL;
+    const auto &lg = a->t[0], &bias = a->t[1], &sc = a->t[2], &ids = a->t[3], &w = a->t[4];
+    const RadTensor *sorted = &a->t[5], *off = &a->t[6], *cnt = &a->t[7];
+    const RadTensor* inv = a->n_t > 8 ? gen_opt(a, 8) : nullptr;
+    const long ne = gen_geti_or(a, "n_expert", 0), k = gen_geti_or(a, "top_k", 0);
+    const long nl = gen_geti_or(a, "n_local", ne), base = gen_geti_or(a, "expert_base", 0);
+    if (lg.dtype != RAD_F32 || bias.dtype != RAD_F32 || sc.dtype != RAD_F32 ||
+        ids.dtype != RAD_I32 || w.dtype != RAD_F32 || sorted->dtype != RAD_I32 ||
+        off->dtype != RAD_I32 || cnt->dtype != RAD_I32 || (inv && inv->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+    if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !lg.data || !bias.data || !sc.data ||
+        !ids.data || !w.data || !sorted->data || !off->data || !cnt->data || lg.rank != 2 ||
+        lg.shape[0] < 1 || lg.shape[1] != 2 * ne || bias.rank != 1 || bias.shape[0] != ne ||
+        sc.rank != 1 || sc.shape[0] != ne || ids.rank != 2 || w.rank != 2 ||
+        ids.shape[0] != lg.shape[0] || w.shape[0] != lg.shape[0] || ids.shape[1] != k ||
+        w.shape[1] != k || lg.stride[1] != 1 || ids.stride[1] != 1 || w.stride[1] != 1 ||
+        lg.stride[0] < 2 * ne || ids.stride[0] < k || w.stride[0] < k || bias.stride[0] < 1 ||
+        sc.stride[0] < 1)
+        return RAD_E_SHAPE;
+    const long m = lg.shape[0], T = m * k;
+    if (T > (long)kScatterSmall || nl < 1 || nl > ne || base < 0 || base + nl > ne ||
+        !gen_contig(sorted) || !gen_contig(off) || !gen_contig(cnt) || gen_numel(sorted) < T ||
+        gen_numel(off) < nl + 1 || gen_numel(cnt) < nl ||
+        (inv && (!gen_contig(inv) || gen_numel(inv) < T)))
+        return RAD_E_SHAPE;
+    Protect prot;
+    const int prc = protect_of(a, nl, &prot);
+    if (prc != RAD_OK) return prc;
+    const int norm = (int)(gen_geti_or(a, "norm", 0) != 0);
+    const int nw = m <= 8 ? 8 : m <= 16 ? 16 : 32;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0;
+    if (m == 1) {
+#define GEN_REBS(INV)                                                                              \
+    return GEN_EMIT(stream,                                                                        \
+                    (chain ? router_ernie_block_scatter_kernel<INV, r4dchain>                      \
+                           : router_ernie_block_scatter_kernel<INV, GenUnchained>),                \
+                    dim3(1), dim3(256), 0, (const float*)lg.data, (const float*)bias.data,         \
+                    (const float*)sc.data, (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, \
+                    (int32_t*)off->data, (int32_t*)cnt->data,                                      \
+                    inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
+                    sc.stride[0], ids.stride[0], w.stride[0], (int)ne, (int)nl, (int)k, norm,      \
+                    (int)base, prot)
+        if (inv) GEN_REBS(true);
+        GEN_REBS(false);
+#undef GEN_REBS
+    }
+#define GEN_RES_I(OWN, NW, INV)                                                                    \
+    return GEN_EMIT(stream,                                                                        \
+                    (chain ? router_ernie_scatter_kernel<OWN, NW, INV, r4dchain>                   \
+                           : router_ernie_scatter_kernel<OWN, NW, INV, GenUnchained>),             \
+                    dim3(1), dim3((NW) * 32), 0, (const float*)lg.data, (const float*)bias.data,   \
+                    (const float*)sc.data, (int*)ids.data, (float*)w.data, (int32_t*)sorted->data, \
+                    (int32_t*)off->data, (int32_t*)cnt->data,                                      \
+                    inv ? (int32_t*)inv->data : (int32_t*)nullptr, lg.stride[0], bias.stride[0],   \
+                    sc.stride[0], ids.stride[0], w.stride[0], (int)m, (int)ne, (int)nl, (int)k,    \
+                    norm, (int)base, prot)
+#define GEN_RES(OWN, NW)                                                                           \
+    do {                                                                                           \
+        if (inv) GEN_RES_I(OWN, NW, true);                                                         \
+        GEN_RES_I(OWN, NW, false);                                                                 \
+    } while (0)
+    if (ne <= 9 * 32) {
+        if (nw == 8) GEN_RES(9, 8u);
+        if (nw == 16) GEN_RES(9, 16u);
+        GEN_RES(9, 32u);
+    }
+    if (nw == 8) GEN_RES(16, 8u);
+    if (nw == 16) GEN_RES(16, 16u);
+    GEN_RES(16, 32u);
+#undef GEN_RES
+#undef GEN_RES_I
 }
 
 extern "C" int gen_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream stream) {

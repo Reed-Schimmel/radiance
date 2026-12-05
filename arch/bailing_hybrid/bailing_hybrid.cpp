@@ -199,6 +199,16 @@ struct LingMla {
         rad_buf q_lat = 0;    /* [T, heads, latent] */
         rad_buf gate = 0;     /* [T, heads] */
         rad_buf attn = 0;     /* [T, heads, latent] */
+        /* Decompressed prefill buffers: padded query, fixed scratch page (expand output, read as
+         * a paged cache over its own identity page table), f32 O/m/l running table + one block
+         * partial, per-slot block extent, and the [T, heads, 256] combine output sliced to 128. */
+        rad_buf q_padded = 0;   /* [T, heads, 256] */
+        rad_buf scratch = 0;    /* [slots * rows/block, heads, block, 512] bf16, page first */
+        rad_buf mla_pages = 0;  /* [slots, slots * rows/block] i32, the scratch's table */
+        rad_buf mla_run = 0;    /* [T, heads, 258] f32, the O/m/l running table */
+        rad_buf mla_blk = 0;    /* [T, heads, 258] f32, one block partial */
+        rad_buf mla_extent = 0; /* [slots] i32, the per-slot block extent */
+        rad_buf mla_out = 0;    /* [T, heads, 256] bf16, combine output before gate+slice */
         ActQ value{};       /* [T, heads * v] */
         rad_buf out = 0;
     };
@@ -213,9 +223,20 @@ struct LingMla {
     rad_weight kv_gain = 0, qa_gain = 0, kv_b = 0;
     rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0,
            op_absorb = 0, op_attn = 0, op_expand = 0, op_ar = 0;
+    /* Decompressed prefill ops (M >= 64 path); absorbed path keeps M < 64 and backends without
+     * the decompressed ops. Partial row is declared twice: causal chunk (1) and non-causal
+     * history blocks (0). */
+    bool prefill_decomp = false;
+    rad_op op_q_pack = 0, op_expand_rows = 0, op_attn_partial_causal = 0,
+           op_attn_partial_noncausal = 0, op_expand_paged = 0, op_partial_merge = 0,
+           op_combine = 0, op_gate_slice = 0;
     int64_t block = 0;
+    int64_t slots = 0;  /* prefill sequence slots, g.max_seqs when prefill_decomp is enabled */
 
     static constexpr int64_t kBlock = 16;
+    /* Fixed scratch page row count and prefill sequence cap; shared by declare and step. */
+    static constexpr int64_t kScratchRows = 8192;
+    static constexpr int64_t kMaxPrefillSeq = 4;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& shape, int l,
                 const Wire& wire, const char* pre, rad_kvgroup group) {
@@ -359,6 +380,133 @@ struct LingMla {
                             "its ops are declared at %lld\n", (long long)block, (long long)kBlock);
             return RAD_E_INVAL;
         }
+        /* Decompressed prefill ops (M >= 64): enabled only when a loaded kernel library declares
+         * and resolves all seven ops and the deployment fits within kMaxPrefillSeq / kScratchRows.
+         * Backends without these ops (libr3d, libhalo, libref) or higher concurrency deployments
+         * keep the stock absorbed mla_attn_paged path. */
+        prefill_decomp = false;
+        const bool can_decomp =
+            heads >= 1 && heads <= 64 && s.latent == 512 && s.rope == 64 && s.nope == 128 &&
+            s.v_dim == 128 && block == kBlock && g.max_seqs > 0 && g.max_seqs <= kMaxPrefillSeq &&
+            g.max_tok > 0 && g.max_tok <= kScratchRows &&
+            rad_op_declared(b, "mla_q_pack") && rad_op_declared(b, "mla_expand_rows") &&
+            rad_op_declared(b, "mla_expand_paged") && rad_op_declared(b, "attn_partial") &&
+            rad_op_declared(b, "attn_partial_merge") && rad_op_declared(b, "attn_combine") &&
+            rad_op_declared(b, "mla_gate_slice");
+        if (can_decomp) {
+            const int64_t pages_slot = kScratchRows / kBlock;
+            slots = g.max_seqs;
+            const int64_t worst_off =
+                g.max_ctx > 0 ? ((g.max_ctx + kScratchRows - 1) / kScratchRows - 1) * kScratchRows : 0;
+            const double scale = 1.0 / std::sqrt((double)qw);
+            auto resolved = [&](rad_op h) { return h && rad_op_resolved(b, h); };
+
+            op_q_pack = RAD_OP(b, "mla_q_pack",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", heads),
+                                          RAD_STR("dtype", "bf16")),
+                               RAD_NOWEIGHTS);
+            if (resolved(op_q_pack))
+                op_expand_rows = RAD_OP(b, "mla_expand_rows",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                   RAD_INT("heads", heads),
+                                                   RAD_INT("latent_dim", s.latent),
+                                                   RAD_INT("rope_dim", s.rope),
+                                                   RAD_INT("block_size", kBlock),
+                                                   RAD_INT("n_seq", slots),
+                                                   RAD_INT("slots", slots),
+                                                   RAD_STR("dtype", "bf16")),
+                                        RAD_WEIGHTS(kv_b));
+            if (resolved(op_expand_rows))
+                op_attn_partial_causal = RAD_OP(b, "attn_partial",
+                                                RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                           RAD_INT("heads", heads),
+                                                           RAD_INT("head_dim", 256),
+                                                           RAD_INT("block_size", kBlock),
+                                                           RAD_INT("n_seq", slots),
+                                                           RAD_INT("causal", 1),
+                                                           RAD_F64("scale", scale),
+                                                           RAD_STR("dtype", "bf16")),
+                                                RAD_NOWEIGHTS);
+            if (resolved(op_attn_partial_causal))
+                op_attn_partial_noncausal = RAD_OP(b, "attn_partial",
+                                                   RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                              RAD_INT("heads", heads),
+                                                              RAD_INT("head_dim", 256),
+                                                              RAD_INT("block_size", kBlock),
+                                                              RAD_INT("n_seq", slots),
+                                                              RAD_INT("causal", 0),
+                                                              RAD_F64("scale", scale),
+                                                              RAD_STR("dtype", "bf16")),
+                                                   RAD_NOWEIGHTS);
+            if (resolved(op_attn_partial_noncausal))
+                op_expand_paged = RAD_OP(b, "mla_expand_paged",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                    RAD_INT("heads", heads),
+                                                    RAD_INT("latent_dim", s.latent),
+                                                    RAD_INT("rope_dim", s.rope),
+                                                    RAD_INT("block_size", kBlock),
+                                                    RAD_INT("offset", worst_off),
+                                                    RAD_INT("n_seq", slots),
+                                                    RAD_INT("slots", slots),
+                                                    RAD_STR("dtype", "bf16")),
+                                         RAD_WEIGHTS(kv_b));
+            if (resolved(op_expand_paged))
+                op_partial_merge = RAD_OP(b, "attn_partial_merge",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                     RAD_INT("heads", heads),
+                                                     RAD_INT("head_dim", 256),
+                                                     RAD_STR("dtype", "f32")),
+                                          RAD_NOWEIGHTS);
+            if (resolved(op_partial_merge))
+                op_combine = RAD_OP(b, "attn_combine",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                               RAD_INT("heads", heads),
+                                               RAD_INT("head_dim", 256),
+                                               RAD_STR("dtype", "bf16")),
+                                    RAD_NOWEIGHTS);
+            if (resolved(op_combine))
+                op_gate_slice = RAD_OP(b, "mla_gate_slice",
+                                       RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                  RAD_INT("heads", heads),
+                                                  RAD_INT("in_dim", 256),
+                                                  RAD_STR("dtype", "bf16")),
+                                       RAD_NOWEIGHTS);
+
+            prefill_decomp =
+                resolved(op_q_pack) && resolved(op_expand_rows) &&
+                resolved(op_attn_partial_causal) && resolved(op_attn_partial_noncausal) &&
+                resolved(op_expand_paged) && resolved(op_partial_merge) &&
+                resolved(op_combine) && resolved(op_gate_slice);
+            if (prefill_decomp) {
+                w.q_padded = decl_b(b, nm.f("blk.%d.mla_q_padded", l), RAD_BF16,
+                                    { g.max_tok, heads, 256 });
+                w.scratch = decl_b(b, nm.f("blk.%d.mla_scratch", l), RAD_BF16,
+                                   { slots * pages_slot, heads, kBlock, 512 });
+                w.mla_pages = decl_b(b, nm.f("blk.%d.mla_pages", l), RAD_I32,
+                                     { slots, slots * pages_slot });
+                w.mla_run = decl_b(b, nm.f("blk.%d.mla_run", l), RAD_F32,
+                                   { g.max_tok, heads, 258 });
+                w.mla_blk = decl_b(b, nm.f("blk.%d.mla_blk", l), RAD_F32,
+                                   { g.max_tok, heads, 258 });
+                w.mla_extent = decl_b(b, nm.f("blk.%d.mla_extent", l), RAD_I32, { slots });
+                w.mla_out = decl_b(b, nm.f("blk.%d.mla_out", l), RAD_BF16,
+                                   { g.max_tok, heads, 256 });
+                rw(b, op_q_pack, { w.q_nope, w.q_rope }, { w.q_padded });
+                rw(b, op_expand_rows, { w.row }, { w.scratch, w.mla_pages });
+                rw(b, op_attn_partial_causal, { w.q_padded, w.scratch, w.mla_pages }, { w.mla_run });
+                rw(b, op_attn_partial_noncausal,
+                   { w.q_padded, w.scratch, w.mla_pages, w.mla_extent }, { w.mla_blk });
+                rw(b, op_expand_paged, {}, { w.scratch, w.mla_extent });
+                rw(b, op_partial_merge, { w.mla_run, w.mla_blk }, { w.mla_run });
+                rw(b, op_combine, { w.mla_run }, { w.mla_out });
+                rw(b, op_gate_slice, { w.mla_out, w.gate }, { w.value.x });
+            } else {
+                op_q_pack = op_expand_rows = op_attn_partial_causal =
+                    op_attn_partial_noncausal = op_expand_paged = op_partial_merge =
+                    op_combine = op_gate_slice = 0;
+                slots = 0;
+            }
+        }
         const char* on = nm.f("blk.%d.attn_output", l);
         RAD_ARCH_TRY(output.probe(b, nm, g, on, { ck("%s.dense.weight", "blk.%d.attn_output.weight") }));
         /* As the KDA out projection's input (LingKda::declare). */
@@ -394,12 +542,56 @@ struct LingMla {
         RAD_ISSUE_N(c, op_k_rope, T, bcol(w.row, s.latent, s.rope, T), pos);
         RAD_ISSUE_N(c, op_store, T, bcol(w.row, 0, cw / 2, T), bcol(w.row, cw / 2, cw / 2, T),
                     praw(kb->slot_mapping, RAD_I32, T), kv_cache(kv, layer));
-        RAD_ISSUE_N(c, op_absorb, T, brows(w.q_nope, T), RAD_W(kv_b), brows(w.q_lat, T));
-        RAD_ISSUE_N(c, op_attn, T, brows(w.q_lat, T), brows(w.q_rope, T), kv_cache(kv, layer),
-                    praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch),
-                    praw(kb->seqused, RAD_I32, S), praw(batch->cu_seqlens, RAD_I32, S + 1),
-                    brows(w.gate, T), brows(w.attn, T));
-        RAD_ISSUE_N(c, op_expand, T, brows(w.attn, T), RAD_W(kv_b), brows(w.value.x, T));
+        if (prefill_decomp && batch->phase != RAD_PHASE_DECODE && batch->n_spec == 0 &&
+            !batch->spec_parent && batch->q_lens && (batch->max_ctx_len <= 0 || batch->ctx_lens) &&
+            T >= 64) {
+            /* Decompressed prefill path (M >= 64): pack query, expand the chunk's own rows into
+             * per-sequence slots (writing the scratch identity page table), run causal partial
+             * over the chunk, then walk history in bounded kScratchRows blocks (expand from
+             * latent cache, non-causal partial, incremental merge), combine to [T, heads, 256],
+             * and gate+slice to [T, heads, 128]. */
+            const int64_t P = slots * (kScratchRows / kBlock);
+            RAD_ISSUE_N(c, op_q_pack, T, brows(w.q_nope, T), brows(w.q_rope, T),
+                        brows(w.q_padded, T));
+            RAD_ISSUE_N(c, op_expand_rows, T, bcol(w.row, 0, s.latent + s.rope, T), RAD_W(kv_b),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.scratch, P),
+                        brows(w.mla_pages, S));
+            RAD_ISSUE_N(c, op_attn_partial_causal, T, brows(w.q_padded, T), brows(w.scratch, P),
+                        brows(w.mla_pages, S), praw(batch->q_lens, RAD_I32, S),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1), brows(w.mla_run, T));
+            const int64_t cap = kb->block_table_pitch > 0 ? kb->block_table_pitch * block : 0;
+            const int64_t raw_hist = batch->max_ctx_len > 0 ? (int64_t)batch->max_ctx_len : 0;
+            const int64_t hist = cap > 0 ? std::min<int64_t>(raw_hist, cap) : raw_hist;
+            const int64_t nblocks = (hist + kScratchRows - 1) / kScratchRows;
+            for (int64_t blk = nblocks - 1; blk >= 0; --blk) {
+                const int64_t rows = std::min<int64_t>(kScratchRows, hist - blk * kScratchRows);
+                /* The block start and the rows ride one host i32 pair: the engine's issue
+                 * geometry collapses the M range to the band's high, so the launcher takes the
+                 * rows from the operand, as it takes the offset. */
+                const int32_t block_arg[2] = { (int32_t)(blk * kScratchRows), (int32_t)rows };
+                RAD_ISSUE_N(c, op_expand_paged, rows, kv_cache(kv, layer),
+                            praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch),
+                            praw(batch->ctx_lens, RAD_I32, S), RAD_W(kv_b),
+                            brows(w.scratch, P), praw(&block_arg[0], RAD_I32, 2),
+                            brows(w.mla_extent, S));
+                RAD_ISSUE_N(c, op_attn_partial_noncausal, T, brows(w.q_padded, T),
+                            brows(w.scratch, P), brows(w.mla_pages, S),
+                            brows(w.mla_extent, S), praw(batch->cu_seqlens, RAD_I32, S + 1),
+                            brows(w.mla_blk, T));
+                RAD_ISSUE_N(c, op_partial_merge, T, brows(w.mla_run, T), brows(w.mla_blk, T));
+            }
+            RAD_ISSUE_N(c, op_combine, T, brows(w.mla_run, T), brows(w.mla_out, T));
+            RAD_ISSUE_N(c, op_gate_slice, T, brows(w.mla_out, T), brows(w.gate, T),
+                        brows(w.value.x, T));
+        } else {
+            /* The absorbed decode path (M<64): unchanged. */
+            RAD_ISSUE_N(c, op_absorb, T, brows(w.q_nope, T), RAD_W(kv_b), brows(w.q_lat, T));
+            RAD_ISSUE_N(c, op_attn, T, brows(w.q_lat, T), brows(w.q_rope, T), kv_cache(kv, layer),
+                        praw2(kb->block_table, RAD_I32, S, kb->block_table_pitch),
+                        praw(kb->seqused, RAD_I32, S), praw(batch->cu_seqlens, RAD_I32, S + 1),
+                        brows(w.gate, T), brows(w.attn, T));
+            RAD_ISSUE_N(c, op_expand, T, brows(w.attn, T), RAD_W(kv_b), brows(w.value.x, T));
+        }
         value_quant.step(c, T);
         output.step(c, w.value, w.out, T);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
@@ -1040,6 +1232,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              (long long)s.groups, (long long)s.topk_groups, m.have_mtp ? "enabled" : "not declared",
              !m.trunk_rot ? "unrotated"
              : m.trunk_g8 == RAD_I8_GROUP_WIDE ? "IQ8R (rotated int8)" : "rotated int8");
+    {
+        bool any_decomp = false;
+        int64_t mla_slots = 0;
+        for (const auto& lay : m.layers)
+            if (lay.mla && lay.attn.prefill_decomp) {
+                any_decomp = true;
+                mla_slots = lay.attn.slots;
+                break;
+            }
+        const int64_t mla_h = s.heads / world;
+        if (any_decomp) {
+            rad_note(b,
+                     "Ling-3.0 (bailing_hybrid): decompressed MLA prefill enabled (%lld slot(s) "
+                     "x %lld rows x %lld heads x 512 bf16 = %lld MiB/slot)",
+                     (long long)mla_slots, (long long)LingMla::kScratchRows, (long long)mla_h,
+                     (long long)(mla_h * LingMla::kScratchRows * 512 * 2 / (1 << 20)));
+        } else {
+            rad_note(b,
+                     "Ling-3.0 (bailing_hybrid): absorbed MLA prefill (decompressed path requires "
+                     "max-num-seqs <= %lld, max-tok <= %lld, and libr4d decompressed MLA ops)",
+                     (long long)LingMla::kMaxPrefillSeq, (long long)LingMla::kScratchRows);
+        }
+    }
     return RAD_OK;
 }
 

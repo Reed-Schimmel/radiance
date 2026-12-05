@@ -4,6 +4,7 @@ import { useMemo, useState, useSyncExternalStore } from "react"
 import { Bars, Empty, Panel, PartBar, PartLegend, type Part } from "@/components/bits"
 import { Chart, Legend, type Line, type Overlay } from "@/components/chart"
 import { Switch } from "@/components/ui/switch"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { Experts, Stats } from "@/lib/api"
 import { splitModel } from "@/lib/api"
 import { DASH, bytesParts, fBytes, fDur, fNum, fPct, fRate, fSig, fin } from "@/lib/format"
@@ -31,6 +32,34 @@ const BUSY = { seconds: 60, while: "busy" }
 // Measurements rather than rates (step time, acceptance, tokens per step, expert hits) exist only
 // where their kind of step ran; their points are joined across every gap, idle ones included.
 const JOIN_ALL = { seconds: 3600 }
+// Where conversation context went (/stats `kv_dropped`, a counter per place and reason; history's
+// drop* columns). The words are the viewer's, not the metric's: each band says what happened and
+// what it costs. The losses stack; an offload keeps the context, so it is a grey dashed line on its
+// own (Chart keeps a dashed line out of the stack). A drop because nothing could resume from it
+// (`dead`) is a band of its own whichever memory held it.
+const DROPS: Line[] = [
+  { key: "dropVram", label: "Evicted (accelerator)", color: 2,
+    help: "Cached context removed from accelerator memory to make room, with no copy kept in host memory. If its conversation continues, this part is processed again." },
+  { key: "dropDead", label: "Unusable, freed", color: 6,
+    help: "Cached context that could no longer be resumed: the saved state (snapshot) a request would restart from was gone, so keeping it only wasted memory. Freed for other conversations." },
+  { key: "dropHost", label: "Evicted (host)", color: 4,
+    help: "Context that had been moved to host memory and was then removed from there too (host cache full, or unused too long). Its conversation will process it again." },
+  { key: "dropRun", label: "Preempted", color: 3,
+    help: "A running request was paused because memory ran out while it grew, and what it had computed could not be kept in the cache. It resumes later and processes all of it again. (When the cache keeps it, nothing is counted here.)" },
+  { key: "dropHit", label: "Recomputed", color: 7,
+    help: "Prompt tokens still in the cache that had to be processed again, because the request could only resume from an earlier saved state (snapshot)." },
+  { key: "dropToHost", label: "Offloaded (kept)", dash: true,
+    help: "Moved from accelerator memory to host memory to make room. Not a loss: if the conversation continues, it is copied back instead of being processed again." },
+]
+const LOSSES = DROPS.filter((d) => !d.dash)
+// Saved states given up a second, by reason (history's snap* columns).
+const SNAP_DROPS: Line[] = [
+  { key: "snapRet", label: "Retention policy", color: 1, help: "Older saved states of a conversation released by the retention policy so newer ones can stay; it still resumes from its latest one." },
+  { key: "snapFull", label: "Store full", color: 2, help: "The snapshot store was full, so the least recently used saved state made room for a new one. Its conversation resumes from an earlier point, or from the start." },
+  { key: "snapTtl", label: "Expired", color: 3, help: "Not used within the cache's time-to-live (prefix-cache-ttl)." },
+  { key: "snapRel", label: "Deleted by a client", color: 4, help: "A client released the conversation (DELETE /sessions)." },
+  { key: "snapDead", label: "No longer reachable", color: 6, help: "The cached context this saved state would resume was already evicted, so nothing could ever resume from it. Released to free the slot." },
+]
 const METRICS: Metric[] = [
   { id: "decode", kinds: "chat", label: "Decode", unit: "tok/s", show: (s) => [fin(s.decode_tps) ? fTps(s.decode_tps) : DASH], lines: one("decode", "tokens a second"), fmt: fTps, joinGap: BUSY },
   { id: "step", kinds: "chat", label: "Step", unit: "ms",
@@ -71,6 +100,16 @@ const METRICS: Metric[] = [
       + ((s.kv_tokens_max ?? 0) > (s.kv_tokens_total ?? 0) ? " · up to " + fNum(s.kv_tokens_max) : "")],
     lines: [{ key: "kvTokUsed", label: "in use", color: 1 }, { key: "kvTokCap", label: "capacity now", color: 2, dash: true }, { key: "kvTokMax", label: "capacity if all flexible space is used", color: 5, dash: true }],
     fmt: (v) => fNum(v), integer: true },
+  // Context the server gave up, tokens a second (the section at the page's foot explains each band).
+  // The figure is what was lost; an offload loses nothing and is named apart.
+  { id: "drops", kinds: "chat", label: "KV dropped", unit: "tok/s",
+    show: (_s, h) => {
+      const v = (k: string) => h.last(k) ?? 0
+      const moved = v("dropToHost")
+      return [h.has("dropVram") ? fTps(LOSSES.reduce((a, l) => a + v(l.key), 0)) : DASH,
+        moved > 0 ? fTps(moved) + " tok/s offloaded" : ""]
+    },
+    lines: DROPS, fmt: fTps, stack: true },
   { id: "hit", kinds: "chat", label: "Prefix cache hits", unit: "%", show: (s) => [fin(s.prefix_hit_rate) ? fPct(s.prefix_hit_rate) : DASH], lines: one("hit", "of prompt tokens"), fmt: fPc, max: 1 },
   { id: "accept", kinds: "chat", label: "Acceptance", unit: "%", draft: true, show: (_s, h) => [fPct(h.last("accept"))], lines: one("accept", "of drafted tokens"), fmt: fPc, max: 1, joinGap: JOIN_ALL },
   { id: "tok", kinds: "chat", label: "Tokens per step", draft: true, show: (_s, h) => { const v = h.last("tokStep"); return [fin(v) ? v.toFixed(2) : DASH] }, lines: one("tokStep", "tokens"), fmt: (v) => v.toFixed(2), tight: true, joinGap: JOIN_ALL },
@@ -220,9 +259,86 @@ export function Performance({ scope, kind, slots, noun, model, cards }: { scope:
         </div>
       )}
       {ex && <ExpertsPanel ex={ex} h={h} version={scope.version} range={range} />}
+      {kind === "chat" && <DropsSection s={s} h={h} version={scope.version} range={range} />}
     </div>
   )
 }
+
+/** Each band's swatch, name and what it means: the chart's legend, readable by someone who has never
+ * seen the metrics. */
+// The rows of the totals table: what happened, from which counters, and (for evictions) the reason
+// the server gave, in the viewer's words. `dead` is its own row, so the evictions leave it out.
+const REASON: Record<string, string> = {
+  pressure: "To make room", reserve: "Keeping headroom free", ttl: "Expired (unused too long)",
+  release: "Deleted by a client", reset: "Cache reset",
+}
+interface Total { label: string; tokens: number; parts: [string, number][] }
+function totals(kd: Record<string, Record<string, number>>): Total[] {
+  const at = (from: string, why: string) => kd[from]?.[why] ?? 0
+  const reasons = (from: string): [string, number][] =>
+    Object.keys(REASON).map((w): [string, number] => [REASON[w], at(from, w)]).filter(([, v]) => v > 0)
+  const row = (label: string, parts: [string, number][], one = false): Total =>
+    ({ label, tokens: parts.reduce((a, [, v]) => a + v, 0), parts: one ? [] : parts })
+  return [
+    row("Evicted (accelerator)", reasons("vram")),
+    row("Unusable, freed", [["Accelerator", at("vram", "dead")], ["Host", at("host", "dead")]].filter(([, v]) => (v as number) > 0) as [string, number][]),
+    row("Evicted (host)", reasons("host")),
+    row("Preempted", [["", at("running", "preempt")]], true),
+    row("Recomputed", [["", at("hit", "no_snapshot")]], true),
+    row("Offloaded (kept)", Object.keys(kd.vram_to_host ?? {}).map((w): [string, number] => [REASON[w] ?? "Other", at("vram_to_host", w)]).filter(([, v]) => v > 0)),
+  ].filter((r) => r.tokens > 0)
+}
+
+/** The foot of the page: the context the server gave up, over time and since the model started, and
+ * the saved states it gave up. Absent until something was. */
+function DropsSection({ s, h, version, range }: { s: Stats | null; h: Series; version: number; range: number }) {
+  const rows = totals(s?.kv_dropped ?? {})
+  const charted = DROPS.some((l) => (h.col(l.key) ?? []).some((v) => (v ?? 0) > 0))
+  const snapTotal = Object.values(s?.snapshots_dropped ?? {}).reduce((a, v) => a + v, 0)
+  const snaps = SNAP_DROPS.filter((l) => (h.col(l.key) ?? []).some((v) => (v ?? 0) > 0) || (s?.snapshots_dropped?.[SNAP_FIELD[l.key]] ?? 0) > 0)
+  if (!rows.length && !charted && !snapTotal) return null
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Panel title="KV dropped since start" description="Tokens, by cause" flush>
+          {rows.length > 0 ? (
+            <Table>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="pl-4">What happened</TableHead>
+                  <TableHead className="pr-4 text-right">Tokens</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.flatMap((r) => [
+                  <TableRow key={r.label}>
+                    <TableCell className="pl-4 font-medium">{r.label}</TableCell>
+                    <TableCell className="num pr-4 text-right font-medium">{fNum(r.tokens)}</TableCell>
+                  </TableRow>,
+                  ...r.parts.map(([why, v]) => (
+                    <TableRow key={r.label + why} className="text-muted-foreground">
+                      <TableCell className="pl-8 text-xs">{why}</TableCell>
+                      <TableCell className="num pr-4 text-right text-xs">{fNum(v)}</TableCell>
+                    </TableRow>
+                  )),
+                ])}
+              </TableBody>
+            </Table>
+          ) : <Empty className="mx-4">Nothing dropped yet</Empty>}
+        </Panel>
+        {snapTotal > 0 && (
+          <Panel title="Snapshots dropped" description={`Saved states a conversation resumes from, a second. ${fNum(snapTotal)} since start.`}>
+            <div className="flex flex-col gap-3">
+              <Chart data={h} version={version} lines={snaps} range={range} fmt={(v) => fSig(v) + " /s"} stack height={150} />
+              <Legend lines={snaps} />
+            </div>
+          </Panel>
+        )}
+      </div>
+    </div>
+  )
+}
+const SNAP_FIELD: Record<string, string> = { snapRet: "retention", snapFull: "store_full", snapTtl: "ttl", snapRel: "release", snapDead: "dead" }
 
 /** The hardware tiles, one line a card; a tile no card of the model reports a figure for is left out. */
 function HardwarePanels({ data, version, cards, range }: { data: Series; version: number; cards: number[]; range: number }) {

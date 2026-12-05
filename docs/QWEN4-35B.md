@@ -64,3 +64,19 @@ build/bin/rad-convert "$CHECKPOINT" --reuse qwen4-35b-a3b-iq8r.rad \
 ```
 
 A pre-built container is published at [StillDeadcode/qwen4-35b-a3b-iq8r-rtn](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn).
+
+## Calibrated community builds
+
+GPTQ-calibrated containers built with this pipeline, with the MTP block and vision encoder kept:
+
+- [davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4](https://huggingface.co/davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4)
+- [davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4](https://huggingface.co/davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ4R-V4)
+- [davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R](https://huggingface.co/davetha/Qwen4-35B-A3B-Uncensored-Radiance-IQ8R)
+
+On one R9700 at tp 1, the IQ4R-V4 build decoded fastest with MTP depth 2. Mean decode over a BetterBench quick run, in tokens per second:
+
+| `num-speculative-tokens` | 0 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|
+| Decode (tok/s) | 138 | 215 | 204 | 192 | 173 |
+
+Set `num-speculative-tokens: 2` for this model rather than leaving it at `auto`.

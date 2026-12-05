@@ -681,14 +681,12 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
             RAD_ARCH_TRY(rad_op_writes(b, op_attn_gq, wr, 3));
         }
     }
-    /* Dense fused attn + gate + FWHT-128 quant: only when the device library serves full-range
-     * dense fused attention (libv20 registers attn_paged_quant_i8 beside it; libr4d's
-     * attn_paged_gate_had_quant is sparse/q_len=1 only and would leave fatal device holes on
-     * dense gqa=6 block_size=16 prefill). */
+    /* Dense fused attn + gate + FWHT-128 quant: probed optionally so libraries that only serve
+     * sparse/q_len=1 rows (or lack this geometry) decline cleanly without leaving fatal device
+     * holes and fall back to op_attn + op_gq. */
     if (op_attn && !(qsa_sel && qsa_sequ) && !g.w_bf16 && w.attn.q8_rot &&
-        w.attn.cg() == RAD_SCALE_GROUP && rad_op_declared(b, "attn_paged_gate_had_quant") &&
-        rad_op_declared(b, "attn_paged_quant_i8")) {
-        op_attn_gq_dense = RAD_OP(b, "attn_paged_gate_had_quant",
+        w.attn.cg() == RAD_SCALE_GROUP && rad_op_declared(b, "attn_paged_gate_had_quant")) {
+        op_attn_gq_dense = RAD_OP_OPT(b, "attn_paged_gate_had_quant",
                             RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
                                        RAD_INT("head_dim", g.head_dim),
                                        RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),

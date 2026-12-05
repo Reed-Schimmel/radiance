@@ -8,8 +8,9 @@
  *   issues it only where a loaded library declares it (fuse_clamped, rad_op_declared), for a clamped
  *   gate (not `swiglu_step`) feeding a rotated int8 pair, so loading this plugin changes no other
  *   model's graph today.
- * - Device rows for the generic `mla_attn` at `kv_dtype` `i8` (glm_mla.hip), which no libr4d row
- *   serves.
+ * - Device rows for the generic `mla_attn` at `kv_dtype` `i8` and `i6r` (glm_mla.hip), which no
+ *   libr4d row serves: an int8 latent cache, and the rotated int6 cache of abi/rad_kv_i4r.h
+ *   (two 256-wide signed-Hadamard halves at 6 bits, 388-byte rows at latent 512).
  *
  * The schema, the row, the argument reader, the operand shapes and the declared chain are here and
  * in glm.cpp; the device launch is glm.hip and the host reference ref_glm.cpp.
@@ -23,7 +24,7 @@
 /* RAD_GLM_N_OPS: the ops this plugin defines (their schemas). RAD_GLM_N_DEV: its device rows, which
  * also serve ops others define (mla_attn, whose schema is libref's and libr4d's); RAD_GLM_N_REF: its
  * host reference rows, for its own ops only (libref is mla_attn's reference). */
-enum { RAD_GLM_N_OPS = 1, RAD_GLM_N_DEV = 2, RAD_GLM_N_REF = 1 };
+enum { RAD_GLM_N_OPS = 1, RAD_GLM_N_DEV = 3, RAD_GLM_N_REF = 1 };
 
 /* swiglu_clamped_had_quant_i8g's resolved call. Strides in elements. */
 struct RadGlmSwigluQuantCall {
@@ -47,12 +48,15 @@ int rad_glm_swiglu_quant_shape(const RadParam* p, int n_p, int operand, RadOpdDe
 int rad_glm_swiglu_quant_replaces(const RadParam* p, int n_p, uint64_t present, int step,
                                   RadFuseStep* out);
 
-/* mla_attn at kv_dtype i8 (glm_mla.hip): the row for an op libref and libr4d define. */
+/* mla_attn at kv_dtype i8 and i6r (glm_mla.hip): rows for an op libref and libr4d define. */
 RadKernelInfo rad_glm_mla_i8_row(RadLaunchFn launch, RadScratchFn scratch);
+RadKernelInfo rad_glm_mla_i6r_row(RadLaunchFn launch, RadScratchFn scratch);
 
 int rad_ref_glm_swiglu_quant(const RadArgs* a, RadStream s);
 #ifdef RAD_GLM_WITH_DEVICE
 extern "C" int rad_glm_swiglu_quant_launch(const RadArgs* a, RadStream s);
 extern "C" int rad_glm_mla_i8_launch(const RadArgs* a, RadStream s);
 extern "C" int64_t rad_glm_mla_i8_scratch(const RadArgs* a);
+extern "C" int rad_glm_mla_i6r_launch(const RadArgs* a, RadStream s);
+extern "C" int64_t rad_glm_mla_i6r_scratch(const RadArgs* a);
 #endif

@@ -31,6 +31,7 @@
  */
 #include "avx_vec.h"
 #include "avx_common.h"
+#include "avx_isa.h"
 
 #include <algorithm>
 #include <vector>
@@ -1343,6 +1344,60 @@ AVX_KERNEL(kv_store) {
         kv_scatter<0>(k, v, sm, kv, kvv, M, kv_heads, head_dim, block_size, ks_.rs, ks_.hs, ks_.ds,
                       vs_.rs, vs_.hs, vs_.ds, ks, vs);
     return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ rmsnorm_kv_store */
+/* The normalized latent store (libref/ref_attn.cpp, ref_rmsnorm_kv_store): rmsnorm into y through
+ * the level's own row kernel, then kv_store of y's two halves through the level's own store. Both
+ * are the calls the unfused pair makes, so y and the cache bytes are unchanged. */
+AVX_KERNEL(rmsnorm_kv_store) {
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), hd = p_int(a, "head_dim", 0);
+    const int64_t kvh = p_int(a, "n_head_kv", 1);
+    const int64_t M = a->t[2].rank >= 1 ? a->t[2].shape[0] : 0;
+    if (n <= 0 || hd <= 0 || kvh <= 0 || n != 2 * hd * kvh || M <= 0) return RAD_E_SHAPE;
+    if (!a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[3].data || !a->t[4].data)
+        return RAD_E_INVAL;
+
+    const RadParam np[] = { RAD_INT("M", M), RAD_INT("n", n),
+                            RAD_F64("eps", p_f32(a, "eps", 1e-6f)),
+                            RAD_F64("wadd", p_f32(a, "wadd", 0.0f)),
+                            RAD_STR("dtype", p_str(a, "dtype", "bf16")) };
+    const RadTensor nt[] = { a->t[0], a->t[1], a->t[2] };
+    RadArgs na{};
+    na.t = nt;
+    na.n_t = 3;
+    na.p = np;
+    na.n_p = (int)(sizeof np / sizeof np[0]);
+    na.rank = a->rank;
+    na.world_size = a->world_size;
+    const int rc = avx_table_live()->rmsnorm(&na, nullptr);
+    if (rc < 0) return rc;
+
+    const RadTensor& y = a->t[2];
+    RadTensor k = y, v = y;
+    k.rank = v.rank = 2;
+    k.shape[0] = v.shape[0] = M;
+    k.shape[1] = v.shape[1] = kvh * hd;
+    k.stride[0] = v.stride[0] = y.stride[0];
+    k.stride[1] = v.stride[1] = 1;
+    v.data = (uint8_t*)y.data + rad_dtype_bytes(y.dtype, kvh * hd);
+
+    const RadParam sp[] = { RAD_INT("M", M), RAD_INT("head_dim", hd),
+                            RAD_INT("n_head_kv", kvh),
+                            RAD_INT("block_size", p_int(a, "block_size", 0)),
+                            RAD_STR("kv_dtype", p_str(a, "kv_dtype", "bf16")),
+                            RAD_F64("k_scale", p_f32(a, "k_scale", 1.0f)),
+                            RAD_F64("v_scale", p_f32(a, "v_scale", 1.0f)) };
+    const RadTensor st[] = { k, v, a->t[3], a->t[4] };
+    RadArgs sa{};
+    sa.t = st;
+    sa.n_t = 4;
+    sa.p = sp;
+    sa.n_p = (int)(sizeof sp / sizeof sp[0]);
+    sa.rank = a->rank;
+    sa.world_size = a->world_size;
+    return avx_table_live()->kv_store(&sa, nullptr);
 }
 
 /* ------------------------------------------------------------------ kv_store_streamed */

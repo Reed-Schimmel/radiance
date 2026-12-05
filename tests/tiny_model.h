@@ -250,6 +250,10 @@ struct Qwen35 {
     double  rotary = 0.5;                       /* partial_rotary_factor */
     int64_t lin_k_heads = 2, lin_v_heads = 4, lin_k_dim = 16, lin_v_dim = 16, conv = 4;
     float    branch = 0.5f, head = 2.0f;        /* see Gains */
+    /* The delta net's decay, exp(-exp(A_log) * softplus(a + dt_bias)) a token: the centres of
+     * A_log (spread +-1) and dt_bias (spread +-0.5). The defaults forget within a few tokens; a
+     * trained model's slow heads keep their state for hundreds (a_log -1, dt_bias -4 does). */
+    float    a_log = 1.0f, dt_bias = 1.0f;
     uint64_t seed = 1;
 };
 
@@ -306,9 +310,11 @@ inline bool write_qwen35(const std::string& dir, const Qwen35& s) {
             ts.push_back(linear(p + "linear_attn.in_proj_a.weight", s.lin_v_heads, H, r));
             ts.push_back(linear(p + "linear_attn.in_proj_b.weight", s.lin_v_heads, H, r));
             ts.push_back(noise(p + "linear_attn.conv1d.weight", { conv_dim, 1, s.conv }, r, 0.5f));
-            /* A_log = log(A) with A in [1, 8]; dt_bias around 1. */
-            ts.push_back(noise(p + "linear_attn.A_log", { s.lin_v_heads }, r, 1.0f, 1.0f, "F32"));
-            ts.push_back(noise(p + "linear_attn.dt_bias", { s.lin_v_heads }, r, 0.5f, 1.0f, "F32"));
+            /* A_log = log(A), A in [1, 8] and dt_bias around 1 by default (Qwen35::a_log). */
+            ts.push_back(noise(p + "linear_attn.A_log", { s.lin_v_heads }, r, 1.0f, s.a_log,
+                               "F32"));
+            ts.push_back(noise(p + "linear_attn.dt_bias", { s.lin_v_heads }, r, 0.5f, s.dt_bias,
+                               "F32"));
             /* A plain gated RMSNorm: the gain itself. */
             ts.push_back(noise(p + "linear_attn.norm.weight", { s.lin_v_dim }, r, 0.1f, 1.0f));
             ts.push_back(linear(p + "linear_attn.out_proj.weight", H, vdim, r, s.branch));

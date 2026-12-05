@@ -68,6 +68,11 @@ enum : uint8_t { kFenceAcquireSystem = 1, kFenceReleaseSystem = 2 };
 
 /* ------------------------------------------------------------------ test hooks */
 
+/* Enable or disable HSA command-processor queue profiling on all AQL streams (off by default
+ * so normal inference pays zero CP-profiler overhead; enabled by --profile, RADIANCE_AQL_STAMP,
+ * or RADIANCE_AQL_PROFILE=1). */
+void set_profiling_enabled(bool on);
+
 /* Whether the signal behind a rad_ride token could be handed out again now (tests/device_test.cpp). */
 bool ride_reusable(void* token);
 
@@ -111,6 +116,10 @@ int rad_aql_blit_copy(void* dst, const void* src, uint64_t bytes, void* stream, 
 int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
                         uint64_t width, uint64_t height, void* stream);
 int rad_aql_blit_fill(void* dst, int value, uint64_t bytes, void* stream);
+/* rad_memcpy_2d_cvt_async's kernels: `n` elements a row, a pair rad_cvt::pair_ok accepts, each
+ * side's base and pitch aligned to its own element. */
+int rad_aql_blit_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, const void* src, uint64_t spitch,
+                       int src_dtype, uint64_t n, uint64_t height, void* stream);
 /* rad_memcpy_ranges_async's kernel: `prefix` a multiple of 16, both bases 16-byte aligned. */
 int rad_aql_blit_ranges(void* dst, const void* src, uint64_t prefix, const RadCopyRange* ranges,
                         int n, void* stream);

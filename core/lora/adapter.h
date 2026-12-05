@@ -171,6 +171,7 @@ int compose_biases(const KeyMap& km, const std::vector<Strength>& ads,
 struct ComposeReport {
     int64_t modules = 0;             /* checkpoint modules the slot carries */
     int64_t exact = 0;               /* ... held exactly */
+    bool    scale_separable = false; /* true: pure LoRA, exact side-by-side (sum(r) <= max_rank) */
     double  worst_kept = 1.0;        /* lowest kept energy among the truncated */
     std::string worst_module;
     std::string over_rank; // First module whose structural rank bound exceeds the slot rank.
@@ -183,9 +184,14 @@ struct ComposeReport {
 struct Composite {
     int64_t rows = 0, K = 0, r = 0;
     std::vector<float> B, A;
+    std::vector<int16_t> rank_adapter;   /* [r]: adapter index when composed side-by-side */
     StTensor tA, tB;
     std::vector<StTensor> tPieces;   /* B's row ranges, one per piece of the module */
 };
+
+/* Fast pre-check (no tensor math): true when every placed module across `ads` is pure low-rank
+ * LoRA and the sum of ranks landing on every checkpoint module fits within `max_rank`. */
+bool can_separate_scales(const KeyMap& km, const std::vector<Strength>& ads, int max_rank);
 
 /* The sum of the adapters' deltas per checkpoint module, at most `max_rank` each. Unplaced
  * modules are reported, not refused, as UIs do. RAD_E_SHAPE when a module's shape disagrees with

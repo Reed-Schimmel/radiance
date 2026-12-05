@@ -106,15 +106,23 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     for (uint32_t m = 0; m < MT; ++m) fsum[m] = 0.0f;
     uint32_t nflush = 0;
 
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
-    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+    /* Rotate each tile's starting K block by rt % nkb so consecutive blocks (whose tile pitch is a
+     * multiple of 4 KiB at Qwen4-35B-A3B's 5-bit trunk shapes) hit all nkb unit offsets across
+     * DRAM channels. */
+    const uint32_t rot = rt % c.nkb;
+    auto kx = [&](uint32_t k) { const uint32_t r = k + rot; return r >= c.nkb ? r - c.nkb : r; };
+    const float rsq = tid < 16u * MT ? row_scale<F>(c, rt * 16u + red16_row(tid / MT)) : 1.0f;
+
+    typename D::Raw cur = D::fetch(c, rt, kx(wave), lane, wave < c.nkb), nxt;
+    for (uint32_t kq = wave; kq < c.nkb; kq += KW) {
+        const uint32_t kb = kx(kq);
+        if (kq + KW < c.nkb) nxt = D::fetch(c, rt, kx(kq + KW), lane, true);
         uint32_t xv[MT];
         float as[MT];
 #pragma unroll
         for (uint32_t m = 0; m < MT; ++m) {
-            xv[m] = *(const uint32_t*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane);
-            as[m] = XS[(size_t)m * xs_ld + kb];
+            xv[m] = ldg_dw((const uint32_t*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane));
+            as[m] = ldg_dw(XS + (size_t)m * xs_ld + kb);
         }
         uint32_t h[16][4];
         D::hashes(cur, c, h);
@@ -185,7 +193,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         float v = 0.0f;
 #pragma unroll
         for (uint32_t w = 0; w < KW; ++w) v += s_red[w][tid];
-        v *= row_scale<F>(c, rt * 16u + q);
+        v *= rsq;
         Y[(size_t)m * N + rt * 16u + q] = f32_to_bf16(v);
     }
     if (CH::on) halo_chain_done();
@@ -205,12 +213,18 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
     /* Under one f32 scale a row a unit's sums start biased and one fma folds them (BIAS); a bf16
      * scale a (row, 128) folds each converted sum with its row's scale. */
     constexpr bool BIAS = F::SC == kRowF32;
-    __shared__ __attribute__((aligned(16))) uint8_t s_tr[KW * kTrBytes];
-    __shared__ float s_red[KW][NT][8u * kWave];
+    /* Overlap the per-wave trellis staging tile (s_tr) with the epilogue reduction buffer (s_red),
+     * reducing KR token tiles at a time. At KW=4, NT=8 this cuts LDS from 42 KiB (1 block/WGP,
+     * 1 wave/SIMD) to 9.2 KiB (up to 7 blocks/WGP on gfx1151, VGPR-limited at 216 VGPRs). */
+    constexpr uint32_t KR = NT >= 2u ? 2u : 1u;
+    __shared__ __attribute__((aligned(16))) union {
+        uint8_t tr[KW * kTrBytes];
+        float red[KW][KR][8u * kWave];
+    } smem;
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     const Ctx c = c0;
-    uint8_t* const tr = s_tr + wave * kTrBytes;
+    uint8_t* const tr = smem.tr + wave * kTrBytes;
     const uint32_t rt = blockIdx.x, row0 = rt * 16u;
     const uint32_t m0 = blockIdx.y * 16u * NT;
     const uint32_t mg = M - m0 < 16u * NT ? M - m0 : 16u * NT;
@@ -232,9 +246,14 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         corr[j] = 0.0f;
     }
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, rt, wave, lane, wave < c.nkb), nxt;
-    for (uint32_t kb = wave; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) nxt = D::fetch(c, rt, kb + KW, lane, true);
+    /* Rotate K at decode/verify heights (M <= 64, where X fits L2) to spread DRAM channels; at
+     * prefill keep K aligned across blocks so X stays hot in L2. */
+    const uint32_t rot = M <= 64u ? (rt % c.nkb) : 0u;
+    auto kx = [&](uint32_t k) { const uint32_t r = k + rot; return r >= c.nkb ? r - c.nkb : r; };
+    typename D::Raw cur = D::fetch(c, rt, kx(wave), lane, wave < c.nkb), nxt;
+    for (uint32_t kq = wave; kq < c.nkb; kq += KW) {
+        const uint32_t kb = kx(kq);
+        if (kq + KW < c.nkb) nxt = D::fetch(c, rt, kx(kq + KW), lane, true);
         uint32_t w[16];
         D::rows(cur, c, 1.0f, w);
         /* the unit through the wave's LDS tile: row q's four bytes of each lane, then each lane's
@@ -260,13 +279,17 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) {
             if (j * 16u < mg) {
+                const float as = ldg_dw(XS + (size_t)tok[j] * xs_ld + kb);
+                const int8_t* const xj = xrow[j] + kb * kBlock;
+                v4i_t bcur = ldg_dw((const v4i_t*)xj);
                 v8i_t raw = v8i_t(BIAS ? kRbBias : 0);
 #pragma unroll
                 for (uint32_t ks = 0; ks < 8; ++ks) {
-                    const v4i_t b = *(const v4i_t*)(xrow[j] + kb * kBlock + ks * 16u);
-                    raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, b, raw, false);
+                    v4i_t bnxt;
+                    if (ks + 1u < 8u) bnxt = ldg_dw((const v4i_t*)(xj + (ks + 1u) * 16u));
+                    raw = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a[ks], true, bcur, raw, false);
+                    if (ks + 1u < 8u) bcur = bnxt;
                 }
-                const float as = XS[(size_t)tok[j] * xs_ld + kb];
                 if constexpr (BIAS) {
                     const float sb = sbw * as;
                     corr[j] += sb;
@@ -291,28 +314,41 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
         }
         cur = nxt;
     }
-#pragma unroll
-    for (uint32_t j = 0; j < NT; ++j)
-#pragma unroll
-        for (uint32_t t = 0; t < 8; ++t)
-            s_red[wave][j][t * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
-    __syncthreads();
+    const uint32_t h = lane >> 4;
+    float rs[8];
     if (wave == 0) {
-        const uint32_t h = lane >> 4;
-        float rs[8];
 #pragma unroll
         for (uint32_t t = 0; t < 8; ++t) rs[t] = row_scale<F>(c, row0 + 2u * t + h);
+    }
 #pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) {
-            const uint32_t tj = j * 16u + (lane & 15u);
-            if (tj >= mg) continue;
-            uint16_t* yr = Y + (size_t)(m0 + tj) * N + row0;
+    for (uint32_t j0 = 0; j0 < NT; j0 += KR) {
+        __syncthreads();
 #pragma unroll
-            for (uint32_t t = 0; t < 8; ++t) {
-                float a = 0.0f;
+        for (uint32_t dj = 0; dj < KR; ++dj) {
+            const uint32_t j = j0 + dj;
+            if (j < NT) {
 #pragma unroll
-                for (uint32_t w = 0; w < KW; ++w) a += s_red[w][j][t * kWave + lane];
-                yr[2u * t + h] = f32_to_bf16(a * rs[t]);
+                for (uint32_t t = 0; t < 8; ++t)
+                    smem.red[wave][dj][t * kWave + lane] = __builtin_fmaf(-kRbBiasF, corr[j], out[j][t]);
+            }
+        }
+        __syncthreads();
+        if (wave == 0) {
+#pragma unroll
+            for (uint32_t dj = 0; dj < KR; ++dj) {
+                const uint32_t j = j0 + dj;
+                if (j < NT) {
+                    const uint32_t tj = j * 16u + (lane & 15u);
+                    if (tj >= mg) continue;
+                    uint16_t* yr = Y + (size_t)(m0 + tj) * N + row0;
+#pragma unroll
+                    for (uint32_t t = 0; t < 8; ++t) {
+                        float a = 0.0f;
+#pragma unroll
+                        for (uint32_t w = 0; w < KW; ++w) a += smem.red[w][dj][t * kWave + lane];
+                        yr[2u * t + h] = f32_to_bf16(a * rs[t]);
+                    }
+                }
             }
         }
     }
@@ -384,10 +420,10 @@ int launch_form(const Operands& g, RadStream stream) {
     uint16_t* y = (uint16_t*)g.y->data;
     const uint32_t a_ld = (uint32_t)g.a_ld, sa_ld = (uint32_t)g.sa_ld;
     int rc = RAD_E_SHAPE;
-    /* Four waves a tile where the tiles alone nearly fill the card, eight on narrow weights.
-     * (The T8 sweep raised this threshold to N >= 12288 for the 96-CU card and measured 1 % in
-     * the per-op profile, so it is not kept: what limits these rows is the trellis decode, not
-     * the wave count.) */
+    /* Four waves a tile where the tiles fill the 40 CUs, eight on narrower GEMV rows (N <= 2048:
+     * 128 blocks x 4 waves = 512 waves leaves SIMDs underfilled). Prefill tiles stay at KW 4 for
+     * N >= 2048 so they keep eight token tiles (128 tokens) per weight decode. */
+    const bool wide_gv = N >= 4096u;
     const bool wide = N >= 2048u;
     Operands gc = g;
     gc.chain = g.chain && M <= 64u;   /* halo_chain.h's decode heights */
@@ -398,9 +434,9 @@ int launch_form(const Operands& g, RadStream stream) {
                        dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)                         \
            : HALO_EMIT(stream, (iqr_gemv_kernel<F, mt_, kw_, HaloUnchained>), dim3(N / 16u),      \
                        dim3(kw_ * kWave), 0, c, x, xs, y, N, a_ld, sa_ld)
-        if (M == 1u) { if (wide) HALO_IQR_GV(1u, 4u); else HALO_IQR_GV(1u, 8u); }
+        if (M == 1u) { if (wide_gv) HALO_IQR_GV(1u, 4u); else HALO_IQR_GV(1u, 8u); }
         else if constexpr (gemv_max<F>() >= 2u) {
-            if (wide) HALO_IQR_GV(2u, 4u); else HALO_IQR_GV(2u, 8u);
+            if (wide_gv) HALO_IQR_GV(2u, 4u); else HALO_IQR_GV(2u, 8u);
         }
 #undef HALO_IQR_GV
     } else {

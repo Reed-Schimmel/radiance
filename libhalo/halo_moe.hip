@@ -188,7 +188,13 @@ __global__ void gather_scatter_kernel(const int32_t* __restrict__ sorted,
  * two narrows), so the bits match.
  *
  * Architecture-neutral, and it ports as it stands: the slot broadcast is readlane (available on
- * both parts), not a WMMA fragment or an LDS tile. */
+ * both parts), not a WMMA fragment or an LDS tile.
+ *
+ * The column slices run along x and the tokens along y, so the blocks resident at once cover every
+ * slice of a few tokens' rows. With the tokens along x they all read one 512-byte slice of many
+ * rows, and where a row's pitch is a power of two (4096 bytes at Qwen4-35B-A3B's n 2048) those reads
+ * meet the same memory channels: a 2048-token chunk there took 2.45 ms, 27 GB/s, against 0.97 ms
+ * for Flash-Next's larger 5120-byte rows. */
 constexpr uint32_t kGatherWideSlots = 16;      /* top_k at most this: the slots live in registers */
 constexpr uint32_t kGatherWideCols  = 8;       /* columns a lane, one sixteen-byte load */
 static_assert(kGatherWideSlots <= kWave, "slot j is read off lane j");
@@ -202,8 +208,8 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
     uint32_t sh_ld, uint32_t sg_ld, int sig) {
     const uint32_t lane = threadIdx.x % kWave;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(threadIdx.x / kWave));
-    const uint32_t t = blockIdx.x * NW + wave;
-    const uint32_t c = (blockIdx.y * kWave + lane) * kGatherWideCols;
+    const uint32_t t = blockIdx.y * NW + wave;
+    const uint32_t c = (blockIdx.x * kWave + lane) * kGatherWideCols;
     /* No barrier below, so a wave past the last token simply leaves. */
     if (t >= M) return;
 
@@ -460,7 +466,7 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
         const unsigned gw =
             (unsigned)((n + kWave * kGatherWideCols - 1) / (kWave * kGatherWideCols));
         const int rc2 = HALO_EMIT(s, (gather_wide_kernel<NW>),
-                                  dim3((unsigned)((M + NW - 1) / NW), gw), dim3(NW * kWave), 0,
+                                  dim3(gw, (unsigned)((M + NW - 1) / NW)), dim3(NW * kWave), 0,
                                   (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
                                   (uint16_t*)Y->data, (uint32_t)M, (uint32_t)n, (uint32_t)top_k,
                                   (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,

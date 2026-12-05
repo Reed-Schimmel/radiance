@@ -181,18 +181,25 @@ int d_props(int device, RadDeviceProps* out) {
     out->warp_size  = p.warpSize;
     out->vram_bytes = (int64_t)p.totalGlobalMem;
     out->lds_bytes  = (int64_t)p.sharedMemPerBlock;
+    /* Rated idle-clock DDR bandwidth; engine_bringup times a D2D copy for decode decisions. */
+    out->mem_bw_bytes_per_s =
+        (int64_t)p.memoryClockRate * 1000LL * ((int64_t)p.memoryBusWidth / 8) * 2;
     out->is_host_backend = 0;
     out->unified    = d_integrated(device);
 
     /* hipMemGetInfo reports the current device, so switch to `device` and back. props is not
-     * called per step. */
-    int prev = 0;
+     * called per step. Only read hipMemGetInfo when we are actually on `device`, so a failed
+     * hipGetDevice/hipSetDevice never overwrites this card's VRAM total with card 0's. */
+    int prev = -1;
+    const bool got_prev = hipGetDevice(&prev) == hipSuccess;
     bool moved = false;
-    if (hipGetDevice(&prev) == hipSuccess && prev != device &&
-        hipSetDevice(device) == hipSuccess)
-        moved = true;
+    bool on_dev = got_prev && prev == device;
+    if (!on_dev && hipSetDevice(device) == hipSuccess) {
+        moved = got_prev;
+        on_dev = true;
+    }
     size_t freeb = 0, totalb = 0;
-    if (hipMemGetInfo(&freeb, &totalb) == hipSuccess) {
+    if (on_dev && hipMemGetInfo(&freeb, &totalb) == hipSuccess) {
         out->vram_free = (int64_t)freeb;
         if (totalb) out->vram_bytes = (int64_t)totalb;
     }

@@ -949,4 +949,149 @@ TEST(early_stream_stop_cancels_inflight_image_ticket_and_releases_slot) {
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
+TEST(vit_ref_area_resizes_vit_separately_and_selects_drop_prefix_edit) {
+    if (!mm::decoder_available()) return;
+    Images s;
+    s.img.inf.max_tokens = 4096;
+    s.img.inf.size_multiple = 16;
+    s.img.inf.ref_area = 1024 * 1024;
+    s.img.inf.vit_ref_area = 384 * 384;
+    s.img.inf.refs_fit_output = false;
+    s.img.inf.drop_prefix = "SYS_GEN";
+    s.img.inf.drop_prefix_edit = "SYS_EDIT_64_LONGER_TURN";
+    s.img.inf.tmpl_text = "SYS_GEN{prompt}";
+    s.img.inf.tmpl_edit = "SYS_EDIT_64_LONGER_TURN{images}{prompt}";
+    s.img.inf.tmpl_image = "Picture {n}: {image}";
+    s.img.inf.tmpl_image_sep = "";
+    s.img.inf.default_negative = " ";
+    s.img.inf.has_default_negative = true;
+    s.img.inf.cfg_original = 0;
+    s.img.inf.default_cfg = 4.0;
+    s.img.inf.default_steps = 40;
+
+    const std::string pic = data_url(png(1600, 1600, 255, 255));
+    const HttpResponse r = s.post("/v1/images/edits",
+                                  { { "prompt", "make blue" },
+                                    { "size", "512x512" },
+                                    { "image", pic } });
+    REQUIRE_EQ(r.status, 200);
+    REQUIRE_EQ(s.img.got.size(), (size_t)1);
+    const gen::Request& req = s.last();
+    REQUIRE_EQ(req.refs.size(), (size_t)1);
+    CHECK_EQ(req.refs[0].w, 1024);
+    CHECK_EQ(req.refs[0].h, 1024);
+    REQUIRE_EQ(s.img.frames.size(), (size_t)1);
+    CHECK(s.img.frames[0].first * s.img.frames[0].second <= 400 * 400);
+    CHECK(s.img.frames[0].first >= 368 && s.img.frames[0].second >= 368);
+    CHECK_EQ(req.pos.n_drop, (int64_t)std::strlen("SYS_EDIT_64_LONGER_TURN"));
+    CHECK_EQ(req.steps, 0);
+    CHECK_NEAR(req.cfg, 4.0f, 1e-6);
+}
+
+TEST(extreme_aspect_image_rejected_with_400) {
+    if (!mm::decoder_available()) return;
+    Images s;
+    s.img.inf.max_tokens = 4096;
+    s.img.inf.size_multiple = 32;
+    s.img.inf.ref_area = 1024 * 1024;
+    s.img.inf.vit_ref_area = 384 * 384;
+    s.img.inf.refs_fit_output = false;
+    s.img.inf.drop_prefix = "SYS_GEN";
+    s.img.inf.drop_prefix_edit = "SYS_EDIT";
+    s.img.inf.tmpl_text = "SYS_GEN{prompt}";
+    s.img.inf.tmpl_edit = "SYS_EDIT{images}{prompt}";
+    s.img.inf.tmpl_image = "Picture {n}: {image}";
+    s.img.inf.tmpl_image_sep = "";
+    s.img.inf.default_negative = " ";
+    s.img.inf.has_default_negative = true;
+    s.img.inf.cfg_original = 0;
+    s.img.inf.default_cfg = 4.0;
+    s.img.inf.default_steps = 40;
+
+    const HttpResponse r_bad = s.post("/v1/images/edits",
+                                      { { "prompt", "extreme aspect" },
+                                        { "size", "auto" },
+                                        { "image", data_url(png(2010, 10, 255, 255)) } });
+    CHECK_EQ(r_bad.status, 400);
+    const json err = json::parse(r_bad.body)["error"];
+    CHECK_EQ(str_at(err, "param"), std::string("image"));
+
+    const HttpResponse r_ok = s.post("/v1/images/edits",
+                                     { { "prompt", "boundary aspect" },
+                                       { "size", "1024x1024" },
+                                       { "image", data_url(png(2000, 10, 255, 255)) } });
+    CHECK_EQ(r_ok.status, 200);
+}
+
+TEST(masked_edit_rejected_when_vit_ref_area_set) {
+    if (!mm::decoder_available()) return;
+    Images s;
+    s.img.inf.max_tokens = 4096;
+    s.img.inf.size_multiple = 32;
+    s.img.inf.ref_area = 1024 * 1024;
+    s.img.inf.vit_ref_area = 384 * 384;
+    s.img.inf.refs_fit_output = false;
+
+    const std::string pic = data_url(png(64, 64, 255, 255));
+    const std::string msk = data_url(png(64, 64, 0, 128));
+    const HttpResponse r = s.post("/v1/images/edits",
+                                  { { "prompt", "inpaint" },
+                                    { "size", "512x512" },
+                                    { "image", pic },
+                                    { "mask", msk } });
+    CHECK_EQ(r.status, 400);
+    const json err = json::parse(r.body)["error"];
+    CHECK_EQ(str_at(err, "param"), std::string("mask"));
+    CHECK(s.img.got.empty());
+}
+
+TEST(multi_ref_multipart_size_auto_uses_last_ref_aspect) {
+    if (!mm::decoder_available()) return;
+    Images s;
+    s.img.inf.max_tokens = 4096;
+    s.img.inf.size_multiple = 32;
+    s.img.inf.max_refs = 3;
+    s.img.inf.ref_area = 1024 * 1024;
+    s.img.inf.vit_ref_area = 384 * 384;
+    s.img.inf.refs_fit_output = false;
+    s.img.inf.drop_prefix = "SYS_GEN";
+    s.img.inf.drop_prefix_edit = "SYS_EDIT";
+    s.img.inf.tmpl_text = "SYS_GEN{prompt}";
+    s.img.inf.tmpl_edit = "SYS_EDIT{images}{prompt}";
+    s.img.inf.tmpl_image = "Picture {n}: {image}";
+    s.img.inf.tmpl_image_sep = "";
+
+    const std::string wide_png = png(1280, 720, 200, 255);
+    const std::string tall_png = png(600, 800, 100, 255);
+    const std::string sq_png   = png(512, 512, 150, 255);
+
+    /* 2-ref multipart edit with mixed aspect (16:9 + 3:4) and size=auto -> last-ref aspect (3:4). */
+    HttpRequest q2;
+    q2.method = "POST";
+    q2.path   = "/v1/images/edits";
+    q2.form   = { FormPart{ "prompt", "", "", "combine subjects" },
+                  FormPart{ "size", "", "", "auto" },
+                  FormPart{ "image[]", "wide.png", "image/png", wide_png },
+                  FormPart{ "image[]", "tall.png", "image/png", tall_png } };
+    const HttpResponse r2 = s.f->srv->router().dispatch(q2);
+    REQUIRE_EQ(r2.status, 200);
+    REQUIRE_EQ(s.last().refs.size(), (size_t)2);
+    REQUIRE_EQ(s.img.frames.size(), (size_t)2);
+    CHECK(s.last().height > s.last().width);
+    CHECK_EQ(s.last().width % 32, 0);
+    CHECK_EQ(s.last().height % 32, 0);
+
+    /* 3-ref edit (max_refs=3) via JSON image array. */
+    s.img.frames.clear();
+    const HttpResponse r3 = s.post("/v1/images/edits",
+                                   { { "prompt", "three refs" },
+                                     { "size", "auto" },
+                                     { "image", json::array({ data_url(sq_png),
+                                                              data_url(wide_png),
+                                                              data_url(tall_png) }) } });
+    REQUIRE_EQ(r3.status, 200);
+    CHECK_EQ(s.last().refs.size(), (size_t)3);
+    CHECK_EQ(s.img.frames.size(), (size_t)3);
+}
+
 RAD_TEST_MAIN()

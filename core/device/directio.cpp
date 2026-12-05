@@ -98,6 +98,41 @@ int DirectFile::open(const char* path, int flags) {
     return RAD_OK;
 }
 
+int DirectFile::open_named(const char* path, int flags) {
+    if (!path || !*path) return RAD_E_INVAL;
+    close();
+
+    const int base = O_CREAT | O_EXCL | O_RDWR;
+    const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
+    fd_ = ::open(path, want_direct ? (base | O_DIRECT) : base, 0600);
+    direct_ = want_direct && fd_ >= 0;
+
+    if (want_direct && fd_ < 0 &&
+        (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP)) {
+        const int err = errno;
+        /* Some filesystems (e.g. tmpfs) create the inode before rejecting O_DIRECT. */
+        ::unlink(path);
+        if (flags & RAD_DIO_ALLOW_BUFFERED) {
+            fd_ = ::open(path, base, 0600);
+            if (fd_ >= 0)
+                RAD_WARN("directio: %s does not support O_DIRECT; opened buffered. Checkpoint I/O "
+                         "will go through the page cache.", path);
+        } else {
+            RAD_ERR("directio: cannot create %s with O_DIRECT: %s. The checkpoint directory must "
+                    "be on a filesystem that supports O_DIRECT.", path, std::strerror(err));
+            errno = err;
+            return RAD_E_IO;
+        }
+    }
+    if (fd_ < 0) {
+        const int err = errno;
+        if (err != EEXIST) RAD_ERR("directio: cannot create %s: %s", path, std::strerror(err));
+        errno = err;
+        return RAD_E_IO;
+    }
+    return RAD_OK;
+}
+
 void DirectFile::close() {
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;

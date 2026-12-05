@@ -1,0 +1,26 @@
+# q38-27b-bf16-w4a16.recipe -- Qwen3.8-27B (or a finetune of it) from its bf16 release at 4-bit
+# weights for a single 32 GiB card without IQR support (libcdna, MI100): every trunk linear as
+# u4 codes with a u8 zero point and an f16 scale per 128 of K, round to nearest with the
+# least-squares scale search (no calibration data needed). About 15 GiB with the int8 head.
+#
+#   rad-convert <Qwen3.8-27B bf16 checkpoint> --recipe data/recipes/q38-27b-bf16-w4a16.recipe \
+#       --set quantization_config.quant_method=fp8 --kernels libcdna -o q38-27b-w4a16.rad
+#
+# The --set selects qwen35_fp8 (which reads its linears in whatever encoding they hold); without it
+# qwen35_bf16 claims the bf16 checkpoint and refuses the u4 weights. The rules also match the MTP
+# layer (blk.64), which is fine. Serve with a small max-num-seqs (e.g. 8): each sequence's delta-net
+# state is ~0.3 GiB.
+#
+# Served by qwen35_fp8 like q38-27b-w4a16.recipe's import: w4a16_asym over the input cast to f16
+# at up to 64 rows a step, w4a8i8_asym over an int8 activation above. The delta net's a/b
+# projections, the norms, the embedding and the vision tower stay bf16 (no rule matches them);
+# the head is int8 as in the other 27B recipes.
+blk.*.attn_qg.weight      rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.attn_k.weight       rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.attn_v.weight       rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.attn_output.weight  rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.ssm_inz.weight      rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.ssm_out.weight      rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.ffn_gate_up.weight  rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.ffn_down.weight     rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+output.weight             rtn  codes=i8 group=128 scale=bf16 clamp=sym

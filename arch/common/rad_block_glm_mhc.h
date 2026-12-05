@@ -37,7 +37,7 @@ struct ManifoldConn {
     Config c{};
     Wire w{};
     rad_weight w_fn = 0, w_scale = 0, w_base = 0;
-    rad_op op_pre = 0, op_post = 0;
+    rad_op op_pre = 0, op_pre_nq = 0, op_post = 0;
     /* Above the split threshold under TP, GLM's projection is split by residual chunks: each rank
      * computes the partials of its chunks with mhc_pre's own kernels, an all_gather joins them,
      * and mhc_pre_finish completes the read on every rank (rad_glm_tp.h). */
@@ -140,6 +140,49 @@ struct ManifoldConn {
                             RAD_NOWEIGHTS),
                      { w.y, w.h, w.post, w.comb }, { w.out });
         return op_post ? RAD_OK : RAD_E_INVAL;
+    }
+    template <class ActT>
+    int declare_pre_nq(RadBuilder* b, rad_weight gain, const ActT& act) {
+        if (!b || !op_pre || !gain || !act.cq() || !act.cs()) return RAD_E_INVAL;
+        const int64_t grp = act.cg();
+        if (c.hc != 4 || g.n_embd != 4096 || !act.q8_fed || !act.q8_rot ||
+            (grp != 128 && grp != 256) ||
+            rad_op_declared(b, "mhc_pre_rmsnorm_had_quant_i8g") == 0)
+            return RAD_OK;
+        const auto mk = [&](bool eps_out, bool with_bf16) {
+            const rad_op d = eps_out
+                ? RAD_OP(b, "mhc_pre_rmsnorm_had_quant_i8g",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                    RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
+                                    RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
+                                    RAD_INT("eps_outside", 1), RAD_INT("group", grp),
+                                    RAD_F64("wadd", 0.0), RAD_STR("dtype", g.dtype)),
+                         RAD_WEIGHTS(w_fn, w_scale, w_base, gain))
+                : RAD_OP(b, "mhc_pre_rmsnorm_had_quant_i8g",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                    RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
+                                    RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
+                                    RAD_INT("group", grp), RAD_F64("wadd", 0.0),
+                                    RAD_STR("dtype", g.dtype)),
+                         RAD_WEIGHTS(w_fn, w_scale, w_base, gain));
+            return with_bf16
+                ? rw(b, d, { w.h }, { w.x, w.post, w.comb, act.cq(), act.cs(), act.x })
+                : rw(b, d, { w.h }, { w.x, w.post, w.comb, act.cq(), act.cs() });
+        };
+        op_pre_nq = mk(c.eps_outside, act.x != 0);
+        return op_pre_nq ? RAD_OK : RAD_E_INVAL;
+    }
+    template <class ActT>
+    void read_nq(RadCtx* ctx, int64_t rows, rad_weight gain, const ActT& act) const {
+        if (act.x)
+            RAD_ISSUE_N(ctx, op_pre_nq, rows, brows(w.h, rows), RAD_W(w_fn), RAD_W(w_scale),
+                        RAD_W(w_base), RAD_W(gain), brows(w.x, rows), brows(w.post, rows),
+                        brows(w.comb, rows), brows(act.cq(), rows), brows(act.cs(), rows),
+                        brows(act.x, rows));
+        else
+            RAD_ISSUE_N(ctx, op_pre_nq, rows, brows(w.h, rows), RAD_W(w_fn), RAD_W(w_scale),
+                        RAD_W(w_base), RAD_W(gain), brows(w.x, rows), brows(w.post, rows),
+                        brows(w.comb, rows), brows(act.cq(), rows), brows(act.cs(), rows));
     }
     void read(RadCtx* ctx, int64_t rows) const {
         if (split_rows && rows >= split_rows) {

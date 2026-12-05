@@ -945,4 +945,109 @@ TEST(registered_outfill_uses_comfyui_flux_schedule_and_zero_reference_timestep) 
     run(7, 64, seven);
 }
 
+TEST(qwen_edit_plus_relaxes_ref_bound_stages_enc_segs_and_avoids_double_shift) {
+    Program prog;
+    prog.generator = decl_base();
+    auto& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.slot_rows = 1;
+    d.max_tokens = 4096;          /* up to 1024x1024 output */
+    d.max_refs = 2;
+    d.ref_area = 1024 * 1024;
+    d.vit_ref_area = 384 * 384;
+    d.cond_rows = 8192;
+    d.rope_hw_scale = 1.0;
+    d.default_steps = 40;
+    d.shift = 1.0;
+    d.dyn_shift = 1;
+    d.shift_exp = 1;
+    d.base_shift = 0.5;
+    d.max_shift = 0.9;
+    d.base_seq = 256;
+    d.max_seq = 8192;
+    d.shift_terminal = 0.02;
+    d.cfg_original = 0;
+    d.default_cfg = 4.0;
+    d.pixel_channels = 3;
+    prog.gen_str.tmpl_text = "P{prompt}";
+    prog.gen_str.tmpl_edit = "PE{images}{prompt}";
+    prog.gen_str.tmpl_image = "Picture {n}: {image}";
+    prog.gen_str.tmpl_image_sep = "";
+    prog.gen_str.drop_prefix = "P";
+    prog.gen_str.drop_prefix_edit = "PE";
+    prog.gen_str.default_negative = " ";
+    prog.ctx.max_tok = 16384;
+    prog.ctx.max_seqs = 2;
+    prog.ctx.max_enc_patches = 32;
+    prog.encoder.modalities = RAD_MM_IMAGE;
+    prog.encoder.patch_dim = 1;
+
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), RAD_OK);
+
+    auto picture = [](int h, int w, uint16_t fill) {
+        auto item = std::make_shared<mm::Item>();
+        item->n_seg = item->grid_t = 1;
+        item->rows_h = h;
+        item->rows_w = w;
+        item->grid_h = h * 2;
+        item->grid_w = w * 2;
+        item->seg_rows = h * w;
+        item->n_patch = item->grid_h * item->grid_w;
+        item->patch_dim = 1;
+        item->pixels.assign(item->n_patch, fill);
+        item->expand.assign(item->seg_rows, 5);
+        item->seg_at = { 0 };
+        return item;
+    };
+
+    auto req = std::make_unique<gen::Request>();
+    req->width = 512;
+    req->height = 512;
+    req->steps = 4;
+    req->pos.tokens = { 1, 2, 5, 5, 5, 5, 5, 5, 3 };
+    req->pos.n_drop = 2;
+    req->pos.media = std::make_shared<mm::PromptMedia>();
+    req->pos.media->items = { { picture(2, 3, 21), 2 } };
+    req->pos.media->layout();
+    gen::Pixels ref;
+    ref.w = 1024;
+    ref.h = 1024;                 /* larger than 512x512 output; allowed when vit_ref_area > 0 */
+    ref.ch = 3;
+    ref.bf16.assign((size_t)(ref.w * ref.h * 3), 0);
+    req->refs.push_back(std::move(ref));
+    req->ticket = std::make_shared<gen::Ticket>();
+    std::string why;
+    const int sub_st = drv.submit(std::move(req), &why);
+    if (sub_st != RAD_OK) std::fprintf(stderr, "submit failed: %s\n", why.c_str());
+    REQUIRE_EQ(sub_st, RAD_OK);
+
+    const RadBatch* cond = drv.next(0);
+    REQUIRE(cond && cond->gen == RAD_GEN_PASS_COND);
+    REQUIRE(cond->enc_n_seg == 1);
+    REQUIRE(cond->enc_seg_h != nullptr);
+    REQUIRE(cond->enc_seg_w != nullptr);
+    CHECK_EQ(cond->enc_seg_h[0], 4);
+    CHECK_EQ(cond->enc_seg_w[0], 6);
+    CHECK_OK(drv.done());
+
+    const RadBatch* den = drv.next(1);
+    REQUIRE(den && den->gen == RAD_GEN_PASS_DENOISE);
+    CHECK(den->enc_seg_h == nullptr);
+    CHECK(den->enc_seg_w == nullptr);
+    CHECK_EQ(den->enc_max_seg, (int64_t)0);
+
+    /* Verify single-shifted schedule matches diffusers FlowMatchEulerDiscreteScheduler. */
+    const std::vector<double> want = diffusers_sigmas(d, 4, 1024);
+    CHECK_NEAR(den->gen_b->sigma[0], want[0], 1e-6);
+    CHECK_NEAR(den->gen_b->sigma_next[0], want[1], 1e-6);
+    CHECK_OK(drv.done());
+
+    /* Verify 1-step schedule with shift_terminal > 0 stays finite (no 0/0 NaN). */
+    const std::vector<float> s1 = gen::schedule(d, {}, 1, 64);
+    REQUIRE_EQ(s1.size(), (size_t)2);
+    CHECK(std::isfinite(s1[0]) && s1[0] == 1.0f);
+    CHECK(s1[1] == 0.0f);
+}
+
 RAD_TEST_MAIN()

@@ -76,6 +76,9 @@ struct Model {
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     bool norm_fed = false;
     rad_kvgroup latent = 0, index = 0, tail = 0, state = 0, conv = 0;
+    /* The KDA state cache's element type (RadBuildCtx::state_dtype): f32, or f16 under
+     * --state-cache-dtype f16. It is the group's dtype and the kda_update ops' `state_fp16`. */
+    uint32_t state_dtype = RAD_F32;
     /* The streams and the step's stream-wide buffers. */
     rad_buf h0 = 0, h1 = 0, x = 0, y = 0, post = 0, comb = 0, final_hidden = 0, logit_input = 0,
             logits = 0;
@@ -346,13 +349,13 @@ static int ffn_buffers(RadBuilder* b, Model& m) {
     mw.sgate = bf("shared_one", 1);
     return RAD_OK;
 }
-static int kv_groups(RadBuilder* b, Model& m) {
+static int kv_groups(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     auto& g = m.g;
     auto& nm = m.nm;
     RadKVGroupDecl d{};
     d.kind = RAD_KV_FULL;
-    // bf16, E4M3 under --kv-cache-dtype fp8, or the int8 row under i8 (geometry); the other groups
-    // keep their own.
+    // bf16, E4M3 under --kv-cache-dtype fp8, the int8 row under i8, or the rotated int6 cache under
+    // i6r (geometry); the other groups keep their own.
     d.dtype = rad_dtype_parse(g.kv_dtype);
     d.n_head_kv = 1;
     d.head_dim = 256;
@@ -365,8 +368,13 @@ static int kv_groups(RadBuilder* b, Model& m) {
     d.state_dim[1] = 256;
     m.tail = rad_decl_kv_group(b, nm.f("kv_index_tail"), &d);
     d = {};
+    /* The KDA recurrence's state, f32 unless the deployment chose f16 (--state-cache-dtype f16,
+     * RadBuildCtx::state_dtype). The live state is rounded at every token, unlike the checkpoint
+     * snapshots' --checkpoint-dtype: halving it halves the state traffic and changes the text. */
     d.kind = RAD_KV_LINEAR;
-    d.dtype = RAD_F32;
+    d.dtype = ctx && ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
+    m.state_dtype = d.dtype;
+    if (d.dtype == RAD_F16) rad_note(b, "KDA state cache f16 (--state-cache-dtype f16)");
     d.n_head_kv = GlmTp::heads(g.world);
     d.state_dim[0] = d.state_dim[1] = 128;
     m.state = rad_decl_kv_group(b, nm.f("kv_kda"), &d);
@@ -473,7 +481,8 @@ static int layer(RadBuilder* b, Model& m, Layer& lay, Names& nm, int l, bool dra
         KdaState::Src s{ nm.ckpt("%s.q_conv1d.weight", ap), nm.ckpt("%s.k_conv1d.weight", ap),
                          nm.ckpt("%s.v_conv1d.weight", ap), nm.ckpt("%s.A_log", ap),
                          nm.ckpt("%s.dt_bias", ap),         nm.ckpt("%s.o_norm.weight", ap) };
-        RAD_ARCH_TRY(lay.kda.declare(b, nm, g, l, m.kw, ap, s, m.state, m.conv));
+        RAD_ARCH_TRY(lay.kda.declare(b, nm, g, l, m.kw, ap, s, m.state, m.conv, true,
+                                     m.state_dtype));
     }
     // The ffn connection is declared after the attention's post: declaration order is liveness.
     if (!draft) {
@@ -538,8 +547,10 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     g.eps = meta->rms_eps;
     /* --kv-cache-dtype names the latent cache's dtype only (kv_groups); declare refuses all but
-     * bf16, fp8 and i8. */
-    g.kv_dtype = rad_dtype_name(rad_kv_cache_dtype(ctx, RAD_BF16));
+     * bf16, fp8, i8 and i6r. The rotated caches are asked for by name: rad_kv_cache_dtype_i4r
+     * leaves i4r and i6r through for declare to answer, where the generic helper returns
+     * RAD_DT_INVALID for both and the group would be refused with no word of why. */
+    g.kv_dtype = rad_dtype_name(rad_kv_cache_dtype_i4r(ctx, RAD_BF16));
     g.wire_exact = !ctx->tp_wire_lossy;
     g.wire_min_bytes = ctx->tp_wire_min_bytes;
     return g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1 || g.eps <= 0 ? RAD_E_INVAL : RAD_OK;
@@ -580,13 +591,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     /* fp8 narrows the latent attention cache to E4M3 at a descale of 1, i8 to the ordinary int8
-     * cache row at head_dim 256 (each 256-wide half of the latent its own f16 scale; its device
-     * reader is the GLM kernel plugin's, plugin/glm) (kv_groups); the index tail, the DSA index and
-     * the KDA caches keep their dtypes. */
+     * cache row, and i6r to the rotated int6 cache (abi/rad_kv_i4r.h: two 256-wide signed-Hadamard
+     * halves at 6 bits, 388-byte rows), all at head_dim 256 with each 256-wide half of the latent
+     * its own f16 scale. Their device rows are the GLM kernel plugin's (plugin/glm, mla_attn at
+     * kv_dtype i8 and i6r) and libr4d's kv_store_i6r; the index tail, the DSA index and the KDA
+     * caches keep their dtypes. i4r has no MLA row, so it is refused here by name. */
     if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_F8E4M3 &&
-        ctx->kv_dtype != RAD_I8) {
+        ctx->kv_dtype != RAD_I8 && ctx->kv_dtype != RAD_I6R) {
         fprintf(stderr, "radiance: glm5next: --kv-cache-dtype %s; this plugin serves its latent "
-                        "attention cache in bf16, fp8 or i8 only\n",
+                        "attention cache in bf16, fp8, i8 or i6r only (i4r has no MLA kernel)\n",
                 rad_dtype_name(ctx->kv_dtype));
         return RAD_E_UNSUPPORTED;
     }
@@ -688,7 +701,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(mla_buffers(b, m));
     RAD_ARCH_TRY(indexer_buffers(b, m));
     RAD_ARCH_TRY(ffn_buffers(b, m));
-    RAD_ARCH_TRY(kv_groups(b, m));
+    RAD_ARCH_TRY(kv_groups(b, m, ctx));
     RAD_ARCH_TRY(map_copy(b, nm.f("token_embd.weight"),
                           nm.ckpt("model.language_model.embed_tokens.weight")));
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("lm_head.weight")));
@@ -835,6 +848,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     }
     out->shape_probe_ok = 1;
     out->tp_attn_rows_ok = 1;
+    /* --state-cache-dtype f16: the KDA state group is declared at RadBuildCtx::state_dtype and
+     * kda_update reads that width (kv_groups, rad_block_glm_kda.h). Lossy: the live state is
+     * rounded every token. */
+    out->state_f16_ok = 1;
     /* --kv-cache-dtype fp8: the latent attention cache as E4M3 (declare, kv_groups). */
     out->kv_fp8_ok = 1;
     /* Nearly every launch of a decode pass depends on the one before it. Chained, at TP4 on four

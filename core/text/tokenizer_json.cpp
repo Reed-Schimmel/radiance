@@ -136,6 +136,67 @@ bool read_id(const json& v, uint64_t limit, int32_t* out) {
     return true;
 }
 
+/* --- the digit-groups3 shape (RAD_PRE_DIGIT_GROUPS3) -------------------------------------- */
+
+/* The digit-groups3 rule, in the two spellings the shape matcher accepts, byte for byte:
+ * \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) and its \d form \d{1,3}(?=(?:\d{3})*(?!\d)). The rule
+ * is the one the llama-3 / o200k and the tiktoken cl100k pre-tokenizers ship: a digit run cut
+ * into a first group of N mod 3 digits (3 when N is a multiple of 3), then groups of three --
+ * the runs grouped from the right, what the positive lookahead says under leftmost-first. The
+ * other spellings of the rule are not accepted: the GPT-2-family negative form
+ * (?!(?:[0-9]{3})+(?![0-9])) and the GLM-family \D-anchored (?:\d{3})*\D are not proven
+ * equivalent to that cut by this matcher, and a pattern carrying one keeps the plain Split and
+ * the compiler's refusal of the wide lookahead, rather than an approximation. HuggingFace's
+ * converters (llama-3's, DeepSeek-V3's) strip the lookahead to the plain \p{N}{1,3}, a
+ * different shape that loads as an ordinary pattern; the unstripped rule appears in the wild
+ * only when a vendor publishes it, Raon-1-mini being the first seen. */
+constexpr std::string_view kDigitGroups3Pn = "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))";
+constexpr std::string_view kDigitGroups3D  = "\\d{1,3}(?=(?:\\d{3})*(?!\\d))";
+
+/* Top-level alternatives of `pat`, split at the `|`s outside any group and any character
+ * class (a class runs to its unescaped `]; a POSIX class's `[:...:]` closes one bracket early
+ * and leaves exactly its final `]` outside, which no splitter cares about). When one or more
+ * of the alternatives is one of the accepted spellings, `rest` gets the pattern without them,
+ * the remaining alternatives joined back by `|`, and true is returned. The alternatives keep
+ * their order, which is the leftmost-first priority the split runs them in. */
+bool strip_digit_groups3(const std::string& pat, std::string* rest) {
+    std::vector<std::string> alts;
+    std::string cur;
+    int depth = 0;
+    bool in_class = false;
+    for (size_t i = 0; i < pat.size(); ) {
+        const char c = pat[i];
+        if (c == '\\') {
+            cur.append(pat, i, i + 1 < pat.size() ? 2 : 1);
+            i += 2;
+            continue;
+        }
+        if (in_class) {
+            if (c == ']') in_class = false;
+            cur += c;
+            ++i;
+            continue;
+        }
+        if (c == '[') in_class = true;
+        else if (c == '(') ++depth;
+        else if (c == ')') { if (depth) --depth; }
+        else if (c == '|' && depth == 0) { alts.push_back(std::move(cur)); cur.clear(); ++i; continue; }
+        cur += c;
+        ++i;
+    }
+    alts.push_back(std::move(cur));
+    std::string out;
+    size_t found = 0;
+    for (const std::string& a : alts) {
+        if (a == kDigitGroups3Pn || a == kDigitGroups3D) { ++found; continue; }
+        if (!out.empty()) out += '|';
+        out += a;
+    }
+    if (!found) return false;
+    rest->swap(out);
+    return true;
+}
+
 /* --- the three chains ---------------------------------------------------------------------- */
 
 int read_normalizer(const json& n, std::vector<VocabStep>& out, const char* origin);
@@ -228,6 +289,33 @@ int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin) 
         if (!read_pattern(n, &s.arg0, &is_regex)) {
             RAD_ERR("%s: Split pre-tokenizer has no readable pattern", origin);
             return RAD_E_FORMAT;
+        }
+        /* The digit-groups3 rule, recognized by shape rather than by the whole pattern: the
+         * exact alternative (one of the two accepted spellings above) as a top-level
+         * alternative of the Split. The step carries the remaining alternatives -- passed to
+         * the ordinary Split handling, including its compile refusal -- and cuts the digit
+         * runs the gaps they leave into the rule's groups. That cut is exact when no
+         * remaining alternative matches a digit, the property of every pattern that ships the
+         * rule: the digit runs are then exactly the gaps and no match can contain one, which
+         * is what the pass re-groups (a pure \p{N} span, nothing else). Isolated and
+         * non-inverted only: the step always runs the split that way. */
+        if (is_regex && !bool_or(n, "invert", false) &&
+            str_or(n, "behavior", "Isolated") == "Isolated") {
+            std::string rest;
+            if (strip_digit_groups3(s.arg0, &rest)) {
+                if (rest.empty()) {
+                    RAD_ERR("%s: a Split that is only the digit-groups3 alternative has no "
+                            "pattern to split by; refusing rather than inventing one", origin);
+                    return RAD_E_UNSUPPORTED;
+                }
+                s.kind  = RAD_PRE_DIGIT_GROUPS3;
+                s.arg0  = std::move(rest);
+                s.flags = 0;
+                s.iarg  = 0;
+                RAD_TRY(check_regex(s.arg0, "Split", origin));
+                out.push_back(s);
+                return RAD_OK;
+            }
         }
         if (!is_regex) {
             /* A literal delimiter becomes a regex with every metacharacter escaped, so the

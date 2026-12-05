@@ -131,11 +131,15 @@ struct GlmRouter {
             RAD_ISSUE_N(ctx, op_project, rows, brow_slice(w.input, first, rows, g.n_embd),
                         RAD_W(projection), brow_slice(w.logits, output_first, rows, c.experts));
     }
-    void step(RadCtx* ctx, int64_t first, int64_t rows, int64_t output_first = 0) const {
-        project(ctx, first, rows, output_first);
+    /* step()'s second half, for a caller that issues other work behind the projection. */
+    void select(RadCtx* ctx, int64_t rows, int64_t output_first = 0) const {
         RAD_ISSUE_N(ctx, op_select, rows, brow_slice(w.logits, output_first, rows, c.experts),
                     RAD_W(correction), brow_slice(w.ids, output_first, rows, c.top_k),
                     brow_slice(w.weights, output_first, rows, c.top_k));
+    }
+    void step(RadCtx* ctx, int64_t first, int64_t rows, int64_t output_first = 0) const {
+        project(ctx, first, rows, output_first);
+        select(ctx, rows, output_first);
     }
 };
 }

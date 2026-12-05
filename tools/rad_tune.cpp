@@ -425,6 +425,11 @@ int main(int argc, char** argv) {
     LoadedPlugins plugins;
     if (rad_tools_load_plugins(home, hierarchy, f.str(f.header().arch_id),
                                f.str(f.header().quant), &plugins) < 0) return 1;
+    {
+        RadDeviceProps dp0{};
+        if (rad_dev_props(0, &dp0) >= 0 && !dp0.is_host_backend)
+            rad_tools_registry().set_code_device(0);
+    }
 
     const ContainerMeta cm(f);
     const RadModelMeta& meta = cm.meta;

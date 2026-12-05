@@ -168,8 +168,8 @@ private:
 
     std::vector<RadGenBatch>     gout_;
     std::vector<RadKVGroupBatch> kout_;
-    /* Host arrays a COND pass's plugin reads on the host (RadGenBatch's _h fields). */
-    std::vector<int32_t>         host_bidi_, host_px_, host_lanes_;
+    /* Host arrays a COND pass's plugin reads on the host (RadGenBatch's _h fields) and RadBatch::enc_seg_*. */
+    std::vector<int32_t>         host_bidi_, host_px_, host_lanes_, host_enc_seg_h_, host_enc_seg_w_;
     /* A DENOISE pass's per-entry host array (RadGenBatch::entry_h). */
     std::vector<int32_t>         host_entry_;
     int64_t                      host_nmode_[3] = { 0, 0, 0 };

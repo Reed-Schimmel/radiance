@@ -1408,6 +1408,7 @@ static int declare_audio(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     lay.in_name          = "conv_pre";
     lay.out_name         = "conv_post";
     lay.act_out          = "activation_post";
+    lay.act_decl         = "act_post";  /* the name every baked container holds it under */
     lay.out_act          = "clamp";
     lay.out_buf          = "mono";
     lay.down_filter      = "downsample.lowpass.filter";

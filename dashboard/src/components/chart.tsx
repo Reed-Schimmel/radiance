@@ -9,7 +9,7 @@ import { fClock, fin } from "@/lib/format"
 import { useTheme } from "@/lib/ui"
 import { cn } from "@/lib/utils"
 
-export interface Line { key: string; label: string; color?: number; dash?: boolean }
+export interface Line { key: string; label: string; color?: number; dash?: boolean; help?: string }
 // Another scope's lines drawn over the chart on a second axis at the right (a model's cards over
 // its own figures). Its samples are not the chart's, so each of the chart's samples takes the
 // overlay's latest one at or before it, and none when that is more than OVERLAY_GAP_S older.
@@ -22,7 +22,7 @@ export interface ChartProps {
   range: number
   fmt: (v: number) => string
   height?: number
-  stack?: boolean
+  stack?: boolean     // a dashed line stays out of the stack: drawn at its own value, no fill
   max?: number        // a fixed upper bound (1 for a ratio)
   tight?: boolean     // the y range follows the data instead of starting at zero
   integer?: boolean   // counts: whole ticks only
@@ -90,7 +90,7 @@ export function Chart({ data, version, lines, range, fmt, height = 220, stack, m
     let drawn: (number | null)[][] = cols
     if (stack) {
       const acc = new Array<number>(t.length).fill(0)
-      drawn = cols.map((c) => c.map((v, i) => {
+      drawn = cols.map((c, k) => lines[k].dash ? c : c.map((v, i) => {
         const some = cols.some((q) => q[i] !== null)
         if (!some) return null
         acc[i] += v ?? 0
@@ -181,7 +181,7 @@ export function Chart({ data, version, lines, range, fmt, height = 220, stack, m
       })), ...(ov ? ov.lines.map((l, i): uPlot.Series => ({
         label: l.label, scale: "o", stroke: oColors[i], width: 1.25, dash: [5, 4], points: { show: false },
       })) : [])],
-      bands: stack ? linesRef.current.slice(1).map((_, i) => ({ series: [i + 2, i + 1] as [number, number], fill: withAlpha(colors[i + 1], 0.34) })) : undefined,
+      bands: stack ? linesRef.current.slice(1).flatMap((l, i) => (l.dash || linesRef.current[i].dash ? [] : [{ series: [i + 2, i + 1] as [number, number], fill: withAlpha(colors[i + 1], 0.34) }])) : undefined,
       hooks: {
         // The shaded spans go under everything else, the grid included.
         drawClear: [(u) => {
@@ -209,8 +209,9 @@ export function Chart({ data, version, lines, range, fmt, height = 220, stack, m
           const row = (color: string, label: string, text: string) =>
             `<div class="flex items-center gap-2"><i style="background:${color}" class="size-2 rounded-full shrink-0"></i><span class="text-muted-foreground">${label}</span><b class="ml-auto pl-3 font-medium num">${text}</b></div>`
           const rows = shown.map((x) => row(colors[x.k], x.l.label, x.v == null ? "–" : fmtRef.current(x.v)))
-          if (many && stack && shown.length > 1)
-            rows.push(`<div class="mt-1 flex border-t pt-1"><span class="text-muted-foreground">Total</span><b class="ml-auto pl-3 font-medium num">${fmtRef.current(shown.reduce((a, x) => a + (x.v as number), 0))}</b></div>`)
+          const summed = shown.filter((x) => !x.l.dash)
+          if (many && stack && summed.length > 1)
+            rows.push(`<div class="mt-1 flex border-t pt-1"><span class="text-muted-foreground">Total</span><b class="ml-auto pl-3 font-medium num">${fmtRef.current(summed.reduce((a, x) => a + (x.v as number), 0))}</b></div>`)
           if (many && shown.length === 0) rows.push(`<div class="text-muted-foreground">Nothing at this time</div>`)
           const ovl = overlayRef.current
           if (ovl) ovl.lines.forEach((l, k) => { const v = rawOver.current[k]?.[i] ?? null; rows.push(row(oColors[k], l.label, v == null ? "–" : oFmt(v))) })
@@ -258,7 +259,7 @@ export function Legend({ lines }: { lines: Line[] }) {
   return (
     <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
       {lines.map((l, i) => (
-        <span key={l.key} className="inline-flex items-center gap-1.5">
+        <span key={l.key} className="inline-flex items-center gap-1.5" title={l.help}>
           <i className="size-2 rounded-full" style={{ background: l.dash && l.color === undefined ? "var(--idle)" : `var(--series-${((((l.color ?? i + 1) - 1) % 8) + 1)})` }} />
           {l.label}
         </span>

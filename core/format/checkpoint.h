@@ -43,6 +43,14 @@ class Program;
 /* ================================================================== tensors */
 /* Shapes are row-major, shape[0] slowest. GGUF stores ne[] fastest-first, so Checkpoint::open
  * reverses it, once; getting it wrong transposes every matrix. */
+struct LoraPatch {
+    const StTensor* a = nullptr;     /* [r, K] */
+    const StTensor* b = nullptr;     /* [N_total, r] */
+    int64_t         b_row_off = 0;   /* starting row in b (from --lora-map / slice / rows) */
+    int64_t         K = 0;           /* A.shape[1] */
+    float           scale = 1.0f;    /* strength * (alpha / r, or 1 without alpha) */
+};
+
 struct SrcTensor {
     std::string          name;
     uint32_t             ggml = 0;
@@ -54,6 +62,12 @@ struct SrcTensor {
      * GGUF's head-last k_b/v_b fused into the plugin's interleaved kv_b, its expert-last stacks
      * regrouped per expert). When non-empty `data` points here and `rad_dtype` is RAD_F32. */
     std::vector<float>   owned;
+    /* The int64 form of an owned tensor: metadata arrays the GGUF carries without a tensor (the
+     * PLE hash constants). `data` points here and `rad_dtype` is RAD_I64 when non-empty. */
+    std::vector<int64_t> owned_i64;
+    /* A source tensor's own bytes rearranged at load time, its type unchanged (the qwen4exp
+     * GGUF's value heads regrouped, whole blocks moved). `data` points here when non-empty. */
+    std::vector<uint8_t> owned_raw;
     /* GPTQ-packed (auto_gptq's layout, shared by AutoRound's `auto_round:auto_gptq` export):
      * `data` is the qweight's int32 words [K * bits / 32, N], each packing 32 / bits codes along K
      * from the low bits up, unsigned with zero point 2^(bits-1). The tensor described is the
@@ -77,6 +91,7 @@ struct SrcTensor {
      * z-lab's int4 (Import::ParoI4) is the same without the fifth-bit planes (aux[0], aux[2] null). */
     int                  pbits = 0;            /* 5 for int5-bitplane, 4 for z-lab's plain AWQ-packed int4; 0 otherwise */
     const SrcTensor*     aux[3] = { nullptr, nullptr, nullptr };
+    std::vector<LoraPatch> loras;    /* deferred PEFT/ComfyUI LoRA patches applied on read */
 
     int64_t numel() const {
         int64_t n = 1;
@@ -139,14 +154,21 @@ public:
      * text encoder's repository describes such a release). */
     void set_meta_dir(const std::string& dir) { meta_dir_ = dir; }
 
-    /* Merge PEFT adapters into the tensors they name: `path` is a .safetensors file or a
-     * directory of them, of `<module>.lora_A.weight` [r, K] and `<module>.lora_B.weight` [N, r]
-     * pairs (or ComfyUI's `.lora_down` / `.lora_up`) and an optional `<module>.alpha`. The target
-     * is `<module>.weight`, or that with a wrapper prefix ("diffusion_model.", "transformer.",
-     * "unet.") stripped; a module the checkpoint does not have is refused by name. In f32,
-     * W += strength (alpha / r, or 1 without alpha) B A, stored in the target's dtype, a plain
-     * bf16, f16 or f32 matrix. Call right after open(): a merged tensor's bytes move, and views
-     * taken before read the old ones. `merged` receives the targets' names.
+    /* Merge PEFT/ComfyUI adapters lazily into the tensors they name: `path` is a .safetensors file
+     * or a directory of them, of `<module>.lora_A.weight` [r, K] and `<module>.lora_B.weight`
+     * [N, r] pairs (also `.lora_A.default.weight` / `.lora_B.default.weight`, or ComfyUI/Kohya's
+     * `.lora_down.weight` / `.lora_up.weight`) and an optional `<module>.alpha` / `.lora_alpha`.
+     * The target is `<module>.weight`, that with a wrapper prefix ("model.diffusion_model.",
+     * "base_model.model.", "diffusion_model.", "transformer.", "unet.") stripped, with a
+     * checkpoint component prefix ("transformer.", "model.diffusion_model.", "diffusion_model.",
+     * "unet.") prepended, or Kohya `lora_unet_` underscored match; a module the checkpoint does not
+     * have is refused by name.
+     *
+     * Patches are stored as `LoraPatch` entries evaluated on-the-fly by `ckpt_rows_f32` /
+     * `ckpt_plane_rows` (`W += strength (alpha / r, or 1 without alpha) B A` in f32 rounded to the
+     * target's plain bf16/f16/f32 dtype after each patch). Call right after open(): `t.data` stays
+     * pointed at the base mapping and `owned_` stays empty, avoiding full-model RAM copies.
+     * `merged` receives the targets' names.
      *
      * `map_json` names a file of rules for adapters trained on other module names (a fused qkv,
      * renamed blocks): `{"strip": ["prefix."], "modules": {"<pattern>": ["<target>", ...]}}`,
@@ -158,6 +180,7 @@ public:
 
     const SrcTensor* find(const std::string& n) const;
     const std::vector<SrcTensor>& tensors() const { return tensors_; }
+    size_t             owned_bytes() const { return owned_bytes_; }
     bool               is_gguf() const { return kind_ == Gguf; }
     GgufFile&          gguf() { return gguf_; }
     const std::string& path() const { return path_; }
@@ -201,6 +224,11 @@ public:
      * `X.scale` (DeepSeek's spelling of the scale plane), and routed experts as `X.weight` I8
      * [N, K/2] (two e2m1 codes a byte, element 2j in the low nibble) with `X.scale` e8m0
      * [N, K/32]: `fp4_e2m1*e8m0[1x32]` byte for byte, as Quark's MXFP4.
+     * The same enum also reads the plain MX form (quant_method mxfp8, weight_block_size [1, 32],
+     * Raon-1 mini release): `X.weight` E4M3 [N, K] beside `X.weight_scale_inv` U8 [N, K/32],
+     * an e8m0 exponent byte per 1x32 group along K -- the pair `fp8_e4m3*e8m0[1x32]`. It is read
+     * (the pairs stay as shipped for rad-convert) but no kernel serves it, so import_refusal()
+     * carries that and the engine refuses the checkpoint at startup.
      * An unreadable form of these stays None, with the reason in import_refusal(). The
      * quantization_config keys are then renamed `imported_quantization_config.*`, since they
      * describe the tool, not a served format. */
@@ -262,6 +290,16 @@ private:
      * the shared experts re-spelled under the block's mlp.shared_experts prefix. The routed
      * stacks stay where the reader's fastest-first flip leaves them. */
     int bailingmoe3_layouts();
+    /* The Qwen4-Exp GGUF's PLE hash constants live in metadata arrays, not tensors: the hash
+     * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
+     * them as int64 weights, so this adds the three small tensors under the names it declares. */
+    int qwen4exp_layouts();
+    /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
+     * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
+     * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the
+     * b's, and spell the results under the plugin's ckpt names; a source that already spells
+     * them (the GGUF export) is left alone. */
+    int raon_mhc_fuse();
 
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
@@ -272,6 +310,7 @@ private:
     std::deque<std::vector<uint8_t>> gguf_arrays_;
     MetaOwn     meta_;
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
+    std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;
     std::vector<std::unique_ptr<TorchZipFile>>    torch_;
     std::vector<SrcTensor> tensors_;
     std::unordered_map<std::string, size_t> index_;
@@ -280,6 +319,7 @@ private:
     /* Bytes a view's data points at when they are derived, not mapped (NVFP4's f32 scale
      * plane); they live as long as the views. */
     std::vector<std::unique_ptr<uint8_t[]>> owned_;
+    size_t owned_bytes_ = 0;
     int64_t fp8_br_ = 128, fp8_bc_ = 128;
     Import      import_ = Import::None;
     std::string import_why_;
@@ -359,6 +399,7 @@ struct CkptWeight {
      * element of v with first index i reads times wnorm_scale[i] = g_i / ||v_i||. Not trivial
      * (the values change), so a recipe rule stores it. */
     bool        wnorm = false;
+    bool        padded = false;   /* RAD_MAP_PAD: zero-padded along concat_dim to shape[concat_dim] */
     std::vector<float> wnorm_scale;
     /* A weight computed from its sources at resolve (RAD_MAP_TRANSPOSE, EMA, TAP, COLS): its f32
      * values in the logical shape, which ckpt_rows_f32 serves. Not trivial, so a recipe rule

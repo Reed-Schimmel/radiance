@@ -139,6 +139,8 @@ std::vector<Case> build_cases() {
         add("hc_enter",  { HI("M", 5), HI("n", 128), HI("hc", 4), HS("dtype", dt) });
         add("swiglu_clamped", { HI("M", 5), HI("n", 259), HF("limit", 0.5), HS("dtype", dt) });
         add("swiglu_step", { HI("M", 5), HI("n", 259), HF("limit", 0.5), HS("dtype", dt) });
+        add("swiglu_oss", { HI("M", 5), HI("n", 259), HF("alpha", 1.702), HF("limit", 7.0), HS("dtype", dt) });
+        add("moe_bias_add", { HI("M", 5), HI("N", 64), HI("n_expert", 8), HI("top_k", 2), HS("dtype", dt) });
         if (!std::strcmp(dt, "bf16")) {
             add("dsa_pool", { HI("M", 7), HI("n", 128), HI("ratio", 4), HS("dtype", "bf16") });
             add("dsa_query", { HI("M", 7), HI("n", 128), HS("dtype", "bf16") });
@@ -209,6 +211,13 @@ std::vector<Case> build_cases() {
             add("kda_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 32),
                                 HF("lower_bound", -5), HF("scale", 0.1767766952966369),
                                 HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt) });
+        /* The f16 state cache (--state-cache-dtype f16): the operand is typed by opd_shape, so the
+         * harness allocates a f16 state and the kernel reads the width from it. */
+        for (const char* mode : { "prefill", "verify" })
+            add("kda_update", { HI("M", 3), HI("heads", 2), HI("head_k", 32), HI("head_v", 32),
+                                HF("lower_bound", -5), HF("scale", 0.1767766952966369),
+                                HF("l2_eps", 1e-6), HS("mode", mode), HS("dtype", dt),
+                                HI("state_fp16", 1) });
         /* Nemotron-H's per-rank shape at four ranks is 32 heads x 64 over 2 groups of 128. */
         for (const char* mode : { "prefill", "verify" })
             add("ssd_update", { HI("M", 3), HI("heads", 4), HI("head_dim", 16), HI("d_state", 32),
@@ -236,6 +245,19 @@ std::vector<Case> build_cases() {
                            HI("group", 32), HI("rotate", 1) });
         add("mtp_enter", { HI("M", 5), HI("n", 128), HI("hc", 4), HF("eps", 1e-6), HS("dtype", dt),
                            HF("wadd", 1), HI("ngroup", 4) });
+        /* Raon-1's mHC (ref_raon_mhc.cpp) at a checker geometry, in every dtype. */
+        add("raon_mhc_route", { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt),
+                                HF("eps", 1e-5), HF("post_factor", 2.0) });
+        add("raon_mhc_agg",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
+        add("raon_mhc_mix",   { HI("M", 5), HI("n", 8), HI("streams", 4), HS("dtype", dt) });
+        /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
+        add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
+                                HF("eps", 1e-5), HF("post_factor", 2.0) },
+            EB(1, (4 + 17) * 10240, 2.0, 1));
+        add("raon_mhc_agg",   { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16") },
+            EB(1, 4 * 10240 + 4 * 2560, 2.0, 1));
+        add("raon_mhc_mix",   { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16") },
+            EB(1, 4 * 10240 + 4 * 2560 + 4 * 10240, 2.0, 1));
         add("ple_gate",  { HI("M", 5), HI("n", 128), HI("hc", 4), HF("eps", 1e-6), HS("dtype", dt),
                            HF("wadd", 1), HF("gate_eps", 1e-6) });
         add("ple_conv",  { HI("M", 9), HI("n", 128), HI("width", 4), HI("dilation", 2),
@@ -391,6 +413,22 @@ std::vector<Case> build_cases() {
             2.0 * 40 * 100 * 1104);
     add("gemm_nt", { HI("M", 250), HI("N", 20), HI("K", 17408), HS("dtype", "bf16") }, 0,
         2.0 * 250 * 20 * 17408);
+    /* The fused down-projection (docs/OPS.md): three slices over one activation, at the widths
+     * GLM-5.3's KDA block declares (N0 is a rank's heads). */
+    for (int M : { 1, 65 })
+        add("gemm_nt_multi", { HI("M", M), HI("K", 256), HI("N0", 8), HI("N1", 128),
+                               HI("N2", 128), HS("dtype", "bf16") }, 0,
+            2.0 * M * (8 + 128 + 128) * 256);
+    /* Its two-slice form: the MLA block's q_a + kv_a, with b2 and y2 absent. */
+    for (int M : { 1, 65 })
+        add("gemm_nt_multi", { HI("M", M), HI("K", 256), HI("N0", 1536), HI("N1", 512),
+                               HS("dtype", "bf16") }, 0, 2.0 * M * (1536 + 512) * 256);
+    /* The two-activation pair: the KDA block's forget_b + gate_b, slice 0 over a0 and slice 1
+     * over a1, b2/y2 absent. */
+    for (int M : { 1, 65 })
+        add("gemm_nt_multi", { HI("M", M), HI("K", 128), HI("N0", 2048), HI("N1", 2048),
+                               HS("dtype", "bf16"), HI("src0", 0), HI("src1", 1) }, 0,
+            2.0 * M * (2048 + 2048) * 128);
     /* The gated form, which libref describes at fp8a8 only. N is the weight's rows, so the output
      * is N/2 = 96 wide. */
     for (int M : { 1, 65 })
@@ -550,6 +588,11 @@ std::vector<Case> build_cases() {
     for (const char* dt : { "f32", "bf16", "i8", "fp8_e4m3" })
         add("kv_store", { HI("M", 12), HI("head_dim", 64), HI("n_head_kv", 2),
                           HI("block_size", 16), HS("kv_dtype", dt) });
+    /* The fused normalized-latent store: the norm's x/w/y then the store's slot and cache; the
+     * bf16 cache keeps the cross-library comparison within the norm's tolerance. */
+    add("rmsnorm_kv_store", { HI("M", 12), HI("n", 128), HI("head_dim", 64),
+                              HI("n_head_kv", 1), HI("block_size", 16), HS("kv_dtype", "bf16"),
+                              HF("eps", 1e-6), HS("dtype", "bf16") });
     /* The streamed store, on one block and one ring slot (ref_shapes.cpp says why); the resident
      * and mirror-only split is built by hand in avx_check_hand.cpp. */
     for (const char* dt : { "i8", "bf16", "fp8_e4m3" }) {
@@ -874,6 +917,17 @@ std::vector<Case> build_cases() {
         add("gdn_gated_rmsnorm", { HI("M", 12), HI("channels", 128), HF("eps", 1e-6),
                                    HS("act", act) });
 
+    /* Raon Delta Attention (RDA) erase/write fold. head_v 33 is not a multiple of the vector width, so
+     * the scalar tail runs; the second geometry is the released model's own (40 heads,
+     * head_v 128). */
+    for (const char* dt : { "f32", "bf16" }) {
+        const double w = std::strcmp(dt, "f32") == 0 ? 4.0 : 2.0;
+        add("rda_v_scale", { HI("M", 12), HI("heads", 5), HI("head_v", 33), HS("dtype", dt) },
+            EB(12, 5 * 33, w, 2));
+    }
+    add("rda_v_scale", { HI("M", 8), HI("heads", 40), HI("head_v", 128), HS("dtype", "bf16") },
+        EB(8, 40 * 128, 2.0, 2));
+
     /* Collectives at world_size 1, the only width libavx serves. */
     add("all_reduce", { HI("world_size", 1), HI("numel", 645), HS("dtype", "f32"), HI("exact", 1),
                         HI("min_bytes", 0), HI("hops", 1) });
@@ -973,6 +1027,8 @@ std::vector<Case> build_cases() {
         add("randn_lanes", { HI("M", 24), HI("n", 64), HI("stride", 16), HI("n_seq", 2),
                              HS("dtype", dt) });
         add("flow_euler",  { HI("M", 24), HI("n", 64), HI("stride", 16), HS("dtype", dt) });
+        add("flow_euler",  { HI("M", 24), HI("n", 64), HI("stride", 16), HS("dtype", dt),
+                             HI("renorm", 1) });
         add("kd_input", { HI("M", 24), HI("n", 4), HI("stride", 16), HS("dtype", dt) });
         for (const char* pred : { "eps", "v" })
             add("kd_step", { HI("M", 24), HI("n", 4), HI("stride", 16), HS("pred", pred),
@@ -1058,6 +1114,9 @@ std::vector<Case> build_cases() {
             /* A LayerNorm without a gain (FLUX's). */
             add("rms_mod", { HI("M", 7), HI("n", 645), HF("eps", 1e-6), HI("gated", gated),
                              HS("dtype", dt), HS("norm", "layer") });
+            add("rms_mod_had_quant_i8g", { HI("M", 5), HI("n", 256), HF("eps", 1e-6),
+                                           HI("group", 128), HI("gated", gated),
+                                           HS("dtype", dt), HS("norm", "layer") });
         }
         add("flow_x0_step", { HI("M", 9), HI("n", 645), HS("dtype", dt) });
         for (int pt : { 1, 4 })

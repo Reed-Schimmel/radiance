@@ -746,24 +746,89 @@ extern "C" int RAD_FP8L_FN(rad_unrelayout_i8_logits)(const RadParam* p, int n_p,
 /* ---- hc_read's mixing matrices and mtp_enter's fc: e4m3 codes with an f32 scale per group of
  * the row, the scales in the row's tail and the row padded to 16 bytes. */
 namespace {
+static inline float hc_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static inline uint8_t hc_f32_to_e4m3fn(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof u);
+    const uint8_t sign = (uint8_t)((u >> 24) & 0x80u);
+    const uint32_t au = u & 0x7FFFFFFFu;
+    float ax;
+    std::memcpy(&ax, &au, sizeof ax);
+    if (!(ax > 0.0f)) return sign;
+    if (ax >= 448.0f) return (uint8_t)(sign | 0x7Eu);
+    if (ax < 0.015625f) {
+        int m = (int)std::lrintf(ax * 512.0f);
+        if (m >= 8) return (uint8_t)(sign | 0x08u);
+        return (uint8_t)(sign | (uint8_t)m);
+    }
+    int exp_e = (int)((au >> 23) & 0xFFu) - 127 + 7;
+    const uint32_t mant = au & 0x7FFFFFu;
+    const uint32_t round_bit = 1u << 19;
+    const uint32_t sticky = mant & (round_bit - 1u);
+    const uint32_t lsb = (mant >> 20) & 1u;
+    uint32_t m3 = (mant >> 20) + (((mant & round_bit) && (sticky || lsb)) ? 1u : 0u);
+    if (m3 == 8u) { m3 = 0u; ++exp_e; }
+    if (exp_e >= 15 && m3 >= 7u) { exp_e = 15; m3 = 6u; }
+    return (uint8_t)(sign | (uint8_t)((exp_e << 3) | m3));
+}
+
 int hcrows_enc_layout(const HGeom& g, const char* tag, const RadEncoding* enc, const int* sel,
                       const RadTensor* pl, int n, RadLayout* out) {
     if (!out || !pl) return RAD_E_INVAL;
+    const long long stride = RAD_FP8L_FN(hc8)::row_bytes(g.K, g.G);
+    /* Allow on-the-fly BF16 -> E4M3 group-quantisation when the model stores plain BF16 HC weights
+     * and the arch requests E4M3 (RADIANCE_HC_QUANT_E4M3=1). */
+    if (n == 1 && pl[0].dtype == RAD_BF16
+        && (!enc || enc->scheme[0] == '\0' || std::strcmp(enc->scheme, "plain") == 0)) {
+        if (!RAD_FP8L_FN(enc)::dims(pl[0], g.rows, g.K)) return RAD_E_SHAPE;
+        ffill(out, tag, RAD_F8E4M3, g.rows, stride, g.rows * stride);
+        return RAD_OK;
+    }
     if (!RAD_FP8L_FN(enc)::affine(enc, RAD_F8E4M3, RAD_F32, 1, g.G)) return RAD_E_DTYPE;
     if (!RAD_FP8L_FN(enc)::selects(enc, sel, n, "codes", "scale")) return RAD_E_SHAPE;
     if (!RAD_FP8L_FN(enc)::dims(pl[0], g.rows, g.K) || !RAD_FP8L_FN(enc)::dims(pl[1], g.rows, g.K / g.G))
         return RAD_E_SHAPE;
-    const long long stride = RAD_FP8L_FN(hc8)::row_bytes(g.K, g.G);
     ffill(out, tag, RAD_F8E4M3, g.rows, stride, g.rows * stride);
     return RAD_OK;
 }
 
 int hcrows_relayout(const HGeom& g, const RadTensor* pl, void* dst, int64_t dst_bytes) {
     const long long stride = RAD_FP8L_FN(hc8)::row_bytes(g.K, g.G), ng = g.K / g.G;
-    if (dst_bytes != g.rows * stride || !pl[0].data || !pl[1].data) return RAD_E_SHAPE;
+    if (dst_bytes != g.rows * stride || !pl[0].data) return RAD_E_SHAPE;
+    uint8_t* d = (uint8_t*)dst;
+    if (pl[0].dtype == RAD_BF16) {
+        const uint16_t* src = (const uint16_t*)pl[0].data;
+        const long long used = g.K + 4 * ng;
+        for (long long r = 0; r < g.rows; ++r) {
+            const uint16_t* srow = src + r * g.K;
+            uint8_t* row = d + r * stride;
+            float* sc = (float*)(row + g.K);
+            for (long long gi = 0; gi < ng; ++gi) {
+                const long long base = gi * g.G;
+                float amax = 0.0f;
+                for (long long j = 0; j < g.G; ++j) {
+                    const float v = std::fabs(hc_bf16_to_f32(srow[base + j]));
+                    if (v > amax) amax = v;
+                }
+                const float scale = (amax > 0.0f) ? (amax / 448.0f) : 1.0f;
+                const float inv = 1.0f / scale;
+                sc[gi] = scale;
+                for (long long j = 0; j < g.G; ++j)
+                    row[base + j] = hc_f32_to_e4m3fn(hc_bf16_to_f32(srow[base + j]) * inv);
+            }
+            if (stride > used) std::memset(row + used, 0, (size_t)(stride - used));
+        }
+        return RAD_OK;
+    }
+    if (!pl[1].data) return RAD_E_SHAPE;
     const uint8_t* codes = (const uint8_t*)pl[0].data;
     const float* sc = (const float*)pl[1].data;
-    uint8_t* d = (uint8_t*)dst;
 #if RAD_FP8L_IS_R4D
     /* Each row written once: its codes, its scales, then the padding cleared. */
     const long long used = g.K + 4 * ng;

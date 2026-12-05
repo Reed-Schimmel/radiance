@@ -98,6 +98,9 @@ if(RAD_HIP_FOUND)
   # Next-layer expert prefetch: prediction, plan and table patches (runtime/xprefetch.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip PROPERTIES LANGUAGE HIP)
+  # The CPU tail's post and merge kernels (runtime/cputail.h).
+  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip PROPERTIES LANGUAGE HIP)
   # Core kernels are built for every AMD GPU family, not only RAD_GPU_TARGETS: every copy and fill
   # runs them, so without a code object the engine cannot start on a card even when a third-party
   # kernel plugin supports it. The loader prefers the exact chip when both exist

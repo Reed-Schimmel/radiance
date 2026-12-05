@@ -140,6 +140,22 @@ enum {
      * `normalized`): arg0 its spelling, iarg its id. Cut out after the normalisers and before
      * the other pre-tokenisers. */
     RAD_PRE_ADDED_NORMALIZED = 40,
+    /* A Split alternative that cuts a digit run into a first group of N mod 3 digits (3 when
+     * N is a multiple of 3), then groups of three: the digit runs grouped from the right. That
+     * is what the positive-lookahead spelling \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) says under
+     * leftmost-first, and the rule the llama-3 / o200k and the tiktoken cl100k pre-tokenizers
+     * ship; the GPT-2-family regexes carry the equivalent negative spelling
+     * (?!(?:[0-9]{3})+(?![0-9])) and the GLM-family a (?:\d{3})*\D variant. This step covers
+     * the positive-lookahead spelling only (and its \d spelling
+     * \d{1,3}(?=(?:\d{3})*(?!\d))): the lookahead is wider than one codepoint, which the
+     * pattern compiler refuses, so arg0 carries the pattern without that alternative, which
+     * the runtime runs as an ordinary Split and whose gaps it cuts into those groups. The
+     * other spellings are not translated; a pattern carrying one keeps the plain Split and
+     * the compiler's refusal. HuggingFace's converters (llama-3's, DeepSeek-V3's) strip the
+     * lookahead to the plain \p{N}{1,3}, a different shape that loads as an ordinary pattern;
+     * the unstripped rule appears in the wild only when a vendor publishes it, Raon-1-mini
+     * being the first seen. */
+    RAD_PRE_DIGIT_GROUPS3 = 41,
     RAD_DEC_BYTELEVEL = 64, RAD_DEC_METASPACE = 65, RAD_DEC_REPLACE = 66,
     RAD_DEC_STRIP = 67, RAD_DEC_FUSE = 68, RAD_DEC_BYTE_FALLBACK = 69
 };

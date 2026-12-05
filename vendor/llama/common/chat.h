@@ -223,7 +223,8 @@ struct common_chat_params {
     std::vector<std::string>            preserved_tokens;
     std::vector<std::string>            additional_stops;
     std::string                         parser;
-    std::vector<common_chat_msg_span>   message_spans;
+    std::vector<common_chat_msg_span>      message_spans;
+    std::vector<std::pair<size_t, size_t>> input_spans;
 };
 
 // per-message parsing syntax
@@ -310,7 +311,8 @@ std::string common_chat_templates_get_probe_error(const common_chat_templates * 
 
 std::string common_chat_template_direct_apply(
     const common_chat_template & tmpl,
-    const autoparser::generation_params & inputs);
+    const autoparser::generation_params & inputs,
+    std::vector<std::pair<size_t, size_t>> * input_spans = nullptr);
 
 std::string common_chat_template_generation_prompt(
     const common_chat_template &          tmpl,

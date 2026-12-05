@@ -1,6 +1,7 @@
 /* sched_test.cpp -- the scheduler, chunker, step batch, derivations and draft controller, against
  * fakes for core/mem and the device layer (sched_fakes.h).
  */
+#include "mem/parcel.h"
 #include "rad_test.h"
 
 #include "mm/processor.h"
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1802,6 +1804,37 @@ TEST(an_exact_cold_prefill_keeps_its_last_chunk_whole) {
     CHECK((ckpts == std::vector<int64_t>{ 256, 512, 768 }));
 }
 
+/* Under --prefix-resume exact, only prefixes computed in whole cold-prefill grid chunks are
+ * published: a short prompt (< grid) publishes nothing so its small-M KV cannot pin blocks ahead
+ * of a later long prompt, and a long prompt publishes grid_floor(prompt) rather than its partial
+ * tail chunk or decode steps. An explicit Request::checkpoint_at is still published. */
+TEST(exact_resume_publishes_only_whole_grid_chunks) {
+    Fixture f;
+    exact_fixture(f, 0);                      /* interval 256, grid 256, quantum 64 */
+    REQUIRE_EQ(f.start(), RAD_OK);
+
+    /* 1. Short prompt (64 tokens < grid 256) + 4 decode tokens: publishes nothing. */
+    f.submit(64, 4);
+    for (int i = 0; i < 8 && f.sch.step(); ++i) f.commit_plain();
+    CHECK(f.pc.published.empty());
+
+    /* 2. Long prompt (1000 tokens, grid_floor 768) + 4 decode tokens: publishes 768, not 1004. */
+    const uint64_t long_id = f.submit(1000, 4);
+    for (int i = 0; i < 12 && f.sch.step(); ++i) f.commit_plain();
+    REQUIRE_EQ(f.pc.published.size(), 1u);
+    CHECK_EQ(f.pc.published[0].seq, long_id);
+    CHECK_EQ(f.pc.published[0].n_tokens, 768ll);
+
+    /* 3. Explicit Request::checkpoint_at (128, quantum-aligned) on a short prompt: kept. */
+    auto rq = f.request(192, 2);
+    rq->checkpoint_at = 128;
+    const uint64_t ck_id = f.add(std::move(rq));
+    for (int i = 0; i < 8 && f.sch.step(); ++i) f.commit_plain();
+    REQUIRE_EQ(f.pc.published.size(), 2u);
+    CHECK_EQ(f.pc.published[1].seq, ck_id);
+    CHECK_EQ(f.pc.published[1].n_tokens, 128ll);
+}
+
 TEST(a_chunk_ending_on_a_checkpoint_carries_it_into_the_batch) {
     Fixture f;
     CHECK_OK(f.start());
@@ -1872,6 +1905,32 @@ TEST(observers_read_what_the_engine_thread_published) {
     f.sch.publish(/*idle=*/false);
     CHECK_EQ(f.sch.observed_metrics().queue_depth, 2);
     CHECK_EQ(f.sch.observed_requests(seen.data(), 8), 4);
+}
+
+/* A finished request remains visible in observed_requests briefly after it is reaped, with its
+ * frozen final token counts, so 1 Hz observers record final counters instead of a stale live
+ * snapshot (issue #793). */
+TEST(finished_request_keeps_final_counters_in_observed_requests_after_reap) {
+    Fixture f(/*blocks=*/16, /*states=*/32);
+    CHECK_OK(f.start());
+    const uint64_t id = f.submit(/*prompt_len=*/16, /*max_tokens=*/5);
+    REQUIRE(id != 0);
+    for (int i = 0; i < 40; ++i) {
+        f.step_commit();
+        if (f.sch.metrics().finished == 1) break;
+    }
+    REQUIRE_EQ(f.sch.metrics().finished, 1);
+    CHECK_OK(f.sch.reap(id));
+
+    f.sch.publish(/*idle=*/false);
+    std::vector<Scheduler::ReqStat> seen(8);
+    const int n = f.sch.observed_requests(seen.data(), 8);
+    REQUIRE_EQ(n, 1);
+    CHECK_EQ(seen[0].id, id);
+    CHECK_EQ(seen[0].state, (int)ReqState::Finished);
+    CHECK_EQ(seen[0].prompt_tokens, 16);
+    CHECK_EQ(seen[0].output_tokens, 5);
+    CHECK_EQ(seen[0].ctx_tokens, 21);
 }
 
 /* The sequences of one API request are added under one lock hold, each accepted or refused on its
@@ -2840,6 +2899,25 @@ TEST(a_preempted_request_publishes_its_prefix) {
     for (size_t i = before; i < f.pc.published.size(); ++i)
         if (f.pc.published[i].seq == b && f.pc.published[i].n_tokens >= 128) found = true;
     CHECK(found);
+    /* Published, so nothing is lost: the cache counts it if it later gives it up. */
+    CHECK_EQ(f.sch.metrics().preempted_tokens, 0);
+    f.commit_plain();
+    (void)a;
+}
+
+TEST(an_unpublished_preemption_counts_what_it_lost) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 60000;
+    f.cfg.prefix_cache = false;
+    CHECK_OK(f.start());
+    uint64_t a = f.submit(287, 64, /*priority=*/5);
+    uint64_t b = f.submit(128, 64, /*priority=*/0);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    CHECK(f.sch.metrics().preempted_tokens >= 128);
     f.commit_plain();
     (void)a;
 }
@@ -2890,6 +2968,50 @@ TEST(an_overdue_preempted_prefill_keeps_its_place_ahead_of_the_queue) {
     CHECK(f.sch.step() != nullptr);
     REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
     f.commit_plain();
+
+    /* B is overdue and does not fit beside A. C, queued behind it, would fit; it must wait. */
+    uint64_t c = f.submit(16, 4, /*priority=*/0);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(f.sch.step() != nullptr);
+        CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+        CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Waiting);
+        f.commit_plain();
+    }
+    /* Once A finishes, B goes in first. */
+    for (int i = 0; i < 80 && f.sch.find(a) && f.sch.find(a)->state != ReqState::Finished; ++i) {
+        if (!f.sch.step()) break;
+        f.commit_plain();
+    }
+    bool b_first = false;
+    for (int i = 0; i < 4; ++i) {
+        if (!f.sch.step()) continue;
+        const ReqState bs = f.sch.find(b)->state, cs = f.sch.find(c)->state;
+        if (bs == ReqState::Running) { b_first = true; f.commit_plain(); break; }
+        CHECK(cs != ReqState::Running);
+        f.commit_plain();
+    }
+    CHECK(b_first);
+}
+
+/* The same under --sched-policy throughput, where C is also the cheaper request: an overdue
+ * preempted prefill is aged first, or C (and any victim forced off for B, its prompt just
+ * published) would take the room back. The live loop: 54 forced preemptions in 3 minutes. */
+TEST(throughput_keeps_an_overdue_preempted_prefill_ahead_of_cheaper_requests) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);   /* 26 x 16 = 416 tokens */
+    f.cfg.preempt_wait_ms = 0;
+    f.cfg.sched_policy = Config::SchedPolicy::Throughput;
+    f.cfg.sched_max_wait_ms = 1;             /* throughput's overdue is max-wait: 1 ms */
+    CHECK_OK(f.start());
+
+    uint64_t a = f.submit(287, 64, /*priority=*/5);
+    uint64_t b = f.submit(128, 64, /*priority=*/0);
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    f.commit_plain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
 
     /* B is overdue and does not fit beside A. C, queued behind it, would fit; it must wait. */
     uint64_t c = f.submit(16, 4, /*priority=*/0);
@@ -7889,6 +8011,507 @@ TEST(no_step_is_issued_ahead_behind_one_that_ends_its_requests) {
     CHECK_EQ(nb->n_seq, 2);
 }
 
+/* ================================================================== disaggregated prefill */
+/* The prefill end of a handoff (docs/DISAGG.md §3.2). A request with a parcel to fill computes its
+ * prompt and generates nothing: the token its last step samples is dropped, no step is issued
+ * ahead of that step (a decode row would move the recurrent state the parcel is about to be
+ * given), and when the prompt is computed the request neither closes nor takes a row; it holds its
+ * blocks until the engine has copied them out and says so. Only then does it finish, with reason
+ * "handoff", and only then is the parcel Ready. */
+static std::shared_ptr<KVParcel> parcel_for(int64_t n_tokens) {
+    auto p = std::make_shared<KVParcel>();
+    p->layout.block_tokens = 16;
+    p->layout.slot_bytes = 16;
+    p->n_tokens = n_tokens;
+    return p;
+}
+
+TEST(a_prefill_only_request_holds_its_blocks_for_the_copy_out_and_generates_nothing) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+
+    /* max_tokens 64, not 1: nothing here may lean on the request being about to end. */
+    auto parcel = parcel_for(512);
+    server::Sink sink(16);
+    auto r = f.request(512, 64);
+    r->parcel_out = parcel;
+    r->sink = &sink;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+
+    /* The fixture checkpoints every 256 tokens, so the prompt is two chunks. */
+    int steps = 0;
+    while (f.sch.find(id)->n_computed < 512) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.sch.find(id)->speculation_fixed = true;
+        CHECK(f.sch.step_next() == nullptr);
+        f.commit_plain(11);
+        REQUIRE(++steps < 8);
+    }
+    const Request* q = f.sch.find(id);
+    CHECK_EQ((int)q->state, (int)ReqState::Running);
+    CHECK_EQ((int)q->output.size(), 0);
+    CHECK(!sink.done());
+    CHECK_EQ(parcel->state.load(), (int)KVParcel::Filling);
+    CHECK_EQ(f.sch.exporting(), 1);
+    CHECK_EQ(f.kv.free_blocks(0), free0 - 32);          /* 512 tokens in 16-token blocks, held */
+    /* It takes no row while it waits, however often the loop asks. */
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.step() == nullptr);
+
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK_EQ(due[0].id, id);
+    CHECK(due[0].parcel == parcel);
+    f.sch.take_exports(&due);                           /* handed out once */
+    CHECK_EQ(due.size(), 1u);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.export_live_locked(id, due[0].gen));
+        CHECK(!f.sch.export_live_locked(id, due[0].gen + 1));
+    }
+    f.sch.finish_export(id, due[0].gen, RAD_OK);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.find(id)->finish_reason, std::string("handoff"));
+    CHECK_EQ((int)f.sch.find(id)->output.size(), 0);
+    CHECK_EQ(parcel->state.load(), (int)KVParcel::Ready);
+    CHECK(sink.done());
+    CHECK_EQ(f.sch.exporting(), 0);
+    CHECK_EQ(f.sch.metrics().finished, 1);
+    CHECK_OK(f.sch.reap(id));
+}
+
+TEST(a_streaming_p2p_prefill_emits_intermediate_chunks_while_continuing_prefill) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+
+    auto parcel = parcel_for(512);
+    parcel->p2p_streaming = true;
+    server::Sink sink(16);
+    auto r = f.request(512, 64);
+    r->parcel_out = parcel;
+    r->sink = &sink;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+
+    /* Chunk 1 (tokens 0..256 -> entries 0..16): emits an intermediate ExportDue (is_final=false)
+     * while the request stays running for chunk 2. */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    CHECK_EQ(f.sch.find(id)->n_computed, 256);
+    CHECK_EQ(f.sch.exporting(), 0);
+    CHECK_EQ(f.sch.exports_pending(), 1);
+
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK(!due[0].is_final);
+    CHECK_EQ(due[0].from_entry, 0);
+    CHECK_EQ(due[0].to_entry, 16);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.begin_export_locked(id, due[0].gen, /*is_final=*/false));
+    }
+
+    /* Chunk 2 (tokens 256..512) MUST be schedulable while chunk 1's copy (export_copy=true) is
+     * actively in flight! */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(12);
+    CHECK_EQ(f.sch.find(id)->n_computed, 512);
+    CHECK_EQ(f.sch.exporting(), 1);
+
+    /* Chunk 1 copy lands -> clears export_copy without closing the request. */
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/false);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK(!sink.done());
+
+    /* Chunk 2 (final, entries 16..32, is_final=true) completes and marks the parcel Ready. */
+    due.clear();
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK(due[0].is_final);
+    CHECK_EQ(due[0].from_entry, 16);
+    CHECK_EQ(due[0].to_entry, 32);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.begin_export_locked(id, due[0].gen, /*is_final=*/true));
+    }
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/true);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_EQ(parcel->state.load(), (int)KVParcel::Ready);
+    CHECK(sink.done());
+    CHECK_EQ(f.sch.exporting(), 0);
+    CHECK_OK(f.sch.reap(id));
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+}
+
+TEST(a_streaming_p2p_prefill_under_kv_pressure_pauses_instead_of_deadlocking) {
+    /* Regression test for PR #56: when a streaming prefill holds export_copy=true while its next
+     * chunk hits KV exhaustion (ensure_from < 0) or preempt_until runs, the scheduler must pause
+     * without spinning forever under mu_ and without freeing KV blocks while the copy is live. */
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+
+    auto parcel = parcel_for(512);
+    parcel->p2p_streaming = true;
+    server::Sink sink(16);
+    auto r = f.request(512, 64);
+    r->parcel_out = parcel;
+    r->sink = &sink;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+
+    /* Chunk 1 finishes and begins its async P2P copy (export_copy = true). */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.begin_export_locked(id, due[0].gen, /*is_final=*/false));
+    }
+
+    /* Exhaust all remaining KV blocks externally (simulating loan / concurrent pressure) so chunk 2
+     * fails ensure_from() while export_copy == true. */
+    std::vector<int32_t> held = std::move(f.kv.freelist[0]);
+    f.kv.freelist[0].clear();
+    REQUIRE(!held.empty());
+    CHECK_EQ(f.kv.free_blocks(0), 0);
+
+    /* Must pause cleanly (returning nullptr) instead of deadlocking inside step() or preempt_until(). */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 0);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Running);
+
+    /* Release held blocks and land chunk 1's copy -> chunk 2 completes cleanly. */
+    f.kv.freelist[0] = std::move(held);
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/false);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(12);
+    due.clear();
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK(due[0].is_final);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(f.sch.begin_export_locked(id, due[0].gen, /*is_final=*/true));
+    }
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true, /*is_final=*/true);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Finished);
+    CHECK_OK(f.sch.reap(id));
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+}
+
+TEST(a_streaming_p2p_prefill_aborts_immediately_on_stream_failed) {
+    /* When decode marks stream_failed=true on an early chunk, prefill must abort on the next
+     * commit instead of burning compute on the remaining chunks of the prompt. */
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+
+    auto parcel = parcel_for(768);
+    parcel->p2p_streaming = true;
+    server::Sink sink(16);
+    auto r = f.request(768, 64);
+    r->parcel_out = parcel;
+    r->sink = &sink;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+
+    /* Chunk 1 (0..256) completes. */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(11);
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+
+    /* Decode reports failure before chunk 2 (256..512) commits. */
+    parcel->stream_failed.store(true, std::memory_order_release);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain(12);
+
+    /* Request failed immediately at 512/768 (chunk 3 never computed) and blocks are returned. */
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Failed);
+    CHECK_EQ(parcel->state.load(), (int)RAD_E_FULL);
+    CHECK(sink.done());
+    CHECK_OK(f.sch.reap(id));
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+}
+
+/* A request that stops waiting for its copy any other way leaves a parcel nobody may read: a
+ * cancel marks it so at once and gives the blocks back, and the engine's late report of the copy
+ * (which may still have been running) changes nothing, because the wait it began on is over. */
+TEST(a_prefill_only_request_cancelled_during_its_copy_out_fails_the_parcel) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+    auto parcel = parcel_for(256);
+    auto r = f.request(256, 1);
+    r->parcel_out = parcel;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK_EQ(f.sch.exporting(), 1);
+
+    CHECK_OK(f.sch.cancel(id));
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Cancelled);
+    CHECK_EQ(parcel->state.load(), (int)RAD_E_CANCELLED);
+    CHECK_EQ(f.sch.exporting(), 0);
+    {
+        const auto lk = f.sch.hold();
+        CHECK(!f.sch.export_live_locked(id, due[0].gen));
+    }
+    f.sch.finish_export(id, due[0].gen, RAD_OK);
+    CHECK_EQ(parcel->state.load(), (int)RAD_E_CANCELLED);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Cancelled);
+    CHECK_OK(f.sch.reap(id));
+    (void)free0;
+}
+
+/* A parcel taken for another prefix than the prompt it came with is a caller's mistake that would
+ * hand over the wrong tokens' KV: the request fails where its prompt ends, and nothing waits. A
+ * copy the engine could not make fails the request the same way, with the engine's status. */
+TEST(a_prefill_only_request_fails_when_its_parcel_cannot_be_filled) {
+    {
+        Fixture f;
+        f.build();
+        CHECK_OK(f.start());
+        auto parcel = parcel_for(128);
+        auto r = f.request(256, 1);
+        r->parcel_out = parcel;
+        const uint64_t id = f.add(std::move(r));
+        REQUIRE(id != 0);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Failed);
+        CHECK(parcel->state.load() < 0);
+        CHECK_EQ(f.sch.exporting(), 0);
+    }
+    {
+        Fixture f;
+        f.build();
+        CHECK_OK(f.start());
+        auto parcel = parcel_for(256);
+        auto r = f.request(256, 1);
+        r->parcel_out = parcel;
+        const uint64_t id = f.add(std::move(r));
+        REQUIRE(id != 0);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        std::vector<Scheduler::ExportDue> due;
+        f.sch.take_exports(&due);
+        REQUIRE_EQ(due.size(), 1u);
+        f.sch.finish_export(id, due[0].gen, RAD_E_DEVICE);
+        CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Failed);
+        CHECK_EQ(parcel->state.load(), (int)RAD_E_DEVICE);
+        CHECK_EQ(f.sch.exporting(), 0);
+    }
+}
+
+/* Two prompts on a prefill end that spans. While the first one's prefix is being copied out, the
+ * second's steps stay at the shared budget: the copy's end is seen at a step boundary, and a first
+ * token on the engine that generates waits on it, so a step several intervals long may not stand
+ * between the two. The step after the copy ended is shared as well (a request finished beside a
+ * prefill), and then the second prompt spans. */
+TEST(a_prefill_beside_a_copy_out_keeps_to_shared_steps_until_the_copy_has_ended) {
+    Fixture f;
+    f.build();                            /* interval 256, budget 512, shared 256 */
+    f.cfg.prefill_span = 2;
+    CHECK_OK(f.start());
+    auto parcel = parcel_for(512);
+    auto r = f.request(512, 1);
+    r->parcel_out = parcel;
+    const uint64_t a = f.add(std::move(r));
+    REQUIRE(a != 0);
+    const uint64_t b = f.submit(3500, 2);
+    int steps = 0;
+    while (f.sch.exporting() == 0) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        REQUIRE(++steps < 40);
+    }
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    CHECK_EQ(due[0].id, a);
+    /* The copy is out: b alone in each step (a takes no row), never past the shared budget. */
+    for (int k = 0; k < 3; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        const StepPlan& p = f.sch.plan();
+        REQUIRE_EQ((int64_t)p.e.size(), 1ll);
+        CHECK_EQ(p.e[0].seq, b);
+        CHECK(p.e[0].is_prefill);
+        CHECK(p.n_tok <= 256);
+        f.commit_plain();
+    }
+    f.sch.finish_export(a, due[0].gen, RAD_OK);
+    CHECK_EQ(f.sch.exporting(), 0);
+    CHECK_EQ(parcel->state.load(), (int)KVParcel::Ready);
+    std::vector<int64_t> after;
+    for (int k = 0; k < 3; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE_EQ((int64_t)f.sch.plan().e.size(), 1ll);
+        CHECK_EQ(f.sch.plan().e[0].seq, b);
+        after.push_back(f.sch.plan().n_tok);
+        f.commit_plain();
+    }
+    CHECK(after[0] <= 256);
+    CHECK(after[1] > 256 || after[2] > 256);
+}
+
+/* Once the engine has started reading a sequence's blocks and state slots for its parcel
+ * (begin_export_locked), a concurrent cancel fails the parcel and finishes the sink immediately so
+ * the caller does not wait, but keeps the KV blocks and state slots deferred until finish_export()
+ * reports the copy has landed (or fenced). Only then does sweep_deferred() return them and complete
+ * a pending reap. */
+TEST(a_cancelled_export_keeps_its_blocks_until_the_copy_finishes) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+    auto parcel = parcel_for(256);
+    server::Sink sink(16);
+    auto r = f.request(256, 1);
+    r->parcel_out = parcel;
+    r->sink = &sink;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    {
+        const auto lk = f.sch.hold();
+        REQUIRE(f.sch.begin_export_locked(id, due[0].gen));
+    }
+    const int64_t free_during = f.kv.free_blocks(0);
+    CHECK_EQ(free_during, free0 - 16);
+
+    /* Cancel and reap while the GPU copy is still in flight. */
+    CHECK_OK(f.sch.cancel(id));
+    CHECK(sink.done());
+    CHECK_EQ(parcel->state.load(), (int)RAD_E_CANCELLED);
+    CHECK_EQ(f.sch.exporting(), 0);
+    CHECK_OK(f.sch.reap(id));
+    CHECK(f.sch.has_deferred());
+    /* Blocks stay held even across release_deferred() while export_copy is active. */
+    f.sch.release_deferred();
+    CHECK(f.kv.has_sequence(id));
+    CHECK_EQ(f.kv.free_blocks(0), free_during);
+
+    /* Once the copy lands, finish_export() releases the deferred blocks and slot. */
+    f.sch.finish_export(id, due[0].gen, RAD_OK, /*fenced=*/true);
+    CHECK_EQ(parcel->state.load(), (int)RAD_E_CANCELLED);
+    CHECK(!f.kv.has_sequence(id));
+    CHECK_EQ(f.kv.free_blocks(0), free0);
+    CHECK(!f.sch.has_deferred());
+    CHECK(f.sch.find(id) == nullptr);
+}
+
+/* Behind a failed device fence (fenced=false), finish_export() still fails the request and its
+ * parcel, but keeps the sequence's blocks deferred rather than handing VRAM a GPU copy may still
+ * read to another sequence. */
+TEST(a_failed_export_behind_a_failed_fence_keeps_its_blocks_held) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    const int64_t free0 = f.kv.free_blocks(0);
+    auto parcel = parcel_for(256);
+    auto r = f.request(256, 1);
+    r->parcel_out = parcel;
+    const uint64_t id = f.add(std::move(r));
+    REQUIRE(id != 0);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    {
+        const auto lk = f.sch.hold();
+        REQUIRE(f.sch.begin_export_locked(id, due[0].gen));
+    }
+
+    f.sch.finish_export(id, due[0].gen, RAD_E_DEVICE, /*fenced=*/false);
+    CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Failed);
+    CHECK_EQ(parcel->state.load(), (int)RAD_E_DEVICE);
+    CHECK(f.kv.has_sequence(id));
+    CHECK_EQ(f.kv.free_blocks(0), free0 - 16);
+    f.sch.release_deferred();
+    CHECK(f.kv.has_sequence(id));
+    f.sch.shutdown("done", RAD_E_STATE);
+    CHECK(!f.kv.has_sequence(id));
+}
+
+/* Under KV pressure a sequence whose GPU copy out is actively in flight (export_copy) is never
+ * preempted mid-copy, and a neighbour waiting on its blocks pauses rather than failing with
+ * kv_exhausted; once the copy finishes and frees its blocks, the neighbour runs to completion. */
+TEST(a_copying_export_is_not_preempted_under_kv_pressure) {
+    Fixture f;
+    f.cfg.prefix_cache = false;
+    f.build(/*n_blocks=*/36, /*max_tok=*/256);     /* 36 blocks = 576 tokens total */
+    CHECK_OK(f.start());
+
+    /* Submit `b` first (512-token prompt: needs 32 blocks total) and `a` second (256-token
+     * prefill-only: 16 blocks), so `a` sits at the back of running_ where preempt_back() looks. */
+    const uint64_t b = f.submit(512, 2);
+    auto parcel = parcel_for(256);
+    auto ra = f.request(256, 1);
+    ra->parcel_out = parcel;
+    const uint64_t a = f.add(std::move(ra));
+    REQUIRE(a != 0);
+
+    /* Step until `a` enters exporting (holding 16 blocks) while `b` has only computed its first
+     * chunk (holding 16 blocks, leaving 4 free — not enough for `b`'s second 256-token chunk). */
+    int steps = 0;
+    while (f.sch.exporting() == 0) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        REQUIRE(++steps < 16);
+    }
+    std::vector<Scheduler::ExportDue> due;
+    f.sch.take_exports(&due);
+    REQUIRE_EQ(due.size(), 1u);
+    REQUIRE_EQ(due[0].id, a);
+    {
+        const auto lk = f.sch.hold();
+        REQUIRE(f.sch.begin_export_locked(a, due[0].gen));
+    }
+
+    /* `b` needs more blocks than remain free, and `a` is copying at the back of running_: `a` must
+     * not be preempted mid-DMA and `b` must not fail with kv_exhausted. */
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK(f.kv.has_sequence(a));
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Running);
+
+    /* Once `a`'s copy finishes, its 16 blocks go back and `b` finishes its prompt and generates. */
+    f.sch.finish_export(a, due[0].gen, RAD_OK, /*fenced=*/true);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Finished);
+    int more = 0;
+    while (f.sch.find(b)->state != ReqState::Finished) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        REQUIRE(++more < 16);
+    }
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Finished);
+}
+
 /* The context bounds a sequence whatever max_tokens says, "no limit" included. Positions past the
  * last one the deployment can address have no rotary row or block-table column; a sequence
  * running into them would corrupt memory instead of stopping. */
@@ -9271,6 +9894,149 @@ TEST(the_head_of_the_queue_blocks_admission_behind_it) {
     CHECK_EQ((int)f.sch.find(head)->state, (int)ReqState::Waiting);
     CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Waiting);
     CHECK_EQ(f.sch.plan().e.size(), (size_t)1);
+}
+
+/* ================================================================== --sched-policy throughput */
+static void throughput_setup(Fixture& f, int64_t blocks = 4096, int64_t max_wait_ms = 600000) {
+    f.build(blocks, /*states=*/64);
+    f.cfg.sched_policy = Config::SchedPolicy::Throughput;
+    f.cfg.sched_max_wait_ms = max_wait_ms;
+}
+
+/* Throughput orders a priority class by the prefill left after the cache: a short prompt before a
+ * long one, a long prompt the cache holds before a short cold one, a restore from the idle tiers
+ * at a fraction of a prefill. Priority still comes first. */
+TEST(throughput_orders_the_queue_by_the_prefill_left) {
+    Fixture f;
+    throughput_setup(f);
+    f.cfg.max_seqs = 1;
+    CHECK_OK(f.start());
+    const uint64_t x = f.submit(16, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();                                   /* x holds the one card */
+    const uint64_t cold_long = f.submit(2000, 4);
+    const uint64_t cold_short = f.submit(300, 4);
+    const uint64_t cached_long = f.submit(2000, 4);
+    f.pc.probes[cached_long] = { 1984, 0 };             /* 16 tokens left */
+    const uint64_t restored = f.submit(2000, 4);
+    f.pc.probes[restored] = { 0, 1984 };                /* 16 + 1984 / 8 = 264 */
+    const uint64_t urgent = f.submit(4000, 4, /*priority=*/5);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    uint64_t q[8];
+    REQUIRE_EQ(f.sch.queue_snapshot(q, 8), 5);
+    CHECK_EQ(q[0], urgent);
+    CHECK_EQ(q[1], cached_long);
+    CHECK_EQ(q[2], restored);
+    CHECK_EQ(q[3], cold_short);
+    CHECK_EQ(q[4], cold_long);
+    CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Running);
+}
+
+/* The same queue as the_head_of_the_queue_blocks_admission_behind_it: under throughput the small
+ * request is the cheaper one and is admitted beside x while the large one waits. */
+TEST(throughput_admits_the_cheaper_request_past_a_large_one) {
+    Fixture f;
+    throughput_setup(f, /*blocks=*/20);
+    CHECK_OK(f.start());
+    const uint64_t x = f.submit(160, 64);          /* 10 of 20 blocks */
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t big = f.submit(200, 4);         /* 13 blocks: does not fit beside x */
+    const uint64_t small = f.submit(16, 4);        /* 1 block: does */
+    REQUIRE(f.sch.step() != nullptr);
+    CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(big)->state, (int)ReqState::Waiting);
+}
+
+/* Past --sched-max-wait-ms a request goes first in its priority, and holds the queue behind it
+ * until it gets the room, as arrival order does: the cheaper request waits. */
+TEST(throughput_serves_a_request_that_waited_past_max_wait_first) {
+    Fixture f;
+    throughput_setup(f, /*blocks=*/20, /*max_wait_ms=*/30);
+    CHECK_OK(f.start());
+    const uint64_t x = f.submit(160, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t big = f.submit(200, 4);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const uint64_t small = f.submit(16, 4);        /* fresh: not aged */
+    REQUIRE(f.sch.step() != nullptr);
+    uint64_t q[4];
+    REQUIRE_EQ(f.sch.queue_snapshot(q, 4), 2);
+    CHECK_EQ(q[0], big);
+    CHECK_EQ(q[1], small);
+    CHECK_EQ(f.sch.metrics().aged_waiting, (int64_t)1);
+    CHECK(f.sch.metrics().oldest_wait_ms >= 40);
+    CHECK_EQ((int)f.sch.find(x)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Waiting);
+}
+
+/* A score is a lookup on the step path: an unscored arrival is scored once, and the stale are
+ * rescored a few a step, not the whole queue every step. */
+TEST(throughput_bounds_the_lookups_a_step_makes) {
+    Fixture f;
+    throughput_setup(f);
+    f.cfg.max_seqs = 1;
+    CHECK_OK(f.start());
+    f.submit(16, 1000);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    for (int i = 0; i < 20; ++i) f.submit(100 + i, 4);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK_EQ(f.pc.probe_calls, (int64_t)20);
+    for (int k = 0; k < 5; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    CHECK_EQ(f.pc.probe_calls, (int64_t)20);       /* nothing is stale within 500 ms */
+}
+
+/* Throughput: a preempted request is overdue (and may force a running sequence off) only past
+ * --sched-max-wait-ms, not after --preempt-wait-ms: before that it waits its turn like any other. */
+TEST(throughput_does_not_force_a_victim_before_max_wait) {
+    Fixture f;
+    f.build(/*blocks=*/26, /*states=*/64);
+    f.cfg.preempt_wait_ms = 0;               /* latency would force on the next step */
+    f.cfg.sched_policy = Config::SchedPolicy::Throughput;
+    f.cfg.sched_max_wait_ms = 600000;
+    CHECK_OK(f.start());
+    const uint64_t a = f.submit(287, 64, /*priority=*/5);
+    const uint64_t b = f.submit(128, 64, /*priority=*/0);
+    f.submit(16, 4, /*priority=*/0);             /* a second waiter, so the queue is ordered */
+    CHECK(f.sch.step() != nullptr);
+    f.commit_plain();
+    CHECK(f.sch.step() != nullptr);
+    REQUIRE_EQ((int)f.sch.find(b)->state, (int)ReqState::Preempted);
+    f.commit_plain();
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+    }
+    CHECK_EQ(f.sch.metrics().aged_waiting, (int64_t)0);   /* not overdue */
+    CHECK_EQ(f.sch.metrics().preempt_forced, (int64_t)0);
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+}
+
+/* Latency, the default, keeps arrival order and probes nothing. */
+TEST(latency_keeps_arrival_order_and_probes_nothing) {
+    Fixture f;
+    f.build();
+    f.cfg.max_seqs = 1;
+    CHECK_OK(f.start());
+    f.submit(16, 64);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const uint64_t a = f.submit(2000, 4);
+    const uint64_t b = f.submit(16, 4);
+    REQUIRE(f.sch.step() != nullptr);
+    uint64_t q[4];
+    REQUIRE_EQ(f.sch.queue_snapshot(q, 4), 2);
+    CHECK_EQ(q[0], a);
+    CHECK_EQ(q[1], b);
+    CHECK_EQ(f.pc.probe_calls, (int64_t)0);
 }
 
 /* ================================================================== preemption continues */
@@ -10755,6 +11521,62 @@ TEST(adaptive_depth_rows_are_issued_ahead_in_a_suffix_deployment_unless_a_sequen
             CHECK_EQ(q[1], 4);   /* 1 + the 3 of the other */
         }
     }
+}
+
+/* A fresh prefill the room gate would refuse whatever the cache gave up is refused before the
+ * restore: a restore whose admission is then refused copied the chain in for nothing, and the
+ * chain it held went out again at the next eviction, so the same copy repeated every step. */
+TEST(a_fresh_prefill_no_eviction_can_seat_is_refused_before_its_restore) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);   /* 20 x 16 = 320 tokens; prompts of 160 = 10 blocks */
+    f.cfg.max_seqs = 2;
+    f.cfg.prefill_room_gate = true;
+    CHECK_OK(f.start());
+    f.kv.cache_only = 0;                     /* the cache holds nothing an eviction could free */
+
+    const uint64_t a = f.submit(160, /*max_tokens=*/64, /*priority=*/5);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const size_t restores = f.pc.restores.size();
+    const int64_t evicts = f.pc.evict_calls;
+
+    /* B needs 10 blocks + its decode block + A's next block = 12 of the 10 free. */
+    const uint64_t b = f.submit(160, /*max_tokens=*/64, /*priority=*/0);
+    for (int i = 0; i < 3; ++i) {
+        (void)f.sch.step();
+        f.commit_plain();
+    }
+    CHECK_EQ((int)f.sch.find(a)->state, (int)ReqState::Running);
+    CHECK_EQ((int)f.sch.find(b)->state, (int)ReqState::Waiting);
+    CHECK(std::find(f.pc.restores.begin() + (long)restores, f.pc.restores.end(), b) ==
+          f.pc.restores.end());
+    CHECK_EQ(f.pc.evict_calls, evicts);      /* nor pushes the cache out for it */
+    CHECK_EQ(f.sch.metrics().preemptions, 0);
+}
+
+/* The early refusal is a bound, not the gate: when evicting the cache could make the room, the
+ * request goes on to its restore and the gate's own reclaim, as before. */
+TEST(a_fresh_prefill_an_eviction_could_seat_still_restores) {
+    Fixture f;
+    f.build(/*blocks=*/20, /*states=*/64);
+    f.cfg.max_seqs = 2;
+    f.cfg.prefill_room_gate = true;
+    CHECK_OK(f.start());
+    f.kv.cache_only = 4;                     /* what B is short, with a block to spare */
+
+    const uint64_t a = f.submit(160, /*max_tokens=*/64, /*priority=*/5);
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    const size_t restores = f.pc.restores.size();
+
+    const uint64_t b = f.submit(160, /*max_tokens=*/64, /*priority=*/0);
+    for (int i = 0; i < 3; ++i) {
+        (void)f.sch.step();
+        f.commit_plain();
+    }
+    CHECK(std::find(f.pc.restores.begin() + (long)restores, f.pc.restores.end(), b) !=
+          f.pc.restores.end());
+    (void)a;
 }
 
 TEST(prefill_room_gate_wait_undoes_checkpoint_hit_and_holds_prefix) {

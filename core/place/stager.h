@@ -344,4 +344,50 @@ private:
     int  finish(int32_t b, RadStream s);
 };
 
+/* ---- the layer stager: dense layers staged into the two-slot slab ring -------------------------
+ *
+ * Streams non-expert Site::DeviceStaged units (Tier::SSD, Tier::HostPinned, or Tier::HostPageable)
+ * through the two RAD_PLACE_STAGE_RING slab slots already allocated by Mover::init, one layer
+ * ahead of execution. */
+class LayerStager final : public OpStager {
+public:
+    ~LayerStager() override;
+
+    int init(const Program& prog, const Plan& plan, Mover* mover);
+
+    bool   enabled() const { return !layers_.empty(); }
+    size_t n_layers() const { return layers_.size(); }
+
+    bool begin_pass(const RadBatch* b) override;
+    int  before_op(rad_op h, RadStream s, bool* resync) override;
+    int  after_op(rad_op h, RadStream s) override;
+    int  end_pass(RadStream s) override;
+
+private:
+    using Layer = StagedLayer;
+    std::vector<Layer>   layers_;
+    std::vector<int32_t> first_of_;
+    std::vector<int32_t> last_of_;
+
+    Mover*   mover_ = nullptr;
+    RadEvent done_[2] = { nullptr, nullptr };
+    RadEvent free_[2] = { nullptr, nullptr };
+    bool     free_rec_[2] = { false, false };
+    bool     pending_[2] = { false, false };
+    bool     read_[2] = { false, false };
+    int32_t  holds_[2] = { -1, -1 };
+    std::vector<int32_t> staged_[2];
+    int32_t  cur_ = -1;
+
+    bool     armed_ = false;
+    bool     first_op_ = false;
+    bool     hit_ = false;
+    bool     may_use_ = true;
+    uint64_t pass_key_ = 0;
+    std::map<uint64_t, bool> pass_uses_;
+
+    int start(int32_t li, bool* resync);
+    int release_slot(int b, RadStream s, bool* resync);
+};
+
 }  /* namespace rad */

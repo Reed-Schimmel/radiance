@@ -79,7 +79,7 @@ int rad_reference_ops(const Program& p, std::vector<std::string>* out) {
     int n = 0;
     for (size_t i = 1; i < p.ops.size(); ++i) {
         const OpInfo& oi = p.ops[i];
-        if (oi.lora_declined) continue;   /* never handed out, so never issued (rad_builder.cpp) */
+        if (oi.lora_declined || oi.optional_declined) continue;   /* never handed out, so never issued (rad_builder.cpp) */
         bool real = false;
         for (const Band& b : oi.bands)
             for (int d = 0; d < RAD_N_DOMAINS && !real; ++d)
@@ -257,7 +257,7 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
 
 int rad_tools_load_plugins(const std::string& home, const std::vector<std::string>& hierarchy,
                            const std::string& arch_id, const std::string& quant,
-                           LoadedPlugins* out, bool imported) {
+                           LoadedPlugins* out, bool imported, bool load_tune) {
     if (!out) return RAD_E_INVAL;
     *out = LoadedPlugins{};
 
@@ -306,11 +306,15 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
 
     /* The tuning cache, once the kernel set is known. A missing file leaves every shape on its
      * plugin's first variant. Logged when it has rows; --debug-graph shows the per-shape
-     * source. */
-    const std::string tune = rad_home_file(home, TuneCache::rel_path(rad_machine_key()));
-    const std::string tune_home = tune.substr(0, tune.size() - TuneCache::rel_path(rad_machine_key()).size() - 1);
-    const int n_tuned = r.load_tune(tune_home);
-    if (n_tuned > 0) RAD_INFO("tune cache: %d row(s) from %s", n_tuned, tune.c_str());
+     * source. GPU engines pass load_tune=false and load the per-card cache once their device is
+     * bound, avoiding a spurious card-0 cache log on heterogeneous fleets. */
+    if (load_tune) {
+        const std::string rel = TuneCache::rel_path(rad_machine_key());
+        const std::string tune = rad_home_file(home, rel);
+        const std::string tune_home = tune.substr(0, tune.size() - rel.size() - 1);
+        const int n_tuned = r.load_tune(tune_home);
+        if (n_tuned > 0) RAD_INFO("tune cache: %d row(s) from %s", n_tuned, tune.c_str());
+    }
 
     return pick_arch(r, home, arch_id, quant, out, imported);
 }

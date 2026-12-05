@@ -158,7 +158,7 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
     constexpr Form ff{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
     const uint32_t* ab = (const uint32_t*)(c.W + aux_off(ff, c.N, (int64_t)c.nkb * 128));
     const float* cf = (const float*)(c.S + cf_off(ff, c.N, (int64_t)c.nkb * 128));
-    const uint32_t A = ab[0], Bc = ab[1];
+    const uint32_t A = ldg_dw(ab), Bc = ldg_dw(ab + 1);
     float acc[NR][16], fsum[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m) {
@@ -167,22 +167,30 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
         for (uint32_t q = 0; q < 16; ++q) acc[m][q] = 0.0f;
     }
     uint32_t nflush = 0;
-    typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
+    /* A tile of one wave (KW 1) reads its units from its own offset round: at the tile pitch, a
+     * power of two (Qwen4-35B-A3B's down: four 1 KiB units, 4 KiB a tile), every wave in flight
+     * otherwise asks for the same offset and the reads camp on a few channels (a cold layer's
+     * down: 52 against 44 us; a plain read of the pattern, 32 against 24). */
+    const uint32_t rot = KW == 1u ? rt % c.nkb : 0u;
+    auto kx = [&](uint32_t k) { const uint32_t r = k + rot; return r >= c.nkb ? r - c.nkb : r; };
+    typename D::Raw cur = D::fetch(c, rt, kx(kph), lane, kph < c.nkb), nxt;
     uint32_t xc[NR], xn[NR];
 #pragma unroll
     for (uint32_t m = 0; m < NR; ++m)
-        xc[m] = kph < c.nkb ? *(const uint32_t*)(xrow[m] + kph * kBlock + 4u * lane) : 0u;
-    for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
-        if (kb + KW < c.nkb) {
-            nxt = D::fetch(c, rt, kb + KW, lane, true);
+        xc[m] = kph < c.nkb ? ldg_dw((const uint32_t*)(xrow[m] + kx(kph) * kBlock + 4u * lane)) : 0u;
+    for (uint32_t kq = kph; kq < c.nkb; kq += KW) {
+        const uint32_t kb = kx(kq);
+        if (kq + KW < c.nkb) {
+            const uint32_t kn = kx(kq + KW);
+            nxt = D::fetch(c, rt, kn, lane, true);
 #pragma unroll
             for (uint32_t m = 0; m < NR; ++m)
-                xn[m] = *(const uint32_t*)(xrow[m] + (kb + KW) * kBlock + 4u * lane);
+                xn[m] = ldg_dw((const uint32_t*)(xrow[m] + kn * kBlock + 4u * lane));
         }
         uint32_t xs[NR][4];
         float s[NR];
         int b0[NR];
-        const float fb = cf[kb];
+        const float fb = ldg_dw(cf + kb);
 #pragma unroll
         for (uint32_t m = 0; m < NR; ++m) {
 #pragma unroll
@@ -266,7 +274,9 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
     auto red = [&](uint32_t w) { return (float*)(s_tr + w * kTrBytes); };
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const uint32_t ycol0 = blockIdx.y * kCols;
+    /* The run map's grid runs the weight tile groups along x and the map's entries along y (bx, by); the decode grid the other way. */
+    const uint32_t bx = MAP ? blockIdx.y : blockIdx.x, by = MAP ? blockIdx.x : blockIdx.y;
+    const uint32_t ycol0 = by * kCols;
     /* Rows [ra, rb) of the block's columns, zeroed: dropped slots, which no run owns. */
     auto zero_rows = [&](uint32_t ra, uint32_t rb) {
         for (uint32_t x = tid; x < (rb - ra) * kCols; x += NTHR)
@@ -276,9 +286,9 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
     /* ---- the block's run: expert e, sorted rows [rs, re). */
     uint32_t e, rs, re;
     if constexpr (MAP) {
-        if (blockIdx.x >= map[0]) return;
-        e = map[1 + 2 * blockIdx.x];
-        rs = map[2 + 2 * blockIdx.x];
+        if (bx >= map[0]) return;
+        e = map[1 + 2 * bx];
+        rs = map[2 + 2 * bx];
         if (e == kTail) {
             zero_rows(rs, rs + kRows * NT < T ? rs + kRows * NT : T);
             return;
@@ -411,6 +421,8 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
         float v[kDotRows];
 #pragma unroll
         for (uint32_t m = 0; m < kDotRows; ++m) v[m] = 0.0f;
+        /* the rows' scale asked for ahead of the run, not a round trip after it */
+        const float rsq = pad ? 0.0f : row_scale<F>(c, row0 + red16_row(lane));
         if (!pad) {
             if (nrows == 1u) dot_run<F, KW, 1u>(c, rt, kph, lane, drow, dsr, ash, v);
             else             dot_run<F, KW, 2u>(c, rt, kph, lane, drow, dsr, ash, v);
@@ -428,7 +440,7 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
         const uint32_t m = lane >> 4, q = red16_row(lane);
         if (m < nrows)
             Y[(size_t)(rs + m) * y_ld + part * fy + tin * 16u + q] =
-                f32_to_bf16(!pad && dok[m] ? o * row_scale<F>(c, row0 + q) : 0.0f);
+                f32_to_bf16(!pad && dok[m] ? o * rsq : 0.0f);
         return;
     }
 
@@ -549,7 +561,7 @@ __device__ __forceinline__ void moe_iqr_body(HALO_MOEIQR_PARAMS) {
     /* A wave whose tile is all of its K (KW 1) takes TPW tiles in turn: the run search and the
      * rows above are paid once for them, which a narrow-K projection (two or three units a tile)
      * otherwise pays as a third of its work. */
-    for (uint32_t tw = 0; tw < TPW; ++tw) tile((blockIdx.y * RTB + rtb) * TPW + tw);
+    for (uint32_t tw = 0; tw < TPW; ++tw) tile((by * RTB + rtb) * TPW + tw);
 }
 
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
@@ -601,7 +613,8 @@ int launch_form(const Launch& g, RadStream stream) {
     int rc;
 #define HALO_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_)                                             \
     rc = HALO_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_>),                   \
-                  dim3(g.gx, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,  \
+                  map_ ? dim3(g.N / (16u * rtb_ * tpw_), g.gx) : dim3(g.gx, g.N / (16u * rtb_ * tpw_)), \
+                  dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,                                       \
                   g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map,   \
                   g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, \
                   g.run_tiles, g.inv_ft)

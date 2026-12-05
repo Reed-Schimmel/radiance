@@ -74,6 +74,7 @@ struct RecMap {
     std::vector<std::string> src;
     int                      concat_dim = 0;
     std::vector<int>         src_index;   /* RadNameMap::src_index, one per source */
+    std::vector<int64_t>     src_rows;    /* RadNameMap::src_rows, one per source */
 };
 struct RecKV    { std::string name; RadKVGroupDecl d{}; bool zero = false; bool replicated = false;
                   bool dense = false; size_t decl_op = 0; };
@@ -94,6 +95,7 @@ struct RadBuilder {
     rad_weight score_table = 0;
     std::vector<RecWeight> weights;
     std::vector<RecBuf>    bufs;
+    std::set<std::string>  seen_bufs;   /* buffer names declared so far; a repeat is a duplicate */
     std::vector<RecOp>     ops;
     std::vector<RecMap>    maps;
     std::vector<RecKV>     kv_groups;
@@ -201,6 +203,9 @@ struct RadCtx {
     std::vector<SnapRec>  snaps;     /* rad_ckpt_snap calls */
     /* kv_stage_next: after which issue index the next layer's copy was handed over. */
     std::vector<StageRec> stages_next;
+    struct RecCopyData { size_t at; rad_buf buf; std::vector<uint8_t> data; };
+    bool                     capture_copies = false;
+    std::vector<RecCopyData> copy_data;
 };
 
 /* -------------------------------------------------------------------- the declare-side ABI */
@@ -230,6 +235,11 @@ extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncodin
     return RAD_E_NOTFOUND;
 }
 extern "C" rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {
+    if (name && b->seen_bufs.count(name)) {
+        fprintf(stderr, "radiance: buffer '%s' declared twice\n", name);
+        return RAD_NULL_HANDLE;
+    }
+    if (name) b->seen_bufs.insert(name);
     b->bufs.push_back({name, *d});
     return (rad_buf)b->bufs.size();
 }
@@ -261,6 +271,11 @@ extern "C" rad_op rad_decl_op(RadBuilder* b, const char* op, const RadParam* par
     /* Declare always completes. An unresolved op is RAD_NULL_HANDLE, an error only if the plugin
      * issues it (rad_builder.h). */
     return r.resolved ? (rad_op)b->ops.size() : RAD_NULL_HANDLE;
+}
+
+extern "C" rad_op rad_decl_op_optional(RadBuilder* b, const char* op, const RadParam* params,
+                                       int n_params, const rad_weight* weights, int n_weights) {
+    return rad_decl_op(b, op, params, n_params, weights, n_weights);
 }
 
 extern "C" int rad_op_reads(RadBuilder* b, rad_op h, const rad_buf* bufs, int n) {
@@ -332,6 +347,7 @@ extern "C" int rad_decl_name_map(RadBuilder* b, const RadNameMap* m) {
     for (int i = 0; i < m->n_src; ++i) {
         r.src.push_back(m->src[i]);
         r.src_index.push_back(m->src_index[i]);
+        r.src_rows.push_back(m->src_rows[i]);
     }
     b->maps.push_back(r);
     return RAD_OK;
@@ -487,6 +503,11 @@ extern "C" int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* 
     rw.row_order.assign(order, order + n);
     return RAD_OK;
 }
+extern "C" rad_weight rad_weight_alias(RadBuilder* b, rad_weight base, const char* name,
+                                       const RadWeightDecl* d, int64_t row_off) {
+    (void)row_off;
+    return rad_decl_weight(b, name, d);
+}
 extern "C" int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
     if (!b || !share || n < 0) return RAD_E_INVAL;
     for (int64_t e = 0; e < n; ++e) share[e] = 0.0f;
@@ -542,6 +563,8 @@ extern "C" int rad_drafter_tree(RadBuilder* b, rad_buf parents) {
  * test holds a ChainOn, to see where a plugin places work when launches chain. */
 static int g_chain_on = 0;
 extern "C" int rad_chain_on(void) { return g_chain_on; }
+extern "C" void rad_deterministic_set(int) {}
+extern "C" int rad_deterministic_on(void) { return 0; }
 struct ChainOn {
     explicit ChainOn(int on) { g_chain_on = on; }
     ~ChainOn() { g_chain_on = 0; }
@@ -674,6 +697,9 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
+extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return 0; }
+extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) { (void)c; (void)d; return 0; }
+extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) { (void)c; (void)e; (void)n; return RAD_OK; }
 /* Never dereferenced: a plugin passes these through to rad_route_report or offsets one into a raw
  * operand. Each handle gets its own 2^36-byte window above any user-space address, tagged by
  * kind in the top bits, so the step lint can map a raw operand inside a buffer back to that buffer
@@ -705,11 +731,17 @@ extern "C" void  rad_dev_free(void* p, int kind) { if (kind == RAD_MEM_HOST_PINN
 /* The device copies: nothing is copied. One into a buffer on a step's stream is recorded as a
  * write of that buffer before the next issue (RadCtx::copies). */
 extern "C" int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
-    (void)src; (void)bytes;
     RadCtx* c = (RadCtx*)s;
-    if (c && c->b)
-        if (const rad_buf h = fake_buf_of(dst, c->b->bufs.size()))
+    if (c && c->b) {
+        if (const rad_buf h = fake_buf_of(dst, c->b->bufs.size())) {
             c->copies.push_back({ c->issues.size(), h });
+            if (c->capture_copies && src && bytes > 0 &&
+                ((uintptr_t)src & (kFakeBufTag | kFakeWeightTag)) == 0) {
+                const uint8_t* p = (const uint8_t*)src;
+                c->copy_data.push_back({ c->issues.size(), h, std::vector<uint8_t>(p, p + (size_t)bytes) });
+            }
+        }
+    }
     return RAD_OK;
 }
 /* The pitched copy: recorded exactly as the 1-D one (its destination's first byte names the
@@ -1059,10 +1091,13 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
                     const bool r = in(o->reads, h), w = in(o->writes, h);
                     if (r || !w) rd.push_back(h);
                     if (w || !r) wr.push_back(h);
-                    /* A GEMM's input is read as contiguous rows: libr4d refuses a column slice
-                     * narrower than its buffer. */
+                    /* A GEMM's input is read as contiguous rows unless the kernel takes row pitches
+                     * (`gemm_nt_q` / `gemm_nt_q_short` over i8/fp8 codes and scales). */
                     const int64_t width = d.rank ? d.shape[d.rank - 1] : 0;
-                    if (k == 0 && o->op.rfind("gemm_nt", 0) == 0 && od.cols > 0 &&
+                    const bool q_pitched = (o->op == "gemm_nt_q" || o->op == "gemm_nt_q_short") &&
+                        (pstr(o, "dtype") == "i8a8" || pstr(o, "dtype") == "i8a8h" ||
+                         pstr(o, "dtype") == "fp8a8" || pstr(o, "dtype") == "fp8a8f32");
+                    if (k == 0 && !q_pitched && o->op.rfind("gemm_nt", 0) == 0 && od.cols > 0 &&
                         (od.cols != width || od.offset % width))
                         bad.push_back(at + ": " + o->op + " reads " + std::to_string(od.cols) +
                                       " of " + std::to_string(width) + " columns of '" + name(h) +
