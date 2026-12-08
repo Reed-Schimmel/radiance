@@ -2,6 +2,7 @@
 #include "rad_test.h"
 
 #include "rad_builder.h"
+#include "sample/gbnf.h"
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
@@ -278,6 +279,128 @@ TEST(harmony_grammar_rf_and_required_tool) {
     CHECK_OK(chat_format_grammar(f, rf_req, &g, &why));
     CHECK(!g.text.empty());
     CHECK(g.text.find("<|channel|>final") != std::string::npos);
+}
+
+TEST(harmony_whitespace_only_tool_call_streams_cleanly) {
+    const json tools = sample_tools();
+    auto p = make_parser(&tools);
+    REQUIRE(p != nullptr);
+    const std::string reply =
+        "<|start|>assistant to=functions.get_time<|channel|>commentary<|message|>   \n  <|call|>";
+
+    /* Stream byte-by-byte, checking ReplyStream::held() never underflows and buffers the leading
+     * whitespace until closure normalizes the empty call to "{}". */
+    auto s = p->open();
+    std::string streamed_args;
+    std::vector<ReplyEvent> evs;
+    size_t max_space = 0;
+    for (size_t i = 0; i < reply.size(); ++i) {
+        evs.clear();
+        s->feed(reply.substr(i, 1), &evs);
+        const ReplyHeld h = s->held();
+        CHECK(h.delimiter < 1024);
+        CHECK(h.space < 1024);
+        max_space = std::max(max_space, h.space);
+        for (const ReplyEvent& e : evs)
+            if (e.kind == ReplyEvent::CallArgs) streamed_args += e.text;
+    }
+    evs.clear();
+    s->finish(&evs);
+    for (const ReplyEvent& e : evs)
+        if (e.kind == ReplyEvent::CallArgs) streamed_args += e.text;
+
+    CHECK(max_space >= 6);
+    CHECK_EQ(streamed_args, "{}");
+    const ReplyMessage m = parse_stream_1b(*p, reply);
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].name, "get_time");
+    CHECK_EQ(m.calls[0].arguments, "{}");
+    CHECK(m.calls[0].closed);
+
+    /* Non-empty call with leading whitespace flushes leading spaces once payload starts. */
+    const std::string with_ws =
+        "<|start|>assistant to=functions.get_weather<|channel|>commentary<|message|>  "
+        "{\"city\":\"Paris\"}<|call|>";
+    const ReplyMessage m2 = parse_stream_1b(*p, with_ws);
+    REQUIRE_EQ(m2.calls.size(), (size_t)1);
+    CHECK_EQ(m2.calls[0].arguments, "  {\"city\":\"Paris\"}");
+    CHECK(m2.calls[0].closed);
+}
+
+TEST(harmony_grammar_optional_space_and_unmatched_tool) {
+    const ChatFormat f = harmony_format();
+    const json tools = sample_tools();
+    ChatGrammar g;
+    std::string why;
+
+    ChatGrammarRequest req;
+    req.tools = &tools;
+    req.require_call = true;
+    REQUIRE_OK(chat_format_grammar(f, req, &g, &why));
+    CHECK(!g.text.empty());
+
+    SimpleVocab vocab;
+    for (int ch = 32; ch < 127; ++ch) vocab.add(std::string(1, (char)ch));
+    vocab.add("<|call|>", true);
+
+    auto accepts = [&](const std::string& sample) {
+        std::unique_ptr<GbnfGrammar> gm;
+        std::string err;
+        if (GbnfGrammar::create(g.text, "root", &vocab, false, {}, {}, &gm, &err) != RAD_OK)
+            return false;
+        if (gm->accept_str(sample) != RAD_OK) return false;
+        return gm->complete();
+    };
+    /* Canonical no-space form and spaced variants must all match. */
+    CHECK(accepts("<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>{\"city\":\"Paris\"}"));
+    CHECK(accepts("<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\":\"Paris\"}"));
+    CHECK(accepts("<|channel|>commentary to=functions.get_weather json<|message|>{\"city\":\"Paris\"}"));
+    CHECK(accepts(" to=functions.get_weather<|channel|>commentary<|constrain|>json<|message|>{\"city\":\"Paris\"}"));
+    CHECK(!accepts("<|channel|>commentary to=functions.get_weatherjson<|message|>{\"city\":\"Paris\"}"));
+
+    /* Unmatched only_tool or empty tools with require_call must fail cleanly with empty grammar. */
+    ChatGrammar bad;
+    bad.text = "stale";
+    req.only_tool = "does_not_exist";
+    CHECK_EQ(chat_format_grammar(f, req, &bad, &why), (int)RAD_E_INVAL);
+    CHECK(bad.text.empty());
+    CHECK(!why.empty());
+
+    const json empty_tools = json::array();
+    req.tools = &empty_tools;
+    req.only_tool.clear();
+    why.clear();
+    CHECK_EQ(chat_format_grammar(f, req, &bad, &why), (int)RAD_E_INVAL);
+    CHECK(bad.text.empty());
+    CHECK(!why.empty());
+
+    /* Malformed tool definition (non-string name) must return RAD_E_INVAL, not throw. */
+    const json malformed_tools = json::array({
+        json{ { "type", "function" }, { "function", { { "name", 5 } } } },
+    });
+    req.tools = &malformed_tools;
+    why.clear();
+    bad.text = "stale";
+    CHECK_EQ(chat_format_grammar(f, req, &bad, &why), (int)RAD_E_INVAL);
+    CHECK(bad.text.empty());
+    CHECK(!why.empty());
+
+    /* Response-format + require_call is refused, while response-format alone still emits final. */
+    const json schema = { { "type", "object" },
+                          { "properties", { { "ok", { { "type", "boolean" } } } } },
+                          { "required", json::array({ "ok" }) } };
+    ChatGrammarRequest rf_req;
+    rf_req.tools = &empty_tools;
+    rf_req.require_call = true;
+    rf_req.json_schema = &schema;
+    ChatGrammar rf_g;
+    CHECK_EQ(chat_format_grammar(f, rf_req, &rf_g, &why), (int)RAD_E_INVAL);
+    CHECK(rf_g.text.empty());
+
+    rf_req.require_call = false;
+    CHECK_OK(chat_format_grammar(f, rf_req, &rf_g, &why));
+    CHECK(!rf_g.text.empty());
+    CHECK(rf_g.text.find("<|channel|>final") != std::string::npos);
 }
 
 RAD_TEST_MAIN()

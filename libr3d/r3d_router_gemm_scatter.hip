@@ -553,12 +553,12 @@ extern "C" int r3d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
         nl <= 0 || nl > ne || K <= 0 || base < 0)
         return R3D_NO(RAD_E_SHAPE);
 
-    /* M is the logits' row count (the composition's GEMM reads it from the output), and the
-     * operand's own shape must agree with the parameter when both are given. */
+    /* M is the logits' row count (the composition's GEMM reads it from the output), bounded by the
+     * declared band parameter when given. */
     const long long nel = r3d_numel(L);
     if (nel < ne || nel % ne) return R3D_NO(RAD_E_SHAPE);
     const long long M = nel / ne;
-    if (M < 1 || M > (long long)kMTMax || (Mp > 0 && Mp != M)) return R3D_NO(RAD_E_SHAPE);
+    if (M < 1 || M > (long long)kMTMax || (Mp > 0 && M > Mp)) return R3D_NO(RAD_E_SHAPE);
     const long long T = M * tk;
     if (T > (long long)kScatterSmall) return R3D_NO(RAD_E_SHAPE);
     if (K % kUnit) return R3D_NO(RAD_E_SHAPE);         /* the GEMM's lane step of eight */

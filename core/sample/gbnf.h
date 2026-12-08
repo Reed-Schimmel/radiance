@@ -116,6 +116,17 @@ struct GbnfProgramInfo {
     size_t   bytes         = 0;     /* rules and plan; the mask cache is extra */
 };
 
+/* What the compiled-grammar program LRU cache holds and has served for a vocabulary. */
+struct GbnfCacheStats {
+    uint64_t hits           = 0;
+    uint64_t misses         = 0;
+    uint64_t evictions      = 0;
+    size_t   pinned_entries = 0;
+    size_t   pinned_bytes   = 0;
+    size_t   max_entries    = 0;
+    size_t   max_bytes      = 0;
+};
+
 /* What the vocabulary index cost and holds. */
 struct GbnfVocabInfo {
     double build_ms = 0.0;
@@ -181,6 +192,15 @@ public:
                       const std::vector<std::string>& trigger_words,
                       const std::vector<int32_t>& trigger_tokens,
                       std::unique_ptr<GbnfGrammar>* out, std::string* err);
+
+    /* Position a fresh, isolated per-request walker directly on an already-compiled immutable
+     * program without re-entering the program cache. Verifies that `prog` was compiled against a
+     * matching vocabulary fingerprint. */
+    static int create_from_program(const std::shared_ptr<const GbnfProgram>& prog,
+                                   const VocabView* vocab, bool lazy,
+                                   const std::vector<std::string>& trigger_words,
+                                   const std::vector<int32_t>& trigger_tokens,
+                                   std::unique_ptr<GbnfGrammar>* out, std::string* err);
 
     /* Advance over one accepted token. RAD_E_STATE means the token left no stack alive: the
      * sampler emitted a forbidden token, a mask bug rather than a bad request. RAD_E_FULL or
@@ -292,6 +312,17 @@ int gbnf_compile(const std::string& text, const std::string& root, const VocabVi
                  std::shared_ptr<const GbnfProgram>* out, std::string* err);
 
 GbnfProgramInfo gbnf_program_info(const GbnfProgram& p);
+
+/* Content fingerprint of the vocabulary a program was compiled against. */
+uint64_t gbnf_vocab_fingerprint(const VocabView* vocab);
+uint64_t gbnf_program_vocab_fingerprint(const GbnfProgram& p);
+bool     gbnf_program_matches(const GbnfProgram& p, const VocabView* vocab,
+                              const std::string& root, const std::string& text);
+
+/* Compiled-grammar program LRU cache inspection and bounds (per vocabulary). */
+GbnfCacheStats gbnf_cache_stats(const VocabView* vocab);
+void           gbnf_cache_configure(const VocabView* vocab, size_t max_entries, size_t max_bytes);
+void           gbnf_cache_clear(const VocabView* vocab);
 
 /* Build the vocabulary index every grammar's plan is compiled against, if not built yet. Call
  * once at startup, or the first grammar to arrive pays for it. */

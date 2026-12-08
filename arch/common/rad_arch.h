@@ -352,14 +352,15 @@ struct CalibExperts {
     /* One file per expert, `<stem>.<global expert>`, where stem is the packed weight's name minus
      * `.weight`; libquant looks for it before the pooled `<stem>`. A never-routed expert's file
      * has `rows` 0. */
-    bool write(const char* stem, int64_t expert_base, uint32_t domain, int rank) const {
+    bool write(const char* dir, const char* stem, int64_t expert_base, uint32_t domain,
+               int rank) const {
         std::vector<float> h((size_t)(k * k));
         bool ok = true;
         for (int64_t e = 0; e < ne; ++e) {
             unpack(e, h.data());
             char what[256];
             std::snprintf(what, sizeof what, "%s.%lld", stem, (long long)(expert_base + e));
-            ok = calib_write_host(h.data(), k, rows[(size_t)e], what, domain, rank) && ok;
+            ok = calib_write_host_to(dir, h.data(), k, rows[(size_t)e], what, domain, rank) && ok;
         }
         return ok;
     }
@@ -1742,16 +1743,23 @@ inline RadOperand rope_posmc(const Geom& g, const RadBatch* b, int64_t T) {
 inline bool rope_mixed(const RadBatch* b) { return b->rope_pos && b->rope_mixed; }
 
 /* A rotary op declared with the geometry's YaRN coefficients appended. Without YaRN the
- * parameters are passed unchanged, so op identities and tune keys do not change. */
+ * parameters are passed unchanged, so op identities and tune keys do not change. When `optional`
+ * is true, the op is declared via RAD_OP_OPT so an unsupported geometry or backend leaves no
+ * device hole. */
 inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
-                          const RadParam* params, int n, const rad_weight* weights, int nw) {
-    if (g.yarn.factor == 0.0f) return rad_decl_op(b, name, params, n, weights, nw);
+                          const RadParam* params, int n, const rad_weight* weights, int nw,
+                          bool optional = false) {
+    auto emit = [&](const RadParam* p, int np) {
+        return optional ? rad_decl_op_optional(b, name, p, np, weights, nw)
+                        : rad_decl_op(b, name, p, np, weights, nw);
+    };
+    if (g.yarn.factor == 0.0f) return emit(params, n);
     std::vector<RadParam> p(params, params + n);
     p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
     p.push_back(RAD_F64("yarn_low", g.yarn.low));
     p.push_back(RAD_F64("yarn_high", g.yarn.high));
     p.push_back(RAD_F64("yarn_magnitude", g.yarn.magnitude));
-    return rad_decl_op(b, name, p.data(), (int)p.size(), weights, nw);
+    return emit(p.data(), (int)p.size());
 }
 
 /* Reads a model's rotary scaling into `g.rope_scale` and `g.yarn`. Every architecture calls it
@@ -1982,9 +1990,10 @@ inline const char* drafter_layer_prefix(const RadModelMeta* meta) {
 /* `kv_repl_ok`: the drafter block reads its k and v at Geom::kv_off (rad_block_dflash2.h does), so
  * fewer KV heads than ranks are replicated as geom_from replicates the target's: world a multiple
  * of the head count, one KV head a rank, `kv_off` its first row in the unsharded k/v projection.
- * Otherwise such a world is refused, as before. */
+ * `repl_layers`: every rank runs the full unsharded drafter layers (`n_head_all`, `n_head_kv_all`,
+ * `n_ff_all`), so head/FFN counts need not divide `world`. Otherwise such a world is refused. */
 inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, const char* what,
-                        bool kv_repl_ok = false) {
+                        bool kv_repl_ok = false, bool repl_layers = false) {
     dg = target;
     const char* pre = drafter_layer_prefix(meta);
     char key[160];
@@ -2011,18 +2020,25 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
         return RAD_E_INVAL;
     }
     RAD_ARCH_TRY(yarn_from(dg, meta, pre, dg.head_dim));
-    RAD_ARCH_TRY(divide_or_fail(dg.n_head_all, dg.world, "draft num_attention_heads",
-                                &dg.n_head));
-    /* The target's kv_off is the target's; the drafter's is set here or zero. */
     dg.kv_off = 0;
-    if (kv_repl_ok && dg.world > dg.n_head_kv_all && dg.world % dg.n_head_kv_all == 0) {
-        dg.n_head_kv = 1;   /* world / n_head_kv_all ranks share each KV head */
-        dg.kv_off    = (dg.rank / (dg.world / dg.n_head_kv_all)) * dg.head_dim;
+    if (repl_layers) {
+        /* Every rank runs the full unsharded drafter layers: no head/FFN divisibility needed. */
+        dg.n_head    = dg.n_head_all;
+        dg.n_head_kv = dg.n_head_kv_all;
+        dg.n_ff      = dg.n_ff_all;
     } else {
-        RAD_ARCH_TRY(divide_or_fail(dg.n_head_kv_all, dg.world, "draft num_key_value_heads",
-                                    &dg.n_head_kv));
+        RAD_ARCH_TRY(divide_or_fail(dg.n_head_all, dg.world, "draft num_attention_heads",
+                                    &dg.n_head));
+        /* The target's kv_off is the target's; the drafter's is set here or zero. */
+        if (kv_repl_ok && dg.world > dg.n_head_kv_all && dg.world % dg.n_head_kv_all == 0) {
+            dg.n_head_kv = 1;   /* world / n_head_kv_all ranks share each KV head */
+            dg.kv_off    = (dg.rank / (dg.world / dg.n_head_kv_all)) * dg.head_dim;
+        } else {
+            RAD_ARCH_TRY(divide_or_fail(dg.n_head_kv_all, dg.world, "draft num_key_value_heads",
+                                        &dg.n_head_kv));
+        }
+        RAD_ARCH_TRY(divide_or_fail(dg.n_ff_all, dg.world, "draft intermediate_size", &dg.n_ff));
     }
-    RAD_ARCH_TRY(divide_or_fail(dg.n_ff_all,      dg.world, "draft intermediate_size",   &dg.n_ff));
     const long long dvocab = rad_meta_geti(meta, k("vocab_size"), dg.n_vocab_all);
     if (dvocab != dg.n_vocab_all) {
         fprintf(stderr, "radiance: the %s drafter claims a %lld-token vocabulary and the target "

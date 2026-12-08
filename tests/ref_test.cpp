@@ -2458,7 +2458,9 @@ TEST(op_vocabulary) {
         "gelu_umt5",
         "attn_dense_ref",
 
-        "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
+        "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_write_read", "hc_project",
+        "hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_pid",
+        "hc_token_gate_add", "hc_cast_tgate_add",
         "mtp_enter",
         "mhc_mix", "mhc_collapse", "router_scored_topk", "ds41_rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "embed_lookup_planes",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "mhc_head",
@@ -2525,6 +2527,10 @@ TEST(op_vocabulary) {
         /* SDXL's (arch/sdxl): CLIP-L's activation and the k-diffusion sampler over a
          * discrete-time denoiser. */
         "gelu_quick", "kd_input", "kd_step",
+        /* The upscalers' (arch/esrgan, arch/realplksr, arch/dat): scaled residuals, depth/space
+         * shuffles, DAT's depthwise conv, window and channel attention and gated mix. */
+        "add_scaled", "pixel_unshuffle", "pixel_shuffle", "conv2d_dw", "attn_swin", "attn_xca_map",
+        "attn_xca_apply", "gate_mix",
         /* The music generator's (arch/minimaxmusic3): the codec's convolutions and activation, the
          * guided frame sampler and the frame embeddings, the window states of the latent
          * denoiser, and the index helpers that feed them. */
@@ -2584,6 +2590,8 @@ TEST(op_vocabulary) {
         "dsa_index_store", "dsa_token_score", "dsa_token_select", "mla_attn_sparse",
         /* GPT-OSS: alpha-scaled clamped SwiGLU with +1 up offset, and per-expert MoE bias. */
         "swiglu_oss", "moe_bias_add",
+        /* Hy4-Flash ops. */
+        "attn_kv_sink", "dfly_sel", "dsa_query_i8", "engram_gate", "engram_gate_ihc_attn", "engram_ids", "engram_ids_multi", "engram_norm", "gate_mul", "grid_embed_sf", "idx_pool_gated", "idx_pool_gated_fp8", "idx_pool_gated_i8", "idx_score", "ihc_post", "ihc_pre", "mla_attn_paged_sink", "mla_attn_sel_sink", "mla_expand_gate", "mla_expand_gate_had_quant_i8g", "mla_kv_split", "mla_project_kv", "rmsnorm_ihc_junction", "swiglu_clamped_had_quant_i8g",
     };
     for (const char* op : kOps) {
         if (!kern(op)) fprintf(stderr, "    missing op '%s'\n", op);
@@ -8055,6 +8063,41 @@ TEST(op_moe_chain) {
           .i("M", 2).i("n", 1).i("top_k", 2).s("dtype", "f32")), RAD_E_INVAL);
 }
 
+TEST(op_moe_gemm_split_offset_range) {
+    /* Protected-expert split layers run two moe_gemm calls over the same sorted buffer:
+     * the first owns [0, split) and zeroes trailing rows >= off[n_expert]; the second owns
+     * [split, T) with off[0] == split and must leave rows < off[0] untouched. */
+    T act(RAD_F32, {2, 2}); act.f({1, 2, 3, 4});
+    T sorted(RAD_I32, {4}); sorted.n({0, 2, 1, 3});
+    T w_main(RAD_F32, {2, 1, 2}); w_main.f({1, 0,  0, 1});
+    T off_main(RAD_I32, {3}); off_main.n({0, 2, 3});
+    T ye(RAD_F32, {4, 1}); ye.f({9, 9, 9, 9});
+    CHECK_OK(run("moe_gemm", A().t(act).t(w_main).t(sorted).t(off_main).t(ye)
+          .i("M", 2).i("N", 1).i("K", 2).i("n_expert", 2).i("top_k", 2).s("dtype", "f32")));
+    CHECK_EQ(ye.at(0), 1.0f);   /* expert 0, token 0 */
+    CHECK_EQ(ye.at(1), 3.0f);   /* expert 0, token 1 */
+    CHECK_EQ(ye.at(2), 2.0f);   /* expert 1, token 0 */
+    CHECK_EQ(ye.at(3), 0.0f);   /* row >= off[n_expert] zeroed */
+
+    T w_prot(RAD_F32, {2, 1, 2}); w_prot.f({10, 0,  0, 10});
+    T off_prot(RAD_I32, {3}); off_prot.n({3, 3, 4});
+    CHECK_OK(run("moe_gemm", A().t(act).t(w_prot).t(sorted).t(off_prot).t(ye)
+          .i("M", 2).i("N", 1).i("K", 2).i("n_expert", 2).i("top_k", 2).s("dtype", "f32")));
+    CHECK_EQ(ye.at(0), 1.0f);   /* rows < off[0] preserved */
+    CHECK_EQ(ye.at(1), 3.0f);
+    CHECK_EQ(ye.at(2), 2.0f);
+    CHECK_EQ(ye.at(3), 40.0f);  /* protected expert 1, token 1: 4 * 10 */
+
+    /* Second split slice with zero routed hits (off = [4, 4, 4]): every row preserved. */
+    T off_empty(RAD_I32, {3}); off_empty.n({4, 4, 4});
+    CHECK_OK(run("moe_gemm", A().t(act).t(w_prot).t(sorted).t(off_empty).t(ye)
+          .i("M", 2).i("N", 1).i("K", 2).i("n_expert", 2).i("top_k", 2).s("dtype", "f32")));
+    CHECK_EQ(ye.at(0), 1.0f);
+    CHECK_EQ(ye.at(1), 3.0f);
+    CHECK_EQ(ye.at(2), 2.0f);
+    CHECK_EQ(ye.at(3), 40.0f);
+}
+
 TEST(op_moe_scatter_expert_base) {
     /* Expert parallelism, which `expert_base` is for: four experts in the model, this rank owns
      * [2, 4), and the replicated router picks from all four. Slots routed to other ranks must be
@@ -9704,6 +9747,48 @@ TEST(hc_write_adds_into_the_unnormed_stream) {
     CHECK_OK(run("hc_write", a));
     const float want[8] = { 1.5f, 2.5f, 3.5f, 4.5f, 7, 8, 9, 10 };
     for (int i = 0; i < 8; ++i) CHECK_EQ(h.at(i), want[i]);
+}
+
+/* hc_write_read is hc_write then hc_read: the same h' (written back) and the same read outputs, and
+ * it refuses the previous gains when they are this read's own. */
+TEST(hc_write_read_is_the_write_then_the_read) {
+    const HcCase c;
+    const int64_t hn = c.hc * c.n;
+    std::vector<float> y, g;
+    for (int64_t i = 0; i < c.rows * c.n; ++i) y.push_back(0.125f * (float)((i * 7) % 11) - 0.5f);
+    for (int64_t i = 0; i < c.rows * c.hc; ++i) g.push_back(0.25f + 0.5f * (float)(i % 3));
+    T w(RAD_F32, {hn}); w.f(c.w);
+    T dn(RAD_F32, {c.lr, hn}); dn.f(c.down);
+    T up(RAD_F32, {hn, c.lr}); up.f(c.up);
+    T iw(RAD_F32, {c.hc, hn}); iw.f(c.injw);
+    /* The pair. */
+    T h1(RAD_F32, {c.rows, hn}); h1.f(c.h);
+    T y1(RAD_F32, {c.rows, c.n}); y1.f(y);
+    T g1(RAD_F32, {c.rows, c.hc}); g1.f(g);
+    T inj1(RAD_F32, {c.rows, c.hc});
+    A wa; wa.t(y1).t(g1).t(h1).i("M", c.rows).i("n", c.n).i("hc", c.hc).s("dtype", "f32");
+    CHECK_OK(run("hc_write", wa));
+    A ra; ra.t(h1).t(w).t(dn).t(up).t(iw).t(y1).t(inj1).tnull().tnull().tnull().tnull()
+           .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+           .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK_OK(run("hc_read", ra));
+    /* The fused op over the same inputs. */
+    T h2(RAD_F32, {c.rows, hn}); h2.f(c.h);
+    T y2(RAD_F32, {c.rows, c.n}); y2.f(y);
+    T g2(RAD_F32, {c.rows, c.hc}); g2.f(g);
+    T inj2(RAD_F32, {c.rows, c.hc});
+    A fa; fa.t(h2).t(w).t(dn).t(up).t(iw).t(y2).t(inj2).tnull().tnull().tnull().tnull().t(g2)
+           .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+           .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK_OK(run("hc_write_read", fa));
+    for (int64_t i = 0; i < c.rows * hn; ++i) CHECK_EQ(h2.at(i), h1.at(i));
+    for (int64_t i = 0; i < c.rows * c.n; ++i) CHECK_EQ(y2.at(i), y1.at(i));
+    for (int64_t i = 0; i < c.rows * c.hc; ++i) CHECK_EQ(inj2.at(i), inj1.at(i));
+    /* inj_prev aliasing this read's own gains is refused. */
+    A bad; bad.t(h2).t(w).t(dn).t(up).t(iw).t(y2).t(inj2).tnull().tnull().tnull().tnull().t(inj2)
+              .i("M", c.rows).i("n", c.n).i("hc", c.hc).i("lowrank", c.lr).d("eps", c.eps)
+              .s("dtype", "f32").d("wadd", c.wadd);
+    CHECK(run("hc_write_read", bad) != RAD_OK);
 }
 
 /* hc_project removes each stream's component along the layer's unit direction, and leaves a row
@@ -13662,7 +13747,15 @@ std::vector<Geo> geometries() {
         G("hc_read", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("lowrank", 2).d("eps", 1e-6)
                              .s("dtype", "f32").i("group", 4).i("rotate", 1)),
         G("hc_write", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).s("dtype", "f32")),
+        G("hc_write_read", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("lowrank", 2).d("eps", 1e-6)
+                                   .s("dtype", "f32").i("group", 4).i("rotate", 1)),
         G("hc_project", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_cast_route", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("max_slots", 4).d("min_margin", 0.0).s("dtype", "f32")),
+        G("hc_cast_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("n_experts", 2).i("max_slots", 4).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_token_gate_eval", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_gates", 2).s("dtype", "f32")),
+        G("hc_token_gate_pid", "M", 2, a.i("M", R).i("n_gates", 2).i("max_slots", 4).i("pid_hist", 65)),
+        G("hc_token_gate_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_gates", 2).d("scale", 1.0).s("dtype", "f32")),
+        G("hc_cast_tgate_add", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).i("n_routes", 2).i("n_experts", 2).i("max_slots", 4).i("n_gates", 2).d("scale", 1.0).d("tscale", 1.0).s("dtype", "f32")),
         G("mtp_enter", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
         G("grid_embed", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
         G("grid_embed_pad", "M", 3, a.i("M", R).i("n", 8).i("side", 4).s("dtype", "f32")),
@@ -13982,6 +14075,17 @@ std::vector<Geo> geometries() {
         G("gelu_tanh", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("gelu_quick", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("scatter_add_rows", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("add_scaled", "M", 3, a.i("M", R).i("n", 8).d("alpha", 0.2).s("dtype", "f32")),
+        G("pixel_unshuffle", "M", 16, a.i("M", R).i("C", 3).i("r", 2).s("dtype", "bf16")),
+        G("pixel_shuffle", "M", 16, a.i("M", R).i("C", 3).i("r", 2).s("dtype", "bf16")),
+        G("conv2d_dw", "M", 16, a.i("M", R).i("n", 5).i("width", 4).i("k", 3).s("act", "gelu")
+                                .s("dtype", "bf16")),
+        G("attn_swin", "M", 16, a.i("M", R).i("head_dim", 4).i("n_head", 2).i("width", 4)
+                                .i("win_h", 2).i("win_w", 2).i("shift_h", 1).i("shift_w", 1)
+                                .d("scale", 0.5).s("dtype", "bf16")),
+        G("attn_xca_map", "M", 3, a.i("M", R).i("head_dim", 4).i("n_head", 2).s("dtype", "bf16")),
+        G("attn_xca_apply", "M", 3, a.i("M", R).i("head_dim", 4).i("n_head", 2).s("dtype", "bf16")),
+        G("gate_mix", "M", 3, a.i("M", R).i("n", 8).s("dtype", "bf16")),
         G("attn_prefix_self", "q_len", 3, a.i("q_len", R).i("head_dim", 8).i("gqa", 2)
                                           .i("block_size", 4).i("causal", 1).s("q_dtype", "bf16")
                                           .s("kv_dtype", "bf16").i("n_head", 4).i("ctx", 5)),
@@ -14134,6 +14238,53 @@ std::vector<Geo> geometries() {
         G("tile_crop", "M", 7, a.i("M", R).i("C", 3).s("dtype", "f32")),
         G("tile_stitch", "M", 100, a.i("M", R).i("tile", 4).i("stride", 3).i("scale", 2).i("p", 2)
                                    .i("C", 3).s("dtype", "f32")),
+        /* Hy4Flash ops. */
+        G("attn_kv_sink", "M", 3, a.i("M", R).i("N", R + 2).i("heads", 2).i("head_dim", 6)
+                                     .i("window", 3).d("scale", 0.4).s("dtype", "f32")),
+        G("dfly_sel", "M", 6, a.i("M", R).i("blocks_in", 4).i("blocks", 6).i("ratio", 4).i("seqs", 2)),
+        G("dsa_query_i8", "M", 3, a.i("M", R).i("n", 8).s("dtype", "bf16")),
+        G("engram_gate", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
+        G("engram_gate_ihc_attn", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).i("rows", 4)
+                                           .d("engram_eps", 1e-6).d("eps", 1e-6)
+                                           .d("ihc_eps", 1e-5).d("hc_eps", 1e-6)
+                                           .d("post_mag", 2.0).s("dtype", "bf16")),
+        G("engram_ids", "M", 4, a.i("M", R).i("heads", 4).i("ngram", 3).i("pad", 2).i("map_size", 50)),
+        G("engram_ids_multi", "M", 4, a.i("M", R).i("heads", 4).i("ngram", 3).i("pad", 2)
+                                       .i("map_size", 50).i("n_layers", 2)),
+        G("engram_norm", "M", 3, a.i("M", R).i("heads", 2).i("n", 4).d("eps", 1e-6).s("dtype", "f32")),
+        G("gate_mul", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("grid_embed_sf", "M", 3, a.i("M", R).i("n", 8).i("side", 4).d("offset", 0.1)
+                                    .s("dtype", "f32")),
+        G("idx_pool_gated", "M", 3, a.i("M", R).i("n", 8).i("ratio", 4).i("rotary_dim", 4).d("eps", 1e-6)
+                                       .d("theta", 1e4).s("mode", "gptj").s("dtype", "f32")),
+        G("idx_pool_gated_fp8", "M", 3, a.i("M", R).i("n", 8).i("ratio", 4).i("rotary_dim", 4).d("eps", 1e-6)
+                                           .d("theta", 1e4).s("mode", "gptj").s("dtype", "f32")),
+        G("idx_pool_gated_i8", "M", 3, a.i("M", R).i("n", 8).i("ratio", 4).i("rotary_dim", 4).d("eps", 1e-6)
+                                          .d("theta", 1e4).s("mode", "gptj").s("dtype", "f32")),
+        G("idx_score", "M", 4, a.i("M", R).i("n", 8).i("heads", 2).i("blocks", 3).i("seqs", 2)
+                                  .s("dtype", "f32")),
+        G("ihc_post", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).s("dtype", "f32")),
+        G("ihc_pre", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).i("rows", 4).d("eps", 1e-5)
+                                 .d("hc_eps", 1e-6).d("post_mag", 2.0).s("dtype", "f32")),
+        G("mla_attn_paged_sink", "M", 3, a.i("M", R).i("heads", 2).i("latent_dim", 8).i("rope_dim", 4)
+                                            .i("block_size", 4).i("window", 3).d("scale", 0.25)
+                                            .i("ctx", 6).s("dtype", "f32")),
+        G("mla_attn_sel_sink", "M", 3, a.i("M", R).i("heads", 2).i("latent_dim", 8).i("rope_dim", 4)
+                                          .i("blocks", 2).i("block_size", 4).d("scale", 0.25)
+                                          .s("dtype", "f32")),
+        G("mla_expand_gate", "M", 3, a.i("M", R).i("heads", 2).i("k_dim", 4).i("v_dim", 5)
+                                        .i("latent_dim", 6).s("dtype", "bf16")),
+        G("mla_expand_gate_had_quant_i8g", "M", 3, a.i("M", R).i("heads", 2).i("k_dim", 4).i("v_dim", 16)
+                                                    .i("latent_dim", 6).i("group", 16).s("dtype", "bf16")),
+        G("mla_kv_split", "M", 3, a.i("M", R).i("heads", 2).i("k_dim", 4).i("v_dim", 5)
+                                     .i("rope_dim", 2).s("dtype", "f32")),
+        G("mla_project_kv", "M", 3, a.i("M", R).i("heads", 2).i("k_dim", 4).i("v_dim", 5)
+                                       .i("latent_dim", 6).s("mode", "expand").s("dtype", "bf16")),
+        G("rmsnorm_ihc_junction", "M", 3, a.i("M", R).i("n", 8).i("hc", 2).i("rows", 4)
+                                              .d("eps", 1e-6).d("ihc_eps", 1e-5).d("hc_eps", 1e-6)
+                                              .d("post_mag", 2.0).s("dtype", "f32")),
+        G("swiglu_clamped_had_quant_i8g", "M", 3, a.i("M", R).i("n", 32).d("limit", 0.5).i("group", 16)
+                                                   .s("dtype", "f32")),
     };
 }
 #undef G

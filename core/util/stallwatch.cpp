@@ -76,13 +76,17 @@ bool is_ioctl(long nr) { return nr == SYS_ioctl; }
 /* ---- the stack of a thread that waits in user space, taken by a signal it handles itself ---- */
 
 constexpr int kMaxFrames = 48;
+static_assert(std::atomic<pid_t>::is_always_lock_free, "g_want_tid must be lock-free");
+static_assert(std::atomic<int>::is_always_lock_free, "g_have must be lock-free");
+std::mutex         g_stack_mu;
 std::atomic<pid_t> g_want_tid{0};
 std::atomic<int>   g_have{0};
 void*              g_frames[kMaxFrames];
 int                g_n_frames = 0;
 
 void on_stack_signal(int) {
-    if ((pid_t)syscall(SYS_gettid) != g_want_tid.load(std::memory_order_acquire)) return;
+    pid_t expected = (pid_t)syscall(SYS_gettid);
+    if (!g_want_tid.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
     g_n_frames = backtrace(g_frames, kMaxFrames);
     g_have.store(1, std::memory_order_release);
 }
@@ -106,20 +110,31 @@ void install_stack_handler() {
 
 std::string stack_of(pid_t tid) {
     install_stack_handler();
+    std::lock_guard<std::mutex> lk(g_stack_mu);
+    g_n_frames = 0;
     g_have.store(0, std::memory_order_relaxed);
     g_want_tid.store(tid, std::memory_order_release);
     if (syscall(SYS_tgkill, getpid(), tid, stack_signal()) != 0) {
-        g_want_tid.store(0);
+        g_want_tid.store(0, std::memory_order_release);
         return "the thread could not be signalled";
     }
     for (int i = 0; i < 200 && !g_have.load(std::memory_order_acquire); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    g_want_tid.store(0, std::memory_order_release);
-    if (!g_have.load(std::memory_order_acquire))
-        return "no stack: the thread did not take the signal within 2 s";
+    const pid_t prev = g_want_tid.exchange(0, std::memory_order_acq_rel);
+    if (!g_have.load(std::memory_order_acquire)) {
+        if (prev == 0) {
+            /* The handler won the CAS on g_want_tid and is finishing backtrace(). Wait before
+             * releasing g_stack_mu so it cannot write g_frames/g_n_frames into a later call. */
+            while (!g_have.load(std::memory_order_acquire))
+                std::this_thread::yield();
+        } else {
+            return "no stack: the thread did not take the signal within 2 s";
+        }
+    }
+    const int n = std::min(g_n_frames, kMaxFrames);
     std::string s;
     /* Frame 0 and 1 are the handler and the signal trampoline. */
-    for (int i = 2; i < g_n_frames; ++i)
+    for (int i = 2; i < n; ++i)
         s += (s.empty() ? "" : " ") + stall_module_offset((uintptr_t)g_frames[i]);
     return s;
 }

@@ -1,6 +1,6 @@
 # Supported Architectures
 
-Radiance loads architecture `.so` plugins from `$RADIANCE_HOME/architectures/` (current ABI: **48**). Every plugin is selected by `(arch_id, quant_descriptor)` from the container or checkpoint metadata.
+Radiance loads architecture `.so` plugins from `$RADIANCE_HOME/architectures/` (current ABI: **49**). Every plugin is selected by `(arch_id, quant_descriptor)` from the container or checkpoint metadata.
 
 Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers are refused at startup (`linear_retired` in `arch/common/rad_linear.h`). Serve BF16, IQ8R, IQR-V4, EXL3-V3, W4A8 or GGUF containers instead.
 
@@ -30,9 +30,23 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/spark25_bf16`, `spark25_w8a8` | `spark25` | Spark X2.6 4B (BF16, IQ8R, thinking + tool calls, DSpark drafter, TP 1/2/3/4/8) |
 | `arch/lfm2_bf16`, `lfm3_bf16` | `lfm2`, `lfm3` | LiquidAI LFM2 / LFM2-VL and LFM3-1.7B (BF16 / IQ8R) |
 | `arch/hyv3` | `hyv3` | Tencent Hy-Memory-30B-A3B (BF16, W4 GPTQ, GGUF) |
+| `arch/hyv4flash` | `hyv4flash` | Tencent Hy4-Flash MoE (BF16 / IQR, Engram, Dragonfly/MLA, vision, DFlash2 / MTP) |
 | `arch/raon1mini` | `raon1mini` | KRAFTON Raon-1 mini 30B-A4B sparse MoE (BF16 / MXFP8 import, DFlash2 drafter) |
 | `arch/unlimitedocr_bf16` | `unlimitedocr` | Baidu Unlimited-OCR with DeepEncoder vision tower |
 | `arch/clef`, `arch/laya` | `clef`, `laya` | Decision / SystemOne models (`/v1/systemone`, `/v1/decisions`) |
+| `arch/readout_bf16`, `readout_w8a8` | `readout` | 255-code readout decision models on the Qwen3.5 / 3.8 trunk (BF16 / IQ8R, TP1 or TP2): full attention over the whole prompt, recurrent depth, one prompt a question on the pooled path (templates below) |
+
+### Decision readout templates
+
+`rad-convert <release> --arch readout --set decision.type=readout` (IQ8R: add `--recipe data/recipes/qwen35-readout-iq8r.recipe --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128`) reads `decision_config.json` and adds `readout.safetensors`. `decision.readout.template` picks the release's prompt and answer form (`core/server/readout_<template>.cpp`): set from GLiDE's `prompt_format`, else given with `--set decision.readout.template=<template>`.
+
+| Template | Releases |
+|---|---|
+| `meteor` | chiranko PKU-KCL-Meteor-v1.5-0.8B / 2B / 4B / 9B / 27B (f32 readout, text only) |
+| `glide` | fastino GLiDE-0.8B / 2B; pictures as image parts of the state (27B ships the tower) |
+| `adjudex` | newsbang Adjudex (4B v7, 9B v5, 27B v5), up to four pictures in `images`; 0.8B v7 (`attention_mode: block_bidirectional`) is refused at convert |
+| `glide` | fastino GLiDE-9B / 27B, with the `midloop` recurrent depth |
+| `pplx` | perplexity-ai pplx-decider-flash-v1.3 and pplx-decider-v1.3 (27B) (joint_config protocol 4, separate layout, pictures in `images`; Locate not served; v1.2's protocol 3, every question inline in one sequence, is not) |
 
 ## Image, Video, Audio & 3D Generation
 
@@ -45,6 +59,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/flux3` | `/v1/images/*` | FLUX.3 [klein] base & distilled (IQ8R, text-to-image and up to 10-ref edits) |
 | `arch/sdxl` | `/v1/images/*` | Stable Diffusion XL & single-file finetunes (Illustrious, NoobAI, Pony) |
 | `arch/anima` | `/v1/images/*` | Anima (BF16) |
+| `arch/esrgan`, `realplksr`, `dat`, `kandinskyimagesr` | `/v1/images/edits` | Image filter upscalers: ESRGAN, RealPLKSR, DAT (BF16) and Kandinsky ImageSR 2.0 (BF16 / IQ8R, multi-scale & creativity levels) |
 | `arch/minimaxh3` | `/v1/videos` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`) |
 | `arch/ltx2` | `/v1/videos` | LTX-2.5 base & distilled (IQ8R, video + stereo audio, LoRA support) |
 | `arch/wan` | `/v1/videos` | Wan 2.2 TI2V-5B (text-to-video & first-frame I2V, 24 fps MP4, UniPC BH2) |

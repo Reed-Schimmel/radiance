@@ -2031,10 +2031,11 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
     const long hr = (long)s.M * s.H;
     int c = hr <= 32 ? 0 : (hr <= 64 ? 1 : (hr <= 128 ? 2 : (hr <= 256 ? 3 : 4)));
     static const int next[8] = { -1, 0, 1, 2, 5, 6, 1, -1 };
-    /* An E4M3 latent takes the tiled PV forms only (its loads stay branch-free there), one head
-     * group size a band. */
-    static const int tiled[5] = { 7, 6, 5, 4, 4 };
-    static const int next8[8] = { -1, -1, -1, -1, 5, 6, 7, -1 };
+    /* An E4M3 latent takes the 1024-thread tiled PV forms (cases 8-11), each falling back to its
+     * 512-thread twin (cases 4-7) on an LDS refusal. Every score is one lane's dot in d order and
+     * PV sums key by key regardless of tile size, so outputs are bit-identical. */
+    static const int tiled[5] = { 11, 10, 9, 8, 8 };
+    static const int next8[12] = { -1, -1, -1, -1, 5, 6, 7, -1, 4, 5, 6, 7 };
     if (LF8) c = tiled[c];
     while (c >= 0) {
         int rc = RAD_E_UNSUPPORTED;
@@ -2044,6 +2045,10 @@ int attn_dec_emit(RadStream stream, const DsAttnArgs& s) {
                 case 5: rc = attn_dec_go<4, 512, 2, false, true, CH>(stream, s); break;
                 case 6: rc = attn_dec_go<2, 512, 2, false, true, CH>(stream, s); break;
                 case 7: rc = attn_dec_go<1, 512, 2, false, true, CH>(stream, s); break;
+                case 8: rc = attn_dec_go<8, 1024, 2, false, true, CH>(stream, s); break;
+                case 9: rc = attn_dec_go<4, 1024, 2, false, true, CH>(stream, s); break;
+                case 10: rc = attn_dec_go<2, 1024, 2, false, true, CH>(stream, s); break;
+                case 11: rc = attn_dec_go<1, 1024, 2, false, true, CH>(stream, s); break;
                 default: break;
             }
         } else {

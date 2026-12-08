@@ -38,6 +38,8 @@ bool close_enough(std::string_view a, std::string_view b, int d) {
     return d <= budget;
 }
 
+}  /* namespace */
+
 std::string suggest(std::string_view want, const std::vector<std::string>& known) {
     std::string best;
     int best_d = INT32_MAX;
@@ -48,8 +50,6 @@ std::string suggest(std::string_view want, const std::vector<std::string>& known
     if (best.empty() || !close_enough(want, best, best_d)) return "";
     return best;
 }
-
-}  /* namespace */
 
 const char* param_kind_name(int kind) {
     switch (kind) {

@@ -2049,6 +2049,7 @@ static int voc_declare(RadBuilder* b, const RadModelMeta* meta, Model& m, Voc& V
         if (!add_cu(f)) return RAD_E_INVAL;
     }
     audio_codec::BigVganLayout lay{};
+    lay.src_names = true;  /* 2.4.1's names, the checkpoint's own: what every baked container holds */
     RAD_ARCH_TRY(V.bv.declare(b, nm, lay, dn, src, 2 * kMel, hidden, 2, mel_frames(m.maxA) * mult,
                               rates, ks, rk, in, cu, kGrpVoc));
     V.wav = V.bv.wav;

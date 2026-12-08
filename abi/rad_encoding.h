@@ -91,7 +91,10 @@
 
 #include "rad_types.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -206,20 +209,34 @@ static inline int rad_enc_find_level(const RadEncoding* e, const char* base, int
     return rad_enc_find(e, r);
 }
 
+static inline int rad_enc_parse_pos_ll(const char* s, long long* out) {
+    char* end = 0;
+    long long v;
+    if (!s || s[0] < '1' || s[0] > '9') return 0;
+    errno = 0;
+    v = strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v <= 0) return 0;
+    if (out) *out = v;
+    return 1;
+}
+
 /* Does `role` belong to the chain `base` ("scale" -> scale, scale.1, ...)? */
 static inline int rad_enc_role_in_chain(const char* role, const char* base) {
-    const size_t n = strlen(base);
-    int lv = 0;
+    size_t n;
+    long long lv = 0;
+    if (!role || !base) return 0;
+    n = strlen(base);
     if (strncmp(role, base, n) != 0) return 0;
     if (role[n] == 0) return 1;
-    return role[n] == '.' && sscanf(role + n + 1, "%d", &lv) == 1 && lv > 0;
+    return role[n] == '.' && rad_enc_parse_pos_ll(role + n + 1, &lv) && lv <= INT_MAX;
 }
 
 /* The order N of an "fwhtN" transform, 0 when the transform is not one, -1 when it is malformed. */
 static inline int64_t rad_enc_fwht(const RadEncoding* e) {
     long long n = 0;
     if (!e || strncmp(e->transform, "fwht", 4) != 0) return 0;
-    if (sscanf(e->transform + 4, "%lld", &n) != 1 || n < 2 || (n & (n - 1)) != 0) return -1;
+    if (!memchr(e->transform, '\0', RAD_ENC_STR)) return -1;
+    if (!rad_enc_parse_pos_ll(e->transform + 4, &n) || n < 2 || (n & (n - 1)) != 0) return -1;
     return (int64_t)n;
 }
 
@@ -336,7 +353,11 @@ static inline int rad_enc_valid(const RadEncoding* e) {
         const char* base = rad_enc_role_in_chain(r, "scale") ? "scale"
                          : rad_enc_role_in_chain(r, "min") ? "min" : 0;
         if (!base || !strchr(r, '.')) continue;
-        sscanf(strchr(r, '.') + 1, "%d", &lv);
+        {
+            long long lv_ll = 0;
+            if (!rad_enc_parse_pos_ll(strchr(r, '.') + 1, &lv_ll) || lv_ll > INT_MAX) return 0;
+            lv = (int)lv_ll;
+        }
         if (rad_enc_find_level(e, base, lv - 1) < 0) return 0;
     }
     if (rad_enc_find(e, "signs") >= 0 &&

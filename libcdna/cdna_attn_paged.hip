@@ -4,7 +4,7 @@
  * Serves:
  *   - head_dim = 128, 256, 512
  *   - gqa      = 1, 2, 4, 8, 16, and 6, 12 at head_dim 128 and 256 (Qwen 3.x)
- *   - block_size = 16
+ *   - block_size = 16, or 4 (Qwen4's QSA block: pages read in tiles of 16 keys)
  *   - causal   = 0 or 1, window = 0 or > 0 (including ahead mode)
  *   - q_dtype  = bf16, kv_dtype = bf16, fp8_e4m3
  *   - varlen via cu_seqlens, pitched Q (for attn_paged_qrow), and split-KV decode with a
@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "cdna_plugin.h"
 #include "cdna_common.h"
@@ -35,6 +36,35 @@ __device__ __forceinline__ float subwave_sum32(float v)
     return cdna_xor_sum<32>(v);
 }
 
+/* Physical pages of PB keys (16, or the 4-key QSA block of Qwen4), read in logical tiles of
+ * kBlockSize keys: tile `bi` covers keys [16 bi, 16 bi + 16). `tile_keys` cuts a tile's key count
+ * at its first absent page (a negative id), `key_off` is key `t` of tile `bi`'s element offset. At
+ * PB = 16 a tile is a page and both reduce to the page walk the kernels had. */
+template <int PB>
+__device__ __forceinline__ int tile_keys(const int32_t* bt_row, int bi, int n_keys)
+{
+    if constexpr (PB == kBlockSize) {
+        return bt_row[bi] < 0 ? 0 : n_keys;
+    } else {
+#pragma unroll
+        for (int j = 0; j < kBlockSize / PB; ++j)
+            if (j * PB < n_keys && bt_row[bi * (kBlockSize / PB) + j] < 0) return j * PB;
+        return n_keys;
+    }
+}
+
+template <int PB>
+__device__ __forceinline__ long long key_off(const int32_t* bt_row, int bi, int t,
+                                             long long nb0, long long nb2)
+{
+    if constexpr (PB == kBlockSize) {
+        return (long long)bt_row[bi] * nb0 + (long long)t * nb2;
+    } else {
+        const int k = bi * kBlockSize + t;
+        return (long long)bt_row[k / PB] * nb0 + (long long)(k % PB) * nb2;
+    }
+}
+
 /* ---- main paged attention kernel (handles both unsplit and split-KV) ------------------------
  *
  * Grid: blockIdx.x is the KV head `h_kv`, blockIdx.y the query tile. Without `cu_seqlens`,
@@ -53,7 +83,7 @@ __device__ __forceinline__ float subwave_sum32(float v)
  * KV head share one read; at GQA 16 two blocks share it 8-way; at GQA 2 (the sliding layers) up to
  * four tokens of two heads; and at prefill eight rows of the same sequence.
  */
-template <int HD, int GQA, int KV_KIND> /* KV_KIND: 0 bf16, 1 fp8_e4m3, 2 i8 */
+template <int HD, int GQA, int KV_KIND, int PB = kBlockSize> /* KV_KIND: 0 bf16, 1 fp8_e4m3, 2 i8 */
 __global__ void __launch_bounds__(kNThreads)
 attn_paged_kernel(const uint16_t* __restrict__ q,
                   const void* __restrict__ kv_cache,
@@ -111,8 +141,8 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
     /* Determine the active page range `[win_lo, win_hi)` across the queries in this workgroup,
      * and then partition `[win_lo, win_hi)` across `num_splits`. */
     /* Keys past the block table's width are never read (libref's jcap clamp). */
-    int total_blocks = (kv_len + kBlockSize - 1) / kBlockSize;
-    if (total_blocks > max_blocks_per_seq) total_blocks = max_blocks_per_seq;
+    const int kv_cap = kv_len < max_blocks_per_seq * PB ? kv_len : max_blocks_per_seq * PB;
+    const int total_blocks = (kv_cap + kBlockSize - 1) / kBlockSize;
     int win_lo = 0, win_hi = total_blocks;
     {
         const int qi_min = qg_base / GQA;
@@ -186,44 +216,145 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
 
     const int32_t* bt_row = block_table + (long long)seq_id * max_blocks_per_seq;
 
-    for (int bi = blk_lo; bi < blk_hi; ++bi) {
-        const int32_t phys_blk = bt_row[bi];
-        if (phys_blk < 0) continue;
-        const int k_base = bi * kBlockSize;
-        const int n_keys = (kv_len - k_base < kBlockSize) ? (kv_len - k_base) : kBlockSize;
-        if (n_keys <= 0) continue;
-
-        __shared__ float s_ks[kBlockSize];
-        __shared__ float s_vs[kBlockSize];
-        if constexpr (KV_KIND == 2) {
-            if (tid < kBlockSize) {
-                float ks = 0.0f, vs = 0.0f;
-                if (tid < n_keys) {
-                    const long long base = (long long)phys_blk * kv_nb0 + (long long)h_kv * kv_nb1 +
-                                           (long long)tid * kv_nb2;
-                    const int8_t* ptr = (const int8_t*)kv_cache + base;
-                    uint16_t kh = 0, vh = 0;
-                    __builtin_memcpy(&kh, ptr + 2 * HD,     2);
-                    __builtin_memcpy(&vh, ptr + 2 * HD + 2, 2);
-                    ks = f16_to_f32(kh);
-                    vs = f16_to_f32(vh);
+    /* The page's softmax and V step, on the K and V staged in sK / sV. */
+    auto compute_page = [&](int k_base, int n_keys) {
+        if (sw_active) {
+            /* A page at a time: the 16 keys' dots first (their cross-lane sums independent, so
+             * they overlap), then one online-softmax step for the page. Key by key, each key's
+             * five-step reduction, two expf and the V update were one dependent chain: ~1000
+             * cycles a key, 15 us a page a block at Qwen 3.8's decode. */
+            float sc[kBlockSize];
+#pragma unroll
+            for (int t = 0; t < kBlockSize; ++t) {
+                float dot = 0.0f;
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const int pair0 = c * 64 + hlane * 2;
+                    dot = dot2_f16x2(qp_f16[c][0], sK[t][pair0],     dot);
+                    dot = dot2_f16x2(qp_f16[c][1], sK[t][pair0 + 1], dot);
                 }
-                s_ks[tid] = ks;
-                s_vs[tid] = vs;
+                sc[t] = dot;
+            }
+#pragma unroll
+            for (int t = 0; t < kBlockSize; ++t) sc[t] = subwave_sum32(sc[t]);
+            float m_pg = -INFINITY;
+#pragma unroll
+            for (int t = 0; t < kBlockSize; ++t) {
+                const int k_pos = k_base + t;
+                /* Mask checks:
+                 *   - causal: k_pos <= q_pos
+                 *   - window > 0 (behind): q_pos - k_pos < window
+                 *   - window > 0 && !causal && !ahead (two-sided window): |q_pos - k_pos| < window
+                 */
+                bool ok = t < n_keys;
+                if (causal && k_pos > q_pos) ok = false;
+                if (window > 0) {
+                    if (q_pos - k_pos >= window) ok = false;
+                    if (!causal && !ahead && (k_pos - q_pos >= window)) ok = false;
+                }
+                sc[t] = ok ? sc[t] : -INFINITY;
+                m_pg = fmaxf(m_pg, sc[t]);
+            }
+            if (m_pg > -INFINITY) {
+                const float m_new = fmaxf(m_i, m_pg);
+                const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+                float psum = 0.0f;
+#pragma unroll
+                for (int t = 0; t < kBlockSize; ++t) {
+                    sc[t] = (sc[t] == -INFINITY) ? 0.0f : expf(sc[t] - m_new);
+                    psum += sc[t];
+                }
+                l_i = l_i * alpha + psum;
+                m_i = m_new;
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) o_acc[c][e] *= alpha;
+#pragma unroll
+                for (int t = 0; t < kBlockSize; ++t) {
+                    const float pt = sc[t];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const int pair0 = c * 64 + hlane * 2;
+                        const uint32_t vp0 = sV[t][pair0];
+                        const uint32_t vp1 = sV[t][pair0 + 1];
+                        o_acc[c][0] += pt * f16_to_f32((uint16_t)(vp0 & 0xffffu));
+                        o_acc[c][1] += pt * f16_to_f32((uint16_t)(vp0 >> 16));
+                        o_acc[c][2] += pt * f16_to_f32((uint16_t)(vp1 & 0xffffu));
+                        o_acc[c][3] += pt * f16_to_f32((uint16_t)(vp1 >> 16));
+                    }
+                }
+            }
+        }
+    };
+
+    if constexpr (KV_KIND == 2) {
+        /* int8 pages pipelined one ahead: the next page's raw words and per-token scale pair (one
+         * u32 after the codes) load into registers while this page is scored, so the dependent
+         * block-table read and the page loads no longer sit between every page's math. */
+        constexpr int WPR = HD / 4;                         /* u32 words a K (or V) row */
+        constexpr int NW  = kBlockSize * WPR / kNThreads;
+        static_assert(kBlockSize * WPR % kNThreads == 0, "page words a thread");
+        uint32_t kw[NW], vw[NW], sw2[NW];
+        auto page_keys = [&](int bi) {
+            const int k_base = bi * kBlockSize;
+            return tile_keys<PB>(bt_row, bi,
+                                 (kv_cap - k_base < kBlockSize) ? (kv_cap - k_base) : kBlockSize);
+        };
+        auto fetch = [&](int bi) {
+            const int nk = page_keys(bi);
+#pragma unroll
+            for (int i = 0; i < NW; ++i) {
+                const int idx = tid + i * kNThreads, t_in_blk = idx / WPR, w = idx % WPR;
+                kw[i] = vw[i] = sw2[i] = 0u;
+                if (t_in_blk < nk) {
+                    const int8_t* ptr = (const int8_t*)kv_cache +
+                                        key_off<PB>(bt_row, bi, t_in_blk, kv_nb0, kv_nb2) +
+                                        (long long)h_kv * kv_nb1;
+                    kw[i]  = *(const uint32_t*)(ptr + 4 * w);
+                    vw[i]  = *(const uint32_t*)(ptr + HD + 4 * w);
+                    sw2[i] = *(const uint32_t*)(ptr + 2 * HD);
+                }
+            }
+        };
+        if (blk_lo < blk_hi) fetch(blk_lo);
+        for (int bi = blk_lo; bi < blk_hi; ++bi) {
+            const int n_keys = page_keys(bi);
+#pragma unroll
+            for (int i = 0; i < NW; ++i) {
+                const int idx = tid + i * kNThreads, t_in_blk = idx / WPR, w = idx % WPR;
+                const float ks = f16_to_f32((uint16_t)(sw2[i] & 0xffffu));
+                const float vs = f16_to_f32((uint16_t)(sw2[i] >> 16));
+                auto bt = [](uint32_t x, int j) { return (float)(int8_t)(uint8_t)(x >> (8 * j)); };
+                sK[t_in_blk][2 * w]     = f16x2_pack(bt(kw[i], 0) * ks, bt(kw[i], 1) * ks);
+                sK[t_in_blk][2 * w + 1] = f16x2_pack(bt(kw[i], 2) * ks, bt(kw[i], 3) * ks);
+                const uint32_t v01 = f16x2_pack(bt(vw[i], 0) * vs, bt(vw[i], 1) * vs);
+                const uint32_t v23 = f16x2_pack(bt(vw[i], 2) * vs, bt(vw[i], 3) * vs);
+                sV[t_in_blk][2 * w]     = v01;
+                sV[t_in_blk][2 * w + 1] = v23;
             }
             __syncthreads();
+            if (bi + 1 < blk_hi) fetch(bi + 1);
+            if (n_keys > 0) compute_page(bi * kBlockSize, n_keys);
+            __syncthreads();
         }
+    } else {
+    for (int bi = blk_lo; bi < blk_hi; ++bi) {
+        const int k_base = bi * kBlockSize;
+        const int n_keys = tile_keys<PB>(bt_row, bi,
+                                         (kv_cap - k_base < kBlockSize) ? (kv_cap - k_base) : kBlockSize);
+        if (n_keys <= 0) continue;
 
-        /* Cooperatively load K and V for the `n_keys` tokens of `phys_blk` into LDS as f16x2. */
-        const int total_pairs = kBlockSize * (HD / 2);
-        for (int idx = tid; idx < total_pairs; idx += kNThreads) {
+        /* Cooperatively load K and V for the `n_keys` tokens of `phys_blk` into LDS as f16x2. int8
+         * rows go four bytes a load (a key row starts 4-byte aligned: 2 HD + 4 bytes a token). */
+        for (int idx = tid; idx < kBlockSize * (HD / 2); idx += kNThreads) {
             const int t_in_blk = idx / (HD / 2);
             const int pair_idx = idx % (HD / 2);
             const int d0       = pair_idx * 2;
             uint32_t kp = 0, vp = 0;
             if (t_in_blk < n_keys) {
-                const long long base = (long long)phys_blk * kv_nb0 + (long long)h_kv * kv_nb1 +
-                                       (long long)t_in_blk * kv_nb2;
+                const long long base = key_off<PB>(bt_row, bi, t_in_blk, kv_nb0, kv_nb2) +
+                                       (long long)h_kv * kv_nb1;
                 if constexpr (KV_KIND == 0) {
                     const uint16_t* ptr = (const uint16_t*)kv_cache + base;
                     const uint32_t kb = *(const uint32_t*)(ptr + d0);
@@ -240,65 +371,16 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
                     const float v1 = e4m3_to_f32((uint8_t)(vb >> 8))    * v_sc;
                     kp = f16x2_pack(k0, k1);
                     vp = f16x2_pack(v0, v1);
-                } else {
-                    const int8_t* ptr = (const int8_t*)kv_cache + base;
-                    const float ks = s_ks[t_in_blk];
-                    const float vs = s_vs[t_in_blk];
-                    const float k0 = (float)ptr[d0]          * ks;
-                    const float k1 = (float)ptr[d0 + 1]      * ks;
-                    const float v0 = (float)ptr[HD + d0]     * vs;
-                    const float v1 = (float)ptr[HD + d0 + 1] * vs;
-                    kp = f16x2_pack(k0, k1);
-                    vp = f16x2_pack(v0, v1);
-                }
+                }                                           /* int8: the pipelined path above */
             }
             sK[t_in_blk][pair_idx] = kp;
             sV[t_in_blk][pair_idx] = vp;
         }
         __syncthreads();
 
-        if (sw_active) {
-            for (int t = 0; t < n_keys; ++t) {
-                const int k_pos = k_base + t;
-                /* Mask checks:
-                 *   - causal: k_pos <= q_pos
-                 *   - window > 0 (behind): q_pos - k_pos < window
-                 *   - window > 0 && !causal && !ahead (two-sided window): |q_pos - k_pos| < window
-                 */
-                if (causal && k_pos > q_pos) continue;
-                if (window > 0) {
-                    if (q_pos - k_pos >= window) continue;
-                    if (!causal && !ahead && (k_pos - q_pos >= window)) continue;
-                }
-
-                float dot = 0.0f;
-#pragma unroll
-                for (int c = 0; c < NC; ++c) {
-                    const int pair0 = c * 64 + hlane * 2;
-                    dot = dot2_f16x2(qp_f16[c][0], sK[t][pair0],     dot);
-                    dot = dot2_f16x2(qp_f16[c][1], sK[t][pair0 + 1], dot);
-                }
-                const float score = subwave_sum32(dot);
-
-                const float m_new = fmaxf(m_i, score);
-                const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-                const float p     = expf(score - m_new);
-                l_i   = l_i * alpha + p;
-                m_i   = m_new;
-
-#pragma unroll
-                for (int c = 0; c < NC; ++c) {
-                    const int pair0 = c * 64 + hlane * 2;
-                    const uint32_t vp0 = sV[t][pair0];
-                    const uint32_t vp1 = sV[t][pair0 + 1];
-                    o_acc[c][0] = o_acc[c][0] * alpha + p * f16_to_f32((uint16_t)(vp0 & 0xffffu));
-                    o_acc[c][1] = o_acc[c][1] * alpha + p * f16_to_f32((uint16_t)(vp0 >> 16));
-                    o_acc[c][2] = o_acc[c][2] * alpha + p * f16_to_f32((uint16_t)(vp1 & 0xffffu));
-                    o_acc[c][3] = o_acc[c][3] * alpha + p * f16_to_f32((uint16_t)(vp1 >> 16));
-                }
-            }
-        }
+        compute_page(k_base, n_keys);
         __syncthreads();
+    }
     }
 
     if (!sw_active) return;
@@ -352,7 +434,7 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
  * sm_scale * log2 e, so the softmax runs on exp2) stays in registers. Within each 32-dim block a
  * lane reads dims 8g .. 8g+7 (one 16-byte load) for two MFMA steps: a permutation of the dot
  * product's terms, the same for Q and K. P is rounded to f16 for the PV product. */
-template <int HD, int GQA, int KV_KIND>
+template <int HD, int GQA, int KV_KIND, int PB = kBlockSize>
 __global__ void __launch_bounds__(256)
 attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
                          const void* __restrict__ kv_cache,
@@ -405,8 +487,8 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
     const int  q_pos  = (kv_len - q_seq_len) + qi;
 
     /* The block's page range, as attn_paged_kernel computes it. */
-    int total_blocks = (kv_len + kBlockSize - 1) / kBlockSize;
-    if (total_blocks > max_blocks_per_seq) total_blocks = max_blocks_per_seq;
+    const int kv_cap = kv_len < max_blocks_per_seq * PB ? kv_len : max_blocks_per_seq * PB;
+    const int total_blocks = (kv_cap + kBlockSize - 1) / kBlockSize;
     int blk_lo = 0, blk_hi = total_blocks;
     {
         const int last = (qg_base + ROWS - 1 < total_qg) ? (qg_base + ROWS - 1) : (total_qg - 1);
@@ -454,9 +536,8 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
 
     const int32_t* bt_row = block_table + (long long)seq_id * max_blocks_per_seq;
     for (int bi = blk_lo; bi < blk_hi; ++bi) {
-        const int32_t phys_blk = bt_row[bi];
         const int k_base = bi * kBlockSize;
-        const int n_keys = (phys_blk < 0) ? 0 : ((kv_len - k_base < KT) ? (kv_len - k_base) : KT);
+        const int n_keys = tile_keys<PB>(bt_row, bi, (kv_cap - k_base < KT) ? (kv_cap - k_base) : KT);
         if (n_keys <= 0) continue;                   /* block-uniform */
 
         __syncthreads();                             /* the previous page's readers are done */
@@ -464,8 +545,9 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
             if (tid < KT) {
                 float ks = 0.0f, vs = 0.0f;
                 if (tid < n_keys) {
-                    const int8_t* ptr = (const int8_t*)kv_cache + (long long)phys_blk * kv_nb0 +
-                                        (long long)h_kv * kv_nb1 + (long long)tid * kv_nb2;
+                    const int8_t* ptr = (const int8_t*)kv_cache +
+                                        key_off<PB>(bt_row, bi, tid, kv_nb0, kv_nb2) +
+                                        (long long)h_kv * kv_nb1;
                     uint16_t kh, vh;
                     __builtin_memcpy(&kh, ptr + 2 * HD, 2);
                     __builtin_memcpy(&vh, ptr + 2 * HD + 2, 2);
@@ -483,8 +565,8 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
             const int d0 = (idx % (HD / 8)) * 8;
             float kv8[8], vv8[8];
             if (t < n_keys) {
-                const long long base = (long long)phys_blk * kv_nb0 + (long long)h_kv * kv_nb1 +
-                                       (long long)t * kv_nb2;
+                const long long base = key_off<PB>(bt_row, bi, t, kv_nb0, kv_nb2) +
+                                       (long long)h_kv * kv_nb1;
                 if constexpr (KV_KIND == 0) {
                     const uint16_t* ptr = (const uint16_t*)kv_cache + base;
                     const uint4 kr = *(const uint4*)(ptr + d0), vr = *(const uint4*)(ptr + HD + d0);
@@ -549,12 +631,14 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
         tmax = fmaxf(tmax, __shfl_xor(tmax, 16, kWave));
         tmax = fmaxf(tmax, __shfl_xor(tmax, 32, kWave));
         const float m_new = fmaxf(m_i, tmax);
-        const float alpha = (m_new == -INFINITY) ? 1.0f : exp2f(m_i - m_new);
+        const float alpha = (m_new == -INFINITY) ? 1.0f : __builtin_amdgcn_exp2f(m_i - m_new);
         v4half pf;
         float psum = 0.0f;
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            const float p = (m_new == -INFINITY) ? 0.0f : exp2f(sc[e] - m_new);
+            /* v_exp_f32 alone: exp2f's denormal rescale bought nothing (a denormal p is 0 in f16 and lost
+             * beside the row sum), see cdna_attn_cross.hip's xexp2 */
+            const float p = (m_new == -INFINITY) ? 0.0f : __builtin_amdgcn_exp2f(sc[e] - m_new);
             psum += p;
             pf[e] = (_Float16)p;
         }
@@ -588,8 +672,13 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
 }
 
 /* ---- split-KV merge kernel (Wave64) --------------------------------------------------------- */
+/* One block a (token, head) row, a thread an output dimension: each split's partial row is one
+ * coalesced load across the block, the split loop unrolled so its loads overlap. (A 64-lane wave a
+ * row walked splits x HD/64 dependent loads: 24 waves on the card at Qwen 3.8's decode, 78 us at
+ * 60 splits, more than the attention.) The weights and the order of the sum per dimension are the
+ * old kernel's. */
 template <int HD>
-__global__ void __launch_bounds__(kWave)
+__global__ void __launch_bounds__(HD)
 attn_merge_kernel(const float* __restrict__ partial_o,
                   const float* __restrict__ partial_lse,
                   uint16_t* __restrict__ out,
@@ -599,32 +688,43 @@ attn_merge_kernel(const float* __restrict__ partial_o,
     if (row_qh >= total_q_rows * n_head_q) return;
     const int q_tok = row_qh / n_head_q;
     const int h_q   = row_qh % n_head_q;
-    const int lane  = (int)threadIdx.x;
+    const int tid   = (int)threadIdx.x;
 
     const float* lse_row = partial_lse + (long long)row_qh * num_splits;
     const float* po_base = partial_o   + (long long)row_qh * num_splits * HD;
 
-    float my_lse = (lane < num_splits) ? lse_row[lane] : -INFINITY;
-    const float max_lse = wave_max(my_lse);
-
-    float my_w = (lane < num_splits && max_lse > -INFINITY && my_lse > -INFINITY)
-                 ? expf(my_lse - max_lse) : 0.0f;
-    const float sum_w = wave_sum(my_w);
-    const float inv_w = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
-
     __shared__ float s_w[kMaxSplits];
-    s_w[lane] = my_w * inv_w;
+    if (tid < kWave) {
+        const int lane = tid;
+        const float my_lse = (lane < num_splits) ? lse_row[lane] : -INFINITY;
+        const float max_lse = wave_max(my_lse);
+        const float my_w = (lane < num_splits && max_lse > -INFINITY && my_lse > -INFINITY)
+                           ? expf(my_lse - max_lse) : 0.0f;
+        const float sum_w = wave_sum(my_w);
+        const float inv_w = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+        s_w[lane] = my_w * inv_w;
+    }
     __syncthreads();
 
     uint16_t* dst = out + (long long)q_tok * o_row_stride + (long long)h_q * HD;
-    for (int d = lane; d < HD; d += kWave) {
-        float acc = 0.0f;
-        for (int s = 0; s < num_splits; ++s) {
-            const float w = s_w[s];
-            if (w > 0.0f) acc += w * po_base[(long long)s * HD + d];
+    const int d = tid;
+    float acc = 0.0f;
+    int sp = 0;
+    for (; sp + 4 <= num_splits; sp += 4) {
+        float v[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) v[u] = po_base[(long long)(sp + u) * HD + d];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const float w = s_w[sp + u];
+            if (w > 0.0f) acc += w * v[u];
         }
-        dst[d] = f32_to_bf16(acc);
     }
+    for (; sp < num_splits; ++sp) {
+        const float w = s_w[sp];
+        if (w > 0.0f) acc += w * po_base[(long long)sp * HD + d];
+    }
+    dst[d] = f32_to_bf16(acc);
 }
 
 int choose_splits(int num_seqs, int q_len, int n_head_kv, int max_ctx, int window, int cfg_splits)
@@ -634,15 +734,16 @@ int choose_splits(int num_seqs, int q_len, int n_head_kv, int max_ctx, int windo
     const int eff_ctx = (window > 0 && window < max_ctx) ? window : max_ctx;
     const int blocks  = (eff_ctx + kBlockSize - 1) / kBlockSize;
     if (blocks <= 4) return 1;
+    /* Two blocks a CU: at one sequence with four KV heads (Qwen 3.8) the old target of one,
+     * rounded down to a power of two, left 64 blocks on the 120 CUs (16 splits) and decode
+     * attention at ~55 GB/s of KV. Any split count works: each takes a contiguous page range and
+     * attn_merge_kernel weights them by their lse. */
     const int base_waves = num_seqs * n_head_kv;
-    if (base_waves >= 120) return 1;
-    int s = (120 + base_waves - 1) / base_waves;
+    if (base_waves >= 240) return 1;
+    int s = (240 + base_waves - 1) / base_waves;
     if (s > blocks) s = blocks;
-    if (s > 32) s = 32;
-    /* Round down to power of two */
-    int p = 1;
-    while (p * 2 <= s) p *= 2;
-    return p;
+    if (s > kMaxSplits) s = kMaxSplits;
+    return s;
 }
 
 template <int HD, int GQA>
@@ -685,8 +786,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     else return CDNA_NO(RAD_E_DTYPE);
 
     const long long want_d3 = (kv_kind == 2) ? (2LL * HD + 4) : (2LL * HD);
-    if (KV->rank != 4 || KV->shape[2] != kBlockSize || KV->shape[3] != want_d3 || KV->stride[3] != 1)
+    if (KV->rank != 4 || (KV->shape[2] != kBlockSize && KV->shape[2] != 4) ||
+        KV->shape[3] != want_d3 || KV->stride[3] != 1)
         return CDNA_NO(RAD_E_SHAPE);
+    const bool pb4 = KV->shape[2] == 4;
     const int n_head_kv = (int)KV->shape[1];
     const int n_head_q  = n_head_kv * GQA;
     const long long q_cols = (long long)n_head_q * HD;
@@ -740,7 +843,7 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     const float sm_scale = (float)cdna_getf_or(a, "scale", 1.0 / sqrt((double)HD));
     const int   causal   = ahead ? 0 : (int)cdna_geti_or(a, "causal", 1);
     const int   window   = (int)cdna_geti_or(a, "window", 0);
-    const int   max_ctx  = (int)cdna_geti_or(a, "max_ctx", max_blocks_per_seq * kBlockSize);
+    const int   max_ctx  = (int)cdna_geti_or(a, "max_ctx", max_blocks_per_seq * (int)KV->shape[2]);
 
     /* Prefill: MFMA flash attention, unsplit, when some sequence has 16 or more query rows (the
      * batch's q_len bound). Its K/V loads are 16 bytes (bf16), 8 (fp8) or 4 (int8, whose rows of
@@ -761,8 +864,8 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
         const long long max_q_per_seq = pf_max_q;
         const dim3 pgrid((unsigned)n_head_kv, (unsigned)((max_q_per_seq * GQA + 63) / 64), (unsigned)num_seqs);
         hipStream_t ps = (hipStream_t)(uintptr_t)stream;
-#define LAUNCH_PF(KK) \
-        CDNA_KLAUNCH(CDNA_KNAME((attn_prefill_mfma_kernel<HD, GQA, KK>)), pgrid, dim3(256), ps, \
+#define LAUNCH_PF2(KK, PB) \
+        CDNA_KLAUNCH(CDNA_KNAME((attn_prefill_mfma_kernel<HD, GQA, KK, PB>)), pgrid, dim3(256), ps, \
                      (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT), \
                      (const int32_t*)cdna_p(Seq), \
                      (KK == 1 && KD) ? (const float*)cdna_p(KD) : nullptr, \
@@ -771,8 +874,10 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
                      num_seqs, q_len_param, n_head_kv, max_blocks_per_seq, \
                      q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2], \
                      sm_scale, causal, window, ahead ? 1 : 0, des_per)
+#define LAUNCH_PF(KK) do { if (pb4) LAUNCH_PF2(KK, 4); else LAUNCH_PF2(KK, kBlockSize); } while (0)
         if (kv_kind == 0) LAUNCH_PF(0); else if (kv_kind == 1) LAUNCH_PF(1); else LAUNCH_PF(2);
 #undef LAUNCH_PF
+#undef LAUNCH_PF2
         return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
     }
 
@@ -805,35 +910,40 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     const dim3 block(kNThreads);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
-    if (kv_kind == 0)
-        CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 0>)), grid, block, s,
-                     (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
-                     (const int32_t*)cdna_p(Seq), nullptr, nullptr,
-                     CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
-                     partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
-                     q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
-                     sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
-    else if (kv_kind == 1)
-        CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 1>)), grid, block, s,
-                     (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
-                     (const int32_t*)cdna_p(Seq),
-                     KD ? (const float*)cdna_p(KD) : nullptr,
-                     VD ? (const float*)cdna_p(VD) : nullptr,
-                     CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
-                     partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
-                     q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
-                     sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
-    else
-        CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 2>)), grid, block, s,
-                     (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
-                     (const int32_t*)cdna_p(Seq), nullptr, nullptr,
-                     CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
-                     partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
-                     q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
-                     sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
+    auto launch_dec = [&](auto pbc) {
+        constexpr int PBV = decltype(pbc)::value;
+        if (kv_kind == 0)
+            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 0, PBV>)), grid, block, s,
+                         (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
+                         (const int32_t*)cdna_p(Seq), nullptr, nullptr,
+                         CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
+                         partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
+                         q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
+                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
+        else if (kv_kind == 1)
+            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 1, PBV>)), grid, block, s,
+                         (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
+                         (const int32_t*)cdna_p(Seq),
+                         KD ? (const float*)cdna_p(KD) : nullptr,
+                         VD ? (const float*)cdna_p(VD) : nullptr,
+                         CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
+                         partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
+                         q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
+                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
+        else
+            CDNA_KLAUNCH(CDNA_KNAME((attn_paged_kernel<HD, GQA, 2, PBV>)), grid, block, s,
+                         (const uint16_t*)cdna_p(Q), cdna_p(KV), (const int32_t*)cdna_p(BT),
+                         (const int32_t*)cdna_p(Seq), nullptr, nullptr,
+                         CU ? (const int32_t*)cdna_p(CU) : nullptr, (uint16_t*)cdna_p(Out),
+                         partial_o, partial_lse, num_seqs, q_len_param, n_head_kv, max_blocks_per_seq,
+                         q_ld, o_ld, KV->stride[0], KV->stride[1], KV->stride[2],
+                         sm_scale, causal, window, ahead ? 1 : 0, num_splits, des_per);
+    };
+    if (pb4) launch_dec(std::integral_constant<int, 4>{});
+    else     launch_dec(std::integral_constant<int, kBlockSize>{});
 
     if (num_splits > 1) {
-        const dim3 mgrid((unsigned)(total_q * n_head_q)), mblock(kWave);
+        const dim3 mgrid((unsigned)(total_q * n_head_q)), mblock(HD);
         CDNA_KLAUNCH(CDNA_KNAME((attn_merge_kernel<HD>)), mgrid, mblock, s,
                      partial_o, partial_lse, (uint16_t*)cdna_p(Out),
                      (int)total_q, n_head_q, num_splits, o_ld);
@@ -842,10 +952,11 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
 }
 
 /* ---- attn_dense: unpaged varlen attention over cu_seqlens segments (vision & encoder towers) -- */
-constexpr int kDenseMaxHDP = 512;
-constexpr int kDenseTile   = 16;
+/* Keys a tile: 16 up to head_dim 512; 8 above, so K and V of 1152-wide heads (a VAE's one-head
+ * mid-block attention) fit LDS (2 * 8 * 1152 * 2 = 36 KiB). */
+constexpr int kDenseMaxHDP = 1152;
 
-template <int HDP>
+template <int HDP, int kDenseTile = (HDP <= 512 ? 16 : 8)>
 __global__ void __launch_bounds__(kNThreads)
 attn_dense_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                   const uint16_t* __restrict__ v, const int32_t* __restrict__ cu,
@@ -853,7 +964,7 @@ attn_dense_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k
                   long long q_ld, long long k_ld, long long v_ld, long long o_ld,
                   float scale, int causal, int window, int wright, int block_sz, int cdiv)
 {
-    constexpr int NC = HDP / 128;   /* 1..4 chunks of 4 elements per 32-lane subwave */
+    constexpr int NC = HDP / 128;   /* chunks of 4 elements per 32-lane subwave */
     __shared__ uint16_t sK[kDenseTile][HDP];
     __shared__ uint16_t sV[kDenseTile][HDP];
 
@@ -1051,7 +1162,9 @@ extern "C" int cdna_rad_attn_dense(const RadArgs* a, RadStream stream)
                  (int)wright, (int)block_s, (int)cdiv)
     if      (head_dim <= 128) LAUNCH_DENSE(128);
     else if (head_dim <= 256) LAUNCH_DENSE(256);
-    else                      LAUNCH_DENSE(512);
+    else if (head_dim <= 512) LAUNCH_DENSE(512);
+    else if (head_dim <= 768) LAUNCH_DENSE(768);
+    else                      LAUNCH_DENSE(1152);
 #undef LAUNCH_DENSE
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }

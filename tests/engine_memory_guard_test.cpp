@@ -5,6 +5,8 @@
 #include "place/expert_memory.h"
 #include "gen/pass.h"
 #include <chrono>
+#include <cstring>
+#include <filesystem>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -99,6 +101,102 @@ struct EngineMemoryTestAccess {
     static int report(Engine& e, std::vector<TierJob>& jobs) {
         return e.report_tier_jobs(jobs, std::vector<char>(jobs.size(), 0), 1);
     }
+    static int open_disk_ckpt(Engine& e, const char* dir, int64_t slot_bytes,
+                              int64_t cap_slots, int64_t staging_slots) {
+        e.cfg_.checkpoint_dir = dir;
+        e.cfg_.checkpoint_io = "buffered";
+        RAD_TRY(e.ck_store_.open_disk(dir, slot_bytes, cap_slots, staging_slots, true, true));
+        e.parked_.store(true, std::memory_order_release);
+        return RAD_OK;
+    }
+    static int setup_cancelled_ckpt_save(Engine& e, uint8_t** slot_ptr_out, int64_t* slot_bytes_out,
+                                         uint64_t* req_id_out) {
+        RAD_TRY(init(e, 1));
+        auto& rk = *e.ranks_[0];
+        rad::Config cfg;
+        cfg.vram_weights_mib = 1;
+        cfg.vram_kv_mib = 4;
+        cfg.max_ctx = 128;
+        cfg.max_seqs = 2;
+        cfg.max_tok = 64;
+        cfg.n_spec = 0;
+        cfg.checkpoint_interval = 64;
+        cfg.checkpoint_slots = 1;
+        cfg.prefix_cache = true;
+        e.cfg_ = cfg;
+
+        auto& alloc = rad::rad_malloc_allocator();
+        RAD_TRY(rk.pools.configure(cfg, 0, &alloc, &alloc));
+
+        rk.program.meta.n_layers = 2;
+        rk.program.meta.n_vocab = 1024;
+        rk.program.kv_groups.resize(3);
+        auto& g1 = rk.program.kv_groups[1];
+        g1.name = "full";
+        g1.decl.kind = RAD_KV_FULL;
+        g1.decl.dtype = RAD_BF16;
+        g1.decl.n_head_kv = 1;
+        g1.decl.head_dim = 8;
+        g1.block_size = 16;
+        g1.layers = {0};
+
+        auto& g2 = rk.program.kv_groups[2];
+        g2.name = "gdn";
+        g2.decl.kind = RAD_KV_LINEAR;
+        g2.decl.dtype = RAD_F32;
+        g2.decl.n_head_kv = 1;
+        g2.decl.state_dim[0] = 8;
+        g2.decl.state_dim[1] = 8;
+        g2.block_size = 0;
+        g2.layers = {1};
+
+        RAD_TRY(rk.kv.configure(rk.program.kv_groups, cfg, rk.pools.kv()));
+        const int64_t ck_bytes = rk.kv.checkpoint_bytes();
+        if (ck_bytes <= 0) return RAD_E_STATE;
+        RAD_TRY(e.ck_store_.open(ck_bytes, ck_bytes));
+        rk.kv.set_checkpoint_store(&e.ck_store_, 0);
+        RAD_TRY(rk.prefix.configure(cfg, &rk.kv, 64));
+
+        e.kv_iface_ = std::make_unique<rad::KVBinding<rad::KVManager>>(&rk.kv);
+        e.pc_iface_ = std::make_unique<rad::PCBinding<rad::PrefixCache>>(&rk.prefix);
+        rad::BatchBuilder::RankIO rio;
+        rio.device = 0;
+        rio.stream = rk.ctx.stream();
+        rio.prog = &rk.program;
+        RAD_TRY(e.sched_.init(rk.program, cfg, e.kv_iface_.get(), e.pc_iface_.get(), {rio}));
+
+        /* Pre-fill checkpoint slot 0 with a known valid sentinel pattern (0xA5). */
+        auto* slot0 = static_cast<uint8_t*>(e.ck_store_.at(0));
+        if (!slot0) return RAD_E_STATE;
+        std::memset(slot0, 0xA5, (size_t)ck_bytes);
+
+        auto req = std::make_unique<rad::Request>();
+        req->id = 42;
+        req->prompt.resize(65, 7);
+        req->max_tokens = 1;
+        RAD_TRY(e.sched_.add(std::move(req)));
+
+        const RadBatch* b = e.sched_.step();
+        if (!b || e.sched_.plan().e.empty()) return RAD_E_STATE;
+        const rad::StepEntry& se = e.sched_.plan().e[0];
+        if (se.ckpt_slot != 0 || se.ckpt_tok < 0) return RAD_E_STATE;
+
+        /* Fill the sequence's live state buffer with 0x5A (corrupted / unrestored state). */
+        const int32_t st_slot = rk.kv.state_slot(42, 2);
+        const rad::KVGroupPlan* gp = rk.kv.plan(2);
+        if (st_slot < 0 || !gp || !gp->base) return RAD_E_STATE;
+        std::memset(static_cast<uint8_t*>(gp->base) + (size_t)st_slot * (size_t)gp->layer_bytes_per_state(),
+                    0x5A, (size_t)gp->layer_bytes_per_state());
+
+        /* Cancel the request while the step is in flight (mirroring acquire_restore failure). */
+        RAD_TRY(e.sched_.cancel(42));
+        *slot_ptr_out = slot0;
+        *slot_bytes_out = ck_bytes;
+        *req_id_out = 42;
+        return RAD_OK;
+    }
+    static int save_checkpoints(Engine& e) { return e.save_checkpoints(); }
+    static int sync_rank0(Engine& e) { return rad_stream_sync(e.ranks_[0]->ctx.stream()); }
 };
 }
 using rad::Engine;
@@ -385,5 +483,38 @@ TEST(idle_restore_denied_by_the_broker_does_not_request_peer_eviction) {
     CHECK_EQ(broker.settled, 0);
     CHECK_EQ(Access::eviction_demand(e), 0);
     CHECK_EQ(Access::charge(e), 0);
+}
+
+TEST(disk_checkpoint_host_spare_released_reports_pinned_staging_not_disk_cap) {
+    std::string tmpl = "/tmp/rad-eng-ckpt-XXXXXX";
+    char* dir = ::mkdtemp(tmpl.data());
+    REQUIRE(dir != nullptr);
+    struct Guard {
+        std::string p;
+        ~Guard() { if (!p.empty()) std::filesystem::remove_all(p); }
+    } cleanup{dir};
+
+    Engine e(rad::Config{});
+    REQUIRE_EQ(Access::open_disk_ckpt(e, dir, /*slot_bytes=*/4096, /*cap_slots=*/16,
+                                      /*staging_slots=*/2), RAD_OK);
+    const int64_t released = e.release_host_spare();
+    CHECK_EQ(released, 2ll * 4096ll);
+    CHECK_EQ(e.host_spare_released(), released);
+}
+
+TEST(save_checkpoints_skips_cancelled_request_and_preserves_existing_slot) {
+    Engine e(rad::Config{});
+    uint8_t* slot0 = nullptr;
+    int64_t ck_bytes = 0;
+    uint64_t req_id = 0;
+    REQUIRE_EQ(Access::setup_cancelled_ckpt_save(e, &slot0, &ck_bytes, &req_id), RAD_OK);
+
+    CHECK_OK(Access::save_checkpoints(e));
+    CHECK_OK(Access::sync_rank0(e));
+
+    int corrupted = 0;
+    for (int64_t i = 0; i < ck_bytes; ++i)
+        if (slot0[i] != 0xA5) ++corrupted;
+    CHECK_EQ(corrupted, 0);
 }
 RAD_TEST_MAIN()

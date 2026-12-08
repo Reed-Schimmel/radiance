@@ -14,16 +14,21 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include <x86intrin.h>   /* _mm_monitorx / _mm_mwaitx: clang declares them here, not in immintrin.h */
 #include <linux/futex.h>
+#include <mutex>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <unordered_map>
 
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
+extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
                                   const int8_t*, const float*, int, int, int, int, int, int,
-                                  rad::CtBox*, rad::CtCtl*, int, int, int, int, void*) {
+                                  rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
+                                  void*) {
     return -1;
 }
 extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint16_t*, uint16_t*, int,
@@ -71,23 +76,27 @@ void futex_wake_all(std::atomic<uint32_t>* w) {
  * promptly once work can come); the handoff stays a spin while steps are in flight. */
 template <class Done, class Idle>
 bool ct_wait(const volatile void* line, Done done, Idle idle, const std::atomic<bool>& stop) {
+    if (stop.load(std::memory_order_acquire)) return false;
     for (int i = 0; i < 4000; ++i) {
         if (done()) return true;
         _mm_pause();
     }
+    if (stop.load(std::memory_order_acquire)) return false;
     const bool nap = ct_have_mwaitx();
     for (uint32_t k = 1;; ++k) {
         if (nap) {
             ct_arm(line);
             if (done()) return true;
+            if (stop.load(std::memory_order_acquire)) return false;
             ct_nap();
         } else {
             _mm_pause();
         }
         if (done()) return true;
+        if (stop.load(std::memory_order_acquire)) return false;
         if ((k & 255u) == 0) {
-            if (stop.load(std::memory_order_relaxed)) return false;
             idle();
+            if (stop.load(std::memory_order_acquire)) return false;
             if (done()) return true;
         }
     }
@@ -105,36 +114,47 @@ void fwht128(float* v) {
             }
 }
 
-/* |codes| and the sign masks of one row of n int8 codes (n % 64 == 0). */
-__attribute__((target("avx512f,avx512bw"))) void prep_row(const int8_t* q, int n, uint8_t* abs,
-                                                          uint64_t* neg) {
-    for (int i = 0; i < n; i += 64) {
-        const __m512i v = _mm512_loadu_si512((const void*)(q + i));
-        _mm512_storeu_si512((void*)(abs + i), _mm512_abs_epi8(v));
-        neg[i / 64] = (uint64_t)_mm512_movepi8_mask(v);
+/* Signed activation codes and per-lane 128*sum(a) bias for each 128-element block (n % 128 == 0).
+ * Biasing weights to unsigned (w ^ 0x80) and subtracting this per-lane bias avoids int8_t(-128)
+ * negation overflow when a < 0 and w == -128 (clamp=full). */
+__attribute__((target("avx512f,avx512bw,avx512vnni"))) void prep_row(const int8_t* q, int n,
+                                                                     int8_t* dst_q,
+                                                                     int32_t* bias) {
+    const __m512i z = _mm512_setzero_si512();
+    const __m512i c128 = _mm512_set1_epi8((char)0x80);
+    for (int i = 0; i < n; i += 128) {
+        const __m512i a0 = _mm512_loadu_si512((const void*)(q + i));
+        const __m512i a1 = _mm512_loadu_si512((const void*)(q + i + 64));
+        _mm512_storeu_si512((void*)(dst_q + i), a0);
+        _mm512_storeu_si512((void*)(dst_q + i + 64), a1);
+        __m512i bsum = _mm512_dpbusd_epi32(z, c128, a0);
+        bsum = _mm512_dpbusd_epi32(bsum, c128, a1);
+        _mm512_storeu_si512((void*)(bias + (i / 128) * 16), bsum);
     }
 }
 
 /* out[r] = sum over nb 128-blocks of dot(a_r, w) * asc_r[b >> ash] * wsc[b], for R rows. The int8
- * product is |a| (u8) against w with a's sign applied (VNNI's u8 x s8). */
+ * product uses unsigned-biased weights (w ^ 0x80) against signed a_r (VNNI u8 x s8) minus the
+ * precomputed per-lane 128*sum(a_r), exact across the full [-128, 127] x [-128, 127] range. */
 template <int R>
 __attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void dot_rows(
-    const int8_t* w, const uint16_t* ws, int nb, const uint8_t* const* ab, const uint64_t* const* ng,
-    const float* const* asc, int ash, float* out) {
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int32_t* const* abias, const float* const* asc, int ash, float* out) {
     __m512 f[R];
     for (int r = 0; r < R; ++r) f[r] = _mm512_setzero_ps();
     const __m512i z = _mm512_setzero_si512();
+    const __m512i c80 = _mm512_set1_epi8((char)0x80);
     for (int b = 0; b < nb; ++b) {
-        const __m512i w0 = _mm512_loadu_si512((const void*)(w + b * 128));
-        const __m512i w1 = _mm512_loadu_si512((const void*)(w + b * 128 + 64));
+        const __m512i w0 = _mm512_xor_si512(_mm512_loadu_si512((const void*)(w + b * 128)), c80);
+        const __m512i w1 = _mm512_xor_si512(_mm512_loadu_si512((const void*)(w + b * 128 + 64)), c80);
         const float wsc = rad_bf16_to_f32(ws[b]);
         for (int r = 0; r < R; ++r) {
-            const __m512i a0 = _mm512_loadu_si512((const void*)(ab[r] + b * 128));
-            const __m512i a1 = _mm512_loadu_si512((const void*)(ab[r] + b * 128 + 64));
-            const __m512i s0 = _mm512_mask_sub_epi8(w0, (__mmask64)ng[r][2 * b], z, w0);
-            const __m512i s1 = _mm512_mask_sub_epi8(w1, (__mmask64)ng[r][2 * b + 1], z, w1);
-            __m512i acc = _mm512_dpbusd_epi32(z, a0, s0);
-            acc = _mm512_dpbusd_epi32(acc, a1, s1);
+            const __m512i a0 = _mm512_loadu_si512((const void*)(aq[r] + b * 128));
+            const __m512i a1 = _mm512_loadu_si512((const void*)(aq[r] + b * 128 + 64));
+            const __m512i bs = _mm512_loadu_si512((const void*)(abias[r] + b * 16));
+            __m512i acc = _mm512_dpbusd_epi32(z, w0, a0);
+            acc = _mm512_dpbusd_epi32(acc, w1, a1);
+            acc = _mm512_sub_epi32(acc, bs);
             f[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(acc), _mm512_set1_ps(asc[r][b >> ash] * wsc),
                                    f[r]);
         }
@@ -144,19 +164,83 @@ __attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void dot_rows(
 
 /* dot_rows over any number of rows, four at a time. */
 __attribute__((target("avx512f,avx512bw,avx512vnni"))) void dot_any(
-    const int8_t* w, const uint16_t* ws, int nb, const uint8_t* const* ab, const uint64_t* const* ng,
-    const float* const* asc, int ash, int nr, float* out) {
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int32_t* const* abias, const float* const* asc, int ash, int nr, float* out) {
     int r = 0;
-    for (; r + 4 <= nr; r += 4) dot_rows<4>(w, ws, nb, ab + r, ng + r, asc + r, ash, out + r);
+    for (; r + 4 <= nr; r += 4) dot_rows<4>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r);
     switch (nr - r) {
-    case 3: dot_rows<3>(w, ws, nb, ab + r, ng + r, asc + r, ash, out + r); break;
-    case 2: dot_rows<2>(w, ws, nb, ab + r, ng + r, asc + r, ash, out + r); break;
-    case 1: dot_rows<1>(w, ws, nb, ab + r, ng + r, asc + r, ash, out + r); break;
+    case 3: dot_rows<3>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 2: dot_rows<2>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 1: dot_rows<1>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
     default: break;
     }
 }
 
+struct CtGroupRegistry {
+    std::mutex mu;
+    std::unordered_map<const void*, std::weak_ptr<std::atomic<int>>> map;
+};
+CtGroupRegistry& ct_groups() {
+    static auto* reg = new CtGroupRegistry();
+    return *reg;
+}
+
 }  // namespace
+
+int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus) {
+    if (rank < 0 || nthr <= 0 || id < 0 || id >= nthr) return -1;
+    int64_t cpu;
+    if (base >= 0) {
+        cpu = (int64_t)base + (int64_t)rank * nthr + id;
+    } else if (nthr <= 8) {
+        /* Rank r's workers on the top cores of CCD r (cpus 8r .. 8r+7), leaving the bottom ones. */
+        cpu = (int64_t)rank * 8 + (8 - nthr) + id;
+    } else {
+        /* Beyond 8 threads per rank, stride by `nthr` so ranks never go negative or overlap. */
+        cpu = (int64_t)rank * nthr + id;
+    }
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return -1;
+    if (ncpus > 0 && cpu >= ncpus) return -1;
+    return (int)cpu;
+}
+
+unsigned long long ct_watchdog_ticks(int watchdog_ms, int wall_khz, unsigned long long* eff_khz) {
+    const unsigned long long khz = wall_khz > 0 ? (unsigned long long)wall_khz : 100000ull;
+    const unsigned long long ms = (unsigned long long)std::clamp(watchdog_ms, 1, 5000);
+    if (eff_khz) *eff_khz = khz;
+    return ms * khz;
+}
+
+std::shared_ptr<std::atomic<int>> ct_group_dead_acquire(const void* key) {
+    if (!key) return std::make_shared<std::atomic<int>>(0);
+    auto& g = ct_groups();
+    std::lock_guard<std::mutex> lk(g.mu);
+    auto& wp = g.map[key];
+    if (auto sp = wp.lock()) return sp;
+    auto sp = std::make_shared<std::atomic<int>>(0);
+    wp = sp;
+    return sp;
+}
+
+void ct_group_dead_release(const void* key, std::shared_ptr<std::atomic<int>>& sp) {
+    if (!key) { sp.reset(); return; }
+    auto& g = ct_groups();
+    std::lock_guard<std::mutex> lk(g.mu);
+    sp.reset();
+    auto it = g.map.find(key);
+    if (it != g.map.end() && it->second.expired()) g.map.erase(it);
+}
+
+void ct_stop_workers(CtState& x) {
+    x.stop.store(true, std::memory_order_seq_cst);
+    x.kick.fetch_add(1, std::memory_order_seq_cst);
+    futex_wake_all(&x.kick);
+    /* Thread 0 sets `go_stop`, increments `go`, and wakes helper threads before returning so
+     * helpers cannot deadlock at a barrier on an in-flight layer or stall for 1 s in futex_wait. */
+    for (auto& t : x.thr)
+        if (t.joinable()) t.join();
+    x.thr.clear();
+}
 
 /* The pool's main loop; `id` 0 waits for the mailbox. */
 void ct_worker(CtState& x, int id) {
@@ -164,10 +248,11 @@ void ct_worker(CtState& x, int id) {
     std::snprintf(nm, sizeof nm, "rad-ct%d.%d", x.rank, id);
     pthread_setname_np(pthread_self(), nm);
     {
-        /* Rank r's workers on the top cores of CCD r (cpus 8r .. 8r+7), leaving the bottom ones. */
         const int base = env_int("RADIANCE_CPU_TAIL_CPU0", -1);
-        const int cpu = base >= 0 ? base + x.rank * x.nthr + id : x.rank * 8 + 8 - x.nthr + id;
-        if (cpu >= 0 && cpu < CPU_SETSIZE) {
+        const long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
+        const int ncpus = ncpu_l > 0 ? (int)std::min<long>(ncpu_l, INT_MAX) : 0;
+        const int cpu = ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
+        if (cpu >= 0) {
             cpu_set_t s;
             CPU_ZERO(&s);
             CPU_SET(cpu, &s);
@@ -182,66 +267,84 @@ void ct_worker(CtState& x, int id) {
         x.bar.fetch_add(1, std::memory_order_acq_rel);
         while (x.bar.load(std::memory_order_acquire) < target) _mm_pause();
     };
+    auto wake_helpers_stop = [&] {
+        x.go_stop.store(true, std::memory_order_release);
+        x.go.fetch_add(1, std::memory_order_seq_cst);
+        futex_wake_all(&x.go);
+    };
     for (;;) {
         uint32_t seq = 0;
         uint64_t t0 = 0;
         if (id == 0) {
-            volatile CtBox* b = x.box;
+            if (x.stop.load(std::memory_order_acquire)) { wake_helpers_stop(); return; }
+            CtBox* b = x.box;
+            auto load_seq = [&] { return __atomic_load_n(&b->seq, __ATOMIC_ACQUIRE); };
             auto idle = [&] {
-                if (!x.eng_idle.load() || rad_mono_ns() - x.idle_since_ns.load() < x.idle_ns) return;
+                if (!x.eng_idle.load(std::memory_order_acquire)) return;
+                const uint64_t since = x.idle_since_ns.load(std::memory_order_acquire);
+                const uint64_t now = rad_mono_ns();
+                if (now < since || now - since < x.idle_ns) return;
                 /* Asleep until a step is issued; the 1 s timeout only re-checks the mailbox. */
                 x.t0_sleeping.store(1);
                 bool slept = false;
                 for (;;) {
                     const uint32_t k = x.kick.load();
-                    if (!x.eng_idle.load() || b->seq != last || x.stop.load()) break;
+                    if (!x.eng_idle.load() || load_seq() != last || x.stop.load()) break;
                     slept = true;
                     futex_wait(&x.kick, k, 1000);
                 }
                 x.t0_sleeping.store(0);
                 if (slept) {
                     ++x.t0_sleeps;
-                    if (b->seq != last) ++x.t0_late;
+                    if (load_seq() != last) ++x.t0_late;
                 }
             };
-            if (!ct_wait(&b->seq, [&] { return b->seq != last; }, idle, x.stop)) return;
+            if (!ct_wait(&b->seq, [&] { return load_seq() != last; }, idle, x.stop)) {
+                wake_helpers_stop();
+                return;
+            }
+            if (x.stop.load(std::memory_order_acquire)) { wake_helpers_stop(); return; }
             t0 = rad_mono_ns();
-            std::atomic_thread_fence(std::memory_order_acquire);
-            seq = b->seq;
+            seq = load_seq();
             /* The layer's work. */
-            x.n_jobs = std::min<int>((int)b->n_jobs, kCtMaxJobs);
-            x.rows = b->rows; x.top_k = b->top_k; x.layer = b->layer;
-            x.n_embd = b->n_embd; x.a_group = b->a_group;
+            x.n_jobs = std::clamp<int>((int)b->n_jobs, 0, kCtMaxJobs);
+            x.rows = std::clamp<int>((int)b->rows, 0, kCtMaxRows);
+            x.top_k = b->top_k; x.layer = b->layer;
+            x.n_embd = std::clamp<int>((int)b->n_embd, 0, kCtMaxEmbd);
+            x.a_group = b->a_group == 256 ? 256 : 128;
             const CtLayer& L = x.layers[(size_t)std::clamp(x.layer, 0, kCtMaxLayers - 1)];
             x.wq[0] = L.wq[0]; x.wq[1] = L.wq[1]; x.wmax = L.wmax;
             int ti = 0, ia = 0, ic = 0;
             for (int j = 0; j < x.n_jobs; ++j) {
-                x.jobs[j] = const_cast<const CtJob&>(x.box->jobs[j]);
+                x.jobs[j] = b->jobs[j];
                 const CtJob& jb = x.jobs[j];
                 x.job_ti[j] = ti;
                 x.item0[0][j] = ia;
                 x.item0[2][j] = ic;
                 ia += (int)((2 * x.wq[jb.cls & 1] + kGuChunk - 1) / kGuChunk);
                 ic += (x.n_embd + kDnChunk - 1) / kDnChunk;
-                for (int i = 0; i < jb.n && ti < kCtMaxSlots; ++i, ++ti) {
+                for (int i = 0; i < jb.n && ti < kCtMaxSlots; ++i) {
                     const int row = jb.row0 + i;
+                    if (row < 0 || row >= kCtMaxSlots) continue;
                     x.ti_row[ti] = row;
                     x.ti_job[ti] = j;
-                    x.ti_tok[ti] = x.box->slot[row] / std::max(1, x.top_k);
+                    x.ti_tok[ti] = std::clamp(b->slot[row] / std::max(1, x.top_k), 0,
+                                              std::max(0, x.rows - 1));
+                    ++ti;
                 }
             }
             x.job_ti[x.n_jobs] = ti;
             x.item0[0][x.n_jobs] = ia;
             x.item0[2][x.n_jobs] = ic;
             x.n_tail = ti;
-            /* The activation rows, once: |codes|, signs and scales. */
+            /* The activation rows, once: signed codes, per-lane bias, and scales. */
             const int nas = x.n_embd / x.a_group;
             for (int r = 0; r < x.rows; ++r) {
-                prep_row(x.box->aq + (size_t)r * x.n_embd, x.n_embd,
-                         x.a_abs.data() + (size_t)r * kCtMaxEmbd,
-                         x.a_neg.data() + (size_t)r * (kCtMaxEmbd / 64));
+                prep_row(b->aq + (size_t)r * x.n_embd, x.n_embd,
+                         x.a_q.data() + (size_t)r * kCtMaxEmbd,
+                         x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
                 for (int s = 0; s < nas; ++s)
-                    x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = x.box->as[(size_t)r * nas + s];
+                    x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = b->as[(size_t)r * nas + s];
             }
             x.n_items[0] = ia; x.n_items[1] = ti; x.n_items[2] = ic;
             for (int p = 0; p < 3; ++p) x.base[p] = x.items[p].load(std::memory_order_relaxed);
@@ -250,23 +353,26 @@ void ct_worker(CtState& x, int id) {
                 x.n_layers >= x.stall_after) {
                 x.stalled = true;
                 RAD_WARN("rank %d: cpu tail TEST STALL (RADIANCE_CPU_TAIL_TEST_STALL): the workers "
-                         "sleep 2500 ms at layer %d, mailbox %u", x.rank, x.layer, seq);
-                std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+                         "sleep %d ms at layer %d, mailbox %u", x.rank, x.stall_ms, x.layer, seq);
+                std::this_thread::sleep_for(std::chrono::milliseconds(x.stall_ms));
             }
-            x.last_go_ns.store(rad_mono_ns());
+            x.last_go_ns.store(rad_mono_ns(), std::memory_order_release);
             x.go.store(seq, std::memory_order_seq_cst);
             if (x.sleepers.load(std::memory_order_seq_cst) > 0) futex_wake_all(&x.go);
         } else {
             auto idle = [&] {
-                if (rad_mono_ns() - x.last_go_ns.load() < x.idle_ns) return;
+                const uint64_t now = rad_mono_ns();
+                const uint64_t last_go = x.last_go_ns.load(std::memory_order_acquire);
+                if (now < last_go || now - last_go < x.idle_ns) return;
                 x.sleepers.fetch_add(1, std::memory_order_seq_cst);
-                while (x.go.load(std::memory_order_seq_cst) == last && !x.stop.load())
+                while (x.go.load(std::memory_order_seq_cst) == last)
                     futex_wait(&x.go, last, 1000);
                 x.sleepers.fetch_sub(1, std::memory_order_seq_cst);
             };
             if (!ct_wait(&x.go, [&] { return x.go.load(std::memory_order_acquire) != last; }, idle,
-                         x.stop))
+                         x.go_stop))
                 return;
+            if (x.go_stop.load(std::memory_order_acquire)) return;
             seq = x.go.load(std::memory_order_acquire);
         }
         last = seq;
@@ -285,13 +391,13 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[0][j]) * kGuChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kGuChunk, 2 * fc);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const uint8_t* ab[kCtMaxSlots];
-            const uint64_t* ng[kCtMaxSlots];
+            const int8_t* aq[kCtMaxSlots];
+            const int32_t* abias[kCtMaxSlots];
             const float* asc[kCtMaxSlots];
             for (int r = 0; r < nr; ++r) {
                 const int t = x.ti_tok[x.job_ti[j] + r];
-                ab[r] = x.a_abs.data() + (size_t)t * kCtMaxEmbd;
-                ng[r] = x.a_neg.data() + (size_t)t * (kCtMaxEmbd / 64);
+                aq[r] = x.a_q.data() + (size_t)t * kCtMaxEmbd;
+                abias[r] = x.a_bias.data() + (size_t)t * (kCtMaxEmbd / 8);
                 asc[r] = x.a_sc.data() + (size_t)t * (kCtMaxEmbd / 128);
             }
             const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
@@ -299,7 +405,7 @@ void ct_worker(CtState& x, int id) {
             const int nb = n_embd / 128;
             float out[kCtMaxSlots];
             for (int64_t n = n0; n < n1; ++n) {
-                dot_any(W + n * n_embd, S + n * nb, nb, ab, ng, asc, ash, nr, out);
+                dot_any(W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
                 const int64_t col = (n / fc) * wmax + (n % fc);
                 for (int r = 0; r < nr; ++r)
                     x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
@@ -332,8 +438,8 @@ void ct_worker(CtState& x, int id) {
                 }
                 x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128] = sc;
             }
-            prep_row(q, (int)fc, x.q_abs.data() + (size_t)ti * kCtMaxFf,
-                     x.q_neg.data() + (size_t)ti * (kCtMaxFf / 64));
+            prep_row(q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
+                     x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
         }
         barrier();
 
@@ -349,20 +455,20 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[2][j]) * kDnChunk;
             const int64_t n1 = std::min<int64_t>(n0 + kDnChunk, n_embd);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const uint8_t* ab[kCtMaxSlots];
-            const uint64_t* ng[kCtMaxSlots];
+            const int8_t* aq[kCtMaxSlots];
+            const int32_t* abias[kCtMaxSlots];
             const float* asc[kCtMaxSlots];
             for (int r = 0; r < nr; ++r) {
                 const int ti = x.job_ti[j] + r;
-                ab[r] = x.q_abs.data() + (size_t)ti * kCtMaxFf;
-                ng[r] = x.q_neg.data() + (size_t)ti * (kCtMaxFf / 64);
+                aq[r] = x.q_q.data() + (size_t)ti * kCtMaxFf;
+                abias[r] = x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8);
                 asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
             }
             const int8_t* W = (const int8_t*)(uintptr_t)jb.dn;
             const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
             float out[kCtMaxSlots];
             for (int64_t n = n0; n < n1; ++n) {
-                dot_any(W + n * fc, S + n * nb, nb, ab, ng, asc, 0, nr, out);
+                dot_any(W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
                 for (int r = 0; r < nr; ++r)
                     x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] = rad_f32_to_bf16(out[r]);
             }
@@ -404,6 +510,10 @@ void ct_worker(CtState& x, int id) {
 
 void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     if (ct_ || device_is_host()) return;
+#if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
+    /* The post/merge kernels are HIP-only. */
+    (void)lo; (void)hi; (void)n;
+#else
     if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512bw") ||
         !__builtin_cpu_supports("avx512vnni")) {
         RAD_WARN("rank %d: cpu tail off: the host has no AVX-512 VNNI", rank_);
@@ -417,9 +527,7 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     x->idle_ns = (uint64_t)std::max(1, env_int("RADIANCE_CPU_TAIL_IDLE_MS", 50)) * 1000000ull;
     x->stall_layer = env_int("RADIANCE_CPU_TAIL_TEST_STALL", -1);
     x->stall_after = (uint64_t)std::max(0, env_int("RADIANCE_CPU_TAIL_TEST_STALL_AFTER", 20000));
-    /* The device wall clock is 100 MHz on RDNA 3/4. */
-    x->limit = (unsigned long long)std::clamp(env_int("RADIANCE_CPU_TAIL_WATCHDOG_MS", 2000), 1, 5000) *
-               100000ull;
+    const int watchdog_ms = env_int("RADIANCE_CPU_TAIL_WATCHDOG_MS", 2000);
     x->max_timeouts = std::max(1, env_int("RADIANCE_CPU_TAIL_MAX_TIMEOUTS", 3));
     for (int i = 0; i < n && x->pools.n < kCtMaxPools; ++i) {
         if (hi[i] <= lo[i]) continue;
@@ -429,6 +537,7 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     }
     if (x->pools.n == 0) return;
     if (rad_dev_set(device_) < 0) return;
+    x->limit = ct_watchdog_ticks(watchdog_ms, rad_ct_wall_clock_khz(device_), &x->wall_khz);
     x->box   = (CtBox*)rad_dev_alloc((int64_t)sizeof(CtBox), RAD_MEM_HOST_PINNED);
     x->done  = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
     x->plane = (uint16_t*)rad_dev_alloc((int64_t)kCtMaxSlots * kCtMaxEmbd * 2, RAD_MEM_HOST_PINNED);
@@ -454,26 +563,29 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
-    x->a_abs.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
-    x->a_neg.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 64), 0);
+    x->a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
+    x->a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
     x->a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
     x->gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
-    x->q_abs.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
-    x->q_neg.assign((size_t)kCtMaxSlots * (kCtMaxFf / 64), 0);
+    x->q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
+    x->q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
     x->q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
     x->last_log_ns = rad_mono_ns();
+    x->group_key = registry_;
+    x->group_dead = ct_group_dead_acquire(x->group_key);
     CtState* xs = x.get();
     RAD_INFO("rank %d: cpu tail armed (int8 rotated experts): %d workers once a layer binds, at "
              "most %d experts a layer%s, %d pool range(s), "
-             "workers block after %llu ms idle, watchdog %llu ms then the card recomputes, off after "
-             "%d timeouts%s",
+             "workers block after %llu ms idle, watchdog %llu ms (%llu kHz wall clock) then the "
+             "card recomputes, off after %d timeouts%s",
              rank_, xs->nthr, xs->cap, xs->check ? ", CHECK mode (the card computes them too)" : "",
              xs->pools.n, (unsigned long long)(xs->idle_ns / 1000000ull),
-             xs->limit / 100000ull, xs->max_timeouts,
+             xs->limit / xs->wall_khz, xs->wall_khz, xs->max_timeouts,
              xs->stall_layer >= 0 ? fmt(", TEST STALL armed at layer %d after %llu layers",
                                         xs->stall_layer, (unsigned long long)xs->stall_after).c_str()
                                   : "");
     ct_ = std::move(x);
+#endif
 }
 
 void Ctx::ct_free(CtState& x) {
@@ -488,12 +600,7 @@ void Ctx::ct_close() {
     CtState& x = *ct_;
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
-    x.stop = true;
-    x.kick.fetch_add(1);
-    futex_wake_all(&x.kick);
-    futex_wake_all(&x.go);   /* the sleepers see `stop`; `go` itself must not move */
-    for (auto& t : x.thr)
-        if (t.joinable()) t.join();
+    ct_stop_workers(x);
     if (x.n_layers) {
         const double rel = x.hst->sum_r2 > 0 ? std::sqrt(x.hst->sum_d2 / x.hst->sum_r2) : 0;
         RAD_INFO("rank %d: cpu tail: %llu layers, %.2f experts a layer, %.1f us a layer, merge "
@@ -502,6 +609,7 @@ void Ctx::ct_close() {
                  x.busy_us / (double)x.n_layers, (unsigned long long)x.hst->timeouts,
                  (unsigned long long)x.hst->checked_rows, rel, x.hst->max_abs);
     }
+    ct_group_dead_release(x.group_key, x.group_dead);
     ct_free(x);
     ct_.reset();
 }
@@ -514,17 +622,41 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
     bool all = true;
     for (int64_t e = 0; e < d.n_reg; ++e) {
         void** ent[4] = {};
-        bool usable = true;
+        int32_t part_slots[4] = { -1, -1, -1, -1 };
+        const int64_t fc = d.wq[e & 1];
+        bool usable = fc > 0 && d.n_embd > 0 && program_ != nullptr;
         for (int k = 0; k < 4 && usable; ++k) {
             const rad_weight w = d.parts[e * 4 + k];
-            if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0) { usable = false; break; }
+            if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0 ||
+                (size_t)w >= program_->weights.size()) {
+                usable = false;
+                break;
+            }
+            /* Only plain row-major int8 codes + bf16 1x128 scales (no relayout / bit-packed
+             * trellis / f32 scales) are readable by ct_worker and ct_fallback_job. */
+            const WeightInfo& wi = program_->weights[(size_t)w];
+            const uint32_t want_dt = (k == 0 || k == 2) ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
+            const int64_t want_b = (k == 0) ? (2 * fc * d.n_embd)
+                                 : (k == 1) ? (2 * fc * (d.n_embd / 128) * 2)
+                                 : (k == 2) ? (d.n_embd * fc)
+                                            : (d.n_embd * (fc / 128) * 2);
+            const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+            if (!wi.layout_tag.empty() || wi.decl.dtype != want_dt || got_b != want_b) {
+                usable = false;
+                break;
+            }
             const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
             if (m.next >= 0) { usable = false; break; }
             const WeightTable& t = wtabs_[(size_t)m.slot];
             if (!t.dev || !t.checked) { all = false; usable = false; break; }
             ent[k] = (void**)t.dev + m.entry;
+            part_slots[k] = m.slot;
+        }
+        if (usable) {
             std::vector<int32_t>& sl = x.layers[(size_t)layer].slots;
-            if (std::find(sl.begin(), sl.end(), m.slot) == sl.end()) sl.push_back(m.slot);
+            for (int k = 0; k < 4; ++k)
+                if (part_slots[k] >= 0 && std::find(sl.begin(), sl.end(), part_slots[k]) == sl.end())
+                    sl.push_back(part_slots[k]);
         }
         for (int k = 0; k < 4; ++k)
             __atomic_store_n(&map[e * 4 + k], usable ? (void*)ent[k] : nullptr, __ATOMIC_RELAXED);
@@ -593,6 +725,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
     if (d->layer < 0 || d->layer >= kCtMaxLayers || d->rows <= 0 || d->rows > kCtMaxRows ||
         d->rows * d->top_k > kCtMaxSlots || d->n_reg <= 0 || d->n_reg > kCtMaxNe ||
         d->n_embd > kCtMaxEmbd || d->n_embd % 128 || (d->a_group != 128 && d->a_group != 256) ||
+        d->n_embd % d->a_group ||
         d->wmax > kCtMaxFf || d->wq[0] % 128 || d->wq[1] % 128 || !d->parts ||
         d->n_embd > kCtFbEmbd || d->wmax > kCtFbFf || d->wq[0] > d->wmax || d->wq[1] > d->wmax)
         return 0;   /* outside what the merge's fallback serves: the layer stays on the card */
@@ -633,7 +766,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
                            (void* const*)(x.maps + (size_t)d->layer * kCtMaxNe * 4), x.pools,
                            (const int8_t*)(aq + d->r0 * d->n_embd),
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,
-                           (int)n_as, (int)d->top_k, x.cap, x.check, x.box, x.ctl, d->layer,
+                           (int)n_as, (int)d->top_k, x.cap, x.check, x.box, x.done, x.ctl, d->layer,
                            (int)d->wq[0], (int)d->wq[1], (int)d->wmax, (void*)cur_stream()))
         return RAD_E_DEVICE;
     return 1;
@@ -666,10 +799,25 @@ void Ctx::ct_idle() {
     }
 }
 
-/* One rank switching its tail off switches every rank off, so all cards stay on the same path.
- * The rank whose merge hit the limit sets this; every other rank's ct_poll sees it and writes its own
- * sticky dead word in stream order, so its next ct_post leaves all experts on the card. */
-static std::atomic<int> g_ct_any_dead{0};
+/* Reconciles this rank's `hst->dead` with its engine's shared `group_dead` so sibling TP ranks of
+ * the same engine stay on the same path without poisoning unrelated engines in a fleet process.
+ * Returns true once when a peer rank switched off first and this rank must write `ctl->dead`. */
+bool ct_poll_dead(CtState& x) {
+    auto* gdead = x.group_dead.get();
+    if (!x.dead_told && __atomic_load_n(&x.hst->dead, __ATOMIC_ACQUIRE)) {
+        x.dead_told = true;
+        const unsigned long long t = __atomic_load_n(&x.hst->timeouts, __ATOMIC_RELAXED);
+        RAD_ERR("rank %d: cpu tail: %llu merge timeouts; the tail is off for this engine "
+                "(pure GPU path, requests unaffected)", x.rank, t);
+        if (gdead) gdead->store(1, std::memory_order_release);
+        return false;
+    }
+    if (!x.dead_told && gdead && gdead->load(std::memory_order_acquire)) {
+        x.dead_told = true;
+        return true;
+    }
+    return false;
+}
 
 /* After a step's collect: one WARN per merge that ran past the watchdog (the card recomputed its
  * jobs, the output is correct), one ERR when the tail switched itself off. */
@@ -685,25 +833,19 @@ void Ctx::ct_poll() {
         RAD_WARN("rank %d: cpu tail: the merge at layer %d waited %.0f ms for the CPU workers (watchdog "
                  "%llu ms); the card recomputed its %u CPU experts, the step's output is unaffected "
                  "(event %llu of %d before the tail switches off%s)",
-                 rank_, x.hst->err_layer, (double)x.hst->wait_ticks / 1e5, x.limit / 100000ull,
+                 rank_, x.hst->err_layer, (double)x.hst->wait_ticks / (double)x.wall_khz,
+                 x.limit / x.wall_khz,
                  x.hst->fallback_jobs, t, x.max_timeouts,
                  t - x.told_timeouts > 1 ? fmt("; %llu events since the last step",
                                                t - x.told_timeouts).c_str() : "");
         x.told_timeouts = t;
     }
-    if (!x.dead_told && __atomic_load_n(&x.hst->dead, __ATOMIC_ACQUIRE)) {
-        x.dead_told = true;
-        RAD_ERR("rank %d: cpu tail: %llu merge timeouts; the tail is off for the rest of the process "
-                "(pure GPU path, requests unaffected)", rank_, t);
-        g_ct_any_dead.store(1, std::memory_order_release);
-    }
-    if (!x.dead_told && g_ct_any_dead.load(std::memory_order_acquire)) {
-        x.dead_told = true;
+    if (ct_poll_dead(x)) {
         if (rad_memset_async(&x.ctl->dead, 1, sizeof(uint32_t), stream_) < 0)
             RAD_ERR("rank %d: cpu tail: could not switch this rank off with the other (memset failed)", rank_);
         else
-            RAD_ERR("rank %d: cpu tail: another rank switched its tail off; this rank is off too for the rest "
-                    "of the process (pure GPU path, requests unaffected)", rank_);
+            RAD_ERR("rank %d: cpu tail: another rank switched its tail off; this rank is off too for "
+                    "this engine (pure GPU path, requests unaffected)", rank_);
     }
 }
 

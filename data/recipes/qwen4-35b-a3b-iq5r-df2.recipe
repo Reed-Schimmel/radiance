@@ -1,0 +1,36 @@
+# Qwen/Qwen4-35B-A3B from BF16: iq5r + the RadixArk DFlash2 drafter (--draft-model).
+# Routed experts: u5 trellis gate/up (GPTQ, one Gram a layer) and down (GPTQ,
+# one Gram an expert). Grams recorded on the BF16 model over its
+# own replies to public prompts (chat in many languages, code, agents and tool calls, math,
+# multilingual Wikipedia). Trunk linears, shared-expert gate/up and the head: int8 by GPTQ (trunk rotated).
+# BF16: PLE n-gram table, token embedding, hyper-connection mixers, vision tower.
+# The native MTP block (unused beside DFlash2): int8 RTN. The drafter: int8 RTN. No FP8 anywhere.
+# First match wins. CALIB: the Gram directory.
+dflash.draft_head.weight rtn codes=u2 zero=u8 group=128 scale=f16 rule=search
+dflash.fc.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_q.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_k.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_v.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.attn_output.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_gate_up.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+dflash.blk.*.ffn_down.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.40.*.weight                  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up_exps.*.weight  gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 tcq_order=1 calib=$CALIB
+blk.*.ffn_down_exps.*.weight     gptq codes=u5 tcq=16 tcq_code=mad tcq_rows=128 block=1x* scale=f32 transform=fwht128 tcq_gain=1.16 damp=0.01 tcq_order=1 calib=$CALIB
+blk.*.attn_qg.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 rule=search damp=0.01 calib=$CALIB
+blk.*.attn_k.weight              gptq codes=i8 group=128 scale=bf16 transform=fwht128 rule=search damp=0.01 calib=$CALIB
+blk.*.attn_v.weight              gptq codes=i8 group=128 scale=bf16 transform=fwht128 rule=search damp=0.01 calib=$CALIB
+blk.*.attn_output.weight         gptq codes=i8 group=128 scale=bf16 transform=fwht128 rule=search damp=0.01 calib=$CALIB
+blk.*.ssm_inz.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 rule=search damp=0.01 calib=$CALIB
+blk.*.ssm_out.weight             gptq codes=i8 group=128 scale=bf16 transform=fwht128 rule=search damp=0.01 calib=$CALIB
+blk.*.ffn_gate_up_shexp.weight   gptq codes=i8 group=128 scale=bf16 transform=fwht128 rule=search damp=0.01 calib=$CALIB
+blk.*.ffn_down_shexp.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_key.weight             rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ple_value.weight           rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+*_hc_down.weight                 cast dtype=bf16
+*_hc_up.weight                   cast dtype=bf16
+mtp.fc_hidden.weight             rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.fc_embedding.weight          rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.draft_head.weight            rtn codes=u2 zero=u8 group=128 scale=f16
+output.weight                    gptq codes=i8 group=128 scale=bf16 rule=search damp=0.01 calib=$CALIB
+blk.*.ple_ngram.weight           cast dtype=bf16

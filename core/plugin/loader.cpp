@@ -122,9 +122,11 @@ int Registry::stage_(const std::string& path, Staged* out) {
     /* RTLD_LOCAL is required: every kernel plugin exports the same symbol names (rad_kernel_count
      * and friends), so with RTLD_GLOBAL the first plugin loaded would answer for all later ones.
      * Symbols are looked up per handle. */
-    out->code_from = rad::dev_code_mark();
+    /* A scan (scan_options) reads declarations only and leaves the device layer alone, which the
+     * code mark would bring up. */
+    out->code_from = scan_ ? 0 : rad::dev_code_mark();
     out->handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    out->code_to = rad::dev_code_mark();
+    out->code_to = scan_ ? 0 : rad::dev_code_mark();
     if (!out->handle) {
         err_("plugin '%s' failed to load: %s", path.c_str(), or_empty(dlerror()));
         return RAD_E_IO;
@@ -172,6 +174,49 @@ int Registry::stage_(const std::string& path, Staged* out) {
         return RAD_E_INVAL;
     }
     out->name = out->info->name && out->info->name[0] ? out->info->name : out->file;
+
+    /* Optional: the options radiance.yaml may set on this plugin (rad_abi.h). Copied, so a scan
+     * can close the library, and checked here so a plugin whose declarations are unusable is
+     * refused at load, not when an operator first names one. */
+    const auto opt_n  = dl_fn<RadPluginOptionCountFn>(out->handle, "rad_plugin_option_count");
+    const auto opt_at = dl_fn<RadPluginOptionAtFn>(out->handle, "rad_plugin_option_at");
+    if ((opt_n != nullptr) != (opt_at != nullptr)) {
+        err_("plugin '%s' exports only one of rad_plugin_option_count and rad_plugin_option_at -- "
+             "refused", out->name.c_str());
+        unstage_(*out);
+        return RAD_E_INVAL;
+    }
+    if (opt_n) {
+        const int n = opt_n();
+        if (n < 0) {
+            err_("plugin '%s' reports a negative option count (%d) -- refused",
+                 out->name.c_str(), n);
+            unstage_(*out);
+            return RAD_E_INVAL;
+        }
+        for (int i = 0; i < n; ++i) {
+            const RadOptionSpec* o = opt_at(i);
+            if (!o || !o->key || !o->deflt || o->n_values < 0 || (o->n_values && !o->values)) {
+                err_("plugin '%s' declares option %d with no key or default, or a missing value table "
+                     "-- refused", out->name.c_str(), i);
+                unstage_(*out);
+                return RAD_E_INVAL;
+            }
+            OptionSpec spec;
+            spec.key   = o->key;
+            spec.type  = o->type;
+            spec.deflt = o->deflt;
+            spec.help  = or_empty(o->help);
+            for (int v = 0; v < o->n_values; ++v) spec.values.push_back(or_empty(o->values[v]));
+            out->options.push_back(std::move(spec));
+        }
+    }
+    if (const std::string why = check_option_specs(out->options); !why.empty()) {
+        err_("plugin '%s' declares unusable options: %s -- refused", out->name.c_str(),
+             why.c_str());
+        unstage_(*out);
+        return RAD_E_INVAL;
+    }
     if (auto ref = dl_fn<RadPluginReferenceFn>(out->handle, "rad_plugin_reference"))
         out->reference = out->info->kind == RAD_PLUGIN_KERNEL && ref() != 0;
     if (auto gen = dl_fn<RadPluginGenericFn>(out->handle, "rad_plugin_generic"))
@@ -211,6 +256,7 @@ int Registry::commit_(Staged& s, int order) {
     p.code_to      = s.code_to;
     p.order        = order;
     p.handle       = s.handle;
+    p.options      = s.options;
     p.close        = dl_fn<RadPluginCloseFn>(s.handle, "rad_plugin_close");
     p.freed        = dl_fn<RadPluginFreedFn>(s.handle, "rad_plugin_freed");
 
@@ -759,6 +805,17 @@ int Registry::load_plugin(const std::string& path, int order) {
     return commit_(s, order);
 }
 
+int Registry::scan_options(const std::vector<std::string>& dirs,
+                           const std::vector<std::string>& hierarchy,
+                           std::vector<PluginOptionSchema>* out) {
+    if (!out) return RAD_E_INVAL;
+    out->clear();
+    scan_ = out;
+    const int st = load_dirs(dirs, hierarchy);
+    scan_ = nullptr;
+    return st;
+}
+
 int Registry::load_dir(const std::string& dir, const std::vector<std::string>& hierarchy) {
     return load_dirs({ dir }, hierarchy);
 }
@@ -912,6 +969,11 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
     for (const Plugin& p : set_->plugins) order = std::max(order, p.order + 1);
 
     for (size_t i : idx) {
+        if (scan_) {
+            scan_->push_back({ staged[i].name, staged[i].options });
+            unstage_(staged[i]);
+            continue;
+        }
         int st = commit_(staged[i], order);
         if (st < 0) {
             if (first_error == RAD_OK) first_error = st;
@@ -921,8 +983,10 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
         ++order;
     }
 
-    int st = check_complete();
-    if (st < 0 && first_error == RAD_OK) first_error = st;
+    if (!scan_) {
+        int st = check_complete();
+        if (st < 0 && first_error == RAD_OK) first_error = st;
+    }
     return first_error;
 }
 

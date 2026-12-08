@@ -943,6 +943,11 @@ int  rad_event_dma(RadEvent e, RadStream s, uint32_t** w) {
     rad::device_set_error("rad_event_dma: the device backend has no DMA queue to complete an event");
     return RAD_E_UNSUPPORTED;
 }
+int  rad_event_dma_complete(RadEvent e, RadStream s) {
+    if (const auto f = dev()->event_dma_complete) return f(e, s);
+    rad::device_set_error("rad_event_dma_complete: the device backend has no DMA queue");
+    return RAD_E_UNSUPPORTED;
+}
 int  rad_event_wait(RadStream s, RadEvent e)      { return dev()->event_wait(s, e); }
 int  rad_event_query(RadEvent e)                  { return dev()->event_query(e); }
 int  rad_event_sync(RadEvent e) {

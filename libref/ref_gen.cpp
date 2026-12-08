@@ -1439,3 +1439,307 @@ int ref_flow_unipc_step(const RadArgs* a, RadStream) {
     }
     return RAD_OK;
 }
+
+/* ------------------------------------------------------------------ add_scaled */
+/* y = rd(a + alpha b), the product and sum in f32: a residual added at a scale (ESRGAN's dense
+ * blocks add theirs at 0.2). y may be a or b. */
+int ref_add_scaled(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *B = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    const float alpha = p_f32(a, "alpha", 1.0f);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(Y, n);
+    if (rows <= 0 || rows_of(A, n) < rows || rows_of(B, n) < rows) return RAD_E_SHAPE;
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t ab = rowoff(A, r, n), as = laststride(A);
+        const int64_t bb = rowoff(B, r, n), bs = laststride(B);
+        const int64_t yb = rowoff(Y, r, n), ys = laststride(Y);
+        for (int64_t c = 0; c < n; ++c)
+            stt(Y, yb + c * ys, ldt(A, ab + c * as) + alpha * ldt(B, bb + c * bs));
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ pixel_unshuffle */
+/* torch's pixel_unshuffle on an image with its channels innermost: x [H, W * C] (rows at their
+ * own pitch), y [H / r, (W / r) * C r r], pixel (oy, ox) channel c r r + i r + j holding
+ * x[oy r + i, ox r + j, c]. A copy. H and W must be multiples of r. */
+int ref_pixel_unshuffle(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t C = p_int(a, "C", 0), r = p_int(a, "r", 0);
+    if (C <= 0 || r <= 0 || x->rank != 2 || x->shape[1] % C) return RAD_E_SHAPE;
+    const int64_t H = x->shape[0], W = x->shape[1] / C;
+    if (H <= 0 || W <= 0 || H % r || W % r) return RAD_E_SHAPE;
+    const int64_t Ho = H / r, Wo = W / r, Co = C * r * r;
+    if (rows_of(y, Wo * Co) != Ho) return RAD_E_SHAPE;
+    const int64_t xr = x->stride[0], xs = laststride(x), ys = laststride(y);
+    REF_PAR_FOR(H * W * C)
+    for (int64_t oy = 0; oy < Ho; ++oy) {
+        const int64_t yb = rowoff(y, oy, Wo * Co);
+        for (int64_t ox = 0; ox < Wo; ++ox)
+            for (int64_t c = 0; c < C; ++c)
+                for (int64_t i = 0; i < r; ++i)
+                    for (int64_t j = 0; j < r; ++j)
+                        stt(y, yb + (ox * Co + (c * r + i) * r + j) * ys,
+                            ldt(x, (oy * r + i) * xr + ((ox * r + j) * C + c) * xs));
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ pixel_shuffle */
+/* torch's pixel_shuffle with channels innermost, with an optional low-resolution residual added at
+ * every sub-pixel (a nearest-neighbour upsample of `res`, which is RealPLKSR's repeat_interleave
+ * of the input before its shuffle): x [H, W * C r r], res [H, W * C] or none, y [H r, W r * C],
+ *
+ *   y[oy r + i, ox r + j, c] = rd(x[oy, ox, c r r + i r + j] + res[oy, ox, c])
+ *
+ * the sum in f32. */
+int ref_pixel_shuffle(const RadArgs* a, RadStream) {
+    if (a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *res = t_in(a, 1), *y = &a->t[2];
+    const int64_t C = p_int(a, "C", 0), r = p_int(a, "r", 0);
+    if (C <= 0 || r <= 0 || x->rank != 2 || x->shape[1] % (C * r * r)) return RAD_E_SHAPE;
+    const int64_t H = x->shape[0], W = x->shape[1] / (C * r * r), Ci = C * r * r;
+    if (H <= 0 || W <= 0 || rows_of(y, W * r * C) != H * r) return RAD_E_SHAPE;
+    if (res && (res->rank != 2 || res->shape[0] < H || res->shape[1] < W * C)) return RAD_E_SHAPE;
+    const int64_t xr = x->stride[0], xs = laststride(x), ys = laststride(y);
+    const int64_t rr = res ? res->stride[0] : 0, rs = res ? laststride(res) : 0;
+    REF_PAR_FOR(H * W * Ci)
+    for (int64_t oy = 0; oy < H; ++oy)
+        for (int64_t i = 0; i < r; ++i) {
+            const int64_t yb = rowoff(y, oy * r + i, W * r * C);
+            for (int64_t ox = 0; ox < W; ++ox)
+                for (int64_t j = 0; j < r; ++j)
+                    for (int64_t c = 0; c < C; ++c) {
+                        float v = ldt(x, oy * xr + (ox * Ci + c * r * r + i * r + j) * xs);
+                        if (res) v += ldt(res, oy * rr + (ox * C + c) * rs);
+                        stt(y, yb + ((ox * r + j) * C + c) * ys, v);
+                    }
+        }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ conv2d_dw */
+/* A depthwise k x k convolution over an image held as rows: x [M, n] (row r is pixel (r / width,
+ * r % width), rows at their own pitch, so a column slice of a wider plane serves), w [n, k k],
+ * b [n] or none, zero padding to the same size. `act` none or gelu (exact), then an optional gate:
+ *
+ *   y[r, c] = rd(g[r, c] * act(b[c] + sum w[c, ky k + kx] x[pixel + (ky - k/2, kx - k/2), c]))
+ *
+ * in f32 with one rounding (DAT's BatchNorm-folded dwconv + GELU, and its spatial gate). */
+int ref_conv2d_dw(const RadArgs* a, RadStream) {
+    if (a->n_t < 5 || !a->t[0].data || !a->t[1].data || !a->t[4].data) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *b = t_in(a, 2), *g = t_in(a, 3), *y = &a->t[4];
+    const int64_t n = p_int(a, "n", 0), width = p_int(a, "width", 0), k = p_int(a, "k", 3);
+    static const char* kActs[] = { "none", "gelu" };
+    const int act = p_enum(a, "act", kActs, 2, 0);
+    if (n <= 0 || width <= 0 || k <= 0 || k % 2 == 0 || act < 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows % width || rows_of(x, n) < rows || numel(w) < n * k * k ||
+        (b && numel(b) < n) || (g && rows_of(g, n) < rows))
+        return RAD_E_SHAPE;
+    const int64_t H = rows / width, pad = k / 2;
+    const int64_t xs = laststride(x), ys = laststride(y), gs = g ? laststride(g) : 0;
+    REF_PAR_FOR(rows * n * k * k)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t py = r / width, px = r % width;
+        const int64_t yb = rowoff(y, r, n), gb = g ? rowoff(g, r, n) : 0;
+        for (int64_t c = 0; c < n; ++c) {
+            float acc = b ? ldt(b, offlin(b, c)) : 0.0f;
+            for (int64_t ky = 0; ky < k; ++ky) {
+                const int64_t sy = py + ky - pad;
+                if (sy < 0 || sy >= H) continue;
+                for (int64_t kx = 0; kx < k; ++kx) {
+                    const int64_t sx = px + kx - pad;
+                    if (sx < 0 || sx >= width) continue;
+                    acc += ldt(x, rowoff(x, sy * width + sx, n) + c * xs) *
+                           ldt(w, offlin(w, c * k * k + ky * k + kx));
+                }
+            }
+            if (act == 1) acc = act_gelu(acc);
+            if (g) acc *= ldt(g, gb + c * gs);
+            stt(y, yb + c * ys, acc);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ attn_swin */
+/* Window self-attention over an image held as rows (DAT's spatial attention, Swin's shifted
+ * windows): q, k, v, out [M, n_head head_dim] at their own pitch, pixel (r / width, r % width).
+ * The image is rolled by (-shift_h, -shift_w) and cut into win_h x win_w windows; window token
+ * i = (yi, xi) attends to every token j of its window with
+ *
+ *   s_ij = scale q_i . k_j + bias[(yi - yj + win_h - 1)(2 win_w - 1) + xi - xj + win_w - 1, head]
+ *          + (-100 when the image is shifted and i, j lie in different regions)
+ *
+ * where a row y' of the rolled image is region 0 below H - win_h, 1 below H - shift_h, 2 after
+ * (columns the same, region = 3 row + column): the masks Swin and DAT build. The result goes back
+ * to the token's own pixel. softmax and sums in f32 (double here), one rounding. H and width must
+ * be multiples of the window. */
+int ref_attn_swin(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *bias = &a->t[3], *o = &a->t[4];
+    const int64_t hd = p_int(a, "head_dim", 0), nh = p_int(a, "n_head", 0);
+    const int64_t width = p_int(a, "width", 0);
+    const int64_t wh = p_int(a, "win_h", 0), ww = p_int(a, "win_w", 0);
+    const int64_t sh = p_int(a, "shift_h", 0), sw = p_int(a, "shift_w", 0);
+    const double scale = p_f32(a, "scale", 1.0f);
+    const int64_t C = hd * nh;
+    if (hd <= 0 || nh <= 0 || width <= 0 || wh <= 0 || ww <= 0 || sh < 0 || sw < 0 || sh >= wh ||
+        sw >= ww)
+        return RAD_E_SHAPE;
+    const int64_t rows = rows_of(o, C);
+    if (rows <= 0 || rows % width) return RAD_E_SHAPE;
+    const int64_t H = rows / width;
+    if (H % wh || width % ww || rows_of(q, C) < rows || rows_of(k, C) < rows ||
+        rows_of(v, C) < rows || numel(bias) < (2 * wh - 1) * (2 * ww - 1) * nh)
+        return RAD_E_SHAPE;
+    const bool shifted = sh > 0 || sw > 0;
+    const int64_t N = wh * ww, nwy = H / wh, nwx = width / ww;
+    const int64_t qs = laststride(q), ks = laststride(k), vs = laststride(v), os = laststride(o);
+    auto region = [&](int64_t yr, int64_t xr) -> int {
+        const int ry = yr < H - wh ? 0 : yr < H - sh ? 1 : 2;
+        const int rx = xr < width - ww ? 0 : xr < width - sw ? 1 : 2;
+        return ry * 3 + rx;
+    };
+    REF_PAR_FOR(nwy * nwx * nh * N * N * hd)
+    for (int64_t wi = 0; wi < nwy * nwx; ++wi) {
+        const int64_t wy = wi / nwx, wx = wi % nwx;
+        std::vector<int64_t> row(N);
+        std::vector<int> reg(N);
+        for (int64_t t = 0; t < N; ++t) {
+            const int64_t yr = wy * wh + t / ww, xr = wx * ww + t % ww;
+            row[t] = ((yr + sh) % H) * width + (xr + sw) % width;
+            reg[t] = region(yr, xr);
+        }
+        std::vector<double> s(N), acc(hd);
+        for (int64_t h = 0; h < nh; ++h)
+            for (int64_t i = 0; i < N; ++i) {
+                const int64_t qb = rowoff(q, row[i], C) + h * hd * qs;
+                double mx = -1e300;
+                for (int64_t j = 0; j < N; ++j) {
+                    const int64_t kb = rowoff(k, row[j], C) + h * hd * ks;
+                    double d = 0.0;
+                    for (int64_t e = 0; e < hd; ++e)
+                        d += (double)ldt(q, qb + e * qs) * (double)ldt(k, kb + e * ks);
+                    const int64_t dy = i / ww - j / ww + wh - 1, dx = i % ww - j % ww + ww - 1;
+                    d = d * scale + ldt(bias, offlin(bias, (dy * (2 * ww - 1) + dx) * nh + h));
+                    if (shifted && reg[i] != reg[j]) d += -100.0;
+                    s[j] = d;
+                    mx = std::max(mx, d);
+                }
+                double sum = 0.0;
+                for (int64_t j = 0; j < N; ++j) { s[j] = std::exp(s[j] - mx); sum += s[j]; }
+                std::fill(acc.begin(), acc.end(), 0.0);
+                for (int64_t j = 0; j < N; ++j) {
+                    const int64_t vb = rowoff(v, row[j], C) + h * hd * vs;
+                    for (int64_t e = 0; e < hd; ++e) acc[e] += s[j] * (double)ldt(v, vb + e * vs);
+                }
+                const int64_t ob = rowoff(o, row[i], C) + h * hd * os;
+                for (int64_t e = 0; e < hd; ++e) stt(o, ob + e * os, (float)(acc[e] / sum));
+            }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ attn_xca_map, attn_xca_apply */
+/* Cross-covariance (channel) attention, XCiT's and DAT's: each head's channels attend to each
+ * other over all M rows. attn_xca_map makes the map: q, k [M, n_head head_dim] at their own pitch,
+ * temp [n_head], A f32 [n_head head_dim, head_dim],
+ *
+ *   A[h, i, :] = softmax_j(temp[h] (sum_r q[r, h d + i] k[r, h d + j]) / (|q_i| |k_j|))
+ *
+ * with |x_c| = max(sqrt(sum_r x[r, c]^2), 1e-12) (F.normalize over the rows). attn_xca_apply
+ * applies it: out[r, h d + i] = rd(sum_j A[h, i, j] v[r, h d + j]). */
+int ref_attn_xca_map(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *q = &a->t[0], *k = &a->t[1], *temp = &a->t[2], *A = &a->t[3];
+    const int64_t hd = p_int(a, "head_dim", 0), nh = p_int(a, "n_head", 0), C = hd * nh;
+    if (hd <= 0 || nh <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(q, C);
+    if (rows <= 0 || rows_of(k, C) < rows || numel(temp) < nh || numel(A) < C * hd)
+        return RAD_E_SHAPE;
+    const int64_t qs = laststride(q), ks = laststride(k);
+    REF_PAR_FOR(C * hd * rows)
+    for (int64_t h = 0; h < nh; ++h) {
+        std::vector<double> nq(hd, 0.0), nk(hd, 0.0), G((size_t)(hd * hd), 0.0);
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t qb = rowoff(q, r, C) + h * hd * qs, kb = rowoff(k, r, C) + h * hd * ks;
+            for (int64_t i = 0; i < hd; ++i) {
+                const double qi = ldt(q, qb + i * qs);
+                nq[i] += qi * qi;
+                for (int64_t j = 0; j < hd; ++j) G[i * hd + j] += qi * (double)ldt(k, kb + j * ks);
+            }
+            for (int64_t j = 0; j < hd; ++j) {
+                const double kj = ldt(k, kb + j * ks);
+                nk[j] += kj * kj;
+            }
+        }
+        const double t = ldt(temp, offlin(temp, h));
+        for (int64_t i = 0; i < hd; ++i) {
+            const double qn = std::max(std::sqrt(nq[i]), 1e-12);
+            std::vector<double> s(hd);
+            double mx = -1e300;
+            for (int64_t j = 0; j < hd; ++j) {
+                s[j] = t * G[i * hd + j] / (qn * std::max(std::sqrt(nk[j]), 1e-12));
+                mx = std::max(mx, s[j]);
+            }
+            double sum = 0.0;
+            for (int64_t j = 0; j < hd; ++j) { s[j] = std::exp(s[j] - mx); sum += s[j]; }
+            for (int64_t j = 0; j < hd; ++j)
+                stt(A, offlin(A, (h * hd + i) * hd + j), (float)(s[j] / sum));
+        }
+    }
+    return RAD_OK;
+}
+
+int ref_attn_xca_apply(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *v = &a->t[1], *o = &a->t[2];
+    const int64_t hd = p_int(a, "head_dim", 0), nh = p_int(a, "n_head", 0), C = hd * nh;
+    if (hd <= 0 || nh <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(o, C);
+    if (rows <= 0 || rows_of(v, C) < rows || numel(A) < C * hd) return RAD_E_SHAPE;
+    const int64_t vs = laststride(v), os = laststride(o);
+    REF_PAR_FOR(rows * C * hd)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t vb = rowoff(v, r, C), ob = rowoff(o, r, C);
+        for (int64_t c = 0; c < C; ++c) {
+            const int64_t h = c / hd;
+            float acc = 0.0f;
+            for (int64_t j = 0; j < hd; ++j)
+                acc += ldt(A, offlin(A, c * hd + j)) * ldt(v, vb + (h * hd + j) * vs);
+            stt(o, ob + c * os, acc);
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ gate_mix */
+/* y[r, c] = rd(a[r, c] gc[c] + b[r, c] gr[r]): two planes, one gated per column by the row gc
+ * [1, n], the other per row by the column gr [M, 1] (its first column at its own pitch); DAT's
+ * adaptive interaction of its attention and convolution branches. f32 inside, one rounding. */
+int ref_gate_mix(const RadArgs* a, RadStream) {
+    if (!have(a, 5)) return RAD_E_INVAL;
+    const RadTensor *A = &a->t[0], *gc = &a->t[1], *B = &a->t[2], *gr = &a->t[3], *y = &a->t[4];
+    const int64_t n = p_int(a, "n", 0);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows_of(A, n) < rows || rows_of(B, n) < rows || numel(gc) < n ||
+        gr->rank < 1 || gr->shape[0] < rows)
+        return RAD_E_SHAPE;
+    const int64_t as = laststride(A), bs = laststride(B), ys = laststride(y);
+    const int64_t gcs = laststride(gc), grs = gr->stride[0];
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t ab = rowoff(A, r, n), bb = rowoff(B, r, n), yb = rowoff(y, r, n);
+        const float g = ldt(gr, r * grs);
+        for (int64_t c = 0; c < n; ++c)
+            stt(y, yb + c * ys, ldt(A, ab + c * as) * ldt(gc, c * gcs) + ldt(B, bb + c * bs) * g);
+    }
+    return RAD_OK;
+}

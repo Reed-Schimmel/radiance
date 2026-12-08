@@ -52,7 +52,31 @@ struct StepSlot {
      * which a block drafter's context pass mirrors. ADV_BLOCK hands it to the query pass
      * (RadBatch::anchor_rows): LiLiCorr's correlator reads the context state there. */
     int32_t hrow;
-    int32_t pad[1];
+    /* CAST reasoning phase state at the start of `ctx` (before `tok[0]` is pushed). */
+    int32_t cvec_active;      /* 1: CAST tracking active for this slot; 0: inactive */
+    int32_t cvec_slot;        /* CAST slot index for ((slot & 0xFFF) << 8) */
+    int32_t cvec_prompt_len;  /* prompt length for 0x10 reset at pos == prompt_len */
+    int32_t cvec_think_after; /* cast_think_after threshold */
+    int32_t cvec_open;        /* ReasoningSpan::open (-1 if none) */
+    int32_t cvec_close;       /* ReasoningSpan::close (-1 if none) */
+    int32_t cvec_known;       /* ReasoningSpan::known() (close >= 0) */
+    int32_t cvec_rc_st;       /* ReasoningCount::State (0=Lead, 1=Think, 2=Done) */
+    int32_t cvec_rc_body;     /* ReasoningCount::body */
+    int32_t pad[2];
+};
+
+/* Initial CAST state for host-staged rows (rows[i] == 0), carved into the step slab. */
+struct AdvCvecInit {
+    int32_t active;
+    int32_t is_prefill;
+    int32_t slot;
+    int32_t prompt_len;
+    int32_t think_after;
+    int32_t open;
+    int32_t close;
+    int32_t known;
+    int32_t rc_st;
+    int32_t rc_body;
 };
 
 enum AdvMode : int32_t {
@@ -187,6 +211,9 @@ struct AdvanceArgs {
     /* ADV_COMPACT: every paged group's cache on this rank. */
     AdvPool pool[kAdvMaxPools] = {};
     int32_t n_pool = 0;
+    /* CAST card-side projection_on tracking (null / -1 when CAST is inactive). */
+    int64_t  cvec_init_off = -1; /* [n_seq] AdvCvecInit in slab */
+    int32_t* proj_on = nullptr;  /* [n_tok] rank's projection_on device buffer */
 };
 
 /* Issue one advance on `s`. The rows are independent, so the card runs them in parallel. */

@@ -195,6 +195,20 @@ void Ctx::xp_close() {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    /* Drain and release any leftover ride signals now that streams, worker thread, and DMA lists
+     * have settled so closing a Ctx never leaks HSA signals. */
+    for (auto& m : x.marks)
+        if (m.first) rad_ride_release(m.first, nullptr, 0);
+    x.marks.clear();
+    for (XpReq& r : x.q)
+        if (r.mark) rad_ride_release(r.mark, nullptr, 0);
+    x.q.clear();
+    if (x.pend.valid) {
+        if (x.pend.mark) rad_ride_release(x.pend.mark, nullptr, 0);
+        x.pend.mark = nullptr;
+        x.pend.ms = nullptr;
+        x.pend.valid = false;
+    }
     /* Summary: copies planned, and how many restored copies the step routed. */
     if (x.stream && rad_memcpy_async(x.stats_h, x.stats, sizeof(XpStats), x.stream) >= 0 &&
         rad_stream_sync(x.stream) >= 0 && x.stats_h->planned)
@@ -405,7 +419,14 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
         x.cv.notify_one();
         x.pend.valid = false;
     }
-    const int g = layer % kXpGroups;
+    /* Choose the next group monotonically, never colliding with `restore_g` (which still holds the
+     * previous layer's patched weight-table records until the next xp_step restores them, including
+     * across pass wraparound when L_last % kXpGroups == 1). */
+    int g = x.next_g;
+    if (g == x.restore_g) g = (g + 1) % kXpGroups;
+    x.next_g = (g + 1) % kXpGroups;
+    for (XpLayer& other : x.layers)
+        if (other.want && other.g == g) other.want = false;
     const uint32_t seq = ++x.seq[g];
     const uint16_t* hg = (const uint16_t*)(hb + r0 * n_embd * 2);
     float* lg = x.logits + (size_t)g * kXpMaxRows * kXpMaxNe;

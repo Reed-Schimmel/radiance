@@ -741,15 +741,19 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     g.again.clear();
     g.waits.clear();
     g.later.clear();
-    const uint64_t reader = g_reader_tag.load(std::memory_order_acquire);
     auto hit = [&](long long m, int64_t s, uint64_t key) {
         g.src.push_back(rc.data + (size_t)s * (size_t)n);
         g.dst.push_back(q.out + m * x_ld);
         g.dm.push_back(m);
         g.dw.push_back(RowCache::ready(key));
     };
+    /* Reload g_reader_tag dynamically: AheadReader::run() may publish its tag after this call
+     * began, and a cached 0 would treat the reader thread's LOADING slots as wait targets. */
     auto theirs_waits = [&](int64_t s) {
-        return s >= 0 && ((rc.word[s].load(std::memory_order_acquire) >> 2) & 255) != reader;
+        if (s < 0) return false;
+        const uint64_t reader = g_reader_tag.load(std::memory_order_acquire);
+        const uint64_t owner  = (rc.word[s].load(std::memory_order_acquire) >> 2) & 255;
+        return reader == 0 || owner != reader;
     };
     /* Finds or claims row m: READY decodes from the cache, a row another rank thread is reading is
      * waited for below instead of read a second time (both ranks gather the same rows, so reading
@@ -792,32 +796,38 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
             g.later.push_back(m);
         }
     }
-    const UrgentReads urgent;
-    /* This rank's share, then what is left of the others' (see above): each batch is read and
-     * published before the next is claimed. */
-    for (int pass = 0; pass < 2; ++pass) {
-        if (pass == 1) {
-            g.reads.clear();
-            for (long long m : g.later) claim(m);
-        }
-        if (g.reads.empty()) continue;
-        const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
-                                        decode, lut, q.out, x_ld);
-        if (rs != RAD_OK) return rs;
-        /* The claimed rows were published into the cache, not decoded: decode them from it. */
-        for (const SpanRead& r : g.reads) {
-            if (r.slot < 0) continue;
-            g.src.push_back(rc.data + (size_t)r.slot * (size_t)n);
-            g.dst.push_back(q.out + r.m * x_ld);
-            g.dm.push_back(r.m);
-            g.dw.push_back(RowCache::ready(r.key));
+    /* Scope UrgentReads strictly around this thread's own disk reads -- never across
+     * rc.wait_published() below -- so gather_ondemand() can never hold g_urgent_reads > 0 while
+     * waiting on a slot owned by AheadReader::run() / stream_publish(). */
+    {
+        const UrgentReads urgent;
+        /* This rank's share, then what is left of the others' (see above): each batch is read and
+         * published before the next is claimed. */
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                g.reads.clear();
+                for (long long m : g.later) claim(m);
+            }
+            if (g.reads.empty()) continue;
+            const int rs = read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne,
+                                            decode, lut, q.out, x_ld);
+            if (rs != RAD_OK) return rs;
+            /* The claimed rows were published into the cache, not decoded: decode them from it. */
+            for (const SpanRead& r : g.reads) {
+                if (r.slot < 0) continue;
+                g.src.push_back(rc.data + (size_t)r.slot * (size_t)n);
+                g.dst.push_back(q.out + r.m * x_ld);
+                g.dm.push_back(r.m);
+                g.dw.push_back(RowCache::ready(r.key));
+            }
         }
     }
     /* Wait for the other ranks' reads, as gather_rows does. This thread's own reads are done, so
      * no cycle: every rank reads its claims before it waits. A row that turns READY decodes from
-     * the cache; one released or taken over is read directly below. */
+     * the cache; one released, owned by the reader thread, or taken over is read directly below. */
     while (!g.waits.empty()) {
         const uint32_t e = rc.published.load(std::memory_order_acquire);
+        const uint64_t reader = g_reader_tag.load(std::memory_order_acquire);
         size_t keep = 0;
         for (long long m : g.waits) {
             const uint64_t key = key_of(m);
@@ -829,7 +839,12 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
                 g.dw.push_back(x);
                 continue;
             }
-            if ((x & 3) == RowCache::LOADING && (x >> 10) == key) { g.waits[keep++] = m; continue; }
+            const uint64_t owner = (x >> 2) & 255;
+            if ((x & 3) == RowCache::LOADING && (x >> 10) == key &&
+                (reader == 0 || owner != reader)) {
+                g.waits[keep++] = m;
+                continue;
+            }
             g.again.push_back(m);
         }
         g.waits.resize(keep);
@@ -847,6 +862,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     if (g.again.empty()) return RAD_OK;
     g.reads.clear();
     for (long long m : g.again) g.reads.push_back({m, key_of(m), -1});
+    const UrgentReads urgent_again;
     return read_and_publish(tf, rc, rr, g, g.reads.data(), g.reads.size(), n, ne, decode, lut,
                             q.out, x_ld);
 }

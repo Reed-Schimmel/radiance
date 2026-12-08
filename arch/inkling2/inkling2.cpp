@@ -707,6 +707,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * vector at all -- leaves every layer unsteered and the model byte-identical to a deployment
      * without one. */
     const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     m.b_pre   = decl_b(b, nm.f("pre"),   RAD_BF16, {T, m.H});
     m.b_bank1 = decl_b(b, nm.f("bank1"), RAD_BF16, {T, m.H});
     m.b_bank0 = decl_b(b, nm.f("bank0"), RAD_BF16, {1, T, m.H});
@@ -1581,7 +1582,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * at the layer's output -- every reader of the stream from here on, the draft's taps
              * included, sees the projected residuals. */
             RAD_ARCH_TRY(L.proj.declare(b, nm.f("blk.%lld.proj", (long long) ip), g, ip,
-                                        ctx->cvec, proj_on, m.b_s, 1));
+                                        ctx->cvec, proj_on, m.b_s, 1, 0, row_gates));
             /* the controllers: (1 - tanh(F g)) x + tanh(G g) msg, g = D [rms x | rms msg] */
             if (L.core) {
                 {

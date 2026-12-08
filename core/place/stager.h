@@ -184,6 +184,7 @@ private:
     RadEvent gate_[kGates] = {};
     int32_t  gate_li_[kGates] = {};    /* the layer each gate was recorded at this pass, or -1 */
     int32_t  first_li_ = -1;           /* the pass's first routed layer */
+    int32_t  last_li_ = -1;            /* the routed layer the pass started last */
 
     bool     armed_ = false;
     bool     next_prefill_ = false;

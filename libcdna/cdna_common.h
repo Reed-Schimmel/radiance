@@ -89,6 +89,48 @@ __device__ __forceinline__ uint32_t bf16x2_to_f16x2(uint32_t pair)
     return f16x2_pack(a, b);
 }
 
+/* The f16 pass of a bf16 GEMM (cdna_vocab_bf16's gemm_mfma_kernel, gemm_nt_bias_t128_kernel): the
+ * f16 MFMA runs at twice the bf16 rate on CDNA1, and bf16 -> f16 is exact for |x| in [2^-17, 65504]
+ * (f16 keeps 11 significant bits, 8 of them down into the subnormals at 2^-17); below that it
+ * truncates by at most 2^-24. Per row of a and of b the kernel tracks the largest exponent it read
+ * (two packed bf16 exponent fields a word, the halves' u16 max), and a block whose rows leave
+ * [2^-10, 2^16) -- an overflow, a row so small that 2^-24 is not negligible beside it, or inf/nan --
+ * is recomputed with the bf16 MFMA. */
+using u16x2 = unsigned short __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ uint32_t emax_pk(uint32_t m, uint32_t e)
+{
+    return __builtin_bit_cast(uint32_t, __builtin_elementwise_max(__builtin_bit_cast(u16x2, m),
+                                                                  __builtin_bit_cast(u16x2, e)));
+}
+__device__ __forceinline__ uint32_t emax8(uint32_t m, uint4 v)
+{
+    constexpr uint32_t kE = 0x7f807f80u;               /* both halves' exponent fields */
+    return emax_pk(emax_pk(emax_pk(emax_pk(m, v.x & kE), v.y & kE), v.z & kE), v.w & kE);
+}
+__device__ __forceinline__ bool erange_bad(uint32_t m)
+{
+    const uint32_t hi = m >> 16, lo = m & 0xffffu;
+    const uint32_t e = (hi > lo ? hi : lo) >> 7;       /* biased exponent of the row's max |x| */
+    return e >= 127u + 16u || (e != 0u && e < 127u - 10u);
+}
+
+/* f32_to_bf16's bits (round to nearest even, NaN quieted with sign and payload kept) without its
+ * NaN branch: in epilogues unrolled over a lane's 64 accumulators the branch became exec-mask
+ * control flow (and, with other per-element branches, thrashed the instruction cache). */
+__device__ __forceinline__ uint16_t f32_to_bf16_nb(float f)
+{
+    const uint32_t u = __builtin_bit_cast(uint32_t, f);
+    const uint32_t rn = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+    const uint32_t qn = (u >> 16) | 0x0040u;
+    return (uint16_t)((u & 0x7fffffffu) > 0x7f800000u ? qn : rn);
+}
+
+__device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 w)
+{
+    return make_uint4(bf16x2_to_f16x2(w.x), bf16x2_to_f16x2(w.y), bf16x2_to_f16x2(w.z),
+                      bf16x2_to_f16x2(w.w));
+}
+
 __device__ __forceinline__ uint32_t i8x2_to_f16x2(uint32_t pair)
 {
 #if defined(__HIP_DEVICE_COMPILE__)

@@ -280,7 +280,13 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   __shared__ __attribute__((aligned(8))) unsigned short srot[NORM == 3 ? RB * RU_V : 1];
   __shared__ float spart[STG ? RU_TMAX * 4 : 1];   // per (token, half): sum q^2, sum k^2
   __shared__ float sscl [STG ? RU_TMAX * 2 : 1];   // per token: the two closed scales
-  const int n = blockIdx.x, hv = blockIdx.y;
+  /* 1D flattened grid (N * H * VS): avoids reading blockIdx.y (TTMP7 on gfx12, where LLVM omits
+   * the 16-bit mask when blockIdx.z is unused and upper bits from trap/CWSR state can leak into
+   * `hv`, shifting conv/state addresses by +0x100000 * head_stride). */
+  const int bid = (int)blockIdx.x;
+  const int vz = VS > 1 ? (bid & (VS - 1)) : 0;
+  const int nh = VS > 1 ? (bid / VS) : bid;
+  const int n = nh / H, hv = nh - n * H;
   constexpr int CVT = TREE ? RU_TMAX : RU_CVT;
   static_assert(!TREE || (ANC && NORM && VS == 1 && STG == 0),
                 "a tree rebuilds from the anchor's records, one workgroup a head");
@@ -289,9 +295,15 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   // something else reads the state cache. Without ANC there is nothing to do.
   const bool empty = (T <= 0);
   if (empty && !ANC) return;
+  const int nacc = naccept ? naccept[n] : 1;
+  // Bound T and nacc before touching conv LDS (CVT) or anchor factor slots (RU_TMAX = 16).
+  if (CV && !empty && T > (TREE ? RU_TMAX : RU_CVT)) return;
+  if (ANC && ((!empty && T > RU_TMAX) || nacc < 0 || nacc > RU_TMAX)) return;
+  // Staged L2-norm LDS (spart[64], sscl[32]) holds at most RU_TMAX tokens; fall back inline above.
+  const bool use_stg = STG && T <= RU_TMAX;
 
   const int tid = threadIdx.x;
-  const int row = (tid >> 1) + (VS > 1 ? blockIdx.z * NR : 0), half = tid & 1, k0 = half * RU_HK;
+  const int row = (tid >> 1) + (VS > 1 ? vz * NR : 0), half = tid & 1, k0 = half * RU_HK;
   const int hk = hv / (H / Hg);
   /* Read early so their latency overlaps the prologue's loads. */
   const float a_log_h = A_log[hv], dtb = dt_bias[hv];
@@ -353,7 +365,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       // A negative slot is padding: every workgroup of the sequence leaves here, so none arrives
       // on the counter.
       if (cslot < 0) return;
-      const int off = naccept ? naccept[n] - 1 : 0;
+      const int off = (naccept && nacc > 0) ? (nacc - 1) : 0;
       const int ca = tid < RU_K ? hk * RU_K + tid : (Hg + hk) * RU_K + (tid - RU_K);
       const int cb = (2 * Hg + hv) * RU_V + tid;
       using CWT = std::conditional_t<CV == 2, float, unsigned short>;
@@ -395,7 +407,6 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 
   // Without ANC the initial state is the one the last accepted token wrote; with ANC there is one
   // state per sequence and the accepted prefix is replayed onto it below.
-  const int nacc = naccept ? naccept[n] : 1;
   // Paged anchor. vLLM addresses mamba state by page, re-derived each step as
   // (seq_lens - 1) / block_size, so the column holding a sequence's state can move. seq_lens
   // includes this step's query (the draft depth, which varies), so
@@ -454,7 +465,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       ? (const ST*)(state + (size_t)(mrk == 0 ? sf2 : (mrk == 1 ? sf : sf0)) * st_slot
                     + (size_t)hv * st_head)
       : (const ST*)fb;
-  const int si = sidx[(size_t)n * sidx_stride + (ANC ? acol : (nacc - 1))];
+  const int si = sidx[(size_t)n * sidx_stride + (ANC ? acol : (nacc > 0 ? nacc - 1 : 0))];
   // A negative slot is padding; 0 is a real slot.
   if (si < 0) return;
   /* Fixed 32-row group (see RU_FSTR), uniform per wave for any VS (a wave is 16 consecutive rows
@@ -589,7 +600,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 
   const float alog = __expf(a_log_h);
 
-  if (STG) {
+  if (use_stg) {
     // One lane per (token, half) computes the same sums each v row computes on the STG=0 path.
     if (tid < 2 * T) {
       const int ut = tid >> 1, uk0 = (tid & 1) * RU_HK;
@@ -851,7 +862,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
 
     // l2 norms: 64 in-lane terms, then one exchange with the lane holding the other half
     float qs, ks;
-    if (STG) {
+    if (use_stg) {
       qs = sscl[t * 2]; ks = sscl[t * 2 + 1];
     } else {
       float sq = 0.0f, sk = 0.0f;
@@ -1163,7 +1174,7 @@ static int ru_update_launch(
   // marker before another read the previous one, and they would disagree on the page shift. The
   // wave count is the same either way.
   if (anc && RU_ANC_MARK) vs = 1;
-  dim3 grid(N, H, vs), blk(RU_V / vs * 2);
+  dim3 grid((unsigned)(N * H * vs)), blk(RU_V / vs * 2);
   // Every switch is a template parameter; the nested pick macros enumerate the instantiations.
 #define RU_LAUNCH(AB, NM, VSC, NTC, ANCC, STGC, SDTC)                                         \
   hipLaunchKernelGGL((r4d_gdn_recurrent_update_kernel<AB, NM, VSC, NTC, ANCC, STGC, SDTC, 0,  \
@@ -1207,7 +1218,7 @@ static int ru_update_launch(
   // (indices_stride tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
   if (anc && indices_stride < 6) return -4;
-  if (anc && (long)indices_stride * RU_FSTR > state_head_stride) return -3;
+  if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > state_head_stride) return -3;
   if (ab_is_bf16 && !nm0 && vs == 1 && indices_stride <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \
   do { if (nt) RU_LAUNCH(1, 0, 1, 1, ANCC, 1, SDTC);                                          \
@@ -1274,12 +1285,12 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     RadStream stream, int oq_i8, bool anc, bool w_f32,
                                     bool chain) {
   if (anc && sidx_stride < 6) return RAD_E_SHAPE;
-  if (anc && sidx_stride * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long slots_written = anc ? 1 : sidx_stride;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
-  const dim3 grid(N, H, 1), blk(RU_V * 2);
+  const dim3 grid((unsigned)(N * H)), blk(RU_V * 2);
 #define RC_LAUNCH(NTC, ANCC, SDTC, CVC)                                                       \
   do { if (oq_i8 == 3) RC_LAUNCH_NM(4, NTC, ANCC, SDTC, CVC);                                  \
        else if (oq_i8 == 2) RC_LAUNCH_NM(3, NTC, ANCC, SDTC, CVC);                             \
@@ -1325,11 +1336,11 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                                          int Hg, float scale, float thr, int state_fp16,
                                          RadStream stream, int oq_i8, bool chain) {
   if (sidx_stride < 6) return RAD_E_SHAPE;
-  if ((long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if ((long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long flood = (long)N * st_slot * (sdt ? 2 : 4);
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
-  const dim3 grid(N, H, 1), blk(RU_V * 2);
+  const dim3 grid((unsigned)(N * H)), blk(RU_V * 2);
 #define RT_LAUNCH_CH(NM, NTC, SDTC, CH_)                                                      \
   hipLaunchKernelGGL((r4d_gdn_recurrent_update_kernel<1, NM, 1, NTC, 1, 0, SDTC, 1, CH_, 1>), \
                      grid, blk, 0, (hipStream_t)stream, nullptr, nullptr, nullptr, a, b,       \

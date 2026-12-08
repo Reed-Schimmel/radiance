@@ -124,25 +124,25 @@ extern "C" int gen_rad_gated_had_quant_i8(const RadArgs* args, RadStream stream)
 
   const long long K = gen_geti_or(args, "n", 0);   // the GATED width, half of a packed row
   if (K < 1) return GEN_NO(RAD_E_INVAL);
-
-  long long M = 0, width = 0;
-  int rc = gen_rows_of_n(ta, args, &M, &width);
-  if (rc != RAD_OK) return GEN_NO(rc);
+  if (ta->dtype != RAD_BF16 || (tb && tb->dtype != RAD_BF16) || q->dtype != RAD_I8 ||
+      sc->dtype != RAD_F32)
+    return GEN_NO(RAD_E_DTYPE);
 
   const __hip_bfloat16* pa = (const __hip_bfloat16*)gen_p(ta);
   const __hip_bfloat16* pb = nullptr;
-  long long a_stride = 0, b_stride = 0;
+  long long M = 0, a_stride = 0, b_stride = 0;
 
   if (tb) {
-    if (width != K) return GEN_NO(RAD_E_SHAPE);
-    a_stride = gen_row_pitch(ta);
-    b_stride = gen_row_pitch(tb);
+    a_stride = gen_rows_pitch(ta, K, &M);
+    long long Mb = 0;
+    b_stride = gen_rows_pitch(tb, K, &Mb);
     if (a_stride < 0 || b_stride < 0) return GEN_NO(RAD_E_STRIDE);
+    if (M <= 0 || Mb < M) return GEN_NO(RAD_E_SHAPE);
     pb = (const __hip_bfloat16*)gen_p(tb);
   } else {
-    if (width != 2 * K) return GEN_NO(RAD_E_SHAPE);
-    a_stride = gen_row_pitch(ta);
+    a_stride = gen_rows_pitch(ta, 2 * K, &M);
     if (a_stride < 0) return GEN_NO(RAD_E_STRIDE);
+    if (M <= 0) return GEN_NO(RAD_E_SHAPE);
     b_stride = a_stride;
     pb = pa + K;
   }
@@ -161,7 +161,7 @@ extern "C" int gen_rad_gated_had_quant_i8(const RadArgs* args, RadStream stream)
     return GEN_NO(RAD_E_INVAL);
   /* The caps are SiTU's; with silu or sigmoid they would be silently ignored, so refuse them. */
   if (mode != 2 && (gcap != 0.0 || ucap != 0.0)) return GEN_NO(RAD_E_UNSUPPORTED);
-  if (gen_numel(q) != M * K) return GEN_NO(RAD_E_SHAPE);
+  if (gen_numel(q) != M * K || gen_numel(sc) < M) return GEN_NO(RAD_E_SHAPE);
 
   const int thr = gen_act_threads((int)M, (int)K);
   const size_t shmem = (size_t)K * sizeof(float) + (thr / 32) * sizeof(float);

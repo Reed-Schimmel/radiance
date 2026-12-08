@@ -229,5 +229,29 @@ static inline const void* byte_at(const void* base, uint32_t dt, int64_t i) {
     }
 }
 
+static inline bool mul2_ok(int64_t a, int64_t b, int64_t* out) {
+    return a > 0 && b > 0 && !__builtin_mul_overflow(a, b, out);
+}
+static inline bool mul3_ok(int64_t a, int64_t b, int64_t c, int64_t* out) {
+    int64_t ab = 0;
+    return mul2_ok(a, b, &ab) && c > 0 && !__builtin_mul_overflow(ab, c, out);
+}
+static inline bool add2_ok(int64_t a, int64_t b, int64_t* out) {
+    return a >= 0 && b >= 0 && !__builtin_add_overflow(a, b, out);
+}
+constexpr float kRowRotScale = 0.08838834764831845f;
+static inline int64_t row_i8_bytes(int64_t L, int64_t R) {
+    return L + 4 * (L / 128) + 2 * R;
+}
+static inline bool numel_ok(const RadTensor* t, int64_t* out) {
+    if (!t || !t->data || t->rank == 0 || t->rank > RAD_MAX_RANK) return false;
+    int64_t n = 1;
+    for (uint32_t i = 0; i < t->rank; ++i) {
+        if (t->shape[i] <= 0 || __builtin_mul_overflow(n, t->shape[i], &n)) return false;
+    }
+    *out = n;
+    return true;
+}
+
 }  /* namespace avx */
 #endif /* RAD_AVX_COMMON_H */

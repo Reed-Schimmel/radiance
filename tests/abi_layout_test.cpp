@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 48 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 48, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 49 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 49, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -239,14 +239,15 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
  * see the shard trade test below -- so only its size moved.) */
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
-    /* The bounded-all-reduce field is the latest append; the size moved with it. */
+    CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
     CHECK_EQ(sizeof(RadArchProbe), (size_t)192);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
     CHECK_EQ(offsetof(RadBatch, n_mm_aux), (size_t)504);
     CHECK_EQ(offsetof(RadBatch, mm_aux), (size_t)512);
-    CHECK_EQ(sizeof(RadBatch), (size_t)544);
+    CHECK_EQ(offsetof(RadBatch, filt_b), (size_t)544);           /* ABI 49 */
+    CHECK_EQ(sizeof(RadBatch), (size_t)552);
     CHECK_EQ(offsetof(RadEncoderDecl, n_aux), (size_t)64);
     CHECK_EQ(offsetof(RadEncoderDecl, aux_out), (size_t)72);
 }

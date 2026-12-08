@@ -93,7 +93,7 @@ struct DraftDepthCfg {
      * each is consumed once), so given the past the rule is one with constants. Never x_j, never
      * a target output of the step. (Two requests served with one seed share those coordinates;
      * the same caveat as --draft-calib online.) */
-    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = 8, kJumps = 4 };
+    enum { kLoadSeqs = 8, kCalKnots = 8, kCalRounds = RAD_MTP_COUPLE_MAX_ROUNDS, kJumps = 4 };
     bool   load      = false;
     int    load_from = 5;        /* the fewest drafting rows of a load-aware step */
     int    load_min  = 2;        /* rounds a load-aware step always runs and drafts it never cuts */
@@ -167,7 +167,7 @@ inline void draft_depth_observe(DraftDepthRow* r, int round, double s) {
     r->seen = round;
     if (s < 0.0) { r->lawless = true; return; }
     r->conf *= s;
-    if (round >= 1 && round <= 8) r->s[round - 1] = (float)s;
+    if (round >= 1 && round <= RAD_MTP_COUPLE_MAX_ROUNDS) r->s[round - 1] = (float)s;
 }
 
 /* Whether round `j` (>= 2) runs for this row, given every statistic up to round
@@ -194,7 +194,7 @@ inline bool draft_depth_go(const DraftDepthCfg& c, DraftDepthRow* r, int j) {
 /* conf(m) of a row whose first `m` rounds were observed. */
 inline double draft_depth_conf(const DraftDepthRow& r, int m) {
     double c = 1.0;
-    for (int i = 0; i < m && i < 8 && i < r.seen; ++i) c *= (double)r.s[i];
+    for (int i = 0; i < m && i < RAD_MTP_COUPLE_MAX_ROUNDS && i < r.seen; ++i) c *= (double)r.s[i];
     return c;
 }
 
@@ -479,7 +479,8 @@ inline void draft_depth_online_chain(const DraftDepthCfg& c, DraftDepthOnline* o
         const double y = verified && accepted >= j ? 1.0 : 0.0;
         for (int t = 0; t < 3; ++t) {
             const int m = j - 2 + t;
-            if (m > n_s || m > 8) continue;                 /* that round's statistic was not kept */
+            /* that round's statistic was not kept */
+            if (m > n_s || m > RAD_MTP_COUPLE_MAX_ROUNDS) continue;
             if (t == 0 && rule_cut ? rule_depth < j : !verified) continue;
             double conf = 1.0;
             for (int i = 0; i < m; ++i) conf *= (double)s[i];
@@ -601,6 +602,42 @@ inline int draft_depth_of(const DraftDepthCfg& c, const double* s, int n) {
         if (!draft_depth_go(c, &r, j)) break;
     }
     return r.depth < 1 ? 1 : r.depth;
+}
+
+/* A coupled block drafter's verify cut for one row under --draft-depth-lawless
+ * (Engine::issue_block_drafter): the block made `mx` drafts in one pass, and the row verifies the
+ * prefix the stop rule keeps -- rounds 1 .. mn always, round r > mn while the product of rounds
+ * 1 .. r - 1's statistic is at least `stop` (draft_depth_of at lag 0). `st` is the row's round-1
+ * state, round r's at st[(r - 1) * pitch].
+ *
+ * A round with no law (draft_depth_stat < 0: a greedy row's every round, or a shortlist the
+ * proposer could not make Q of) ends the walk, and the row verifies max(k, min(lawless, mx)), k the
+ * rounds kept before it (at least mn). For a greedy row the verify emits the target's argmax
+ * whatever the cut. Taking the max keeps a sampled row exact: round r's law is a function of
+ * x_1 .. x_{r-1}, so cutting below r - 1 there would drop x_{r-1} by its own token; keeping r - 1
+ * (or more) decides only x_{r-1}'s children from x_{r-1}'s own path. */
+inline int draft_depth_block_cut(const RadMtpCoupleState* st, int64_t pitch, int mn, int mx,
+                                 int stat, double stop, int lawless) {
+    if (mx < 1) return 0;
+    if (mn > mx) mn = mx;
+    if (mn < 1) mn = 1;
+    const int law = lawless < mx ? lawless : mx;
+    double conf = 1.0;
+    int    k    = mn;
+    for (int r = 1; r <= mx; ++r) {
+        const double q = draft_depth_stat(st[(int64_t)(r - 1) * pitch], r, stat);
+        if (q < 0.0) {
+            const int kept = r - 1 > mn ? r - 1 : mn;   /* == k once r > mn */
+            return kept > law ? kept : law;
+        }
+        if (r <= mn || conf >= stop) {
+            k = r;
+            conf *= q;
+        } else {
+            break;
+        }
+    }
+    return k;
 }
 
 }  /* namespace rad */

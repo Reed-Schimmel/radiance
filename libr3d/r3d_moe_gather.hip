@@ -115,20 +115,32 @@ int r3d_rad_moe_gather(const RadArgs* a, RadStream s)
     if (ew->dtype != RAD_BF16 && ew->dtype != RAD_F32) return R3D_NO(RAD_E_DTYPE);
     if (sorted->dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
 
-    const long long M = r3d_geti_or(a, "M", 0), n = r3d_geti_or(a, "n", 0),
+    const long long M_band = r3d_geti_or(a, "M", 0), n = r3d_geti_or(a, "n", 0),
                     top_k = r3d_geti_or(a, "top_k", 0);
-    if (M <= 0 || n <= 0 || top_k <= 0) return R3D_NO(RAD_E_SHAPE);
+    if (n <= 0 || top_k <= 0) return R3D_NO(RAD_E_SHAPE);
     if (top_k > kGatherSlots) return R3D_NO(RAD_E_SHAPE);   // the LDS-cached form only
 
-    // Row pitches are the tensors' own strides: a view's rows can be wider than its shape.
-    const uint32_t ye_ld = (uint32_t)ye->stride[0];
-    const uint32_t ew_ld = (uint32_t)ew->stride[0];
-    const uint32_t y_ld = (uint32_t)y->stride[0];
+    /* M is the runtime row count of y; the "M" parameter is only the declared band upper bound. */
+    long long M = 0;
+    const long long y_ld_ll = r3d_rows_pitch(y, n, &M);
+    if (y_ld_ll < n || M <= 0) return R3D_NO(RAD_E_STRIDE);
+    if (M_band > 0 && M > M_band) return R3D_NO(RAD_E_SHAPE);
+    long long Te = 0;
+    const long long ye_ld_ll = r3d_rows_pitch(ye, n, &Te);
+    if (ye_ld_ll < n) return R3D_NO(RAD_E_STRIDE);
+    long long Mw = 0;
+    const long long ew_ld_ll = r3d_rows_pitch(ew, top_k, &Mw);
+    if (ew_ld_ll < top_k || Mw < M) return R3D_NO(RAD_E_STRIDE);
+    if (!r3d_contig(sorted)) return R3D_NO(RAD_E_STRIDE);
+
+    const uint32_t ye_ld = (uint32_t)ye_ld_ll;
+    const uint32_t ew_ld = (uint32_t)ew_ld_ll;
+    const uint32_t y_ld = (uint32_t)y_ld_ll;
     const uint32_t T = (uint32_t)r3d_numel(sorted);
     /* M is the batch capacity, not the token count: the engine pads the batch, and the slot
      * table covers only the tokens present, so it may be shorter than M * top_k (the kernel
      * zeroes the padding rows). It may never be longer. */
-    if (T > (uint64_t)M * top_k) return R3D_NO(RAD_E_SHAPE);
+    if (T > (uint64_t)M * top_k || (long long)T > Te) return R3D_NO(RAD_E_SHAPE);
 
     // The optional shared arm (operands 3 and 4, present together).
     const RadTensor* sh = r3d_opt(a, 3), *sg = r3d_opt(a, 4);

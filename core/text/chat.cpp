@@ -402,40 +402,109 @@ static bool split_inkling_media(std::string* prompt,
                                 std::vector<std::pair<size_t, size_t>>* spans = nullptr) {
     static const std::string kText = "<|content_text|>", kEnd = "<|end_message|>",
                              kHead = "<|message_", kMarker = "<__media__>";
+    /* Normalize spans to sorted, disjoint, non-empty intervals so binary search is exact and
+     * O(log |spans|). */
+    if (spans && !spans->empty()) {
+        std::sort(spans->begin(), spans->end());
+        size_t w = 0;
+        for (const auto& s : *spans) {
+            if (s.first >= s.second) continue;
+            if (w > 0 && s.first <= (*spans)[w - 1].second)
+                (*spans)[w - 1].second = std::max((*spans)[w - 1].second, s.second);
+            else
+                (*spans)[w++] = s;
+        }
+        spans->resize(w);
+    }
+    /* Returns pointer to a span overlapping [off, off + len), or nullptr if none. */
+    auto overlapping_span = [&](size_t off, size_t len) -> const std::pair<size_t, size_t>* {
+        if (!spans || spans->empty() || len == 0) return nullptr;
+        const size_t end = off + len;
+        auto it = std::lower_bound(
+            spans->begin(), spans->end(), end,
+            [](const std::pair<size_t, size_t>& s, size_t v) { return s.first < v; });
+        if (it != spans->begin()) {
+            --it;
+            if (it->second > off) return &*it;
+        }
+        return nullptr;
+    };
+    auto find_outside = [&](const std::string& needle, size_t from) -> size_t {
+        size_t cur = from;
+        for (;;) {
+            const size_t p = prompt->find(needle, cur);
+            if (p == std::string::npos) return std::string::npos;
+            const auto* hit = overlapping_span(p, needle.size());
+            if (!hit) return p;
+            cur = std::max(p + 1, hit->second);
+        }
+    };
+    auto rfind_outside = [&](const std::string& needle, size_t from) -> size_t {
+        size_t cur = from;
+        for (;;) {
+            const size_t p = prompt->rfind(needle, cur);
+            if (p == std::string::npos) return std::string::npos;
+            const auto* hit = overlapping_span(p, needle.size());
+            if (!hit) return p;
+            const size_t next = std::min(p, hit->first);
+            if (next == 0) return std::string::npos;
+            cur = next - 1;
+        }
+    };
     bool moved = false;
     size_t pos = 0;
     for (;;) {
         const size_t m = prompt->find(kMarker, pos);
         if (m == std::string::npos) break;
-        const size_t t = prompt->rfind(kText, m);
-        const size_t e = prompt->find(kEnd, m);
-        const size_t h = t == std::string::npos ? t : prompt->rfind(kHead, t);
-        const size_t prev_end = prompt->rfind(kEnd, m);
-        /* Only a marker inside one text block: its header, its text opener, no close between. */
+        const size_t t = rfind_outside(kText, m);
+        const size_t e = find_outside(kEnd, m + kMarker.size());
+        const size_t h = t == std::string::npos ? t : rfind_outside(kHead, t);
+        const size_t prev_end = rfind_outside(kEnd, m);
+        /* Only a marker inside one text block: its template header, its text opener, no close
+         * between. Delimiters inside caller-supplied input_spans are ignored so user text cannot
+         * forge a block boundary and drop trailing spans. */
         if (t == std::string::npos || e == std::string::npos || h == std::string::npos ||
-            (prev_end != std::string::npos && prev_end > h) ||
-            prompt->find(kEnd, h) < t) {
+            (prev_end != std::string::npos && prev_end > h)) {
             pos = m + kMarker.size();
             continue;
         }
         const size_t old_end = e + kEnd.size();
+        const size_t body_off = t + kText.size();
         const std::string header = prompt->substr(h, t - h);
-        const std::string body = prompt->substr(t + kText.size(), e - t - kText.size());
+        const std::string body = prompt->substr(body_off, e - body_off);
         std::string out;
         std::vector<std::pair<size_t, size_t>> piece_spans;
+        auto map_spans = [&](size_t orig_lo, size_t orig_hi, size_t out_lo) {
+            if (!spans || spans->empty() || orig_lo >= orig_hi) return;
+            auto it = std::lower_bound(
+                spans->begin(), spans->end(), orig_lo,
+                [](const std::pair<size_t, size_t>& s, size_t v) { return s.second <= v; });
+            for (; it != spans->end() && it->first < orig_hi; ++it) {
+                if (it->second <= orig_lo) continue;
+                const size_t a = std::max(it->first, orig_lo);
+                const size_t z = std::min(it->second, orig_hi);
+                if (a < z) piece_spans.emplace_back(out_lo + (a - orig_lo), out_lo + (z - orig_lo));
+            }
+        };
         size_t b = 0;
         for (;;) {
             const size_t k = body.find(kMarker, b);
             const std::string text = body.substr(b, k == std::string::npos ? std::string::npos : k - b);
             if (!text.empty()) {
-                out += header + kText;
+                const size_t hdr_lo = h + out.size();
+                out += header;
+                map_spans(h, t, hdr_lo);
+                out += kText;
                 const size_t lo = h + out.size();
                 out += text;
-                piece_spans.emplace_back(lo, h + out.size());
+                map_spans(body_off + b, body_off + b + text.size(), lo);
                 out += kEnd;
             }
             if (k == std::string::npos) break;
-            out += header + kMarker + kEnd;
+            const size_t hdr_lo = h + out.size();
+            out += header;
+            map_spans(h, t, hdr_lo);
+            out += kMarker + kEnd;
             b = k + kMarker.size();
         }
         prompt->replace(h, old_end - h, out);
@@ -454,9 +523,15 @@ static bool split_inkling_media(std::string* prompt,
                     }
                     next.emplace_back((size_t)((std::ptrdiff_t)s.first + delta),
                                       (size_t)((std::ptrdiff_t)s.second + delta));
-                } else if (!inserted) {
-                    next.insert(next.end(), piece_spans.begin(), piece_spans.end());
-                    inserted = true;
+                } else {
+                    if (s.first < h) next.emplace_back(s.first, h);
+                    if (!inserted) {
+                        next.insert(next.end(), piece_spans.begin(), piece_spans.end());
+                        inserted = true;
+                    }
+                    if (s.second > old_end)
+                        next.emplace_back((size_t)((std::ptrdiff_t)old_end + delta),
+                                          (size_t)((std::ptrdiff_t)s.second + delta));
                 }
             }
             if (!inserted) next.insert(next.end(), piece_spans.begin(), piece_spans.end());
@@ -479,10 +554,31 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
     /* Checked before either schema reaches the converter. A response format that does not parse
      * is left for the template to refuse. */
     {
-        const ojson schema = opt.json_schema.empty()
-                           ? ojson()
-                           : ojson::parse(opt.json_schema, nullptr, /*allow_exceptions=*/false);
-        if (json_depth(tools) > kMaxSchemaDepth || json_depth(schema) > kMaxSchemaDepth) {
+        constexpr int64_t kMaxSchemaValues = 1LL << 20;
+        constexpr size_t  kMaxSchemaBytes  = 16ULL << 20;
+        if (!opt.json_schema.empty()) {
+            if (opt.json_schema.size() > kMaxSchemaBytes) {
+                out->error = "a response schema exceeds the maximum size";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+            bool over = false, deep = false;
+            const ojson schema = ojson::parse_bounded(
+                opt.json_schema, kMaxSchemaValues, (int)kMaxSchemaDepth, &over, &deep);
+            if (deep || json_depth(schema) > kMaxSchemaDepth) {
+                out->error = "a tool or response schema nests more than " +
+                             std::to_string(kMaxSchemaDepth) + " levels deep";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+            if (over) {
+                out->error = "a response schema carries more than " +
+                             std::to_string(kMaxSchemaValues) + " values";
+                RAD_WARN("chat: %s", out->error.c_str());
+                return RAD_E_INVAL;
+            }
+        }
+        if (json_depth(tools) > kMaxSchemaDepth) {
             out->error = "a tool or response schema nests more than " +
                          std::to_string(kMaxSchemaDepth) + " levels deep";
             RAD_WARN("chat: %s", out->error.c_str());

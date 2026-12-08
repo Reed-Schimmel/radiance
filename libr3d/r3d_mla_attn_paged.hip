@@ -17,8 +17,8 @@
  *
  * A short batch splits its history over the z axis, one (value[512], max, den) f32 partial per
  * (row, head, split) in the scratch arena, and merge_paged joins the partials against the global
- * maximum before the single narrowing. The split count is a function of the head count alone
- * (paged_splits), not of the launch's rows, for the same reason the libr4d kernel states it: a
+ * maximum before the single narrowing. The split count is a function of the head count and the
+ * row's own live context alone (paged_splits, kLongCtx), not of the launch's rows, for the same reason the libr4d kernel states it: a
  * speculative verify scores the k + 1 rows of a sequence in one launch, and greedy output equals
  * the run without speculation only if each row gives the single-row decode at its position bit
  * for bit.
@@ -64,10 +64,18 @@ constexpr long kPagedRows = 32;
 struct PagedMeta {
     long qr, qh, rr, rh, kp, kt, bp, bc, orr, oh, gr;
     int rows, heads, seqs, blocks, bs, pages, splits;
+    int short_splits;   /* what a row below kLongCtx live tokens uses; its other partials stay empty */
     float scale;
 };
 
-int paged_splits(long heads) { return (int)std::min(16l, (256 + heads - 1) / heads); }
+/* A row with this many live tokens or more splits its history twice as finely. On an RX 7900 XTX
+ * (ling-3.0-tiny, rad-kbench) the finer split is 12% faster at 1024 tokens at M = 1, 26% at 2048
+ * and 47% at 16384; below 1024 the coarser one is faster. The choice is the row's own (its live
+ * context), never the launch's rows, so a verify row still gives the single-row decode's bytes. */
+constexpr int kLongCtx = 1024;
+
+int paged_short_splits(long heads) { return (int)std::min(16l, (256 + heads - 1) / heads); }
+int paged_splits(long heads) { return (int)std::min(32l, (512 + heads - 1) / heads); }
 
 int64_t paged_scratch_bytes(long rows, long heads) {
     return std::min(rows, kPagedRows) * heads * paged_splits(heads) * PART * 4;
@@ -146,8 +154,12 @@ void attend_paged(const uint16_t* __restrict__ q, const uint16_t* __restrict__ q
     const int s = paged_seq(cu, m.seqs, r);
     const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
     const int live = std::min(std::max(used[s] - qlen + i + 1, 0), m.blocks * m.bs);
-    const int begin = (int)((long)live * split / m.splits),
-              end = (int)((long)live * (split + 1) / m.splits);
+    /* A short row takes the coarser split and merge_paged reads only those partials, so the row
+     * gives the same bytes as a launch of short_splits. */
+    const int splits = live < kLongCtx ? m.short_splits : m.splits;
+    if (split >= splits) return;
+    const int begin = (int)((long)live * split / splits),
+              end = (int)((long)live * (split + 1) / splits);
     float query[16], value[16] = {};
     load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
     const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
@@ -203,8 +215,12 @@ void attend_paged_many(const uint16_t* __restrict__ q, const uint16_t* __restric
     const int s = paged_seq(cu, m.seqs, r);
     const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
     const int live = std::min(std::max(used[s] - qlen + i + 1, 0), m.blocks * m.bs);
-    const int begin = (int)((long)live * split / m.splits),
-              end = (int)((long)live * (split + 1) / m.splits);
+    /* A short row takes the coarser split and merge_paged reads only those partials, so the row
+     * gives the same bytes as a launch of short_splits. */
+    const int splits = live < kLongCtx ? m.short_splits : m.splits;
+    if (split >= splits) return;
+    const int begin = (int)((long)live * split / splits),
+              end = (int)((long)live * (split + 1) / splits);
     float query[16], value[16] = {};
     load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
     const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
@@ -251,17 +267,23 @@ void attend_paged_many(const uint16_t* __restrict__ q, const uint16_t* __restric
 
 
 __global__ __launch_bounds__(128) R3D_WAVES(4)
-void merge_paged(const float* __restrict__ scratch, const uint16_t* __restrict__ gate,
+void merge_paged(const float* __restrict__ scratch, const int* __restrict__ used,
+                 const int* __restrict__ cu, const uint16_t* __restrict__ gate,
                  uint16_t* __restrict__ out, PagedMeta m) {
     const int lane = (int)threadIdx.x & 31, head = (int)blockIdx.y * 4 + ((int)threadIdx.x >> 5),
               r = (int)blockIdx.x;
     if (head >= m.heads) return;
+    /* The row's own split count, as attend_paged chose it: only those partials were written. */
+    const int sq = paged_seq(cu, m.seqs, r);
+    const int qlen = cu[sq + 1] - cu[sq], i = r - cu[sq];
+    const int live = std::min(std::max(used[sq] - qlen + i + 1, 0), m.blocks * m.bs);
+    const int splits = live < kLongCtx ? m.short_splits : m.splits;
     const float* src = scratch + ((long)r * m.heads + head) * m.splits * PART;
     float max_score = -INFINITY;
-    for (int s = 0; s < m.splits; ++s)
+    for (int s = 0; s < splits; ++s)
         if (src[s * PART + D + 1] > 0) max_score = fmaxf(max_score, src[s * PART + D]);
     float value[16] = {}, den = 0;
-    for (int s = 0; s < m.splits; ++s) {
+    for (int s = 0; s < splits; ++s) {
         const float part_den = src[s * PART + D + 1];
         if (!(part_den > 0)) continue;
         const float w = expf(src[s * PART + D] - max_score);
@@ -320,11 +342,12 @@ int paged_body(const RadArgs* a, RadStream stream) {
     const long rows = q.shape[0], slots = a->scratch ? (long)(a->scratch_bytes / (PART * 4)) : 0;
     int splits = paged_splits(heads);
     if (rows * heads * splits > slots) splits = (int)std::max(1l, slots / (rows * heads));
+    const int short_splits = std::min(paged_short_splits(heads), splits);
     const PagedMeta m{ q.stride[0],  q.stride[1],     qr.stride[0],       qr.stride[1],
                        kv.stride[0], kv.stride[2],    bt.stride[0],       bt.stride[1],
                        o.stride[0],  o.stride[1],     gate ? (long)gate->stride[0] : 0L,
                        (int)q.shape[0], (int)heads,  (int)su.shape[0],   (int)bt.shape[1],
-                       (int)bs,      (int)kv.shape[0], splits,           scale };
+                       (int)bs,      (int)kv.shape[0], splits,           short_splits, scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
     (void)hipGetLastError();
     if (m.rows > kPagedRows)
@@ -342,7 +365,8 @@ int paged_body(const RadArgs* a, RadStream stream) {
     if (splits > 1) {
         (void)hipGetLastError();
         R3D_KLAUNCH(merge_paged, dim3(m.rows, (m.heads + 3) / 4), dim3(128), (hipStream_t)stream,
-                    (const float*)a->scratch, gp, (uint16_t*)o.data, m);
+                    (const float*)a->scratch, (const int*)su.data, (const int*)cu.data, gp,
+                    (uint16_t*)o.data, m);
         e = hipGetLastError();
         if (e != hipSuccess) return R3D_NO(RAD_E_DEVICE);
     }

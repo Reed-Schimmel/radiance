@@ -231,15 +231,23 @@ Verdict compare(const Bench& b, const std::string& text) {
     for (const legacy::ToolCall& c : o.calls)
         for (char ch : c.arguments)
             if ((unsigned char)ch < 0x20) v.old_raw_control = true;
+    if (f.value_newlines && !f.arg_value_suffix.empty()) {
+        size_t a = 0, e = f.arg_value_suffix.size();
+        while (a < e && (unsigned char)f.arg_value_suffix[a] <= ' ') ++a;
+        while (e > a && (unsigned char)f.arg_value_suffix[e - 1] <= ' ') --e;
+        const std::string core = f.arg_value_suffix.substr(a, e - a);
+        for (const ReplyCall& c : m.calls)
+            if (c.arguments.find(core) != std::string::npos) v.held_suffix = true;
+    }
     if (!v.same) v.detail = "    old: " + show(o) + "\n    new: " + show(m);
     return v;
 }
 
 std::string judge(const Verdict& v) {
     if (v.strict) {
-        if (v.old_clean && !v.same && !v.old_raw_control)
+        if (v.old_clean && !v.same && !v.old_raw_control && !v.held_suffix)
             return "both read the reply within the grammar and disagree";
-        if (!v.old_clean && !v.bare_lift)
+        if (!v.old_clean && !v.bare_lift && !v.held_suffix)
             return "the new parser read within the grammar a reply the old grammar rejected";
         return std::string();
     }

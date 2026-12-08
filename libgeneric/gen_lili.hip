@@ -342,7 +342,7 @@ int gen_rad_lili_attn(const RadArgs* a, RadStream stream) {
         return RAD_E_DTYPE;
     if (!dense(rel) || !dense(same)) return RAD_E_STRIDE;
     const long long rw = rel->rank ? rel->shape[rel->rank - 1] : 0;
-    if (rw < 2 * steps - 1 || rad_tensor_numel(rel) < nh * rw || rad_tensor_numel(same) < nh)
+    if (rw < 2 * steps || rad_tensor_numel(rel) < nh * rw || rad_tensor_numel(same) < nh)
         return RAD_E_SHAPE;
     const long long L = steps * k, n = nh * hd;
     long long M = 0, Mo = 0;

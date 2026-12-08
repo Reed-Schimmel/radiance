@@ -196,7 +196,9 @@ public:
     bool strict() const;
     ReplyHeld held() const;
     /* Bytes queued so far to be read a second time. Each step of the parser consumes a byte or
-     * queues bytes again, so it takes at most as many steps as the bytes fed plus these. */
+     * queues bytes again, so it takes at most as many steps as the bytes fed plus these, plus,
+     * for each text value whose suffix turned out to close it, the tags after that suffix that
+     * were read ahead to decide so (at most hold_bound() bytes a value). */
     size_t reread() const;
 
     struct Impl;

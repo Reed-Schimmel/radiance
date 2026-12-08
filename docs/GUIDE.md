@@ -94,8 +94,13 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `max-body-mib` | `512` | Max HTTP request body (base64 images/video) |
 | `allow-host`, `trusted-proxy` | — | Loopback Host allowlist and proxy CIDR list for `X-Forwarded-For` |
 | `no-cors` | `false` | Disable CORS headers |
-| `DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey` | `false` | **Trusted LAN only.** With no API key, opens the keyless loopback-only routes (dashboard, admin, LoRA/control-vector loads, diagnostics, session deletes) to any client that can reach the port; requests with a foreign `Origin` are still refused. A startup error together with `api-key`/`api-key-env`; every start logs a `WARNING` block |
+| `DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey` | `false` | **Trusted LAN only.** With no API key, opens read-only dashboard and status routes (`GET` `/diagnostics`, `/admin/fleet`, `/history`, `/admin/control-vector(s)`, model paths) to any client that can reach the port; mutating admin routes (`POST`/`DELETE` `/admin/*`, `/reset_prefix_cache`, LoRA load/unload, session deletes) still require loopback, and foreign-`Origin` requests are refused. A startup error together with `api-key`/`api-key-env`; every start logs a `WARNING` block |
 | `live` | `false` | Live terminal status view |
+
+#### Top level
+| Key | Default | Purpose |
+|---|---|---|
+| `plugin-options` | none | Settings the plugins declare, `{plugin: {key: value}}`, server-wide; a model's own `plugin-options` override them (see [Plugin options](#plugin-options)) |
 
 #### `memory:` and `cards:`
 | Key | Default | Purpose |
@@ -135,6 +140,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` or `adaptive` speculative window |
 | `draft-coupling` | `false` | Enable `plugin/spechub` maximal-coupling verification |
+| `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`) |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
@@ -148,16 +154,54 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `handoff-min-tokens` | `1024` | Minimum uncached prefix length eligible for disaggregated prefill handoff |
 | `handoff-mixed-quant` | `false` | Allow pairing distinct weight quantizations of the same base model on the decode end ([`docs/DISAGG.md`](DISAGG.md)) |
 | `rope-scaling` | container | Runtime YaRN override: `yarn:FACTOR[:ORIG]` ([`docs/YARN.md`](YARN.md)) |
+| `plugin-options` | none | Plugin settings for this model, over the server-wide ones (see [Plugin options](#plugin-options)) |
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
-| `control-vector` | off | Additive steering vector file(s); up to 2 stacked slots |
+| `control-vector` | off | Additive or CAST v3 geometry-preserving steering vector file(s); up to 2 stacked slots |
+| `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
 | `weight-sidecar` | none | Sidecar `.rad` overriding selected weights (`rad-sidecar`) |
 | `expert-profile` / `expert-pin-top` | none | Pin hottest decode experts resident in VRAM |
 | `expert-split` | even | Uneven per-rank expert counts for asymmetric PCIe links |
 | `temp`, `top-p`, `top-k`, `min-p` | model | Default sampler parameters |
+| `reasoning-effort-map` | `{}` | Rewrite requested reasoning-effort names before applying defaults |
+| `reasoning-effort-budgets` | `{}` | Per-effective-effort thinking ranges, e.g. `{low: {min-tokens: 64, max-tokens: 1024}}` |
 | `debug-graph`, `debug-selection`, `debug-placement` | `false` | Print resolved graph/kernels/placement and exit |
 | `autodiagnose` | `false` | Run automated self-verification (greedy determinism, op-repeat, op-oracle vs `libref`, prefix cache) and exit ([`docs/DIAGNOSE.md`](DIAGNOSE.md)) |
+
+### Plugin options
+
+A plugin can declare settings of its own (a kernel library's experimental switch, an architecture's
+optional path); they are set in the YAML file and nowhere else, with no flags and no environment
+variables. Settings live under `plugin-options:`, keyed by plugin name and then option key, at the
+top level (server-wide) and inside a `models:` entry (that model only):
+
+```yaml
+plugin-options:                 # server-wide: every model
+  exl3i:
+    int8-verify: auto
+
+models:
+  qwen3.8-27b:
+    model: /srv/models/rad/qwen3.8-27b-exl3.rad
+    plugin-options:
+      exl3i: { int8-verify: "on" }   # this model only; other exl3i options keep the server-wide value
+```
+
+Each option resolves to the first of: the model's own value, the server-wide value, the plugin's
+declared default (a plugin may declare `auto` as a value and decide what it means). `defaults:` takes
+no `plugin-options`; the top-level one is the level every model starts from. A model gets its own
+values: two models served by one process may set one plugin differently.
+
+`rad-info --plugins` lists every plugin with its options, their type, allowed values, default and a
+line of help. `radiance --config radiance.yaml --check` reads the plugins (without opening them)
+and refuses an unknown plugin, an unknown key or a value of the wrong type, naming the file and line
+and the closest known name; it then prints each model's resolved options and where each value came
+from. The same check runs before the server starts, on `POST /admin/reload`, and when a model's
+engine starts. A change to a model's options reloads that model, like any other change to its
+keys. A plugin that is installed but declines the machine (a library for another card) is accepted by the
+check and its options are ignored with a warning when the engine starts. A file that sets no plugin
+option reads no plugin.
 
 ---
 
@@ -171,7 +215,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 - **Disaggregated Prefill:** With spare cards, run two engines of the same container inside one fleet — one computing prompts (`handoff-pool-mib`) and one decoding (`prefill-model`), both with `prefix-cache-mib` set — to isolate decode latency from concurrent long-prompt prefills. Set `flex: {kv: {min-tokens: N}}` on both models to pre-back KV capacity and avoid on-demand growth during handoff ([`docs/DISAGG.md`](DISAGG.md)).
 - **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
 - **Multi-Card TP:** `tp: 2`, `3`, `4` and `8` are supported (see [`docs/TP3.md`](TP3.md) for arbitrary world sizes). `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
-- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`.
+- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`. `control-vector-file` names one model's exact GGUF instead of the file discovery finds (sidecar, model dir, `$RADIANCE_HOME/vectors`), so two models of one arch id can each carry their own.
 
 ---
 
@@ -196,6 +240,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 
 *(Chat, embeddings, images, models, rerank, audio and responses routes are also available without the `/v1` prefix.)*
 
+*Decision models answer by the container's `decision.type` (d1, clef, laya, mica, readout); the readout models (GLiDE and kin) are converted with `--arch readout --set decision.type=readout`, see [ARCHITECTURES.md](ARCHITECTURES.md#decision-readout-templates).*
+
 ### Quick Examples
 
 **Chat with thinking toggle and tool calls:**
@@ -207,6 +253,23 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   "max_tokens": 128
 }'
 ```
+
+**Reasoning effort bounds:**
+```yaml
+models:
+  qwen:
+    model: /models/qwen.rad
+    reasoning-effort-map: {minimal: low}
+    reasoning-effort-budgets:
+      low: {min-tokens: 64, max-tokens: 1024}
+      high: {min-tokens: 512, max-tokens: 8192}
+```
+
+The effort map is applied first, then the matching range becomes the request default. A request may
+override either bound with `"reasoning":{"min_tokens":128,"max_tokens":2048}`. The existing
+`thinking_token_budget`, `thinking_budget` and `reasoning_budget` request fields remain maximum-only
+aliases. `max_tokens: -1` means no thinking maximum. Radiance refuses a positive minimum when the
+request's total output allowance cannot also hold the reasoning close and an answer token.
 
 **Multimodal input** (images/video/audio must be `data:` URLs — remote URLs are refused to prevent SSRF):
 ```json
@@ -253,14 +316,14 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
 ## 5. Operations, Security & Troubleshooting
 
 - **Dashboard & Monitoring:** Open `http://localhost:8000/` for live VRAM, throughput, draft acceptance, queue depth and fleet state. Scrape `/metrics` with Prometheus (a Grafana dashboard is in `deploy/grafana/`).
-- **Security:** Set `server.api-key-env` before exposing the server beyond localhost. Admin routes (`/diagnostics`, `/admin/*`, LoRA load/unload, session delete) require loopback or an authenticated API key. `server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true` lifts the loopback requirement for a keyless server on a trusted LAN only: every route is then open to anyone who can reach the port (foreign-`Origin` requests are still refused); it must never face the internet.
+- **Security:** Set `server.api-key-env` before exposing the server beyond localhost. Admin routes (`/diagnostics`, `/admin/*`, LoRA load/unload, session delete) require loopback or an authenticated API key. `server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true` lifts the loopback requirement for read-only dashboard and status routes (`GET`/`HEAD`) on a trusted LAN only — mutating admin routes (`POST`/`DELETE`) still require loopback or an API key, and foreign-`Origin` requests are refused; it must never face the internet.
 - **Environment Variables:**
   - `RADIANCE_HOME`: colon-separated plugin search directories.
   - `RADIANCE_KERNELS`: comma/colon-separated kernel library precedence (overridden by `server.kernels`).
   - `RADIANCE_API_KEY` (or whatever `server.api-key-env` names): server auth token.
   - `RADIANCE_REL_COMPACT_MIN`: minimum sequence length for Inkling 2 relative-attention compaction.
   - `R4D_ATTN_GQ_CHAIN`: `1` enables chained launches for gated decode attention at Flash-Next's four-rank geometry (`attn_decode_gq_`/`ghq_h256_gqa6_bs4_*`) and for its two-rank sparse int8 form (`attn_decode_ghq_h256_gqa12_i8`, at decode heights); byte-identical to plain launches (read once per process; unset uses plain launches).
-  - `RADIANCE_DS41_CHAIN`: `1` enables chained launches for DeepSeek V4.1's decode rows (the GGML-coded linears, lm_head and embedding, a layer's elementwise and mHC rows, the scored router, the sparse attention and its indexer, the three-rank one-shot all-reduce; not the routed experts); byte-identical to plain launches (read once per process; unset uses plain launches).
+  - `RADIANCE_DS41_CHAIN`: `1` enables chained launches for DeepSeek V4.1's decode rows (the GGML-coded linears, lm_head, embedding, routed experts up to 4 tokens, small-form `moe_scatter`, `swiglu_clamped`, a layer's elementwise and mHC rows, the scored router, the sparse attention and its indexer, and the three-rank one-shot all-reduce); byte-identical to plain launches (read once per process; unset uses plain launches).
   - `RADIANCE_R4D_CHAIN_SKIP`: comma-separated libr4d row names kept plain for one run, to measure a row's chained form against its plain one without a rebuild.
   - `RADIANCE_DS41_STEP_TRIM`: bit mask of DeepSeek V4.1 step trims, none of which changes an output byte: `1` runs the shared expert's gate_up under the router's projection at decode, `2` has each layer's router write its own row of the routing table (not with the drafter), `4` fills the shared arm's ones plane once a step instead of once a layer. Unset or `0` keeps the stock op program.
   - `RADIANCE_DS41_AR_PCN3`: `1` fuses the all-reduce into `mhc_post_collapse_rmsnorm` at three ranks too (exact wire only; four ranks always fuse); byte-identical to the separate all-reduce.

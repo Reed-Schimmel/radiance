@@ -87,7 +87,7 @@ static std::vector<float> flow_sigmas(const RadVideoGenDecl& d, int32_t n, int64
         const float e = (float)std::exp(mu);
         for (float& v : s) v = e / (e + (1.0f / v - 1.0f));
     }
-    if (d.shift_terminal > 0.0) {
+    if (d.shift_terminal > 0.0 && d.shift_terminal < 1.0 && !s.empty() && s.back() < 1.0f) {
         const float sf = (1.0f - s.back()) / (float)(1.0 - d.shift_terminal);
         for (float& v : s) v = 1.0f - (1.0f - v) / sf;
     }

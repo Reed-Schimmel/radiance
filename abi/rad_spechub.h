@@ -348,6 +348,8 @@ static inline RAD_SPECHUB_HD int32_t rad_dflash_couple_step(
     s->count = 0;
     s->nkids = 0;   /* a walk's position is one draw: the chain's wire */
     s->scheme = 0;
+    s->blk = 0;
+    s->pad_ = 0;
     for (int i = 0; i < 8; ++i) { s->ids[i] = -1; s->q[i] = 0; }
     if (d.mode != 1) {
         s->status = 0;

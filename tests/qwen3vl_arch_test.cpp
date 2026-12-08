@@ -155,4 +155,28 @@ TEST(qwen3vl_sizing_does_not_replace_the_serving_tower_or_decoder_handles) {
     CHECK(!c.issues.empty());
 }
 
+TEST(qwen3vl_probe_reports_enc_merge_and_guards_overflow) {
+    MetaKV mk(model_meta());
+    RadArchProbe p{};
+    CHECK_EQ(qwen3vl::probe(mk.meta(), &p), (int)RAD_OK);
+    CHECK_EQ(p.enc_merge, (int64_t)4);
+
+    mk.set("vision_config.spatial_merge_size", "3");
+    RadArchProbe p3{};
+    CHECK_EQ(qwen3vl::probe(mk.meta(), &p3), (int)RAD_OK);
+    CHECK_EQ(p3.enc_merge, (int64_t)9);
+
+    for (const char* bad : { "0", "-2", "3037000500", "9223372036854775807" }) {
+        mk.set("vision_config.spatial_merge_size", bad);
+        RadArchProbe po{};
+        CHECK_EQ(qwen3vl::probe(mk.meta(), &po), (int)RAD_OK);
+        CHECK_EQ(po.enc_merge, (int64_t)0);
+    }
+
+    mk.set("vision_config.spatial_merge_size", "2").drop("vision_config.depth");
+    RadArchProbe no_vis{};
+    CHECK_EQ(qwen3vl::probe(mk.meta(), &no_vis), (int)RAD_OK);
+    CHECK_EQ(no_vis.enc_merge, (int64_t)0);
+}
+
 RAD_TEST_MAIN()

@@ -407,7 +407,22 @@ static inline long long gen_rows_pitch(const RadTensor* t, long long n, long lon
     if (t->rank == 1) return n;
     if (t->shape[t->rank - 1] == n) {
         if (t->stride[t->rank - 1] != 1) return -1;
-        return t->rank >= 2 ? t->stride[t->rank - 2] : n;
+        if (t->rank == 2) return t->stride[0];
+        /* For rank >= 3, rows are folded over dims [0 .. rank-2]; outer strides must be uniform
+         * with respect to the row pitch stride[rank-2]. */
+        long long pitch = t->stride[t->rank - 2];
+        if (t->shape[t->rank - 2] == 1) {
+            /* Find the innermost non-unit outer dim for the row stride. */
+            for (int i = (int)t->rank - 3; i >= 0; --i) {
+                if (t->shape[i] != 1) { pitch = t->stride[i]; break; }
+            }
+        }
+        long long acc = pitch;
+        for (int i = (int)t->rank - 2; i >= 0; --i) {
+            if (t->shape[i] != 1 && t->stride[i] != acc) return -1;
+            acc *= t->shape[i];
+        }
+        return pitch;
     }
     if (rad_tensor_is_contiguous(t)) return n;
     long long trail = 1;

@@ -65,6 +65,32 @@ build/bin/rad-convert "$CHECKPOINT" --reuse qwen4-35b-a3b-iq8r.rad \
 
 A pre-built container is published at [StillDeadcode/qwen4-35b-a3b-iq8r-rtn](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn).
 
+## Self-calibrated IQ5R & IQ6R with a BF16 PLE table
+
+[IQ5R](../data/recipes/qwen4-35b-a3b-iq5r-df2.recipe) and [IQ6R](../data/recipes/qwen4-35b-a3b-iq6r-df2.recipe)
+quantise the routed experts as 5- or 6-bit trellis codes (GPTQ with one Gram a down-projection expert).
+They keep the PLE n-gram table, router and hyper-connections in BF16, and bundle the DFlash2 drafter.
+The Grams were recorded on the BF16 model over its own replies to public prompts, and are published at
+[gostar77/qwen4-35b-a3b-hessians](https://huggingface.co/gostar77/qwen4-35b-a3b-hessians). IQ6R also
+keeps 38 high-energy experts in BF16. Built containers:
+[gostar77/qwen4-35b-a3b-iq5r-df2](https://huggingface.co/gostar77/qwen4-35b-a3b-iq5r-df2) (63.31 GiB) and
+[gostar77/qwen4-35b-a3b-iq6r-df2](https://huggingface.co/gostar77/qwen4-35b-a3b-iq6r-df2) (67.19 GiB).
+
+The measurements below are KL against the BF16 container on 223 held-out documents (651,762
+positions, radiance 2.6.0). "Stable" positions are those the int8-KV control moves by less than 0.01.
+
+| Candidate | Mean KL | Median KL | Top-1 | Stable-position mean KL |
+|---|---:|---:|---:|---:|
+| IQ6R | 0.1566 | 0.00403 | 91.15 % | 0.01386 |
+| IQ5R | 0.1648 | 0.00470 | 90.75 % | 0.01495 |
+| IQ8R (data-free) | 0.1689 | 0.00448 | 90.77 % | 0.01443 |
+| BF16 weights, int8 KV | 0.1366 | 0.00309 | 91.95 % | 0.00146 |
+
+Over long sequences the model amplifies any perturbation. BF16 weights with only the KV cache in int8
+already reach a mean KL of 0.137, so compare quants by median, tail, top-1 or stable-position KL
+rather than mean KL alone. Measured per band of four layers, expert sensitivity differs by less than
+4×, so uniform widths beat whole-bit mixed allocations at the same size.
+
 ## Calibrated community builds
 
 GPTQ-calibrated containers built with this pipeline, with the MTP block and vision encoder kept:

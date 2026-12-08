@@ -797,6 +797,17 @@ void draw_plane(const RadEncoding& e, const RadEncPlane& p, int64_t rows, int64_
     const bool minifloat = p.dtype == RAD_FP4E2M1 || p.dtype == RAD_FP6E2M3 ||
                            p.dtype == RAD_FP6E3M2;
     if (ints || minifloat) {
+        if (!std::strcmp(p.role, "trellis.mad") && p.dtype == RAD_U32 && rows * cols >= 2) {
+            /* tcq_code=mad constants (A, B): odd 24-bit multiplier and 32-bit offset so the
+             * derived trellis table covers the full [-126, 126] range. */
+            for (int64_t r = 0; r < rows; ++r)
+                for (int64_t j = 0; j < cols; ++j) {
+                    uint32_t v = (uint32_t)rad_splitmix(s);
+                    if (r == 0 && j == 0) v |= 1u;
+                    std::memcpy(out + r * rb + j * 4, &v, 4);
+                }
+            return;
+        }
         /* Every bit pattern is a value, so draw uniformly over patterns, except codebook codes
          * (kept inside the codebook) and wide integers (capped at 12 bits so a reference's sums
          * stay exact in f32). The sub-byte floats have no infinity or NaN, so their patterns are
@@ -805,13 +816,17 @@ void draw_plane(const RadEncoding& e, const RadEncPlane& p, int64_t rows, int64_
         uint64_t range = bits >= 16 ? 1u << 12 : 1ull << bits;
         const int64_t entries = codes ? codebook_entries(e) : 0;
         if (entries > 0 && (uint64_t)entries < range) range = (uint64_t)entries;
+        /* IQR trellis and grid tables forbid int8_t(-128) (kernelcommon/rad_iqr_layout.h). */
+        const bool sym_i8 = p.dtype == RAD_I8 &&
+                            (!std::strcmp(p.role, "trellis") || !std::strcmp(p.role, "grid"));
         for (int64_t r = 0; r < rows; ++r)
             for (int64_t j = 0; j < cols; ++j) {
                 uint32_t c = (uint32_t)(rad_splitmix(s) % range);
                 if (pb || minifloat) { rad_store_bits(out + r * rb, bits, j, c); continue; }
                 const bool neg = (p.dtype == RAD_I8 || p.dtype == RAD_I16 || p.dtype == RAD_I32);
-                const float v = neg ? (float)((int64_t)c - (int64_t)(range / 2)) : (float)c;
-                rad_store_f32(out + r * rb, p.dtype, j, v);
+                int64_t iv = neg ? (int64_t)c - (int64_t)(range / 2) : (int64_t)c;
+                if (sym_i8 && iv < -127) iv = -127;
+                rad_store_f32(out + r * rb, p.dtype, j, (float)iv);
             }
         return;
     }
@@ -843,6 +858,7 @@ void draw_plane(const RadEncoding& e, const RadEncPlane& p, int64_t rows, int64_
 
 void kf_draw_planes(const KfOperand& d, uint64_t seed, std::vector<std::vector<uint8_t>>* out) {
     out->assign(d.sel.size(), {});
+    int trellis_idx = -1, mad_idx = -1;
     for (size_t k = 0; k < d.sel.size(); ++k) {
         const RadEncPlane& p = d.enc.plane[d.sel[k]];
         const int64_t rows = d.sel_rows[k], cols = d.sel_cols[k];
@@ -851,6 +867,31 @@ void kf_draw_planes(const KfOperand& d, uint64_t seed, std::vector<std::vector<u
         b.assign((size_t)(rows * rb), 0);
         uint64_t ps = seed ^ (0xA24BAED4963EE407ull * (uint64_t)(d.sel[k] + 1));
         draw_plane(d.enc, p, rows, cols, rb, rad_splitmix(ps), b.data());
+        if (!std::strcmp(p.role, "trellis")) trellis_idx = (int)k;
+        else if (!std::strcmp(p.role, "trellis.mad")) mad_idx = (int)k;
+    }
+    /* tcq_code=mad stores the trellis value table beside the two constants (A, B) that generate
+     * it, and IQR layout validation (kernelcommon/rad_iqr_layout.h) refuses any pair where
+     * trellis[st] != mad_value(st, A, B). Derive trellis from the drawn trellis.mad constants so
+     * synthetic fixtures pass layout validation and agree with the in-kernel MAD decode. */
+    if (trellis_idx >= 0 && mad_idx >= 0) {
+        const RadEncPlane& tp = d.enc.plane[d.sel[(size_t)trellis_idx]];
+        const RadEncPlane& mp = d.enc.plane[d.sel[(size_t)mad_idx]];
+        const int64_t n_st = d.sel_rows[(size_t)trellis_idx] * d.sel_cols[(size_t)trellis_idx];
+        const int64_t n_ab = d.sel_rows[(size_t)mad_idx] * d.sel_cols[(size_t)mad_idx];
+        if (tp.dtype == RAD_I8 && mp.dtype == RAD_U32 && n_ab >= 2 &&
+            (*out)[(size_t)mad_idx].size() >= 8 &&
+            (*out)[(size_t)trellis_idx].size() >= (size_t)n_st) {
+            uint32_t ab[2];
+            std::memcpy(ab, (*out)[(size_t)mad_idx].data(), 8);
+            int8_t* t = reinterpret_cast<int8_t*>((*out)[(size_t)trellis_idx].data());
+            for (int64_t st = 0; st < n_st; ++st) {
+                const uint32_t h =
+                    (((uint32_t)st & 0xFFFFFFu) * (ab[0] & 0xFFFFFFu) + ab[1]) & 0x3F3F3F3Fu;
+                t[st] = (int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) +
+                                       (h >> 24)) - 126);
+            }
+        }
     }
 }
 

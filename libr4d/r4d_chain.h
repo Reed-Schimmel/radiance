@@ -78,12 +78,21 @@ __device__ __forceinline__ const R4dChainRec* r4d_chain_rec() {
 #ifndef R4D_CHAIN_SLOW
 #define R4D_CHAIN_SLOW 16
 #endif
-// The acquire behind a chained wait: the vector caches by the fence, the scalar data cache by
-// hand, which the fence leaves (see the head of this file). Every wave, for the compute unit it
-// runs on.
+/* The acquire behind a chained wait: the vector caches by the fence, the scalar data cache by
+ * hand, which the fence leaves (see the head of this file). Every wave, for the compute unit it
+ * runs on. The compiler does not track inline-asm s_dcache_inv as an SMEM op and inserts no wait
+ * before later scalar loads, so drain kmcnt explicitly before any scalar load runs. */
 __device__ __forceinline__ void r4d_chain_acquire(bool scalar = true) {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    if (scalar) asm volatile("s_dcache_inv" ::: "memory");
+    if (scalar) {
+#if defined(__GFX12__)
+        asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+        asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+        asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
+    }
 }
 
 #ifndef R4D_CHAIN_TINY

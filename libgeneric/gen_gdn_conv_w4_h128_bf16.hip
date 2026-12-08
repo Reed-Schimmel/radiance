@@ -146,10 +146,11 @@ void gen_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
     bs[c] = bias ? bf2f(bias[d0 + c]) : 0.0f;
   }
 
+  const int slot = cache_idx ? cache_idx[(size_t)n * ci_stride] : -1;
   float win[CP_W][CP_DPL];
   {
-    const bool init = first && gen_has_init(has_init, hi_i32, n);
-    const unsigned short* sp = init ? (cstate + (size_t)cache_idx[(size_t)n * ci_stride] * cs_seq
+    const bool init = first && slot >= 0 && gen_has_init(has_init, hi_i32, n);
+    const unsigned short* sp = init ? (cstate + (size_t)slot * cs_seq
                                        + (size_t)d0 * cs_dim) : nullptr;
 #pragma unroll
     for (int i = 0; i < CP_ST; ++i) {
@@ -164,8 +165,8 @@ void gen_gdn_conv_prep_kernel(const unsigned short* __restrict__ x, long xpitch,
     }
   }
 
-  if (first && cache_idx) {
-    unsigned short* sp = cstate + (size_t)cache_idx[(size_t)n * ci_stride] * cs_seq
+  if (first && slot >= 0) {
+    unsigned short* sp = cstate + (size_t)slot * cs_seq
                        + (size_t)d0 * cs_dim;
     const bool init = gen_has_init(has_init, hi_i32, n);
 #pragma unroll
@@ -282,6 +283,7 @@ void gen_gdn_conv_update_kernel(const unsigned short* __restrict__ x, long xpitc
   if (slot < 0) return;
 
   const int off = naccept ? (naccept[n] - 1) : 0;
+  if (off < 0 || off + CP_ST > state_len_max || slen > maxq) return;
   const int slen_eff = state_len_max - (maxq - slen);
 
   const int unit = blockIdx.y * HPB + warp;

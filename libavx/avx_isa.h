@@ -70,7 +70,10 @@ int         avx_par_force(int threads);
 #define AVX_OP_LIST(X)                                                                            \
     /* ---- elementwise and norms */                                                              \
     X(rmsnorm)              X(rmsnorm_p)            X(rmsnorm_add)          X(hc_enter)           \
-    X(hc_read)              X(hc_write)             X(hc_project)           X(mtp_enter)          \
+    X(hc_read)              X(hc_write)             X(hc_write_read)        X(hc_project)           \
+    X(mtp_enter)                                                                                  \
+    X(hc_cast_route)        X(hc_cast_add)          X(hc_token_gate_eval)   X(hc_token_gate_pid)  \
+    X(hc_token_gate_add)    X(hc_cast_tgate_add)                                                  \
     X(raon_mhc_route)       X(raon_mhc_agg)         X(raon_mhc_mix)                               \
     X(layernorm)            X(mhc_pre)              X(mhc_post)             X(mhc_contract)       \
     X(kda_update)           X(mhc_pre_partial)      X(mhc_pre_finish)       X(mhc_head)           \
@@ -156,6 +159,9 @@ int         avx_par_force(int threads);
     X(d2s_add)              X(s2d_avg_add)          X(to_rgba8)             X(gelu_tanh)          \
     X(scatter_add_rows)     X(attn_prefix_self)     X(kd_input)             X(kd_step)            \
     X(gelu_quick)           X(im2col_nhwc)                                                        \
+    /* ---- the upscalers */                                                                      \
+    X(add_scaled)           X(pixel_unshuffle)      X(pixel_shuffle)        X(conv2d_dw)          \
+    X(attn_swin)            X(attn_xca_map)         X(attn_xca_apply)       X(gate_mix)           \
     /* ---- video generation */                                                                   \
     X(rms_mod)              X(rms_mod_had_quant_i8g) X(flow_x0_step)        X(patch_unfold)       \
     X(vtile_gather)         X(vtile_stitch)         X(grid_pos3)            X(vsa_select)         \
@@ -184,7 +190,8 @@ int         avx_par_force(int threads);
     X(sample_merge_topk)    X(sample_mask)          X(sample_pick)          X(sample_argmax)      \
     X(sample_ngram_ban)     X(sample_logprobs)      X(dflash_select)        X(dflash_conv)          \
     X(dflash_tree)          X(attn_paged_tree)      X(attn_paged_anchor_window)                   \
-    X(dflash_markov_greedy) X(dflash_markov_greedy_f32)
+    X(dflash_markov_greedy) X(dflash_markov_greedy_f32) \
+    X(attn_kv_sink) X(dfly_sel) X(dsa_query_i8) X(engram_gate) X(engram_gate_ihc_attn) X(engram_ids) X(engram_ids_multi) X(engram_norm) X(gate_mul) X(grid_embed_sf) X(idx_pool_gated) X(idx_pool_gated_fp8) X(idx_pool_gated_i8) X(idx_score) X(ihc_post) X(ihc_pre) X(mla_attn_paged_sink) X(mla_attn_sel_sink) X(mla_expand_gate) X(mla_expand_gate_had_quant_i8g) X(mla_kv_split) X(mla_project_kv) X(rmsnorm_ihc_junction) X(swiglu_clamped_had_quant_i8g)
 
 /* One ISA level's table: one member per op, in AVX_OP_LIST order. A missing definition is a link
  * error from that level's avx_table.cpp object. */

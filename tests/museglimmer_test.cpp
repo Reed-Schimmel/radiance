@@ -1847,8 +1847,11 @@ TEST(muse_dflash2_serves_a_rotated_iqr_drafter) {
 
     auto v = run_draft_step(b, 1, 0, 1);
     for (const auto& pass : v) CHECK(pass->step_fail.empty());
-    CHECK_EQ(count_issued(issued_ops(b, *v[1]), "had_quant_act_i8g"), 2);
-    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "had_quant_act_i8g"), 6);
+    CHECK_EQ(count_issued(issued_ops(b, *v[1]), "had_quant_act_i8g") +
+             count_issued(issued_ops(b, *v[1]), "rmsnorm_had_quant_i8g"), 2);
+    CHECK_EQ(count_issued(issued_ops(b, *v[2]), "had_quant_act_i8g") +
+             count_issued(issued_ops(b, *v[2]), "rmsnorm_had_quant_i8g") +
+             count_issued(issued_ops(b, *v[2]), "dflash_conv_had_quant_i8g"), 6);
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gated_had_quant_i8g"), 2);
     CHECK_EQ(count_issued(issued_ops(b, *v[2]), "gemm_nt_q"), 12);
 

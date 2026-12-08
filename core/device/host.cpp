@@ -16,14 +16,15 @@
 #include "cvt.h"
 #include "../rad_internal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
-#include <set>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -860,23 +861,89 @@ void* h_vmem_reserve(int64_t bytes, int64_t align) {
     return base;
 }
 
+/* Ranges backed as host memory (h_vmem_commit_host): disjoint [lo, hi) intervals not counted
+ * as the device's. */
+std::mutex                       g_hostkind_mu;
+std::map<uintptr_t, uintptr_t>   g_hostkind;
+
+void hostkind_insert_locked(uintptr_t lo, uintptr_t hi) {
+    if (lo >= hi) return;
+    auto it = g_hostkind.upper_bound(lo);
+    if (it != g_hostkind.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second >= lo) it = prev;
+    }
+    while (it != g_hostkind.end() && it->first <= hi) {
+        lo = std::min(lo, it->first);
+        hi = std::max(hi, it->second);
+        it = g_hostkind.erase(it);
+    }
+    g_hostkind.emplace(lo, hi);
+}
+
+int64_t hostkind_remove_locked(uintptr_t lo, uintptr_t hi) {
+    if (lo >= hi) return 0;
+    int64_t removed = 0;
+    auto it = g_hostkind.upper_bound(lo);
+    if (it != g_hostkind.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second > lo) it = prev;
+    }
+    while (it != g_hostkind.end() && it->first < hi) {
+        const uintptr_t ilo = it->first, ihi = it->second;
+        const uintptr_t olo = std::max(lo, ilo), ohi = std::min(hi, ihi);
+        if (olo < ohi) removed += (int64_t)(ohi - olo);
+        it = g_hostkind.erase(it);
+        if (ilo < lo) g_hostkind.emplace(ilo, lo);
+        if (ihi > hi) g_hostkind.emplace(hi, ihi);
+    }
+    return removed;
+}
+
+void hostkind_collect_locked(uintptr_t lo, uintptr_t hi,
+                             std::vector<std::pair<uintptr_t, uintptr_t>>& rel) {
+    auto it = g_hostkind.upper_bound(lo);
+    if (it != g_hostkind.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second > lo) it = prev;
+    }
+    for (; it != g_hostkind.end() && it->first < hi; ++it) {
+        const uintptr_t olo = std::max(lo, it->first), ohi = std::min(hi, it->second);
+        if (olo < ohi) rel.emplace_back(olo - lo, ohi - lo);
+    }
+}
+
+void hostkind_insert(uintptr_t lo, uintptr_t hi) {
+    std::lock_guard<std::mutex> lk(g_hostkind_mu);
+    hostkind_insert_locked(lo, hi);
+}
+
+int64_t hostkind_remove(uintptr_t lo, uintptr_t hi) {
+    std::lock_guard<std::mutex> lk(g_hostkind_mu);
+    return hostkind_remove_locked(lo, hi);
+}
+
 void h_vmem_release(void* base, int64_t bytes) {
     if (!base || bytes <= 0) return;
     {
         std::lock_guard<std::mutex> lk(g_vres_mu);
         g_vres.erase((const char*)base);
     }
+    if ((uintptr_t)base <= UINTPTR_MAX - (uintptr_t)bytes)
+        (void)hostkind_remove((uintptr_t)base, (uintptr_t)base + (uintptr_t)bytes);
     ::munmap(base, (size_t)bytes);
 }
 
 int h_vmem_commit(void* addr, int64_t bytes) {
-    if (!addr || bytes <= 0) return RAD_E_INVAL;
+    if (!addr || bytes <= 0 || (uintptr_t)addr > UINTPTR_MAX - (uintptr_t)bytes) return RAD_E_INVAL;
     void* p = ::mmap(addr, (size_t)bytes, PROT_READ | PROT_WRITE,
                      MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != addr) {
         device_set_error("vmem_commit(%p, %lld): mmap failed", addr, (long long)bytes);
         return RAD_E_NOMEM;
     }
+    const uintptr_t lo = (uintptr_t)addr;
+    (void)hostkind_remove(lo, lo + (uintptr_t)bytes);
     g_used[vmem_device_of(addr)].fetch_add(bytes, std::memory_order_relaxed);
     return RAD_OK;
 }
@@ -887,18 +954,8 @@ int h_vmem_commit_units(void* addr, int64_t bytes, int64_t unit) {
     return h_vmem_commit(addr, bytes);
 }
 
-/* Ranges backed as host memory (h_vmem_commit_host): not counted as the device's. */
-std::mutex             g_hostkind_mu;
-std::set<const char*>  g_hostkind;
-
-bool take_hostkind(const void* addr) {
-    std::lock_guard<std::mutex> lk(g_hostkind_mu);
-    return g_hostkind.erase((const char*)addr) > 0;
-}
-
 int h_vmem_decommit(void* addr, int64_t bytes) {
-    if (!addr || bytes <= 0) return RAD_E_INVAL;
-    const bool host = take_hostkind(addr);
+    if (!addr || bytes <= 0 || (uintptr_t)addr > UINTPTR_MAX - (uintptr_t)bytes) return RAD_E_INVAL;
     /* MAP_FIXED rather than munmap: a hole in the reservation could be handed to an unrelated
      * mmap. */
     void* p = ::mmap(addr, (size_t)bytes, PROT_NONE,
@@ -907,40 +964,55 @@ int h_vmem_decommit(void* addr, int64_t bytes) {
         device_set_error("vmem_decommit(%p, %lld): mmap failed", addr, (long long)bytes);
         return RAD_E_INVAL;
     }
-    if (!host) g_used[vmem_device_of(addr)].fetch_sub(bytes, std::memory_order_relaxed);
+    const uintptr_t lo = (uintptr_t)addr;
+    const int64_t host_bytes = hostkind_remove(lo, lo + (uintptr_t)bytes);
+    const int64_t dev_bytes = bytes - host_bytes;
+    if (dev_bytes > 0) g_used[vmem_device_of(addr)].fetch_sub(dev_bytes, std::memory_order_relaxed);
     return RAD_OK;
 }
 
 /* Host memory is all there is here: the same pages as a commit, not charged to the device. */
 int h_vmem_commit_host(void* addr, int64_t bytes) {
-    if (!addr || bytes <= 0) return RAD_E_INVAL;
+    if (!addr || bytes <= 0 || (uintptr_t)addr > UINTPTR_MAX - (uintptr_t)bytes) return RAD_E_INVAL;
     void* p = ::mmap(addr, (size_t)bytes, PROT_READ | PROT_WRITE,
                      MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != addr) {
         device_set_error("vmem_commit_host(%p, %lld): mmap failed", addr, (long long)bytes);
         return RAD_E_NOMEM;
     }
-    std::lock_guard<std::mutex> lk(g_hostkind_mu);
-    g_hostkind.insert((const char*)addr);
+    const uintptr_t lo = (uintptr_t)addr;
+    hostkind_insert(lo, lo + (uintptr_t)bytes);
     return RAD_OK;
 }
 
 /* The pages move with mremap, through a spare range, so each keeps its bytes and its kind. */
 int h_vmem_swap(void* a, void* b, int64_t bytes) {
     if (!a || !b || bytes <= 0) return RAD_E_INVAL;
+    const uintptr_t ua = (uintptr_t)a, ub = (uintptr_t)b, un = (uintptr_t)bytes;
+    if (ua > UINTPTR_MAX - un || ub > UINTPTR_MAX - un) return RAD_E_INVAL;
+    if (ua == ub) return RAD_OK;
+    if (!(ua + un <= ub || ub + un <= ua)) {
+        device_set_error("vmem_swap(%p, %p, %lld): overlapping ranges", a, b, (long long)bytes);
+        return RAD_E_INVAL;
+    }
     const size_t n = (size_t)bytes;
     void* t = ::mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (t == MAP_FAILED) return RAD_E_NOMEM;
     if (::mremap(a, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, t) != t ||
         ::mremap(b, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, a) != a ||
         ::mremap(t, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, b) != b) {
+        ::munmap(t, n);
         device_set_error("vmem_swap(%p, %p, %lld): mremap failed", a, b, (long long)bytes);
         return RAD_E_INVAL;
     }
     std::lock_guard<std::mutex> lk(g_hostkind_mu);
-    const bool ha = g_hostkind.erase((const char*)a) > 0, hb = g_hostkind.erase((const char*)b) > 0;
-    if (hb) g_hostkind.insert((const char*)a);
-    if (ha) g_hostkind.insert((const char*)b);
+    std::vector<std::pair<uintptr_t, uintptr_t>> ra, rb;
+    hostkind_collect_locked(ua, ua + un, ra);
+    hostkind_collect_locked(ub, ub + un, rb);
+    (void)hostkind_remove_locked(ua, ua + un);
+    (void)hostkind_remove_locked(ub, ub + un);
+    for (const auto& r : ra) hostkind_insert_locked(ub + r.first, ub + r.second);
+    for (const auto& r : rb) hostkind_insert_locked(ua + r.first, ua + r.second);
     return RAD_OK;
 }
 

@@ -641,7 +641,7 @@ __global__ void kv_store_fp8_kernel(
     const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
     const int32_t* __restrict__ slot_mapping, uint8_t* __restrict__ kv_cache,
     uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t n_blocks,
-    uint32_t k_ld, uint32_t v_ld) {
+    uint32_t k_ld, uint32_t v_ld, float inv_ks, float inv_vs) {
     const uint32_t t = blockIdx.x;
     const int32_t slot = slot_mapping[t];
     if (slot < 0) return;
@@ -655,8 +655,8 @@ __global__ void kv_store_fp8_kernel(
         const uint32_t h = idx / head_dim;
         const uint32_t d = idx - h * head_dim;
         const size_t base = (((size_t)block * kv_heads + h) * block_size + off) * (2u * head_dim);
-        kv_cache[base + d]            = gen_f32_to_e4m3(gen_bf2f(kr[idx]));
-        kv_cache[base + head_dim + d] = gen_f32_to_e4m3(gen_bf2f(vr[idx]));
+        kv_cache[base + d]            = gen_f32_to_e4m3(gen_bf2f(kr[idx]) * inv_ks);
+        kv_cache[base + head_dim + d] = gen_f32_to_e4m3(gen_bf2f(vr[idx]) * inv_vs);
     }
 }
 
@@ -674,13 +674,22 @@ extern "C" int gen_rad_kv_store(const RadArgs* a, RadStream s) {
                         (uint32_t)g.n_blocks, (uint32_t)k_ld, (uint32_t)v_ld);
     }
     if (g.kv->dtype == RAD_F8E4M3) {
+        const double ks = gen_getf(a, "k_scale", 1.0);
+        const double vs = gen_getf(a, "v_scale", 1.0);
+        if (!(ks > 0.0) || !(vs > 0.0) || !std::isfinite(ks) || !std::isfinite(vs))
+            return GEN_NO(RAD_E_INVAL);
+        const float inv_ks = (float)(1.0 / ks);
+        const float inv_vs = (float)(1.0 / vs);
+        if (!std::isfinite(inv_ks) || !std::isfinite(inv_vs))
+            return GEN_NO(RAD_E_INVAL);
         const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
         const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
         return GEN_EMIT(s, kv_store_fp8_kernel, dim3((uint32_t)g.T), dim3(kThreads), 0,
                         (const uint16_t*)gen_addr(g.k), (const uint16_t*)gen_addr(g.v),
                         (const int32_t*)gen_addr(g.sm), (uint8_t*)gen_addr(g.kv),
                         (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
-                        (uint32_t)g.n_blocks, (uint32_t)k_ld, (uint32_t)v_ld);
+                        (uint32_t)g.n_blocks, (uint32_t)k_ld, (uint32_t)v_ld,
+                        inv_ks, inv_vs);
     }
     GEN_NEED(dt_bf16(g.kv));
 

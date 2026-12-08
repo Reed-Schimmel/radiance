@@ -113,11 +113,13 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
     fixed_  = prog.gen_str.sigmas;
     kv_     = kv;
     table_  = DiscreteTable{};
-    if (decl_.cond_opts & ~(uint32_t)(RAD_GEN_COND_REBALANCE | RAD_GEN_COND_REBALANCE_PRESET)) {
+    if (decl_.cond_opts & ~(uint32_t)(RAD_GEN_COND_REBALANCE | RAD_GEN_COND_INPAINT |
+                                      RAD_GEN_COND_REBALANCE_PRESET)) {
         RAD_ERR("image generator: '%s' declares conditioning options 0x%x, and this engine knows "
-                "only RAD_GEN_COND_REBALANCE (0x%x) and its preset (0x%x)",
+                "only RAD_GEN_COND_REBALANCE (0x%x), RAD_GEN_COND_INPAINT (0x%x) and the rebalance "
+                "preset (0x%x)",
                 decl_.name ? decl_.name : "", (unsigned)decl_.cond_opts, (unsigned)RAD_GEN_COND_REBALANCE,
-                (unsigned)RAD_GEN_COND_REBALANCE_PRESET);
+                (unsigned)RAD_GEN_COND_INPAINT, (unsigned)RAD_GEN_COND_REBALANCE_PRESET);
         return RAD_E_UNSUPPORTED;
     }
     if (discrete()) {
@@ -222,14 +224,19 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         return no("the outfill reference does not fit its destination");
     int64_t ref_tok_sum = 0;
     int64_t px = 0;
+    const int64_t max_ref_tok = ref_tokens_max(d);
     for (const Pixels& p : r->refs) {
+        const int64_t ref_tok = (p.w > 0 && p.h > 0)
+                                    ? (int64_t)(p.w / d.latent_scale) * (p.h / d.latent_scale)
+                                    : 0;
         if (grounded_joint_ &&
             (p.w <= 0 || p.h <= 0 || p.w % d.latent_scale || p.h % d.latent_scale ||
              (d.vit_ref_area <= 0 && (p.w > r->width || p.h > r->height)) ||
+             (d.vit_ref_area > 0 && ref_tok > max_ref_tok) ||
              (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels))
             return no("the reference picture does not fit the latent grid");
         px += (int64_t)p.w * p.h;
-        ref_tok_sum += (int64_t)(p.w / d.latent_scale) * (p.h / d.latent_scale);
+        ref_tok_sum += ref_tok;
     }
     for (const Branch* b : { &r->pos, &r->neg }) {
         if (b == &r->neg && !r->has_neg) continue;
@@ -239,9 +246,12 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                       std::to_string(d.aux_max_tokens));
         if (grounded_joint_) {
             const int64_t txt_tok = (int64_t)b->tokens.size() - b->n_drop;
+            const int64_t txt_cap = decl_.cond_rows -
+                                    decl_.max_refs * (d.vit_ref_area > 0 ? max_ref_tok : decl_.max_tokens);
             const bool over = d.vit_ref_area > 0
-                                  ? (txt_tok + ref_tok_sum > decl_.cond_rows)
-                                  : (txt_tok > decl_.cond_rows - decl_.max_refs * decl_.max_tokens);
+                                  ? (txt_tok <= 0 || txt_tok + ref_tok_sum > decl_.cond_rows ||
+                                     (txt_cap > 0 && txt_tok > txt_cap))
+                                  : (txt_tok > txt_cap);
             if (over) return no("the prompt with its pictures exceeds the conditioning token limit");
         }
         if ((int64_t)b->tokens.size() > max_tok_)
@@ -266,7 +276,7 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                        r->scheduler >= RAD_GEN_SCHED_COUNT))
         return no("the sampler or scheduler is not one this model serves");
     if ((uint32_t)r->cond_opts & ~decl_.cond_opts)
-        return no("a conditioning option (rebalance) this model does not serve");
+        return no("a conditioning option (rebalance or a mask) this model does not serve");
     r->ticket->t_submit_ns = (int64_t)rad_mono_ns();
     auto j = std::make_unique<Job>();
     j->n_branch = nb;
@@ -336,6 +346,7 @@ int Driver::admit_locked() {
             }
         }
         bool ok = true;
+        bool waiting_for_fleet = false;
         for (int b = 0; b < j.n_branch && ok && !joint(); ++b) {
             Cond& c = j.cond[b];
             if (c.have_kv) continue;
@@ -347,9 +358,10 @@ int Driver::admit_locked() {
             }
             c.seq = ((uint64_t)1 << 62) | next_seq_++;
             if (kv_->add_sequence(c.seq) < 0) { ok = false; break; }
-            const int s = kv_->ensure(c.seq, c.lay.rows);
+            const int s = kv_->ensure_admission(c.seq, c.lay.rows, -1, &waiting_for_fleet);
             if (s < 0) {
                 kv_->free_sequence(c.seq);
+                if (s != RAD_E_FULL) waiting_for_fleet = false;
                 ok = false;
                 break;
             }
@@ -357,12 +369,12 @@ int Driver::admit_locked() {
         }
         if (j.failed) continue;
         if (!ok) {
-            /* KV is short: release what this request took and wait, unless nothing is running
-             * that would free any. */
+            /* KV is short: release what this request took and wait if another job is running or
+             * the fleet can still grow this flex cache (e.g. while a load or restore completes). */
             release_kv_locked(j);
             bool running = false;
             for (const auto& o : jobs_) running = running || o->admitted;
-            if (running) break;
+            if (running || waiting_for_fleet) break;
             fail_locked(j, RAD_E_FULL, "the KV cache cannot hold this prompt, and nothing is running "
                                        "that would free it; try a shorter prompt");
             continue;

@@ -6,7 +6,7 @@ Radiance installs **8 binaries** plus the `rad-export` helper script (and builds
 
 | Tool | Purpose |
 |---|---|
-| `rad-info` | Inspect `.rad` container metadata, tensors, vocab, recipes, unreferenced holes, or loaded plugins (`--plugins`) |
+| `rad-info` | Inspect `.rad` container metadata, tensors, vocab, recipes, unreferenced holes, or loaded plugins and their options (`--plugins`) |
 | `rad-convert` | Convert and quantise Hugging Face / GGUF checkpoints (plus vision towers & drafters) into `.rad` containers |
 | `rad-sidecar` | Quantise selected plain weights of an existing `.rad` into a sidecar `.rad` (`weight-sidecar`) |
 | `rad-kbench` | Verify kernel correctness against `libref` and benchmark throughput/bandwidth (`--bench`, `--report`) |
@@ -27,7 +27,7 @@ rad-info model.rad                    # summary (arch, tensors, sizes, quant)
 rad-info -v model.rad                 # list every tensor and encoding
 rad-info --meta model.rad             # metadata table
 rad-info --recipe model.rad           # embedded conversion recipe
-rad-info --plugins                    # list all plugins found in $RADIANCE_HOME
+rad-info --plugins                    # list all plugins found in $RADIANCE_HOME, with their options
 rad-info --unreferenced model.rad     # byte ranges reclaimable after --in-place --replace
 ```
 
@@ -85,7 +85,10 @@ Quantises a subset of plain weights from an existing `.rad` into a small sidecar
 
 ```sh
 rad-sidecar model.rad -o sidecar.rad --recipe sidecar.recipe
+rad-sidecar model.rad -o adapter.rad --add extra.safetensors   # tensors the container lacks, as stored
 ```
+
+`--add FILE` (repeatable) writes every plain bf16/f16/f32 tensor of a `.safetensors` under its own name, a weight a plugin declares beyond the container's, such as an out-of-tree architecture's adapter. The engine serves such added entries; a sidecar that replaces nothing is not bound to the container it was written from.
 
 ---
 

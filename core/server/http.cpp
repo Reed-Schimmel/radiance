@@ -596,13 +596,13 @@ bool HttpRequest::host_is_loopback() const {
  * behind the loopback socket, carrying the public Host. An attacker at the console of this
  * machine is a local user either way, and stays admitted. Server::local_operator is the member
  * form; the fleet's front calls this one directly (fleet.cpp).
- * With `keyless_remote_access` the socket and Host legs are skipped (a trusted LAN, no key): the
- * foreign-Origin refusal is kept, since it is what stops a page in a LAN user's browser from
- * posting to the server. */
+ * With `keyless_remote_access` the socket and Host legs are skipped for read-only (GET/HEAD)
+ * dashboard and status routes only (a trusted LAN, no key): mutating endpoints (POST/PUT/DELETE)
+ * still require loopback or an API key, and the foreign-Origin refusal is kept on every route. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
                     const std::vector<std::string>& local_hosts, bool keyless_remote_access) {
     if (req.is_cross_origin()) return false;
-    if (keyless_remote_access) return true;
+    if (keyless_remote_access && (req.method == "GET" || req.method == "HEAD")) return true;
     if (!req.peer_is_loopback()) return false;
     if (req.host_is_loopback()) return true;
     const std::string host = req.host_authority();
@@ -625,20 +625,18 @@ void warn_keyless_remote_access(const std::string& host, int port) {
     const char* const h = host.c_str();
     RAD_WARN("server: WARNING ==================================================================");
     RAD_WARN("server: WARNING DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey is ON");
-    RAD_WARN("server: WARNING Every route is open WITHOUT AUTHENTICATION to any client that can reach port %d.", port);
+    RAD_WARN("server: WARNING Read-only dashboard and status routes are open WITHOUT AUTHENTICATION to any client that can reach port %d.", port);
     if (wide)
         RAD_WARN("server: WARNING The server listens on %s: every network this machine is attached to can reach it.",
                  host.empty() ? "every address" : h);
     else
         RAD_WARN("server: WARNING The server listens on %s: any client that can reach that address can use it.", h);
     RAD_WARN("server: WARNING This must NEVER face the public internet. Use it only on a network you trust.");
-    RAD_WARN("server: WARNING What any client can do:");
-    RAD_WARN("server: WARNING  - load LoRA adapters and switch the control vector from paths on this machine's disk:");
-    RAD_WARN("server: WARNING    an untrusted or malicious adapter file changes what the model says, and the path");
-    RAD_WARN("server: WARNING    reads probe this server's filesystem;");
-    RAD_WARN("server: WARNING  - read this host's diagnostics (kernel, boot parameters, PCI layout, memory limits);");
-    RAD_WARN("server: WARNING  - delete other clients' sessions and the prefix cache.");
-    RAD_WARN("server: WARNING Still refused: a request carrying a foreign Origin header (a web page on another origin).");
+    RAD_WARN("server: WARNING What any client can read:");
+    RAD_WARN("server: WARNING  - this host's diagnostics (kernel, boot parameters, PCI layout, memory limits);");
+    RAD_WARN("server: WARNING  - fleet status, history, model filesystem paths, and control-vector state.");
+    RAD_WARN("server: WARNING Still restricted to loopback (or --api-key): mutating admin endpoints (POST/DELETE /admin/*,");
+    RAD_WARN("server: WARNING  /reset_prefix_cache, LoRA load/unload, session delete) and any foreign Origin request.");
     RAD_WARN("server: WARNING Remove the option, or set server.api-key, to close this.");
     RAD_WARN("server: WARNING ==================================================================");
 }

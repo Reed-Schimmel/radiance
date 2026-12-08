@@ -504,6 +504,51 @@ static int run_rad_chain_case(int qh) {
     RadParam pm[4] = {pi("M", 8192), pi("heads", qh), pi("head_dim", HD), ps("dtype", "f32")};
     RadArgs am{}; am.t = tm; am.n_t = 2; am.p = pm; am.n_p = 4;
     const int rc3 = r4d_rad_attn_partial_merge(&am, nullptr);
+    /* 1-D partial buffers [M * h * (d + 2)] (matching r4d_shape_attn_partial_merge) must agree
+     * bit-for-bit with the 3-D merge above. */
+    std::vector<float> run1d(tbl, 0.0f);
+    {
+        RadTensor t_run1d = mk(run1d.data(), RAD_F32, {(int64_t)tbl});
+        RadTensor t_blk1d = mk(blk.data(), RAD_F32, {(int64_t)tbl});
+        const int rc1_1d = call_partial(kv_c, su_c, t_run1d, 1);
+        RadTensor tm1d[2] = {t_run1d, t_blk1d};
+        RadArgs am1d{}; am1d.t = tm1d; am1d.n_t = 2; am1d.p = pm; am1d.n_p = 4;
+        const int rc3_1d = r4d_rad_attn_partial_merge(&am1d, nullptr);
+        if (rc1_1d || rc3_1d || run1d != run) {
+            std::printf("rad chain qh%d: 1D merge mismatch rc=(%d,%d)  FAIL\n", qh, rc1_1d, rc3_1d);
+            return 1;
+        }
+        /* Reject indivisible 1-D length and rank-0 tensors. */
+        RadTensor t_bad = mk(run1d.data(), RAD_F32, {(int64_t)(tbl - 1)});
+        RadTensor tm_bad[2] = {t_bad, t_blk1d};
+        RadArgs am_bad{}; am_bad.t = tm_bad; am_bad.n_t = 2; am_bad.p = pm; am_bad.n_p = 4;
+        if (r4d_rad_attn_partial_merge(&am_bad, nullptr) != RAD_E_SHAPE) {
+            std::printf("rad chain qh%d: expected RAD_E_SHAPE for indivisible 1D  FAIL\n", qh);
+            return 1;
+        }
+        RadTensor t_r0 = t_run1d;
+        t_r0.rank = 0;
+        RadTensor tm_r0[2] = {t_r0, t_blk1d};
+        am_bad.t = tm_r0;
+        if (r4d_rad_attn_partial_merge(&am_bad, nullptr) != RAD_E_SHAPE) {
+            std::printf("rad chain qh%d: expected RAD_E_SHAPE for rank-0 merge  FAIL\n", qh);
+            return 1;
+        }
+        /* Reject combine with num_seqs != 1 and null seqused_k (avoids OOB read on 1-int buffer). */
+        R4DArgs bad_c{};
+        bad_c.head_dim = HD; bad_c.block_size = BS; bad_c.q_heads = qh; bad_c.kv_heads = qh;
+        bad_c.scratch = run.data(); bad_c.out = out.data(); bad_c.q_len = RQ; bad_c.total_q = RQ;
+        bad_c.num_seqs = 2; bad_c.seqused_k = nullptr;
+        if (r4d_attn_prefill_h256_gqa1_combine(&bad_c, nullptr) != -2) {
+            std::printf("rad chain qh%d: expected -2 for num_seqs=2 null seqused_k  FAIL\n", qh);
+            return 1;
+        }
+        bad_c.num_seqs = 0;
+        if (r4d_attn_prefill_h256_gqa1_combine(&bad_c, nullptr) != -2) {
+            std::printf("rad chain qh%d: expected -2 for num_seqs=0  FAIL\n", qh);
+            return 1;
+        }
+    }
     RadTensor tc[2] = {t_run, t_out};
     RadParam pc[4] = {pi("M", 8192), pi("heads", qh), pi("head_dim", HD), ps("dtype", "bf16")};
     RadArgs ac{}; ac.t = tc; ac.n_t = 2; ac.p = pc; ac.n_p = 4;

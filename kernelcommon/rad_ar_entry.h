@@ -2793,6 +2793,14 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write)(const RadArgs* a, RadStream s) 
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
+#if RAD_AR_EXTENDED
+/* The four-rank fused writes' chained form (r4d_chain.h): used where the row resolved with `chain`
+ * and the step is within r4d_chain_rows_ok (32 rows). */
+static long ar4_hc_chain(const RadArgs* a, long long M) {
+    return RAD_AR_FN(geti_or)(a, "chain", 0) != 0 && RAD_AR_FN(chain_rows_ok)(M) ? 1L : 0L;
+}
+#endif
+
 /* Four ranks, exact wire only: r4d_rad_ar_hc_write_4rank with the gather in front, on an instance
  * from r4d_rad_ar_hc_wide_init. Issued only on steps whose write takes the exact fused form
  * (the architecture's ar_exact_write_takes) and whose gather is a single pass. The block count
@@ -2830,7 +2838,11 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write_4rank)(const RadArgs* a, RadStre
             (long)g.ew_ld, (long)g.sh_ld, (long)g.sg_ld, (long)g.top_k, (long)g.sig,
             (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads, cfgv.drain, cfgv.acq,
             cfgv.pub, g.has_inv ? (long)(uintptr_t)a->scratch : 0L, early,
+#if RAD_AR_EXTENDED
+            early ? in->gate_ctr : 0L, ar4_hc_chain(a, g.M), in->host ? 0L : 1L));
+#else
             early ? in->gate_ctr : 0L));
+#endif
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 
@@ -2983,7 +2995,12 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write_4rank)(const RadArgs* a, RadStream s) {
                               (long)w.M, (long)w.n, (long)w.hc, (long)w.irow, (long)w.hrow,
                               (long)in->rank, (long)(uintptr_t)s, nblocks, cfgv.nthreads,
                               cfgv.drain, cfgv.acq, cfgv.pub, early,
+#if RAD_AR_EXTENDED
+                              early ? in->gate_ctr : 0L, ar4_hc_chain(a, w.M),
+                              in->host ? 0L : 1L));
+#else
                               early ? in->gate_ctr : 0L));
+#endif
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 #if RAD_AR_EXTENDED

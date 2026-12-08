@@ -749,4 +749,32 @@ TEST(shape_mesh_and_refine_match_the_per_point_forms_at_every_simd_level) {
     simd::force_level(top);
 }
 
+/* An extreme aspect-ratio image (e.g. 65536x3, <1 MiB decoded) must not allocate a quadratic
+ * max(H, W)^2 * 3 intermediate square (12.88 GiB) before downsampling to the fixed canvas. */
+TEST(shape_picture_caps_recentered_square_for_extreme_aspect_ratios) {
+    const gen::ShapeGenInfo g = info_small();
+    {
+        mm::FrameRGBA strip = picture(65536, 3, 0, 0, 65536, 3);
+        std::vector<float> patches;
+        std::string why;
+        int rc = 0;
+        bool oom = false;
+        try {
+            rc = gen::shape_picture(g, strip, &patches, &why);
+        } catch (const std::bad_alloc&) {
+            oom = true;
+        }
+        CHECK(!oom);
+        CHECK_EQ(rc, RAD_E_INVAL);
+    }
+    {
+        mm::FrameRGBA wide = picture(6000, 1500, 100, 100, 5900, 1400);
+        std::vector<float> patches;
+        std::string why;
+        REQUIRE_EQ(gen::shape_picture(g, wide, &patches, &why), RAD_OK);
+        CHECK_EQ(patches.size(), (size_t)(3 * g.enc_size * g.enc_size));
+        for (float v : patches) CHECK(std::isfinite(v));
+    }
+}
+
 RAD_TEST_MAIN()

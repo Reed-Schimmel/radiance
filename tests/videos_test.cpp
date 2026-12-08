@@ -285,6 +285,24 @@ TEST(the_generator_gets_the_size_the_chunks_and_the_steps) {
     v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
 }
 
+TEST(video_cards_distinguish_first_frame_inputs_from_keyframes) {
+    Videos v;
+    auto& info = v.gen.inf;
+    info.max_ref_images = 0;
+    for (const bool image_cond : {false, true}) {
+        for (const bool keyframes : {false, true}) {
+            info.image_cond = image_cond;
+            info.max_enc_side = keyframes ? 256 : 0;
+            const auto models = v.f->get("/v1/models");
+            REQUIRE_EQ(models.status, 200);
+            const auto caps = json::parse(models.body)["data"][0]["capabilities"];
+            CHECK_EQ(caps["video_image_cond"], image_cond);
+            CHECK_EQ(caps["video_keyframes"], keyframes);
+            CHECK_EQ(caps["video_max_ref_images"], 0);
+        }
+    }
+}
+
 TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     Videos v;
     auto& d = v.gen.inf;
@@ -293,6 +311,15 @@ TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     d.frames_tail = -3;
     d.min_chunks = d.default_chunks = 1;
     d.max_chunks = 3;
+
+    const auto models = v.f->get("/v1/models");
+    REQUIRE_EQ(models.status, 200);
+    const auto caps = json::parse(models.body)["data"][0]["capabilities"];
+    CHECK_EQ(caps["video_min_frames"], 1);
+    CHECK_EQ(caps["video_max_frames"], 9);
+    CHECK_EQ(caps["video_frame_step"], 4);
+    CHECK_EQ(caps["video_fps_num"], 16);
+    CHECK_EQ(caps["video_fps_den"], 1);
 
     for (const auto& [seconds, chunks] : std::vector<std::pair<double, int>>{
              {0.0625, 1}, {0.20, 2}, {0.33, 3}}) {
@@ -878,6 +905,9 @@ TEST(ref2va_requests_are_refused_naming_the_part) {
     json c;
     caps(&c);
     CHECK_EQ(c["video_generation"], true);
+    CHECK_EQ(c["video_min_frames"], 124);
+    CHECK_EQ(c["video_max_frames"], 345);
+    CHECK_EQ(c["video_frame_step"], 17);
     CHECK_EQ(c["video_max_text"], 64);
     CHECK_EQ(c["video_max_ref_images"], 9);
     CHECK_EQ(c["video_max_ref_videos"], 3);

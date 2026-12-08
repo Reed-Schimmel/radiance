@@ -185,6 +185,8 @@ struct Model {
     /* --calib-dir over the int8 trunk: the Hessian of each mixer linear's input, from the codes its
      * GEMM reads (rad_calib_full.h). */
     CalibFull      calib;
+    /* The lm_head input's site in `calib` (output.input), -1 when this run records none. */
+    int            cs_head = -1;
     HyperConn::Config hccfg{};
     QsaIndexer::Config qsacfg{};
     QsaIndexer::Wire   qsaw{};
@@ -230,7 +232,7 @@ struct Model {
      * with an int8 row. */
     bool    arm8 = false;
 
-    rad_buf b_hout = 0, b_logits = 0;
+    rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
      * the deployment speculates, since its ~2.5 GiB of weights would otherwise be loaded and never
@@ -280,7 +282,8 @@ struct Model {
     std::vector<Layer> layers;
 
     rad_weight w_tok = 0, w_lm_head = 0;
-    rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0, op_gather = 0, op_logits = 0;
+    rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
+    rad_op op_gather_h = 0, op_gather = 0, op_logits = 0;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
      * so a layer's keys may be issued behind its attention's launches (step_serial, QsaSide). */
     bool   qsa_defer = false;
@@ -308,6 +311,7 @@ struct Model {
     enum { MAX_TAPS = 8 };
     int      n_taps = 0;
     int      tap_layer[MAX_TAPS] = {};
+    bool     has_tail_tap = false;
     rad_buf  b_dfsrc = 0;                 /* [max_tok, n_taps * n_embd] */
     rad_op   op_tap = 0;
 };
@@ -381,22 +385,16 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
                            Model& m, int base_layer) {
     Names& nm = m.nm;
     Geom   dg{};
-    /* kv_repl_ok: the block reads its k and v at Geom::kv_off, so the drafter's two KV heads are
-     * replicated at a world above two, as the trunk's are. */
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true));
-
     Dflash2::Config dc{};
     {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
-        if (repl_ok && dg.world > 1 && dg.n_embd <= 2048) {
-            dc.repl_layers = true;
-            dg.n_head      = dg.n_head_all;
-            dg.n_head_kv   = dg.n_head_kv_all;
-            dg.kv_off      = 0;
-            dg.n_ff        = dg.n_ff * dg.world;
-        }
+        if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) dc.repl_layers = true;
     }
+    /* Decide layer replication before drafter_geom() so TP worlds where heads/FFN are not
+     * divisible (e.g. TP=3) succeed when layers are replicated; kv_repl_ok still handles sharded
+     * TP > n_head_kv_all when RADIANCE_DF2_REPL=0 or n_embd > 2048. */
+    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true, dc.repl_layers));
     dc.n_taps   = m.n_taps;
     dc.block    = ctx->max_spec + 1;
     dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
@@ -443,6 +441,7 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
     /* The window bounds the cache: the drafter's 2048-token window, not the context length. */
     RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
+    if (dc.repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_draft));
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;
@@ -560,6 +559,11 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
              (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
              m.n_taps, (long long)dc.steps());
     return RAD_OK;
+}
+
+/* Whether --calib-layers LO:HI (HI exclusive; 0:0 every layer) records layer `l`. */
+static bool calib_ctx_layer(const RadBuildCtx* ctx, int64_t l) {
+    return !ctx->calib_layer_hi || (l >= ctx->calib_layer_lo && l < ctx->calib_layer_hi);
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -750,7 +754,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeQ::Config::calib. */
-        mc.calib       = calib_dir() != nullptr ? 1 : 0;
+        /* Set when only --calib-dir asked for the tap (not RADIANCE_CALIB_DIR): the experts'
+         * probe below then keeps it to bf16 experts. */
+        bool calib_ctx_only = false;
+        {
+            const char* cdir = ctx->calib_dir && *ctx->calib_dir ? ctx->calib_dir : calib_dir();
+            mc.calib = cdir ? 1 : 0;
+            calib_ctx_only = cdir && !calib_dir();
+            if (cdir && ctx->calib_dir && *ctx->calib_dir) {
+                mc.calib_out         = cdir;
+                mc.calib_rows_target = ctx->calib_tokens > 0 ? (long long)ctx->calib_tokens : 0;
+            }
+        }
         /* Tokens per pass. 2048 is the linear-state checkpoint interval the scheduler clamps the
          * prefill chunk to, so the shipped configuration is one pass. It also sizes four buffers at
          * `rows * top_k`, so a smaller max_tok lowers it. */
@@ -794,6 +809,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * a quantised container may keep a linear plain (the QSA indexer's projection), which
          * LinearQ reads as bf16. */
         g.w_bf16 = mc.expert_bf16 != 0;
+        /* --calib-dir records the routed experts' Grams over a bf16 container, the one a recipe
+         * quantises. Over quantised experts the tap cannot run (MoeQ refuses it beside their
+         * rotated codes), and that run calibrates the trunk alone (rad_calib_full.h). */
+        if (calib_ctx_only && !mc.expert_bf16) {
+            mc.calib = 0;
+            mc.calib_out.clear();
+            mc.calib_rows_target = 0;
+        }
         /* The connections in front of the blocks then emit no codes, since nothing reads them. */
         m.hccfg.quant = g.w_bf16 ? 0 : 1;
         /* ============================== EVERY RANK HOLDS A SLICE OF EVERY EXPERT ==============================
@@ -1081,8 +1104,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     g.max_tok > m.piece_rows;
         /* Only where the blocks issue their own all-reduce at a step wider than a pass: at two
          * ranks the gated residual's fused write takes every step's (ar_exact_write_rows), so such
-         * a step runs serially. */
-        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok;
+         * a step runs serially. PID token gates require full-batch step order, so disable slicing
+         * when PID is active. */
+        m.pipe_on = m.span_on && g.world > 1 && ar_exact_write_rows(g) < g.max_tok &&
+                    !(ctx->cvec && ctx->cvec->tgate_has_pid);
         /* --prefill-span-pass step, where a spanned step runs serially: nothing there needs the
          * routed pass to be a piece (the pipelined step overlaps a piece's pass with the other
          * piece's all-reduce, and keeps them), and a pass over the whole step reads each expert's
@@ -1310,6 +1335,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr),
                 g.n_layer, m.tap_layer, Model::MAX_TAPS);
             if (m.n_taps > 0) {
+                for (int t = 0; t < m.n_taps; ++t)
+                    if (m.tap_layer[t] + 1 == (int)g.n_layer) m.has_tail_tap = true;
                 m.b_dfsrc = decl_b(b, nm.f("dflash_src"), g.act_dtype,
                                    {T, (int64_t)m.n_taps * g.n_embd});
                 m.op_tap = rw(b, RAD_OP(b, "pool_rows",
@@ -1372,6 +1399,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The control vector's per-token switch, when this deployment found one (HcProject). All zeros
      * is the stock model, so a request that does not ask for the vector is unaffected. */
     const rad_buf proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
 
     /* ---- the layers.
      *
@@ -1652,9 +1680,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         MoeQ::Src ms{};
         ms.cfg              = m.moecfg;
-        /* The expert tap can be limited to selected layers (RADIANCE_CALIB_LAYERS), the MTP
-         * layer below among them. The whole-expert placement m.moecfg.calib selects stays. */
-        ms.cfg.calib        = m.moecfg.calib && calib_layer_on((int)l);
+        /* The expert tap can be limited to selected layers (--calib-layers, or
+         * RADIANCE_CALIB_LAYERS), the MTP layer below among them. The whole-expert placement
+         * m.moecfg.calib selects stays. */
+        ms.cfg.calib        = m.moecfg.calib && calib_layer_on((int)l) && calib_ctx_layer(ctx, l);
         ms.router = src_l(nm, m.gguf, pre, (long long)l, "mlp.gate.weight", "ffn_gate_inp.weight");
         if (m.gguf) {
             ms.experts_gate = nm.ckpt("blk.%lld.ffn_gate_exps.weight", (long long)l);
@@ -1695,9 +1724,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.mlp.gather_out_rows6 = lay.hc_ffn.gather_rows6;
         }
 
-        /* The control vector's projection for this layer, if the vector steers it. */
+        /* The control vector's projection / CAST v3 steering for this layer. */
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l), g, l, ctx->cvec,
-                                      proj_on, m.b_h, m.hccfg.hc));
+                                      proj_on, m.b_h, m.hccfg.hc, 0, row_gates));
 
         if (m.calib.records(l)) {
             /* Named by the container's weights, which is how a quantiser asks for a Hessian. */
@@ -1726,6 +1755,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* Each routed layer predicts the next one's experts at its router input (MoeQ::xp_next). */
     for (size_t l = 0; l + 1 < m.layers.size(); ++l) m.layers[l].mlp.xp_next = &m.layers[l + 1].mlp;
 
+    /* ---- sparse prefill gather of the wide stream before output_hc.
+     *
+     * When no DFlash2 tap reads the final layer's output, a chunk with 0 < n_out < T gathers only
+     * the sampled rows from `h_wide` into `hc_out_gather` and runs `output_hc` directly into
+     * `hout`, skipping both the unused mixer rows and the post-mixer gather. */
+    if (!m.has_tail_tap) {
+        m.b_h_out = decl_b(b, nm.f("hc_out_gather"), g.act_dtype, {g.max_logit_rows, HN});
+        if (!m.b_h_out) return RAD_E_INVAL;
+        m.op_gather_h = rw(b, RAD_OP(b, "gather_rows",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                         RAD_INT("n", HN), RAD_STR("dtype", g.dtype)),
+                              RAD_NOWEIGHTS),
+                           {m.b_h}, {m.b_h_out});
+        if (!m.op_gather_h) return RAD_E_INVAL;
+    }
+
     /* ---- the 97th connection: no write half, no fp8 copy. It produces the bf16 hidden state the
      * lm_head reads; its `hc_norm` takes the place of a final norm (the checkpoint has no
      * `model.language_model.norm.weight`). */
@@ -1746,6 +1791,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                : nm.ckpt("model.language_model.hyper_connection_mixer."
                                          "input_mix_weight_up.weight");
         RAD_ARCH_TRY(m.mixer.declare(b, nm, g, nm.f("output_hc"), mc, mixw, mixs));
+    }
+    if (m.op_gather_h) {
+        /* Sparse prefill runs output_hc from hc_out_gather directly into hout. */
+        RAD_ARCH_TRY(rad_op_reads (b, m.mixer.op_read, &m.b_h_out, 1));
+        RAD_ARCH_TRY(rad_op_writes(b, m.mixer.op_read, &m.b_hout, 1));
+    }
+    /* The lm_head's input for GPTQ: that connection's bf16 output, every row of the step (the head
+     * reads the gathered ones), recorded by rank 0 when the run covers the last layer. */
+    if (m.calib.on && m.calib.hi == g.n_layer) {
+        m.cs_head = (int)m.calib.sites.size();
+        RAD_ARCH_TRY(m.calib.site(b, g, -1, "output.input", "output", m.a_x.x, g.n_embd, g.n_embd));
     }
 
     /* ---- the issue order of a decode step's small launches (AttnGatedQ::kv_first_rows,
@@ -1932,7 +1988,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ts.attn.o      = nm.ckpt("%s.layers.0.self_attn.o_proj.weight", mpre);
 
         ts.mlp.cfg             = m.moecfg;
-        ts.mlp.cfg.calib       = m.moecfg.calib && calib_layer_on((int)g.n_layer);
+        ts.mlp.cfg.calib       = m.moecfg.calib && calib_layer_on((int)g.n_layer) &&
+                                 calib_ctx_layer(ctx, g.n_layer);
         ts.mlp.router          = nm.ckpt("%s.layers.0.mlp.gate.weight", mpre);
         RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("%s.layers.0.mlp.experts", mpre),
                                         &ts.mlp));
@@ -2320,7 +2377,6 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
     }
     wflush();
-    m.calib.after_step(c, T);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -2373,12 +2429,46 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (pipelined(m, T)) step_pipelined(c, batch, m, pcu);
     else                 step_serial(c, batch, m, pcu);
 
-    m.mixer.read_pieces(c, T);
+    /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
+     * DFlash2 tap or lm_head calibration site reads the final layer. Skip output_hc when no rows
+     * are sampled and gather the wide stream first on sparse chunks (0 < n_out < T). Always
+     * populate m.b_hout (the declared read buffer of op_logits, tracked as prog_.logits_hidden_buf)
+     * whenever n_out > 0. */
+    const bool need_full_mixer = m.has_tail_tap || m.cs_head >= 0;
+    const bool sparse_tail =
+        !need_full_mixer && m.op_gather_h && batch->n_out > 0 && batch->n_out < T;
+    const bool skip_mixer = !need_full_mixer && batch->n_out <= 0;
+
+    if (sparse_tail) {
+        const int64_t HN = m.hccfg.hc * g.n_embd;
+        RAD_ISSUE_N(c, m.op_gather_h, batch->n_out,
+                    brows(m.b_h, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                    brows(m.b_h_out, batch->n_out));
+        const int64_t piece  = m.mixer.c.read_rows;
+        const int64_t step_n = (piece > 0 && batch->n_out > piece) ? piece : batch->n_out;
+        for (int64_t r0 = 0; r0 < batch->n_out; r0 += step_n) {
+            const int64_t rn = (batch->n_out - r0) < step_n ? (batch->n_out - r0) : step_n;
+            RAD_ISSUE_N(c, m.mixer.op_read, rn,
+                        brow_slice(m.b_h_out, r0, rn, HN),
+                        RAD_W(m.mixer.w_norm), RAD_W(m.mixer.w_down), RAD_W(m.mixer.w_up),
+                        RAD_NONE,
+                        brow_slice(m.b_hout, r0, rn, g.n_embd),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+        }
+    } else if (!skip_mixer) {
+        m.mixer.read_pieces(c, T);
+        if (m.cs_head >= 0) m.calib.tap(c, (size_t)m.cs_head, T);
+        if (m.has_tail_tap && !m.layers.empty())
+            issue_taps(c, m, (int64_t)m.layers.size() - 1, T);
+        if (batch->n_out > 0) {
+            RAD_ISSUE_N(c, m.op_gather, batch->n_out,
+                        brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
+                        brows(m.b_hout, batch->n_out));
+        }
+    }
+    m.calib.after_step(c, T);
 
     if (batch->n_out > 0) {
-        RAD_ISSUE_N(c, m.op_gather, batch->n_out,
-                    brows(m.a_x.x, T), praw(batch->out_ids, RAD_I32, batch->n_out),
-                    brows(m.b_hout, batch->n_out));
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
                     brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
@@ -2475,6 +2565,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         out->draft_depth_fixed = 1;
     } else if (meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
         out->draft_depth = 3;
+    /* The vision tower's merged block, so a pass size the core picks itself is whole output rows. */
+    if (VisionTower::present(meta)) {
+        const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
+    }
     out->shape_probe_ok = 1;      /* declare() writes scratch under shape_probe */
     /* The gated residual applies a control vector after every block's write (HcProject). */
     out->control_vector_ok = 1;

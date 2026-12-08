@@ -151,8 +151,11 @@ __device__ __forceinline__ void fwht128_wave64_norm(float& v0, float& v1, int la
     #undef FWHT_STAGE
 }
 
-template <int GROUP, bool HAS_RES, bool HAS_OUT, int WF>
-__global__ void __launch_bounds__(kNThreads)
+/* NTH threads a row: 256, or 1024 when the rows are fewer than the CUs (decode: M = 1). One block
+ * walks the row's groups wave by wave, each a 6-stage cross-lane FWHT, so at M = 1 four waves
+ * did 10 groups of a 5120-wide row in series on one CU: 35 us a call, ~13% of Qwen 3.8's decode. */
+template <int GROUP, bool HAS_RES, bool HAS_OUT, int WF, int NTH>
+__global__ void __launch_bounds__(NTH)
 rmsnorm_had_quant_i8g_kernel(const uint16_t* __restrict__ x, uint16_t* __restrict__ res,
                              const void* __restrict__ w, int8_t* __restrict__ q,
                              float* __restrict__ scale, uint16_t* __restrict__ out_bf16,
@@ -162,7 +165,8 @@ rmsnorm_had_quant_i8g_kernel(const uint16_t* __restrict__ x, uint16_t* __restric
     static_assert(GROUP == 128 || GROUP == 256, "GROUP must be 128 or 256");
     constexpr int kBlocks = GROUP / 128;
 
-    __shared__ float smem[kNWaves];
+    constexpr int kNW = NTH / kWave;
+    __shared__ float smem[kNW];
     const int row  = (int)blockIdx.x;
     const int tid  = (int)threadIdx.x;
     const int lane = tid & (kWave - 1);
@@ -175,7 +179,7 @@ rmsnorm_had_quant_i8g_kernel(const uint16_t* __restrict__ x, uint16_t* __restric
     uint16_t*       orow = HAS_OUT ? (out_bf16 + (long long)row * o_ld) : nullptr;
 
     float sq = 0.0f;
-    for (int i = tid; i < n; i += kNThreads) {
+    for (int i = tid; i < n; i += NTH) {
         float v = bf16_to_f32(xr[i]);
         if constexpr (HAS_RES) {
             v += bf16_to_f32(rr[i]);
@@ -185,11 +189,11 @@ rmsnorm_had_quant_i8g_kernel(const uint16_t* __restrict__ x, uint16_t* __restric
         }
         sq += v * v;
     }
-    const float sum = block_sum<kNThreads>(sq, smem);
+    const float sum = block_sum<NTH>(sq, smem);
     const float s   = rsqrtf(sum / (float)n + eps);
 
     const int ng = n / GROUP;
-    for (int g = wid; g < ng; g += kNWaves) {
+    for (int g = wid; g < ng; g += kNW) {
         float v0[kBlocks], v1[kBlocks];
         float amax = 0.0f;
 
@@ -334,10 +338,13 @@ extern "C" int cdna_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream
     const float eps  = (float)cdna_getf_or(a, "eps", 1e-6);
     const float wadd = (float)cdna_getf_or(a, "wadd", 0.0);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
-    const dim3 grid((unsigned)M), block(kNThreads);
+    const bool wide = M < 120;                         /* fewer rows than CUs */
+    const dim3 grid((unsigned)M), block(wide ? 1024 : kNThreads);
 
 #define LAUNCH_RHQ(G, HR, HO, WFV) \
-    CDNA_KLAUNCH(CDNA_KNAME((rmsnorm_had_quant_i8g_kernel<G, HR, HO, WFV>)), grid, block, s, \
+    do { if (wide) LAUNCH_RHQ_T(G, HR, HO, WFV, 1024); else LAUNCH_RHQ_T(G, HR, HO, WFV, kNThreads); } while (0)
+#define LAUNCH_RHQ_T(G, HR, HO, WFV, NTV) \
+    CDNA_KLAUNCH(CDNA_KNAME((rmsnorm_had_quant_i8g_kernel<G, HR, HO, WFV, NTV>)), grid, block, s, \
                  (const uint16_t*)cdna_p(X), Res ? (uint16_t*)cdna_p(Res) : nullptr, cdna_p(W), \
                  (int8_t*)cdna_p(Q), (float*)cdna_p(S), Out ? (uint16_t*)cdna_p(Out) : nullptr, \
                  (int)n, x_ld, r_ld, q_ld, s_ld, o_ld, eps, wadd)
@@ -358,5 +365,6 @@ extern "C" int cdna_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream
 #undef LAUNCH_RHQ_G
 #undef LAUNCH_RHQ_WF
 #undef LAUNCH_RHQ
+#undef LAUNCH_RHQ_T
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }

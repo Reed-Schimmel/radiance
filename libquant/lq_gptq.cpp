@@ -143,7 +143,9 @@ constexpr int64_t kTileCols = 32;
  * one at a time in ascending t, a product then a subtraction, as a row running alone would apply
  * them, so the result does not depend on the vector width, the tile or the threads. Built for each
  * of these instruction sets and chosen at load. */
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
 void gptq_tail(float* w, const float* e, int64_t rows, const float* u, int64_t K, int64_t b0,
                int64_t b1) {
     int64_t j0 = b1;
@@ -454,32 +456,38 @@ static void gptq_tcq_colf(const float* w, Scales& scales, int64_t N, int64_t K) 
     /* Block kb's factor: the root of its share of the weight's energy over the mean block's; then
      * each row's scale, which was its whole row's rms, is taken against the factors, so its values
      * span the table the same over the row. */
-    const int64_t nb = K / 128;
+    const int64_t nb = (K + 127) / 128;
     std::vector<double> ms((size_t)(N * nb), 0.0), col((size_t)nb, 0.0);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for (int64_t r = 0; r < N; ++r)
         for (int64_t b = 0; b < nb; ++b) {
+            const int64_t c0 = b * 128, c1 = std::min(K, c0 + 128), len = c1 - c0;
             double ss = 0.0;
-            for (int64_t c = b * 128; c < b * 128 + 128; ++c) ss += (double)w[r * K + c] * w[r * K + c];
-            ms[(size_t)(r * nb + b)] = ss / 128.0;
+            for (int64_t c = c0; c < c1; ++c) ss += (double)w[r * K + c] * w[r * K + c];
+            ms[(size_t)(r * nb + b)] = ss / (double)len;
         }
     double tot = 0.0;
     for (int64_t b = 0; b < nb; ++b) {
+        const int64_t len = std::min(K, b * 128 + 128) - b * 128;
+        const double wt = (double)len / 128.0;
         for (int64_t r = 0; r < N; ++r) col[(size_t)b] += ms[(size_t)(r * nb + b)];
-        tot += col[(size_t)b];
+        tot += col[(size_t)b] * wt;
     }
     scales.colf.assign((size_t)nb, 1.0f);
     for (int64_t b = 0; b < nb; ++b)
         scales.colf[(size_t)b] = tot > 0.0 && col[(size_t)b] > 0.0
-                                     ? (float)std::sqrt(col[(size_t)b] * (double)nb / tot) : 1.0f;
+                                     ? (float)std::sqrt(col[(size_t)b] * ((double)K / 128.0) / tot)
+                                     : 1.0f;
     for (int64_t r = 0; r < N; ++r) {
         double raw = 0.0, adj = 0.0;
         for (int64_t b = 0; b < nb; ++b) {
+            const int64_t len = std::min(K, b * 128 + 128) - b * 128;
+            const double wt = (double)len / 128.0;
             const double c = scales.colf[(size_t)b];
-            raw += ms[(size_t)(r * nb + b)];
-            adj += ms[(size_t)(r * nb + b)] / (c * c);
+            raw += wt * ms[(size_t)(r * nb + b)];
+            adj += wt * ms[(size_t)(r * nb + b)] / (c * c);
         }
         BlockScale& bs = scales.b[(size_t)(r * scales.nc)];
         const float f = raw > 0.0 ? (float)std::sqrt(adj / raw) : 1.0f;
@@ -493,6 +501,11 @@ static void gptq_tcq_colf(const float* w, Scales& scales, int64_t N, int64_t K) 
 int gptq_quantise(const Grid& g, float* w, int32_t* codes, Scales& scales, int64_t N,
                   int64_t K, const float* u, bool dynamic, std::string* why) {
     if (!w || !codes || N <= 0 || K <= 0) return RAD_OK;
+    const int64_t V = g.vq.empty() ? 0 : g.vdim;
+    if (V && K % V) {
+        if (why) *why = "columns are not a multiple of vq vector width";
+        return RAD_E_SHAPE;
+    }
     auto one = [&](int64_t n, int64_t i, float v) -> float {
         const BlockScale& b = scales.at(n, i);
         const int c = grid_code(g, b, v);
@@ -501,7 +514,6 @@ int gptq_quantise(const Grid& g, float* w, int32_t* codes, Scales& scales, int64
     };
 
     /* A vector grid's codeword for the `vdim` columns from i, into codes and `out`. */
-    const int64_t V = g.vq.empty() ? 0 : g.vdim;
     auto vec = [&](int64_t n, int64_t i, const float* v, float* out) {
         const BlockScale& b = scales.at(n, i);
         const int c = grid_vq_code(g, b, v);
@@ -692,6 +704,7 @@ void gptq_rescale_rows(const float* x, float* w, Scales& scales, int64_t N, int6
 void gptq_refine(const Grid& g, const float* x, float* w, int32_t* codes, const Scales& scales,
                  int64_t N, int64_t K, const float* h, double damp, int passes) {
     if (!x || !w || !codes || !h || N <= 0 || K <= 0 || passes <= 0) return;
+    if (!g.vq.empty() && K % g.vdim) return;
     /* Same damping as gptq_factor, so both minimise the same form: lambda is `damp` times the mean
      * diagonal, and an unexercised column takes the mean as its diagonal. `ad` is what the form
      * adds to H's diagonal, `dg` the resulting diagonal. */

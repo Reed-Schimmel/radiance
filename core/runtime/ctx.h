@@ -289,6 +289,8 @@ public:
     /* The lane subsequent issues launch on, and its stream. Lane 0 is `stream_`. See lane1_ for
      * the constraints on a second lane. */
     RadStream       cur_stream() const { return lane_ ? lane1_ : stream_; }
+    /* Where the second lane's stream is kept: null until an architecture first asks for it. */
+    RadStream const* lane1_slot() const { return &lane1_; }
     int             lane()       const { return lane_; }
     int             set_lane(int lane);
     /* Builds the second stream and its events on first use; free when no lane is asked for. */

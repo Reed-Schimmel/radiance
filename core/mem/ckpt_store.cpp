@@ -254,7 +254,8 @@ int32_t CheckpointStore::alloc() {
 void CheckpointStore::maybe_reap_doomed_slot_locked(int32_t slot) {
     if (slot < 0 || slot >= cap_slots_) return;
     SlotMeta& m = slots_[(size_t)slot];
-    if (m.doomed && m.in_flight_buf < 0 && m.active_restores == 0) {
+    if (m.doomed && m.in_flight_buf < 0 && !m.save_building && m.active_restores == 0 &&
+        is_used_locked(slot)) {
         bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
         m = SlotMeta{};
         --used_;
@@ -271,9 +272,9 @@ void CheckpointStore::free(int32_t slot) {
     if (!is_used_locked(slot)) return;
     SlotMeta& m = slots_[(size_t)slot];
     if (m.doomed) return;   /* already freed while write or restore in flight */
-    if (m.in_flight_buf >= 0 || m.active_restores > 0) {
-        /* Write or restore is still in flight: defer bitmap recycling until both finish so a new
-         * alloc() cannot race on the same file offset. */
+    if (m.in_flight_buf >= 0 || m.save_building || m.active_restores > 0) {
+        /* Write, staged save build, or restore is still in flight: defer bitmap recycling until
+         * all finish so a new alloc() cannot race on the same file offset or slot metadata. */
         m.doomed = true;
         doomed_frees_.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -355,8 +356,18 @@ int CheckpointStore::record_event(int32_t buf_idx, bool for_restore, size_t rank
     }
     if (!ev) {
         RAD_TRY(rad_event_create(&ev));
-        std::lock_guard<std::mutex> lk(mu_);
-        pool_of(staging_[(size_t)buf_idx]).ev[rank_idx] = ev;
+        RadEvent dup = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            EvPool& p = pool_of(staging_[(size_t)buf_idx]);
+            if (p.ev[rank_idx]) {
+                dup = ev;
+                ev = p.ev[rank_idx];
+            } else {
+                p.ev[rank_idx] = ev;
+            }
+        }
+        if (dup) rad_event_destroy(dup);
     }
     RAD_TRY(rad_event_record(ev, stream));
     {
@@ -377,7 +388,7 @@ int CheckpointStore::begin_save(int32_t slot, SaveHandle* out) {
 
     std::lock_guard<std::mutex> lk(mu_);
     if (!live_slot_locked(slot)) return RAD_E_INVAL;
-    if (slots_[(size_t)slot].in_flight_buf >= 0) {
+    if (slots_[(size_t)slot].in_flight_buf >= 0 || slots_[(size_t)slot].save_building) {
         backpressure_skips_.fetch_add(1, std::memory_order_relaxed);
         return RAD_E_FULL;
     }
@@ -393,6 +404,7 @@ int CheckpointStore::begin_save(int32_t slot, SaveHandle* out) {
     b.slot        = slot;
     b.writer_done = false;
     b.save_ev.clear_active();
+    slots_[(size_t)slot].save_building = true;
 
     *out = { picked, slot, b.ptr };
     return RAD_OK;
@@ -409,6 +421,7 @@ void CheckpointStore::commit_save(const SaveHandle& h) {
         StagingBuf& b = staging_[(size_t)h.buf_idx];
         if (b.state != BufState::SaveBuilding) return;
         b.state = BufState::SaveInFlight;
+        slots_[(size_t)b.slot].save_building = false;
         slots_[(size_t)b.slot].in_flight_buf = h.buf_idx;
         slots_[(size_t)b.slot].write_failed  = false;
         write_queue_.push_back(h.buf_idx);
@@ -432,10 +445,15 @@ void CheckpointStore::abort_save(const SaveHandle& h) {
         std::lock_guard<std::mutex> lk(mu_);
         StagingBuf& b = staging_[(size_t)h.buf_idx];
         if (b.state != BufState::SaveBuilding) return;
+        const int32_t slot = b.slot;
         b.state       = BufState::Free;
         b.slot        = -1;
         b.writer_done = true;
         b.save_ev.clear_active();
+        if (slot >= 0 && slot < cap_slots_) {
+            slots_[(size_t)slot].save_building = false;
+            maybe_reap_doomed_slot_locked(slot);
+        }
     }
     free_cv_.notify_all();
 }

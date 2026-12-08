@@ -261,7 +261,8 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 }
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, const std::vector<std::string>& members, bool cvec_names) {
+                bool required, const std::vector<std::string>& members, bool cvec_names,
+                int64_t max_model_len, bool balance) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -272,7 +273,9 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->wait_ms = wait_ms;
             p->required = required;
             p->members = members;
+            p->balance = balance;
             p->cvec_names = cvec_names;
+            p->max_model_len = max_model_len;
             changed_.notify_all();
             return;
         }
@@ -282,12 +285,14 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->wait_ms = wait_ms;
     e->required = required;
     e->members = members;
+    e->balance = balance;
     e->cvec_names = cvec_names;
+    e->max_model_len = max_model_len;
     entries_.push_back(std::move(e));
 }
 
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
-                   int64_t wait_ms, bool required, bool cvec_names) {
+                   int64_t wait_ms, bool required, bool cvec_names, int64_t max_model_len) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
@@ -295,6 +300,7 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->wait_ms = wait_ms;
             p->required = required;
             p->cvec_names = cvec_names;
+            p->max_model_len = max_model_len;
         }
 }
 
@@ -534,15 +540,29 @@ Front::Entry* Front::resolve(const std::string& model) {
 
 Front::Entry* Front::routed_locked(Entry* e) const {
     if (!e || e->members.empty()) return e;
+    /* The first open member in the list takes the request. With `balance`, open members share
+     * the load instead: the one with the fewest responses in flight takes it (quiet leases --
+     * dashboard reads, probes -- are not load), the earlier in the list on a tie, so an idle pool
+     * still answers from its front. lease() takes the lease under the same lock, so a burst
+     * spreads instead of every request reading the same count. */
+    Entry* open = nullptr;
     Entry* loading = nullptr;
+    Entry* parked = nullptr;
     for (const std::string& m : e->members)
         for (auto& p : entries_) {
             if (p->removed || p->name != m) continue;
-            if (p->state == State::Open) return p.get();
+            if (p->state == State::Open &&
+                (!open ||
+                 (e->balance &&
+                  (p->leases - p->quiet_leases) < (open->leases - open->quiet_leases))))
+                open = p.get();
             if (!loading && p->state == State::Loading) loading = p.get();
+            if (!parked && p->state == State::Parked) parked = p.get();
             break;
         }
+    if (open) return open;
     if (loading) return loading;
+    if (parked) return parked;
     /* Nothing serves it yet: demand asks the first preference failure does not hold; when all
      * are within their retry window, name the first anyway, so the refusal can carry its
      * Retry-After. */
@@ -560,7 +580,8 @@ Front::Entry* Front::routed_locked(Entry* e) const {
 
 Front::Got Front::lease(const std::string& model, const std::string& path, int64_t wait_ms,
                         uint64_t* until_ns, Entry** out, std::shared_ptr<void>* held,
-                        HttpResponse* refusal, bool operator_ok, bool* via_virtual) {
+                        HttpResponse* refusal, bool operator_ok, bool* via_virtual,
+                        const std::function<bool()>& peer_gone) {
     std::unique_lock<std::mutex> lk(mu_);
     *out = nullptr;
     if (via_virtual) *via_virtual = false;
@@ -607,13 +628,17 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
     for (;;) {
         if (t->removed) break;
         if (t->state == State::Open) break;
+        if (peer_gone && peer_gone()) break;
         if (t->state == State::Failed) {
             if (rad_mono_ns() < t->retry_ns) break;
             t->state = State::Cold;
         }
         if ((t->state == State::Cold || t->state == State::Parked) && demand_) demand_(t->name);
         if (stopping()) break;
-        const std::cv_status woke = changed_.wait_until(lk, slice);
+        const auto wake_at = peer_gone
+            ? std::min(slice, std::chrono::steady_clock::now() + std::chrono::milliseconds(100))
+            : slice;
+        const std::cv_status woke = changed_.wait_until(lk, wake_at);
         if (virt) {
             Entry* n = routed_locked(virt);
             if (n && n != t && !n->removed) {
@@ -623,11 +648,15 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
                 changed_.notify_all();
             }
         }
-        if (woke == std::cv_status::timeout) break;
+        if (woke == std::cv_status::timeout && std::chrono::steady_clock::now() >= slice) break;
     }
     --t->waiting;
     if (virt) --virt->waiting;
     changed_.notify_all();
+    if (t->state != State::Open && peer_gone && peer_gone()) {
+        *refusal = HttpResponse::json_body(499, "{\"error\":{\"message\":\"client disconnected\"}}");
+        return Got::Refused;
+    }
     if (t->removed) {
         *refusal = refuse(path, 404, "not_found_error",
                           "model '" + named(t) + "' is no longer served here");
@@ -899,7 +928,8 @@ HttpResponse Front::forward(HttpRequest q) {
     /* A dashboard read is not a use of the model: it does not bring one back, and it does not
      * keep one that nobody asks anything of from going idle. */
     const bool cvec_change = control_vector_change(q);
-    if (dashboard_read(q) || validation || cvec_change) {
+    const bool pcache_save = q.method == "POST" && q.path == "/admin/prefix-cache/save";
+    if (dashboard_read(q) || validation || cvec_change || pcache_save) {
         Entry* r = nullptr;
         bool via_virtual = false;
         std::shared_ptr<void> hold;
@@ -989,7 +1019,7 @@ HttpResponse Front::forward(HttpRequest q) {
     if (keepalive_ms_ > 0 && wants_stream(q) && !open) return forward_waiting(std::move(q), model);
     bool via_virtual = false;
     const Got g = lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q),
-                        &via_virtual);
+                        &via_virtual, q.closed);
     if (g != Got::Leased) return refusal;
     serve_as(&q, model, e->name, via_virtual);
     HttpResponse r = e->server->router().dispatch(std::move(q));
@@ -1105,6 +1135,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                  * member's rewritten answer below does the same); a plain card keeps its id. */
                 json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
                              {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
+                if (rt && rt->max_model_len > 0) card["max_model_len"] = rt->max_model_len;
                 if (isv) {
                     card["virtual"] = true;
                     if (rt) card["routes_to"] = rt->name;
@@ -1135,19 +1166,22 @@ HttpResponse Front::models(const HttpRequest& q) {
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes; };
+                 State st; bool virt = false; std::string routes; int64_t ctx = 0; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& p : entries_) {
             if (p->removed) continue;
             Row r{p.get(), nullptr, p->name, p->aliases, p->state};
+            r.ctx = p->max_model_len;
             if (!p->members.empty()) {
                 /* A virtual name's card describes the member it currently routes to. */
                 r.virt = true;
+                r.ctx = 0;
                 if (Entry* t = routed_locked(p.get())) {
                     r.st = t->state;
                     r.routes = t->name;
+                    r.ctx = t->max_model_len;
                 } else
                     r.st = State::Cold;
             } else if (p->state == State::Open)
@@ -1184,6 +1218,9 @@ HttpResponse Front::models(const HttpRequest& q) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
                 card["state"] = state_name(row.st);
+                /* The open engine's own card says what it serves; without one, the configured
+                 * context stands in, so a client can size a session without loading the model. */
+                if (row.ctx > 0 && !card.contains("max_model_len")) card["max_model_len"] = row.ctx;
                 if (row.virt) {
                     card["virtual"] = true;
                     if (!row.routes.empty()) card["routes_to"] = row.routes;

@@ -402,6 +402,8 @@ void r4d_attn_dense_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
 //   h80  gqa1: the same shape, five 16-wide k-tiles a head          (C-RADIO's heads)
 //   h256 gqa1: 8 query blocks of 16, tiles of 32 (LDS: 37 KiB)
 //   h256 gqa2, 4, 8: 8, 4, 2 query blocks x the heads, tiles of 32 (LDS: 37 KiB)
+//   h256 gqa6: 3 query blocks x the heads (576 threads), tiles of 32 (LDS: 37 KiB) -- Qwen3.5 / 3.8 27B's
+//             24 query heads over 4 KV heads (12 over 2 at --tp 2)
 //   h512 gqa2, 4, 8: 4, 2, 1 query blocks x the heads x 2 head halves, tiles of 16 (LDS: 57 KiB)
 // The LDS holds one K/V tile, so the query heads a workgroup carries change its waves, not it.
 // A wider group (16 query heads a KV head and up, any multiple of 8) runs as krep workgroups of
@@ -468,6 +470,7 @@ extern "C" int r4d_attn_dense_bf16(const void* q, const void* k, const void* v, 
             case 1: R4D_DENSE(256, 1, 8, 1, 32);
             case 2: R4D_DENSE(256, 2, 8, 1, 32);
             case 4: R4D_DENSE(256, 4, 4, 1, 32);
+            case 6: R4D_DENSE(256, 6, 3, 1, 32);
             case 8: R4D_DENSE(256, 8, 2, 1, 32);
             default: return -1;
         }

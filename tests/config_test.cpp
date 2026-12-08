@@ -720,6 +720,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--draft-depth", { "adaptive" } }, { "--draft-depth-max", { "5" } },
         { "--draft-depth-min", { "2" } }, { "--draft-depth-stop", { "0.7" } },
         { "--draft-depth-lag", { "0" } }, { "--draft-depth-stat", { "path" } },
+        { "--draft-depth-lawless", { "4" } },
         { "--draft-depth-load", { "on", "--draft-depth", "adaptive" } },
         { "--draft-depth-load-from", { "4" } }, { "--draft-depth-load-min", { "1" } },
         { "--draft-depth-load-late", { "off" } }, { "--draft-depth-load-calib", { "static" } },
@@ -732,12 +733,15 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--control-vector", { "off" } },
+        { "--control-vector-file", { "/v/mine.gguf" } },
         { "--control-vector-slots", { "4" } },
         { "--control-vector-variant", { "uncensored", "--control-vector", "off" } },
         { "--generation-config", { "/g.json" } }, { "--override-chat-template", { "/t.jinja" } },
         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
-        { "--reasoning-effort-map", { "high=xhigh" } }, { "--thinking-token-budget", { "128" } },
+        { "--reasoning-effort-map", { "high=xhigh" } },
+        { "--reasoning-effort-budgets", { R"({"low":{"min-tokens":32,"max-tokens":256}})" } },
+        { "--thinking-token-budget", { "128" } },
         { "--typical-p", { "0.9" } }, { "--presence-penalty", { "0.5" } },
         { "--frequency-penalty", { "0.5" } }, { "--repetition-penalty", { "1.1" } },
         { "--repeat-last-n", { "64" } }, { "--dry-multiplier", { "0.8" } },
@@ -1017,6 +1021,39 @@ TEST(control_vector_slots_imply_off_and_refuse_disabled) {
         });
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(log, "--control-vector-slots"));
+    }
+}
+
+/* The file names the vector instead of discovery: empty -- the default -- keeps the discovered
+ * one, a path turns the feature on with the default off, and an explicit `disabled` contradicts
+ * it the way it does for slots. */
+TEST(control_vector_file_names_the_vector_and_implies_off) {
+    {
+        Config c;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.control_vector_file.empty());
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector-file", "/v/mine.gguf" }, &c), RAD_OK);
+        CHECK_EQ(c.control_vector_file, std::string("/v/mine.gguf"));
+        CHECK_EQ(c.control_vector, std::string("off"));
+    }
+    {
+        Config c;
+        CHECK_EQ(parse({ "--control-vector", "on", "--control-vector-file", "/v/mine.gguf" }, &c),
+                 RAD_OK);
+        CHECK_EQ(c.control_vector_file, std::string("/v/mine.gguf"));
+        CHECK_EQ(c.control_vector, std::string("on"));
+    }
+    {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] {
+            st = parse({ "--control-vector", "disabled", "--control-vector-file", "/v/mine.gguf" }, &c);
+        });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--control-vector-file"));
     }
 }
 
@@ -1322,10 +1359,12 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(c.draft_depth_lag, 1);
     CHECK_EQ(c.draft_depth_stat, 0);
     CHECK(c.draft_depth_stop == 0.85);
+    CHECK_EQ(c.draft_depth_lawless, 0);
     CHECK(!c.draft_coupling);
     Config a;
     CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-depth-max", "6", "--draft-depth-stop", "0.6",
-                     "--draft-depth-lag", "0", "--draft-depth-stat", "path", "--draft-depth-min", "2" }, &a),
+                     "--draft-depth-lag", "0", "--draft-depth-stat", "path", "--draft-depth-min", "2",
+                     "--draft-depth-lawless", "4" }, &a),
              RAD_OK);
     CHECK(a.draft_depth_adaptive);
     CHECK(a.draft_coupling);
@@ -1334,6 +1373,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(a.draft_depth_lag, 0);
     CHECK_EQ(a.draft_depth_stat, 1);
     CHECK(a.draft_depth_stop == 0.6);
+    CHECK_EQ(a.draft_depth_lawless, 4);
     CHECK_EQ(parse({ "--draft-depth", "fixed" }, &a), RAD_OK);
     CHECK(!a.draft_depth_adaptive);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "traversal" }), RAD_OK);
@@ -1342,6 +1382,7 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     for (const char* bad : { "-0.1", "1.5", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-stop", bad }), RAD_E_INVAL);
     for (const char* bad : { "2", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-lag", bad }), RAD_E_INVAL);
     for (const char* bad : { "17", "-1" }) CHECK_EQ(parse_fresh({ "--draft-depth-max", bad }), RAD_E_INVAL);
+    for (const char* bad : { "-1", "16", "x" }) CHECK_EQ(parse_fresh({ "--draft-depth-lawless", bad }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-min", "0" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth-stat", "mean" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-coupling", "off" }), RAD_E_INVAL);
@@ -1834,6 +1875,24 @@ TEST(a_template_variable_the_server_owns_or_cannot_read_is_refused) {
                            "--reasoning-effort", "none" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--reasoning-effort", "low",
                            "--chat-template-kwargs", R"({"custom": 1})" }), RAD_OK);
+}
+
+TEST(reasoning_effort_budgets_parse_ranges_and_refuse_invalid_objects) {
+    Config c;
+    CHECK_EQ(parse({ "--reasoning-effort-budgets",
+                     R"({"low":{"min-tokens":32,"max-tokens":256},"high":{"min-tokens":128}})" },
+                   &c), RAD_OK);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").min_tokens, 32);
+    CHECK_EQ(c.reasoning_effort_budgets.at("low").max_tokens, 256);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").min_tokens, 128);
+    CHECK_EQ(c.reasoning_effort_budgets.at("high").max_tokens, -1);
+
+    for (const char* bad : {
+             R"([])", R"({"low":1})", R"({"low":{"minimum":1}})",
+             R"({"low":{"min-tokens":-1}})", R"({"low":{"max-tokens":-2}})",
+             R"({"low":{"max-tokens":18446744073709551615}})",
+             R"({"low":{"min-tokens":9,"max-tokens":8}})" })
+        CHECK_EQ(parse_fresh({ "--reasoning-effort-budgets", bad }), RAD_E_INVAL);
 }
 
 TEST(the_transport_flags_reach_their_fields_and_hold_their_floors) {

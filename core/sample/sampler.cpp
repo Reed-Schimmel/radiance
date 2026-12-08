@@ -523,6 +523,12 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     if (sp.ngram_ban_n < 0)  return refuse("ngram_ban_n is negative", RAD_E_INVAL);
     if (sp.ngram_window < 0)
         return refuse("ngram_window is negative (0 searches the whole history)", RAD_E_INVAL);
+    if (sp.thinking_min_tokens < 0)
+        return refuse("thinking_min_tokens is negative", RAD_E_INVAL);
+    if (sp.thinking_budget < -1)
+        return refuse("thinking_budget is below -1", RAD_E_INVAL);
+    if (sp.thinking_budget >= 0 && sp.thinking_min_tokens > sp.thinking_budget)
+        return refuse("thinking_min_tokens is above thinking_budget", RAD_E_INVAL);
     if (sp.n_probs > RAD_MAX_LOGPROBS) {
         if (why) *why = "at most " + std::to_string(RAD_MAX_LOGPROBS) +
                         " logprobs alternatives may be asked for";
@@ -563,8 +569,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                                  "sample_temp (over the candidates, for temperature last)");
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
-    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0, op_mask_,
-                                 "sample_mask");
+    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_min_tokens > 0 ||
+                                 sp.thinking_budget >= 0, op_mask_, "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
         if (why) *why = std::string("no kernel resolved for '") + missing + "'";
@@ -609,6 +615,7 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
          * whole assistant turn, which opens with text already in the prompt. A lazy grammar's
          * root starts at its trigger (e.g. `<tool_call>`) and would fail on that prefix. */
         spec.prefix = sp.grammar_lazy ? std::string() : sp.grammar_prefix;
+        spec.program = sp.grammar_program;
         RAD_TRY(resolve_triggers(*vocab_, sp.grammar_triggers, &spec.trigger_words,
                                  &spec.trigger_tokens, err));
         RAD_TRY(grammar_create(spec, *vocab_, &st.grammar, err));
@@ -793,9 +800,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
-        const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
+        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
+                             sp.reasoning.known();
         ReasoningCount think;
-        if (budget) {
+        if (bounded) {
             if (st->think_seen > (size_t)n_out) {
                 st->think.start(sp.reasoning);
                 st->think_seen = 0;
@@ -835,10 +843,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 for (int32_t t = 0; t < dk && !row_dead; ++t)
                     row_dead = gr->accept_token(anc[t]) < 0;
             }
-            if (budget && tpar) {
+            if (bounded && tpar) {
                 think = think0;
                 for (int32_t t = 0; t < dk; ++t) think.push(sp.reasoning, anc[t]);
-            } else if (budget && k > 0) {
+            } else if (bounded && k > 0) {
                 think.push(sp.reasoning, r->draft[k - 1]);
             }
             const int64_t row = n_seq_++;
@@ -869,6 +877,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
                                              cfg_.n_vocab)) {
                         couple_stage_[row] = c;
+                        couple_stage_[row].blk = 0;
+                        couple_stage_[row].pad_ = 0;
                         if (cfg_.draft_verify_block && !tpar) {
                             if (k == 0) { blk_row0 = row; blk_len = 0; }
                             if (blk_row0 >= 0 && k == blk_len) {
@@ -1067,8 +1077,12 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             }
             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
 
-            if (budget && think.inside() && think.body >= sp.thinking_budget)
-                force_close(p, row, sp.reasoning.close);
+            if (bounded && think.inside()) {
+                if (think.body < sp.thinking_min_tokens)
+                    suppress_token(p, row, sp.reasoning.close);
+                else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget)
+                    force_close(p, row, sp.reasoning.close);
+            }
             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
 
             if (want_lp) {
@@ -1107,6 +1121,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 }
 
 void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
+    if (close < 0) return;
     uint32_t* dst = mask_stage_ + row * mask_words_;
     const int64_t at = (int64_t)close - cfg_.vocab_off;
     const bool local = at >= 0 && at < cfg_.n_vocab_local;
@@ -1115,7 +1130,7 @@ void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
          * be another rank's column. */
         const bool admitted =
             vocab_parallel()
-                ? close < (int64_t)mask_full_.size() * 32 &&
+                ? close >= 0 && close < (int64_t)mask_full_.size() * 32 &&
                       (mask_full_[(size_t)(close >> 5)] >> (uint32_t)(close & 31)) & 1u
                 : local && (dst[at >> 5] >> (uint32_t)(at & 31)) & 1u;
         if (!admitted) return;
@@ -1128,17 +1143,19 @@ void Sampler::force_close(DeviceSampleParams& p, int64_t row, int32_t close) {
     p.flags |= RAD_SP_MASK;
 }
 
-void Sampler::suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids) {
+void Sampler::suppress_token(DeviceSampleParams& p, int64_t row, int32_t id) {
     uint32_t* dst = mask_stage_ + row * mask_words_;
     if (!(p.flags & RAD_SP_MASK)) {
         std::memset(dst, 0xff, (size_t)mask_words_ * 4);
         p.mask_row = (int32_t)row;
         p.flags |= RAD_SP_MASK;
     }
-    for (int32_t id : ids) {
-        const int64_t at = (int64_t)id - cfg_.vocab_off;
-        if (at >= 0 && at < cfg_.n_vocab_local) dst[at >> 5] &= ~(1u << (uint32_t)(at & 31));
-    }
+    const int64_t at = (int64_t)id - cfg_.vocab_off;
+    if (at >= 0 && at < cfg_.n_vocab_local) dst[at >> 5] &= ~(1u << (uint32_t)(at & 31));
+}
+
+void Sampler::suppress(DeviceSampleParams& p, int64_t row, const std::vector<int32_t>& ids) {
+    for (int32_t id : ids) suppress_token(p, row, id);
 }
 
 int Sampler::build_greedy(int64_t n) {

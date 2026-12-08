@@ -389,6 +389,10 @@ typedef struct RadBatch {
      * Count is zero without such an encoder; pointers are null without media rows. */
     int32_t        n_mm_aux;
     const void*    mm_aux[RAD_ENCODER_MAX_AUX];
+    /* ---- appended in ABI 49 (the image filter) */
+    /* An image filter's pass (rad_declare_image_filter; `gen` is RAD_GEN_PASS_FILTER): its
+     * payload. Null on every other step. */
+    const struct RadFilterBatch* filt_b;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:
@@ -543,6 +547,10 @@ typedef struct RadGenBatch {
 enum {
     RAD_GEN_COND_REBALANCE = 1,  /* the conditioning at the plugin's fixed rebalance gains (the
                                   * request field `rebalance`; Krea 2: its text taps) */
+    RAD_GEN_COND_INPAINT = 2,    /* a masked edit: the COND pass encodes the picture being
+                                  * repainted, and DENOISE carries RAD_GEN_F_INPAINT. A plugin
+                                  * declares it in RadGeneratorDecl::cond_opts to take masks.
+                                  * Additive; RAD_ABI_VERSION does not move. */
     /* which of the plugin's rebalance presets, beside RAD_GEN_COND_REBALANCE: 0 its default
      * gains, Krea 2: 1 balanced, 2 detail, 3 subtle (arch/krea2). A plugin declares these bits in
      * RadGeneratorDecl::cond_opts when it has presets. */
@@ -832,6 +840,22 @@ typedef struct RadShapeGenBatch {
     const int32_t*  query_cu;
 } RadShapeGenBatch;
 
+/* An image filter's pass (abi/rad_builder.h, rad_declare_image_filter): one tile of a picture.
+ *
+ *   FILTER   `n_tok` is tile * tile, `pixels` [tile, tile * 3] f32 device: the tile's RGB values
+ *            in [0, 1], row-major, its halo included (the picture's edge rows and columns repeated
+ *            where the tile overhangs it), already resized up for a PRESCALED filter. The plugin
+ *            writes the tile's result, [out, out * 3] f32 RGB (out = tile * scale, or tile when
+ *            PRESCALED), into its declared `image_out`, which the core reads back and crops to
+ *            the tile's centre or blends (RadImageFilterDecl::blend). */
+typedef struct RadFilterBatch {
+    const float* pixels;
+    int32_t      tile;
+    int32_t      scale;          /* the request's: one the declaration serves */
+    int32_t      level;          /* the request's strength level, 0..levels-1; 0 with none */
+    int32_t      reserved;
+} RadFilterBatch;
+
 /* RadVideoGenBatch::enc_kind: the media an encode pass carries, numbered from 1 within a kind. A
  * keyframe is 1 for the first frame and 2 for the last. Additive; RAD_ABI_VERSION does not move. */
 enum {
@@ -997,6 +1021,9 @@ int             rad_world_size(RadCtx* c);
  * 32 on the host backend or when the backend has no positive count). */
 int             rad_ctx_wgp_count(RadCtx* c);
 RadStream       rad_stream(RadCtx* c);
+
+/* The domain this deployment's issue dispatches `op` to: RAD_DOMAIN_DEVICE or RAD_DOMAIN_HOST. */
+int             rad_op_domain(RadCtx* c, rad_op op);
 
 /* The routing result for a MoE layer, resolved on device against the current residency table.
  * Routing never blocks the compute stream: the histogram is copied back asynchronously and the

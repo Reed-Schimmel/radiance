@@ -114,9 +114,9 @@ R4D_IQR_HD constexpr uint32_t lane_bits(const Form& f) {
 }
 R4D_IQR_HD constexpr int64_t unit_bytes(const Form& f) { return 4 * (int64_t)lane_bits(f); }
 R4D_IQR_HD constexpr int64_t codes_bytes(const Form& f, int64_t N, int64_t K) {
-    return (N / 16) * (K / 128) * unit_bytes(f);
+    return (int64_t)(((uint64_t)N >> 4) * ((uint64_t)K >> 7) * (uint64_t)unit_bytes(f));
 }
-R4D_IQR_HD constexpr int64_t align256(int64_t b) { return (b + 255) / 256 * 256; }
+R4D_IQR_HD constexpr int64_t align256(int64_t b) { return (int64_t)(((uint64_t)b + 255ULL) & ~255ULL); }
 /* The codes plane is followed by 16 bytes a lane's last dword read may reach. */
 R4D_IQR_HD constexpr int64_t aux_off(const Form& f, int64_t N, int64_t K) {
     return align256(codes_bytes(f, N, K) + 16);
@@ -135,7 +135,8 @@ R4D_IQR_HD constexpr int64_t weight_bytes(const Form& f, int64_t N, int64_t K) {
 
 /* The scale buffer. kRowF32: the rows' f32 scales, then at cf_off() the blocks' f32 factors. */
 R4D_IQR_HD constexpr int64_t s1_bytes(const Form& f, int64_t N, int64_t K) {
-    return f.scale == kRowF32 ? N * 4 : N * (K / 128) * (f.scale == kBf16 ? 2 : 1);
+    return f.scale == kRowF32 ? (int64_t)((uint64_t)N * 4ULL)
+                              : (int64_t)((uint64_t)N * ((uint64_t)K >> 7) * (uint64_t)(f.scale == kBf16 ? 2 : 1));
 }
 R4D_IQR_HD constexpr int64_t cf_off(const Form& f, int64_t N, int64_t K) {
     return align256(s1_bytes(f, N, K));

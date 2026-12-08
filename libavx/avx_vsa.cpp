@@ -663,6 +663,7 @@ AVX_KERNEL(attn_vsa) {
     const int64_t hd = c.hd, nh = c.nh, need = g.R * nh * hd;
     if (numel(k) < need || numel(v) < need || numel(o) < need || (gt && numel(gt) < need))
         return RAD_E_SHAPE;
+    if (pv8 && numel(vsc) < nh * hd) return RAD_E_SHAPE;
     if (const int rc = caps(sel, co, &c); rc < 0) return rc;
     const int64_t N = g.N, P = g.P, kk = g.k, ss = laststride(sel);
     for (int64_t h = 0; h < nh; ++h)

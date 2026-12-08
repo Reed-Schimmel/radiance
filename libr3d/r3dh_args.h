@@ -268,7 +268,10 @@ enum {
     /* The same GEMM's 5-bit expert weight: per row, R3DH_DT_MOEW4's nibble plane of the codes' low
      * four bits (the magnitude), then the sign bits, one dword per 32 elements in the order the
      * kernel merges them (r3dh_layout.cpp, moew5_row). A row is 5K/8 bytes. */
-    R3DH_DT_MOEW5      = RAD_DT_PLUGIN_BASE + 8
+    R3DH_DT_MOEW5      = RAD_DT_PLUGIN_BASE + 8,
+    /* MOEW4's plane stored kb-major [kb][n][64 B]: kb = K/128 chunks, so one 64 B chunk of a row
+     * is contiguous across kb steps (R3DH_DT_MOEW4K). Byte count unchanged. */
+    R3DH_DT_MOEW4K     = RAD_DT_PLUGIN_BASE + 9
 };
 
 /* The grouped MoE GEMM's code tables, as the four dwords w4_e4m3's byte permutes read

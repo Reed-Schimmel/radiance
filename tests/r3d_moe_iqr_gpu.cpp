@@ -166,9 +166,9 @@ int main(int argc, char** argv) {
      * declared first (core/plugin/select.cpp) -- among the device rows of moe_gemm_q whose
      * constraints hold. `only` narrows the scan to a name prefix: the model_moe_iqr_* rows are
      * pinned to one model's class widths, but an i8a8h geometry is also moe_gemm_iqr's (the
-     * generic row, any widths) and moe_gemm_i8a8's (the rotated int8 trunk; rows of one op are
-     * declared narrowest first, so the IQR rows win the tie), and the engine separates them on
-     * the weight's encoding at build time
+     * generic row, any widths, one priority above them so it serves these shapes) and
+     * moe_gemm_i8a8's (the rotated int8 trunk), and the engine separates them on the weight's
+     * encoding at build time
      * (core/build/rad_builder.cpp: a hookless row reads one plane, an IQR weight is several),
      * which a geometry cannot state. */
     auto match = [&](const iqr_fixture::Params& params, const char* only = nullptr) {
@@ -201,9 +201,9 @@ int main(int argc, char** argv) {
         const auto* row = rows[index] = match(geometry, kIqr);
         IQR_CHECK(row && name == row->name && row->layout && row->relayout && row->unrelayout
             && row->opd_shape && row->launch && !row->scratch);
-        /* The unscoped scan picks it too: i8a8h is the sibling row's dtype as well, and the tie
-         * goes to the row declared first -- these IQR rows. */
-        IQR_CHECK(match(geometry) == row);
+        /* The unscoped scan picks moe_gemm_iqr: it serves the same geometry one priority above. */
+        IQR_CHECK(match(geometry) && !std::strcmp(match(geometry)->name, "moe_gemm_iqr")
+            && match(geometry)->priority > row->priority);
         RadOpdDesc desc{};
         for (int operand : {0, 1}) {
             IQR_CHECK(row->opd_shape(geometry.data(), geometry.size(), operand, &desc) == RAD_OK);

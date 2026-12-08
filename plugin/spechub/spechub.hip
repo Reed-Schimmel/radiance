@@ -568,6 +568,8 @@ __device__ void dflash_couple_body(
             s.count = 0;
             s.nkids = 0;   /* the walk's position is one draw: the chain's wire */
             s.scheme = 0;
+            s.blk = 0;
+            s.pad_ = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
             for (int i = 0; i < sn; ++i)
                 if (wq[i] > 0) { s.ids[s.count] = lid[i]; s.q[s.count++] = wq[i]; }

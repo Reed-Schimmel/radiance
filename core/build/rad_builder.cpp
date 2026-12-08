@@ -300,7 +300,7 @@ rad_weight Builder::weight_alias(rad_weight base, const char* name, const RadWei
             return err(RAD_E_SHAPE, "weight '%s': trailing extent %u mismatches base '%s'",
                        n.c_str(), k, bw.name.c_str());
     int64_t numel = decl_numel(d->rank, d->shape);
-    if (numel == 0 || row_off < 0 || row_off + d->shape[0] > bw.decl.shape[0])
+    if (numel == 0 || row_off < 0 || row_off > bw.decl.shape[0] - d->shape[0])
         return err(RAD_E_SHAPE, "weight '%s': row span [%lld, +%lld) outside base '%s' (%lld rows)",
                    n.c_str(), (long long)row_off, (long long)d->shape[0], bw.name.c_str(),
                    (long long)bw.decl.shape[0]);
@@ -1367,7 +1367,8 @@ int Builder::declare_scores(rad_buf hidden, rad_weight table) {
 }
 
 namespace {
-enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5 };
+enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5,
+       kProgFilter = 6 };
 bool has_once(const char* t, const char* k) {
     const char* a = t ? std::strstr(t, k) : nullptr;
     return a && !std::strstr(a + 1, k);
@@ -1376,7 +1377,7 @@ bool has_once(const char* t, const char* k) {
 
 int Builder::check_program_kind(const char* fn, const char* nm, int self, bool dup_ok) {
     struct Slot { bool on; const char* label; const char* name; };
-    const Slot slots[6] = {
+    const Slot slots[7] = {
         { prog_.logits_buf != RAD_NULL_HANDLE, "logits",
           prog_.logits_buf != RAD_NULL_HANDLE ? prog_.buffers[prog_.logits_buf].name.c_str() : "" },
         { prog_.pooled_buf != RAD_NULL_HANDLE, "a pooled output",
@@ -1385,16 +1386,18 @@ int Builder::check_program_kind(const char* fn, const char* nm, int self, bool d
         { prog_.is_audio_generator(),   "an audio generator", prog_.agen_str.name.c_str() },
         { prog_.is_video_generator(),   "a video generator",  prog_.vgen_str.name.c_str() },
         { prog_.is_shape_generator(),   "a shape generator",  prog_.sgen_name.c_str() },
+        { prog_.is_image_filter(),      "an image filter",    prog_.filt_name.c_str() },
     };
     if (!dup_ok && slots[self].on) {
         err(RAD_E_STATE, "%s: '%s' was already declared; '%s' is a second one",
             fn, slots[self].name, nm);
         return RAD_E_STATE;
     }
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         if (i == self || !slots[i].on) continue;
         err(RAD_E_STATE, "%s '%s': this program already declared %s ('%s'); a program generates "
-                         "text, embeds, makes images, audio, video or shapes -- one of the six",
+                         "text, embeds, makes images, audio, video or shapes, or filters pictures "
+                         "-- one of the seven",
             fn, nm, slots[i].label, slots[i].name);
         return RAD_E_STATE;
     }
@@ -2142,6 +2145,87 @@ int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
     return RAD_OK;
 }
 
+/* The image filter (rad_declare_image_filter): checked here rather than at the first request. */
+int Builder::declare_image_filter(const RadImageFilterDecl* d) {
+    if (finished_) {
+        err(RAD_E_STATE, "declare_image_filter after declare finished");
+        return RAD_E_STATE;
+    }
+    if (!d) { err(RAD_E_INVAL, "declare_image_filter: null declaration"); return RAD_E_INVAL; }
+    const char* nm = d->name && *d->name ? d->name : "(unnamed)";
+    const int krc = check_program_kind("declare_image_filter", nm, kProgFilter);
+    if (krc < 0) return krc;
+    if (d->scale != 1 && d->scale != 2 && d->scale != 4 && d->scale != 8) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': scale %d; 1, 2, 4 or 8", nm, (int)d->scale);
+        return RAD_E_INVAL;
+    }
+    const uint32_t scales = d->scales ? d->scales : (1u << d->scale);
+    if ((scales & ~((1u << 1) | (1u << 2) | (1u << 4) | (1u << 8))) || !(scales & (1u << d->scale))) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': scales 0x%x; bits 1, 2, 4 and 8 only, and the "
+                         "default scale %d among them", nm, (unsigned)d->scales, (int)d->scale);
+        return RAD_E_INVAL;
+    }
+    int32_t smax = 1;
+    for (int32_t sc : { 1, 2, 4, 8 }) if (scales & (1u << sc)) smax = sc;
+    if (d->input != RAD_FILTER_INPUT_NATIVE && d->input != RAD_FILTER_INPUT_PRESCALED) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': input %d is not a RAD_FILTER_INPUT_*", nm,
+            (int)d->input);
+        return RAD_E_INVAL;
+    }
+    if (d->blend != RAD_FILTER_BLEND_CROP && d->blend != RAD_FILTER_BLEND_HANN) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': blend %d is not a RAD_FILTER_BLEND_*", nm,
+            (int)d->blend);
+        return RAD_E_INVAL;
+    }
+    if (d->tile < 8 || d->tile > 4096 || d->halo < 0 ||
+        (d->blend == RAD_FILTER_BLEND_HANN && (d->overlap < 0 || d->overlap > 90))) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a tile of %d pixels, halo %d, overlap %d%%; "
+                         "the tile 8..4096, the overlap 0..90", nm, (int)d->tile, (int)d->halo,
+            (int)d->overlap);
+        return RAD_E_INVAL;
+    }
+    for (int32_t sc : { 1, 2, 4, 8 }) {
+        if (!(scales & (1u << sc))) continue;
+        /* The input tile at this scale, in input pixels. */
+        const int32_t in_t = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile / sc : d->tile;
+        if ((d->input == RAD_FILTER_INPUT_PRESCALED && (d->tile % sc || in_t < 8)) ||
+            (d->blend == RAD_FILTER_BLEND_CROP && in_t <= 2 * d->halo)) {
+            err(RAD_E_INVAL, "declare_image_filter '%s': at scale %d an input tile of %d pixels "
+                             "with a halo of %d (a prescaled tile must divide by every scale into "
+                             "at least 8 pixels; a cropped one exceed twice its halo)", nm, (int)sc,
+                (int)in_t, (int)d->halo);
+            return RAD_E_INVAL;
+        }
+    }
+    if (d->levels < 0 || d->levels > 64 ||
+        (d->levels > 0 && (d->default_level < 0 || d->default_level >= d->levels)) ||
+        (d->levels == 0 && d->default_level != 0)) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': %d levels with default %d; 0..64 levels, the "
+                         "default one of them", nm, (int)d->levels, (int)d->default_level);
+        return RAD_E_INVAL;
+    }
+    if (d->max_pixels < 0) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': max_pixels %lld is negative", nm,
+            (long long)d->max_pixels);
+        return RAD_E_INVAL;
+    }
+    const int64_t px = (int64_t)d->tile * d->tile;
+    if (prog_.ctx.max_tok < px) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a pass carries %lld rows and a tile is %lld "
+                         "pixels", nm, (long long)prog_.ctx.max_tok, (long long)px);
+        return RAD_E_INVAL;
+    }
+    const int64_t os = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile : (int64_t)d->tile * smax;
+    const int64_t out_n = os * os * 3;
+    if (!check_buf("declare_image_filter", nm, d->image_out, "image_out", RAD_F32, out_n))
+        return RAD_E_INVAL;
+    prog_.filt_name = nm;
+    prog_.filter = *d;
+    prog_.filter.name = nullptr;   /* the name lives in filt_name, as for the generators */
+    prog_.filter.scales = scales;  /* 0 read as `scale` alone, made explicit */
+    return RAD_OK;
+}
+
 /* Validates the draft head at declare rather than at the first draft pass, where a bad decl would
  * only show as zero acceptance. `depth` must equal RadBuildCtx::max_spec, which the plugin sized
  * its buffers with. */
@@ -2680,8 +2764,14 @@ void Builder::finish_layouts() {
                 w.name.c_str(), base.name.c_str());
             continue;
         }
-        w.alias_byte_off = w.alias_row_off * (base.stored_bytes / b0);
-        if (w.alias_byte_off + w.stored_bytes > base.stored_bytes) {
+        const int64_t row_bytes = base.stored_bytes / b0;
+        if (w.alias_row_off < 0 || w.alias_row_off > b0) {
+            err(RAD_E_SHAPE, "weight '%s' alias row offset %lld exceeds base '%s' (%lld rows)",
+                w.name.c_str(), (long long)w.alias_row_off, base.name.c_str(), (long long)b0);
+            continue;
+        }
+        w.alias_byte_off = w.alias_row_off * row_bytes;
+        if (w.stored_bytes < 0 || w.stored_bytes > base.stored_bytes - w.alias_byte_off) {
             err(RAD_E_SHAPE, "weight '%s' alias byte span [%lld, +%lld) exceeds base '%s' (%lld)",
                 w.name.c_str(), (long long)w.alias_byte_off, (long long)w.stored_bytes,
                 base.name.c_str(), (long long)base.stored_bytes);
@@ -3143,6 +3233,11 @@ int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_shape_generator(d);
+}
+
+int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_image_filter(d);
 }
 
 void rad_note(RadBuilder* b, const char* f, ...) {

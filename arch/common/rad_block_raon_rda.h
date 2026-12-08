@@ -227,9 +227,55 @@ struct RaonRda {
         RdaState::Wire core{};
     };
     Geom g{};
+    struct F32Proj {
+        rad_weight w = 0;
+        rad_op     op = 0, op_cast = 0;
+        rad_buf    tmp = 0;
+        LinearQ    lin{};
+        int declare(RadBuilder* b, Names& nm, const Geom& g, const char* base, int64_t n_out,
+                    int64_t n_in, RadWeightGroup group, const char* src, const ActQ& in, rad_buf y) {
+            const char* wn = nm.f("%s.weight", base);
+            RAD_ARCH_TRY(map_copy(b, wn, src));
+            RadEncoding enc{};
+            const bool have = rad_weight_encoding(b, wn, &enc, nullptr, nullptr) == RAD_OK;
+            const bool plain_w = !have || (rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
+                                           (enc.plane[0].dtype == RAD_BF16 ||
+                                            enc.plane[0].dtype == RAD_F32));
+            if (plain_w) {
+                const uint32_t wdt = (have && enc.plane[0].dtype == RAD_F32) ? RAD_F32 : RAD_BF16;
+                w = decl_w(b, wn, wdt, { n_out, n_in }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW, group);
+                if (!w) return RAD_E_INVAL;
+                op = rw(b,
+                        RAD_OP(b, "gemm_nt_f32",
+                               RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("N", n_out),
+                                          RAD_INT("K", n_in), RAD_STR("dtype", g.dtype),
+                                          RAD_STR("w_dtype", wdt == RAD_F32 ? "f32" : "bf16")),
+                               RAD_WEIGHTS(w)),
+                        { in.x }, { y });
+                return op ? RAD_OK : RAD_E_INVAL;
+            }
+            tmp = decl_b(b, nm.f("%s.bf16", base), RAD_BF16, { g.max_tok, n_out });
+            if (!tmp) return RAD_E_INVAL;
+            /* wn was already registered via map_copy above; skip LinearQ's duplicate map_linear. */
+            lin.mapped = true;
+            RAD_ARCH_TRY(
+                lin.declare(b, nm, g, base, n_out, n_in, RAD_SHARD_ROW, group, { src }, in, tmp));
+            op_cast = cast_op(b, g.max_tok, n_out, "bf16", "f32", tmp, y);
+            return op_cast ? RAD_OK : RAD_E_INVAL;
+        }
+        void step(RadCtx* c, const ActQ& in, rad_buf y, int64_t T) const {
+            if (op) {
+                RAD_ISSUE_N(c, op, T, brows(in.x, T), RAD_W(w), brows(y, T));
+                return;
+            }
+            lin.step(c, in, tmp, T);
+            RAD_ISSUE_N(c, op_cast, T, brows(tmp, T), brows(y, T));
+        }
+    };
     Wire w{};
     RdaState core{};
-    LinearQ qkv{}, beta{}, delta{}, gate{}, decay_a{}, decay_b{}, output{};
+    LinearQ qkv{}, gate{}, decay_a{}, decay_b{}, output{};
+    F32Proj beta{}, delta{};
     /* TODO: tensor parallelism, as GlmTp::heads splits KdaState's. The head run, the
      * q/k/v rows, the conv taps, the state and o_proj's columns would all split; A_log,
      * dt_bias and the two rank projections replicate; the output all-reduce comes with it.
@@ -260,12 +306,10 @@ struct RaonRda {
             { nm.ckpt("%s.q_proj.weight", prefix), nm.ckpt("%s.k_proj.weight", prefix),
               nm.ckpt("%s.v_proj.weight", prefix) },
             w.input, w.core.qkv, 0, { width, width, width }));
-        RAD_ARCH_TRY(beta.declare(b, nm, g, nm.f("blk.%d.attn_beta", layer), heads, hidden,
-                                  RAD_SHARD_ROW, group, { nm.ckpt("%s.b_proj.weight", prefix) },
-                                  w.input, w.core.beta));
+        RAD_ARCH_TRY(beta.declare(b, nm, g, nm.f("blk.%d.attn_beta", layer), heads, hidden, group,
+                                  nm.ckpt("%s.b_proj.weight", prefix), w.input, w.core.beta));
         RAD_ARCH_TRY(delta.declare(b, nm, g, nm.f("blk.%d.attn_rda_delta", layer), heads, hidden,
-                                   RAD_SHARD_ROW, group,
-                                   { nm.ckpt("%s.rda_w_proj.weight", prefix) }, w.input,
+                                   group, nm.ckpt("%s.rda_w_proj.weight", prefix), w.input,
                                    w.core.delta));
         /* Both low-rank down-projections before the up-projection, in step() as here: the
          * five reads of the input share one ordered point of a recorded pass. */

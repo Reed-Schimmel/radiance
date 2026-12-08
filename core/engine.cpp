@@ -8,6 +8,7 @@
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
 #include "gen/shape_driver.h"
+#include "gen/filter_driver.h"
 #include "kld.h"
 #include "mm/processor.h"
 #include "mm/media.h"
@@ -55,6 +56,91 @@ namespace rad {
 /* Owner ids for the device layer (engine_owner), one per engine; 0 is no engine. */
 namespace {
 std::atomic<int> g_next_owner{1};
+std::mutex                                  g_tp_mu;
+std::map<int, int>                          g_tp_active;
+std::map<int, int>                          g_tp_pause;
+std::map<int, std::unique_ptr<std::mutex>>  g_tp_card_mu;
+}
+
+void tp_gate_add(const std::vector<int>& cards) {
+    if (cards.size() <= 1) return;
+    std::lock_guard<std::mutex> lk(g_tp_mu);
+    for (int c : cards) {
+        ++g_tp_active[c];
+        if (!g_tp_card_mu.count(c)) g_tp_card_mu[c] = std::make_unique<std::mutex>();
+    }
+}
+
+void tp_gate_remove(const std::vector<int>& cards) {
+    if (cards.size() <= 1) return;
+    std::lock_guard<std::mutex> lk(g_tp_mu);
+    for (int c : cards) {
+        auto it = g_tp_active.find(c);
+        if (it != g_tp_active.end() && it->second > 0) --it->second;
+    }
+}
+
+bool tp_gate_contended(const std::vector<int>& cards) {
+    if (cards.size() <= 1) return false;
+    std::lock_guard<std::mutex> lk(g_tp_mu);
+    for (int c : cards) {
+        auto it = g_tp_active.find(c);
+        if (it != g_tp_active.end() && it->second > 1) return true;
+        auto pit = g_tp_pause.find(c);
+        if (pit != g_tp_pause.end() && pit->second > 0) return true;
+    }
+    return false;
+}
+
+TpStepLock::TpStepLock(const std::vector<int>& cards, bool acquire) {
+    if (!acquire || cards.size() <= 1) return;
+    std::vector<int> sorted = cards;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    std::vector<std::mutex*> mus;
+    mus.reserve(sorted.size());
+    {
+        std::lock_guard<std::mutex> lk(g_tp_mu);
+        for (int c : sorted) {
+            auto& p = g_tp_card_mu[c];
+            if (!p) p = std::make_unique<std::mutex>();
+            mus.push_back(p.get());
+        }
+    }
+    locks.reserve(mus.size());
+    for (std::mutex* m : mus) locks.emplace_back(*m);
+}
+
+TpCardPause::TpCardPause(const std::vector<int>& c) {
+    if (c.empty()) return;
+    std::vector<int> sorted = c;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    std::vector<std::mutex*> mus;
+    {
+        std::lock_guard<std::mutex> lk(g_tp_mu);
+        for (int card : sorted) {
+            auto it = g_tp_active.find(card);
+            if (it == g_tp_active.end() || it->second <= 0) continue;
+            ++g_tp_pause[card];
+            cards.push_back(card);
+            auto& p = g_tp_card_mu[card];
+            if (!p) p = std::make_unique<std::mutex>();
+            mus.push_back(p.get());
+        }
+    }
+    locks.reserve(mus.size());
+    for (std::mutex* m : mus) locks.emplace_back(*m);
+}
+
+TpCardPause::~TpCardPause() {
+    locks.clear();
+    if (cards.empty()) return;
+    std::lock_guard<std::mutex> lk(g_tp_mu);
+    for (int card : cards) {
+        auto it = g_tp_pause.find(card);
+        if (it != g_tp_pause.end() && it->second > 0) --it->second;
+    }
 }
 
 /* The operator's RADIANCE_* names, captured at construction for the diagnostics report. */
@@ -79,6 +165,9 @@ int Engine::drain_streams() {
                     stream, rad_strerror(rc), rad_dev_last_error());
             if (status >= 0) status = rc;
         };
+        /* First: when mover copies use the DMA queue, enqueue waits on the compute stream so its
+         * quiesce below covers them too. */
+        check(rank->mover.drain_dma(), "mover DMA copies");
         if (RadStream stream = rank->ctx.stream()) check(rank->ctx.quiesce(), "compute streams");
         if (RadStream stream = rank->mover.transfer_stream()) check(rad_stream_sync(stream), "expert transfer stream");
         check(rank->tierx.quiesce(), "KV transfer stream");
@@ -185,11 +274,15 @@ void Engine::hold_point(StallWatch* watch) {
      * model parked for minutes is not reported as a step that stopped (and is not woken a thousand
      * times a second to look). */
     {
+        const std::vector<int> tp_cards = rank_devices();
+        tp_gate_remove(tp_cards);
         std::unique_lock<std::mutex> lk(hold_mu_);
         while (hold_req_.load(std::memory_order_acquire) && !stopping_.load(std::memory_order_acquire)) {
             hold_cv_.wait_for(lk, std::chrono::seconds(1));
             if (watch) watch->progress();
         }
+        lk.unlock();
+        tp_gate_add(tp_cards);
     }
     hold_ack_.store(false, std::memory_order_release);
 }
@@ -214,6 +307,7 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
     };
     const auto t0 = clk::now();
     auto page_out = [&] {
+        TpCardPause pause(rank_devices());
         PageOut r = req;
         r.discard_elastic = true;
         return dev_page_out(owner_, r, got);
@@ -363,6 +457,7 @@ int64_t Engine::flex_release(int64_t bytes, bool preempt, int64_t wait_ms, bool 
     flex_done_ = false;
     flex_status_ = RAD_OK;
     flex_pending_.store(true, std::memory_order_release);
+    sched_.wake();
     flex_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] {
         return flex_done_ || stopping_.load(std::memory_order_acquire);
     });
@@ -702,7 +797,10 @@ int Engine::page_back_in(int64_t* left) {
      * first read. */
     const int frc = refill_weights(refill, "restore", [this] { return dev_page_in_cleared(owner_); });
     elastic.join();
-    const int irc = dev_page_in_end(owner_);
+    const int irc = [&] {
+        TpCardPause pause(rank_devices());
+        return dev_page_in_end(owner_);
+    }();
     if (frc < 0) {
         device_set_error("the weights paged back empty could not be read from the container again (%s)",
                          rad_strerror(frc));
@@ -951,7 +1049,14 @@ Engine::~Engine() {
     /* Drain and close the checkpoint store before destroying rank streams/contexts so any
      * in-flight disk writes and RadEvents complete cleanly while the device layer is alive. */
     ck_store_.close();
-    for (auto& r : ranks_) r->ctx.shutdown();
+    for (auto& r : ranks_) {
+        /* Detach the mover before ctx.shutdown() destroys the compute stream and frees the arena:
+         * unissued copies are dropped and any DMA or stream copy already in flight drains first. */
+        if (r->mover.detach_compute() < 0)
+            fatal("rank %d: refusing to free memory after the mover's copies did not drain: %s",
+                  r->index, rad_dev_last_error());
+        r->ctx.shutdown();
+    }
     if (cards_claimed_) {
         const std::vector<int> cards = rank_devices();
         (void)rad_dev_cards_claim(cards.data(), (int)cards.size(), 0);
@@ -1130,7 +1235,7 @@ void Engine::xstats_drain(Rank& r, XsTally* xs, int before_step) {
     xs->note_dropped(r.ctx.route_dropped());
 }
 
-void Engine::tiering_dispatch(Rank& r, int step) {
+void Engine::tiering_dispatch(Rank& r, int step, bool prefill) {
     XsTally* const xs = xstats_ ? xstats_->tally(r.index) : nullptr;
     if (!r.heat.enabled()) {
         if (xs) xstats_drain(r, xs, step);
@@ -1177,8 +1282,8 @@ void Engine::tiering_dispatch(Rank& r, int step) {
      * Rate-limit the full heat sweep + balance during steady decode (every 2 steps, or whenever a
      * histogram was observed on a warm-up boundary) so host scheduling does not scan thousands of
      * units and re-balance unchanged slabs on every decode token. */
-    if (!rows.empty() || (step & 1) == 0) {
-        if ((step & 1) == 0) {
+    if (prefill || !rows.empty() || (step & 1) == 0) {
+        if (prefill || (step & 1) == 0) {
             std::vector<Swap> swaps;
             if (r.heat.step(&swaps) < 0) return;
             /* What the turnover slots follow (MoverConfig::turnover_adaptive). */
@@ -1326,6 +1431,8 @@ void Engine::rank_loop(int index) {
                 if (bst >= 0) {
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
+                    if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
+                        s = issue_think_exit_rows(r);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
@@ -1334,7 +1441,8 @@ void Engine::rank_loop(int index) {
                 }
             }
             /* Behind the pass, once a step: see tiering_dispatch. */
-            if (s >= 0 && b->draft_pass == 0 && what != kIssueModel) tiering_dispatch(r, b->step);
+            if (s >= 0 && b->draft_pass == 0 && what != kIssueModel)
+                tiering_dispatch(r, b->step, b->n_tok > b->n_seq);
 
         }
         barrier_->arrive_and_wait();                    /* joined; the scheduler may read */
@@ -1429,6 +1537,8 @@ int Engine::step_loop() {
      * device; the backend's current device is thread-local and starts at device 0. */
     if (rad_dev_set(ranks_[0]->device) < 0)
         RAD_ERR("step loop: could not bind rank 0's device");
+    const std::vector<int> tp_cards = rank_devices();
+    const TpGateActive tp_active(tp_cards);
     StepOut so;
     int idle = 0;
     std::vector<uint64_t> cancel;
@@ -1449,6 +1559,10 @@ int Engine::step_loop() {
     /* The next step's forward pass when already issued behind the previous step, before its
      * readback (Scheduler::step_next). */
     const RadBatch* ahead = nullptr;
+    /* Held across every GPU-active TP>=2 window (including an in-flight `ahead` step) so a newly
+     * woken TP>=2 engine on overlapping cards can never launch while a prior `ahead` step is still
+     * executing on the GPUs. Uncontended cost when alone is a single mutex lock per active burst. */
+    std::optional<TpStepLock> tp_lock;
     /* A step that runs for 20 s reports where the step loop waits: its syscall and its stack.
      * Every iteration, idle or not, marks progress, so only a stuck step is reported. */
     rad::StallWatch step_watch("step", 20000);
@@ -1478,6 +1592,7 @@ int Engine::step_loop() {
         if (step_st < 0) return fail_loop(step_st);
         if (memory_fence_status() < 0) return fail_loop(memory_fence_status());
         if (!b) {
+            tp_lock.reset();
             /* Idle: back off in small steps instead of spinning; the first wait is short so a new
              * request into an empty engine is not delayed. */
             step_batch_.store(nullptr, std::memory_order_release);
@@ -1552,6 +1667,7 @@ int Engine::step_loop() {
         }
         so.n_rows = logit_row;
         if (const int ss = stage_scored_rows(plan, so, cancel); ss < 0) return fail_loop(ss);
+        stage_think_exit_rows(plan, so);
 
         /* The sampler's host work, run while the ranks enqueue (see build_mu_ in engine.h). It
          * touches only request state and host grammar automata; Sampler::run issues the uploads
@@ -1720,6 +1836,16 @@ int Engine::step_loop() {
          * the ranks enqueueing. The split separates host-bound from device-bound steps. */
         if (t_on) phase_mark(PH_PRE);
 
+        /* Serialize TP>=2 steps across overlapping GPUs so two unparked TP>=2 engines can never
+         * enter cross-GPU spin-wait all-reduce kernels simultaneously (AB-BA CU-occupancy
+         * deadlock). When running alone, tp_lock stays held across pipelined `ahead` steps with
+         * zero per-step lock overhead. */
+        if (tp_cards.size() > 1 && !tp_lock) {
+            tp_lock.emplace(tp_cards, true);
+            step_watch.progress();
+        }
+        const bool tp_shared = tp_gate_contended(tp_cards);
+
         if (!issued) {
             /* Reset the gate while every rank is parked, so none sees a stale ready flag. */
             {
@@ -1797,10 +1923,18 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
          * the card's acceptance and verify the new drafts; its sampler waits for this step's
-         * commit. The card runs straight on while the host waits, commits and stages. */
-        st = issue_ahead(&ahead);
-        if (st < 0) return fail_loop(st);
+         * commit. The card runs straight on while the host waits, commits and stages.
+         * Skipped while another TP>=2 engine shares our cards so the GPUs drain before releasing
+         * tp_lock. */
+        if (!tp_shared) {
+            st = issue_ahead(&ahead);
+            if (st < 0) return fail_loop(st);
+        }
         st = embedding_ ? collect_pooled(b, so) : collect_step(b, so);
+        if (tp_cards.size() > 1 && !ahead) {
+            if ((tp_shared || tp_gate_contended(tp_cards)) && st >= 0) st = drain_streams();
+            tp_lock.reset();
+        }
         /* The CPU tail (core/runtime/cputail.h): merges that ran past the watchdog (the card
          * recomputed them, the output is correct) and the switch-off, logged. */
         for (auto& rk : ranks_) rk->ctx.ct_poll();
@@ -1816,6 +1950,37 @@ int Engine::step_loop() {
 
         /* Buffer probe after the trunk step; drafters dump after their own passes. */
         dump_buffers(ranks_[0]->ctx, b->step);
+
+        /* Optional CAST route trace (RADIANCE_CAST_TRACE=1): read back latched routes and scores. */
+        if (cvec_.is_cast() && !cvec_views_.empty() && cvec_views_[0].cast_seq_route &&
+            cvec_views_[0].cast_route_trace) {
+            auto routed = cvec_take_cast_route_slots(&cvec_cast_, b->step);
+            if (!routed.empty()) {
+                const int64_t ms = cvec_views_[0].cast_max_slots;
+                std::vector<int32_t> h_routes((size_t)ms, -99);
+                std::vector<float> h_trace((size_t)(ms * 6), 0.0f);
+                const RadStream st0 = ranks_[0]->ctx.stream();
+                if (rad_memcpy_async(h_trace.data(), cvec_views_[0].cast_route_trace,
+                                     ms * 6 * 4, st0) >= 0 &&
+                    rad_memcpy_async(h_routes.data(), cvec_views_[0].cast_seq_route,
+                                     ms * 4, st0) >= 0 &&
+                    rad_stream_sync(st0) >= 0) {
+                    for (int32_t sl : routed) {
+                        const int32_t rt = (sl >= 0 && sl < ms) ? h_routes[(size_t)sl] : -99;
+                        const char* rname = (rt >= 0 && (size_t)rt < cvec_.cast_route_names.size())
+                                                ? cvec_.cast_route_names[(size_t)rt].c_str()
+                                                : (rt == -1 ? "abstained" : "?");
+                        if (sl >= 0 && sl < ms) {
+                            const float* tr = &h_trace[(size_t)sl * 6];
+                            RAD_INFO("cast: latched slot=%d route=%d (%s) step=%d "
+                                     "top1=%.4f top2=%.4f margin=%.4f ood_dist=%.4f abstained=%d",
+                                     (int)sl, (int)rt, rname, b->step, tr[1], tr[2], tr[3], tr[4],
+                                     (int)tr[5]);
+                        }
+                    }
+                }
+            }
+        }
 
         /* --profile-ops also prints during the run. Counters are cumulative, so each dump covers
          * the run so far. Every 32 steps by default (RADIANCE_PROFILE_EVERY): per-op timing
@@ -2185,6 +2350,14 @@ int Engine::save_checkpoints() {
             for (const StepEntry& e : plan.e) {
                 if (e.ckpt_slot < 0 || e.ckpt_tok < 0) continue;
                 if (ckpt_save_skip_) continue;     /* marked by the caller; nothing copied */
+                /* A request cancelled while the step was in flight (including a disk checkpoint
+                 * restore failure that skipped restoring its recurrent state) still holds its live
+                 * state slots until commit() runs; do not overwrite the checkpoint slot with
+                 * unrestored or cancelled state. */
+                if (!e.req || e.req->state != ReqState::Running) {
+                    sched_.skip_ckpt_commit_locked(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                    continue;
+                }
                 if (!state_slots_of(e.seq, &ckpt_slots_)) continue;
                 /* The window behind the checkpoint position. This step's chunk reaches it, and
                  * a window slides only from a step's first query, so a miss in a trunk group is a
@@ -2443,6 +2616,109 @@ int Engine::issue_scored_rows(Rank& r) {
         RAD_TRY(rad_memcpy_async(r.score_host + (int64_t)k * width,
                                  logits + (int64_t)score_rows_[k].first * width * 4,
                                  width * 4, r.ctx.stream()));
+    return RAD_OK;
+}
+
+/* Sampler </think> logit-bias exit: computes per-row boosts from committed tokens while ranks are
+ * parked. Disabled by default. */
+void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
+    think_exit_rows_.clear();
+    if (!cvec_.has_think_exit() || so.n_rows <= 0) return;
+
+    auto prompt_closed = [](const Request* r) -> bool {
+        if (!r || !r->sp.reasoning.known() || r->sp.reasoning.starts_open) return false;
+        const int32_t close_tok = r->sp.reasoning.close;
+        const size_t n = r->prompt.size();
+        const size_t start = n > 16 ? n - 16 : 0;
+        for (size_t i = start; i < n; ++i)
+            if (r->prompt[i] == close_tok) return true;
+        return false;
+    };
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
+        const Request* r = e.req;
+        if (!r || !r->sp.use_control_vector || !r->sp.reasoning.known() || prompt_closed(r)) continue;
+
+        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(cfg_.reasoning_effort);
+        if (!cfg.enabled) continue;
+
+        const int32_t close_tok = (cfg.think_close_token >= 0)
+                                      ? cfg.think_close_token
+                                      : r->sp.reasoning.close;
+        if (close_tok < 0 || close_tok >= meta_.n_vocab) continue;
+
+        ReasoningCount base_rc;
+        base_rc.start(r->sp.reasoning);
+        for (size_t oi = 0; oi < r->output.size(); ++oi) {
+            base_rc.push(r->sp.reasoning, r->output[oi]);
+            if (base_rc.st == ReasoningCount::Done) break;
+        }
+        if (base_rc.st == ReasoningCount::Done) continue;
+
+        const int32_t n_rows = e.is_prefill ? 1 : (1 + e.n_spec);
+        for (int32_t k = 0; k < n_rows; ++k) {
+            ReasoningCount cur = base_rc;
+            int64_t draft_depth = 0;
+            if (!e.is_prefill && k > 0 && e.draft && (k - 1) < e.n_draft) {
+                for (int32_t d = 0; d < k && d < e.n_draft; ++d) {
+                    cur.push(r->sp.reasoning, e.draft[(size_t) d]);
+                    ++draft_depth;
+                    if (cur.st == ReasoningCount::Done) break;
+                }
+            }
+            const bool in_think = (cur.st == ReasoningCount::Think) ||
+                                  (cur.st == ReasoningCount::Lead && r->output.empty() && k == 0 &&
+                                   r->sp.reasoning.starts_open);
+            if (!in_think) continue;
+            const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
+            const int64_t t_gen   = (int64_t) r->output.size() + draft_depth;
+            const float boost = cast_think_exit_boost(cfg, true, t_think, 0.0f, 1.0f,
+                                                      t_gen, (int64_t) r->max_tokens);
+            if (boost > 0.0f)
+                think_exit_rows_.push_back(ThinkExitRow{ so.first_row[i] + k, close_tok, boost });
+        }
+    }
+}
+
+int Engine::issue_think_exit_rows(Rank& r) {
+    if (think_exit_rows_.empty()) return RAD_OK;
+    const SamplerConfig& scfg = r.sampler.config();
+    const int64_t width = scfg.n_vocab_local;
+    const int64_t voff  = scfg.vocab_off;
+    char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
+    if (!logits || width <= 0) return RAD_E_STATE;
+
+    std::vector<size_t> active;
+    active.reserve(think_exit_rows_.size());
+    for (size_t i = 0; i < think_exit_rows_.size(); ++i) {
+        const int64_t tok = think_exit_rows_[i].tok;
+        if (tok >= voff && tok < voff + width && think_exit_rows_[i].boost > 0.0f)
+            active.push_back(i);
+    }
+    if (active.empty()) return RAD_OK;
+
+    const RadStream st = r.ctx.stream();
+    std::vector<float> vals(active.size(), 0.0f);
+    for (size_t j = 0; j < active.size(); ++j) {
+        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        RAD_TRY(rad_memcpy_async(&vals[j], logits + elem * (int64_t) sizeof(float),
+                                 sizeof(float), st));
+    }
+    RAD_TRY(rad_stream_sync(st));
+    bool wrote = false;
+    for (size_t j = 0; j < active.size(); ++j) {
+        const ThinkExitRow& tr = think_exit_rows_[active[j]];
+        if (!std::isfinite(vals[j])) continue;
+        vals[j] += tr.boost;
+        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
+        RAD_TRY(rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &vals[j],
+                                 sizeof(float), st));
+        wrote = true;
+    }
+    if (wrote) RAD_TRY(rad_stream_sync(st));
     return RAD_OK;
 }
 
@@ -2877,7 +3153,14 @@ void Engine::tier_tick() {
                         (lead.kv.has_window_snapshot() &&
                          !lead.kv.window_rows(d.id, d.parcel->n_tokens, &ckpt_win_))) {
                         snap_err = RAD_E_STATE;
+                    } else if (!sched_.begin_export_snap_locked(d.id, d.gen)) {
+                        snap_err = RAD_E_STATE;
                     } else {
+                        /* Pin live state/window slots before queuing async GPU snapshot copies on
+                         * ctx.stream() so concurrent cancel/preemption cannot recycle them before
+                         * export_thread_ fences the snapshot. Mark snap_queued now so every exit
+                         * path in export_run_one() releases the pin cleanly. */
+                        snap_queued = true;
                         int32_t ps = -1;
                         if (d.parcel->is_p2p() && d.parcel->p2p_arena &&
                             d.parcel->p2p_arena->snaps_enabled())
@@ -3087,12 +3370,15 @@ std::string Engine::prefix_file_identity() const {
     std::string id = fmt("radiance %s; model %s %lld bytes, changed %lld.%09lld", RAD_VERSION, real,
                          (long long)st.st_size, (long long)st.st_mtim.tv_sec,
                          (long long)st.st_mtim.tv_nsec);
-    id += fmt("; %s %s; tp %d; kv %s, state %s; interval %lld", meta_.name ? meta_.name : "",
-              meta_.quant ? meta_.quant : "", cfg_.tp, cfg_.kv_cache_dtype.c_str(),
-              cfg_.state_cache_dtype.c_str(), (long long)geo_.checkpoint_interval);
+    id += fmt("; %s %s; tp %d; kv %s, state %s, ckpt %s, rope %s; interval %lld",
+              meta_.name ? meta_.name : "", meta_.quant ? meta_.quant : "", cfg_.tp,
+              cfg_.kv_cache_dtype.c_str(), cfg_.state_cache_dtype.c_str(),
+              cfg_.checkpoint_dtype.c_str(), cfg_.rope_scaling.c_str(),
+              (long long)geo_.checkpoint_interval);
     for (const KVGroupPlan& p : ranks_[0]->kv.plans())
-        id += fmt("; %s kind %d block %lld bytes %lld state %lld layers %lld", p.name.c_str(),
-                  p.kind, (long long)p.block_size, (long long)p.bytes_per_block,
+        id += fmt("; %s kind %d dtype %u ck %u block %lld bytes %lld state %lld layers %lld",
+                  p.name.c_str(), p.kind, (unsigned)p.dtype, (unsigned)p.ck_dtype,
+                  (long long)p.block_size, (long long)p.bytes_per_block,
                   (long long)p.bytes_per_state, (long long)p.n_layers);
     return id;
 }
@@ -3133,6 +3419,7 @@ void Engine::prefix_file_save() {
     if (cfg_.prefix_cache_save.empty() || ranks_.empty()) return;
     const std::string id = prefix_file_identity();
     if (id.empty()) return;
+    std::lock_guard<std::mutex> save_lk(prefix_save_mu_);
     const uint64_t t0 = rad_mono_ns();
     if (rad_dev_set(ranks_[0]->device) < 0) return;
     const auto lk = sched_.hold();
@@ -3147,12 +3434,18 @@ void Engine::prefix_file_save() {
                  "saves nothing");
 }
 
-/* On-demand save from an HTTP thread (POST /admin/prefix-cache/save, #655). Saves what is already
- * in the host tier under the scheduler's lock without touching the step loop's device copy pump. */
+/* On-demand save from an HTTP thread (POST /admin/prefix-cache/save, #655). Writes strictly to
+ * the operator-configured --prefix-cache-save path; snapshots metadata and pins host/checkpoint
+ * slots under a brief sched_.hold(), then performs disk I/O and fsync outside the scheduler lock
+ * so multi-GB saves do not stall inference. */
 int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why) {
-    const std::string target = path.empty() ? cfg_.prefix_cache_save : path;
+    if (!path.empty()) {
+        if (why) *why = "client-supplied path is not permitted; configure --prefix-cache-save";
+        return RAD_E_INVAL;
+    }
+    const std::string& target = cfg_.prefix_cache_save;
     if (target.empty()) {
-        if (why) *why = "no path given and --prefix-cache-save is not configured";
+        if (why) *why = "--prefix-cache-save is not configured";
         return RAD_E_INVAL;
     }
     if (ranks_.empty()) {
@@ -3164,14 +3457,36 @@ int Engine::save_prefix_cache(const std::string& path, PrefixSaveStats* out, std
         if (why) *why = "prefix cache save requires a .rad container to identify the model";
         return RAD_E_UNSUPPORTED;
     }
+    std::unique_lock<std::mutex> save_lk(prefix_save_mu_, std::try_to_lock);
+    if (!save_lk.owns_lock()) {
+        if (why) *why = "a prefix cache save is already in progress";
+        return RAD_E_STATE;
+    }
     const uint64_t t0 = rad_mono_ns();
+    PrefixCache::SaveSnapshot snap;
     PrefixCache::FileStats st;
     int rc = RAD_OK;
     int64_t block = 0;
     {
         const auto lk = sched_.hold();
         block = ranks_[0]->prefix.block_size();
-        rc = ranks_[0]->prefix.save(target, id, ck_store_.mem_arena(), &st);
+        /* Skip any P2P snapshot whose async D2H copy is still in flight so we never touch device
+         * sync APIs from an HTTP thread or write partial snapshot bytes. */
+        std::unordered_set<int32_t> pending_ck;
+        for (const auto& kv : p2p_snap_pending_) pending_ck.insert(kv.first);
+        rc = ranks_[0]->prefix.prepare_save(
+            id, ck_store_.mem_arena(), &snap, pending_ck.empty() ? nullptr : &pending_ck);
+    }
+    if (rc == RAD_OK) {
+        struct UnpinGuard {
+            Engine* eng;
+            PrefixCache::SaveSnapshot* snap;
+            ~UnpinGuard() {
+                const auto lk = eng->sched_.hold();
+                eng->ranks_[0]->prefix.finish_save(snap, eng->ck_store_.mem_arena());
+            }
+        } unpin{ this, &snap };
+        rc = PrefixCache::write_save(target, snap, &st);
     }
     if (rc == RAD_E_UNSUPPORTED) {
         if (why) *why = "prefix cache save requires a host tier (--prefix-cache-mib)";
@@ -3233,19 +3548,20 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     const bool audio_gen = ranks_[0]->program.is_audio_generator();
     const bool video_gen = ranks_[0]->program.is_video_generator();
     const bool shape_gen = ranks_[0]->program.is_shape_generator();
+    const bool filter = ranks_[0]->program.is_image_filter();
     const bool generator = ranks_[0]->program.is_pass_driven();
     if (ranks_[0]->program.logits_buf == RAD_NULL_HANDLE && !embedding_ && !generator) {
         RAD_ERR("the '%s' plugin declared no logits buffer (rad_declare_logits), no pooled output "
                 "(rad_declare_pooled) and no generator (rad_declare_generator, "
                 "rad_declare_audio_generator, rad_declare_video_generator, "
-                "rad_declare_shape_generator), so a step produces "
+                "rad_declare_shape_generator, rad_declare_image_filter), so a step produces "
                 "nothing anyone can read. An encoder-only plugin cannot serve.",
                 plugins_.arch_plugin.c_str());
         return RAD_E_UNSUPPORTED;
     }
     if (generator) {
         const char* const what = audio_gen ? "audio" : video_gen ? "video"
-                               : shape_gen ? "shapes" : "images";
+                               : shape_gen ? "shapes" : filter ? "larger pictures" : "images";
         if (cfg_.kld() || cfg_.n_spec > 0) {
             RAD_ERR("the '%s' plugin makes %s: --kld and speculative decoding have no tokens to "
                     "work on", plugins_.arch_plugin.c_str(), what);
@@ -3255,6 +3571,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (ranks_[i]->program.is_audio_generator() != audio_gen ||
                 ranks_[i]->program.is_video_generator() != video_gen ||
                 ranks_[i]->program.is_shape_generator() != shape_gen ||
+                ranks_[i]->program.is_image_filter() != filter ||
                 !ranks_[i]->program.is_pass_driven()) {
                 RAD_ERR("rank %zu declared a different generator from rank 0's", i);
                 return RAD_E_STATE;
@@ -3267,6 +3584,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             ? "a video generator: a prompt is read by its own request's steps and keeps no KV"
             : shape_gen
             ? "a shape generator: a picture is read by its own request's steps and keeps no KV"
+            : filter
+            ? "an image filter: a picture is read by its own request's tiles and keeps no KV"
             : "an image generator: a conditioning is read by its own request's images and by "
               "nothing after them";
         decide("--no-prefix-cache", "prefix caching off", prefix_off_why_);
@@ -3430,7 +3749,16 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         rio.push_back({ rk->device, rk->ctx.stream(), &rk->program, rk->pools.kv().base(),
                         rank_stream_views_[r].data() });
     }
-    if (shape_gen) {
+    if (filter) {
+        /* As for the image generator below. */
+        std::vector<gen::FilterDriver::RankIO> gio;
+        for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
+        auto d = std::make_unique<gen::FilterDriver>();
+        RAD_TRY(d->init(ranks_[0]->program, gio));
+        flt_gen_ = d.get();
+        gen_ = std::move(d);
+        RAD_TRY(rad_dev_set(ranks_[0]->device));
+    } else if (shape_gen) {
         /* As for the image generator below. */
         std::vector<gen::ShapeDriver::RankIO> gio;
         for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
@@ -3468,8 +3796,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         img_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else
-    RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    } else {
+        RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+        sched_.set_cvec_cast(&cvec_cast_);
+    }
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over
@@ -3924,7 +4254,11 @@ void Engine::export_run_one(Export& x) {
                     still_live = sched_.export_live_locked(x.id, x.gen, x.is_final);
                 }
                 if (!still_live) {
-                    if (snap_active) (void)export_fence_async(x, /*wait_snap=*/true);
+                    const bool f = (snap_active || x.snap_queued)
+                                       ? export_fence_async(x, /*wait_snap=*/true)
+                                       : true;
+                    if (x.is_final && x.snap_queued)
+                        sched_.finish_export_snap(x.id, x.gen, /*fenced=*/f);
                     return;
                 }
                 if (x.parcel->stream_failed.load(std::memory_order_acquire)) {
@@ -3975,11 +4309,15 @@ void Engine::export_run_one(Export& x) {
         }
     }
     if (!live) {
-        if (snap_active) (void)export_fence_async(x, /*wait_snap=*/true);
+        const bool f = (snap_active || x.snap_queued)
+                           ? export_fence_async(x, /*wait_snap=*/true)
+                           : true;
         if (!x.chunk_slots.empty() && x.parcel && x.parcel->p2p_arena) {
             x.parcel->p2p_arena->free_slots(x.chunk_slots);
             x.chunk_slots.clear();
         }
+        if (x.is_final && x.snap_queued)
+            sched_.finish_export_snap(x.id, x.gen, /*fenced=*/f);
         return; /* preempted or closed meanwhile */
     }
 
@@ -4663,10 +5001,12 @@ void Engine::handoff_import(const Request& req) {
      * every entry in front of it no hit reaches it. */
     const uint64_t t_snap = rad_mono_ns();
     bool snapped = false;
-    if (want_snap && whole) {
+    if (want_snap && whole && !ck_store_.disk_mode()) {
         int32_t slot = -1;
-        if (pc_iface_->reserve_checkpoint(req, p.n_tokens, &slot) == RAD_OK && slot >= 0 &&
-            ck_store_.at(slot)) {
+        if (pc_iface_->reserve_checkpoint(req, p.n_tokens, &slot) == RAD_OK && slot >= 0) {
+            if (!ck_store_.at(slot)) {
+                ranks_[0]->prefix.retire_ckpt_slot(slot);
+            } else {
             fence_p2p_snap_locked(slot);
             const int32_t ps = p.p2p_snap_ready
                 ? p.p2p_snap_slot.load(std::memory_order_acquire)
@@ -4677,23 +5017,26 @@ void Engine::handoff_import(const Request& req) {
                 pend.d2h_ev.assign(ranks_.size(), nullptr);
                 pend.d2h_dev.assign(ranks_.size(), -1);
                 int dst = RAD_OK;
-                for (size_t ri = 0; ri < ranks_.size(); ++ri) {
-                    auto& rk = ranks_[ri];
-                    const int64_t bytes = rk->kv.checkpoint_bytes();
-                    if (bytes <= 0) continue;
-                    pend.d2h_dev[ri] = rk->device;
-                    if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
-                    if (rad_event_create(&pend.d2h_ev[ri]) != RAD_OK) {
-                        pend.d2h_ev[ri] = nullptr;
-                        dst = RAD_E_DEVICE;
-                        break;
+                {
+                    std::lock_guard<std::mutex> tlk(tierx_mu_);
+                    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+                        auto& rk = ranks_[ri];
+                        const int64_t bytes = rk->kv.checkpoint_bytes();
+                        if (bytes <= 0) continue;
+                        pend.d2h_dev[ri] = rk->device;
+                        if (ranks_.size() > 1) (void)rad_dev_set(rk->device);
+                        if (rad_event_create(&pend.d2h_ev[ri]) != RAD_OK) {
+                            pend.d2h_ev[ri] = nullptr;
+                            dst = RAD_E_DEVICE;
+                            break;
+                        }
+                        dst = rk->tierx.copy_d2h_async(
+                            (char*)ck_store_.at(slot) + rk->kv.checkpoint_rank_off(),
+                            p.p2p_arena->snap_at((int)ri, ps), bytes, pend.d2h_ev[ri]);
+                        if (dst < 0) break;
                     }
-                    dst = rk->tierx.copy_d2h_async(
-                        (char*)ck_store_.at(slot) + rk->kv.checkpoint_rank_off(),
-                        p.p2p_arena->snap_at((int)ri, ps), bytes, pend.d2h_ev[ri]);
-                    if (dst < 0) break;
+                    if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
                 }
-                if (ranks_.size() > 1) (void)rad_dev_set(lead.device);
                 if (dst == RAD_OK) {
                     if (!import_p2p_snap_noted_) {
                         import_p2p_snap_noted_ = true;
@@ -4709,6 +5052,7 @@ void Engine::handoff_import(const Request& req) {
                     snapped = true;
                 } else {
                     (void)drain_tier_streams();
+                    ranks_[0]->prefix.retire_ckpt_slot(slot);
                 }
             } else {
                 if (p.layout.geom_matches(parcel_layout_)) {
@@ -4719,6 +5063,7 @@ void Engine::handoff_import(const Request& req) {
                 pc_iface_->commit_checkpoint(req, p.n_tokens);
                 hand_.import_bytes.fetch_add(parcel_layout_.snap_bytes);
                 snapped = true;
+            }
             }
         }
     }
@@ -4910,6 +5255,82 @@ std::string Engine::cvec_json() const {
             }
         }
         o["mode"]    = control_vector_mode_name(mode);
+        auto steer_mode_name = [](int32_t m) -> const char* {
+            switch (m) {
+                case RAD_STEER_NORM_PRESERVING:   return "norm_preserving";
+                case RAD_STEER_CLAMPED_NORM_PROJ:
+                case RAD_STEER_CLAMPED_NORM_COS:  return "clamped_norm_preserving";
+                case RAD_STEER_GEODESIC_COS:      return "geodesic_cosine_clamp";
+                default:                          return "additive";
+            }
+        };
+        if (cvec_.is_cast()) {
+            Json cj;
+            cj["router_layer"] = cvec_.cast_router_layer;
+            cj["n_routes"]     = cvec_.cast_n_routes;
+            cj["n_experts"]    = cvec_.cast_n_experts;
+            cj["think_after"]  = cvec_.cast_think_after;
+            cj["min_margin"]   = cvec_.cast_min_margin;
+            cj["ood_rank"]     = cvec_.cast_ood_rank;
+            cj["ood_max_dist"] = cvec_.cast_ood_max_dist;
+            cj["ood_whiten_mode"] = cvec_.cast_ood_whiten_mode == 2 ? "diag_mahalanobis"
+                                  : cvec_.cast_ood_whiten_mode == 1 ? "diag_inv_std"
+                                                                    : "none";
+            if (!cvec_.cast_expert_mode.empty()) {
+                Json em = Json::array();
+                for (int32_t m : cvec_.cast_expert_mode) em.push_back(steer_mode_name(m));
+                cj["expert_inject_mode"] = std::move(em);
+            }
+            o["cast"] = std::move(cj);
+        }
+        if (cvec_.has_token_gates()) {
+            Json tg;
+            tg["gate_layer"]  = cvec_.tgate_gate_layer;
+            tg["layer_range"] = Json::array({ cvec_.tgate_first, cvec_.tgate_last });
+            tg["n_gates"]     = cvec_.tgate_n_gates;
+            tg["scale"]       = cvec_.tgate_scale;
+            tg["gate_names"]  = cvec_.tgate_names;
+            tg["has_pid"]     = cvec_.tgate_has_pid != 0;
+            Json gs = Json::array();
+            for (int64_t g = 0; g < cvec_.tgate_n_gates; ++g) {
+                Json gj;
+                gj["name"] = (size_t) g < cvec_.tgate_names.size() ? cvec_.tgate_names[(size_t) g] : "";
+                gj["gate_layer"] = (size_t) g < cvec_.tgate_gate_layers.size()
+                                       ? cvec_.tgate_gate_layers[(size_t) g]
+                                       : cvec_.tgate_gate_layer;
+                const int32_t gf = (size_t) g < cvec_.tgate_gate_first.size()
+                                       ? cvec_.tgate_gate_first[(size_t) g] : cvec_.tgate_first;
+                const int32_t gl = (size_t) g < cvec_.tgate_gate_last.size()
+                                       ? cvec_.tgate_gate_last[(size_t) g] : cvec_.tgate_last;
+                gj["layer_range"] = Json::array({ gf, gl });
+                const int32_t sm = (size_t) g < cvec_.tgate_steer_mode.size()
+                                       ? cvec_.tgate_steer_mode[(size_t) g] : RAD_STEER_ADDITIVE;
+                gj["inject_mode"] = steer_mode_name(sm);
+                if (cvec_.tgate_has_pid != 0 && (size_t) (g * 5 + 4) < cvec_.tgate_pid_cfg.size()) {
+                    gj["pid"] = {
+                        {"kp",    cvec_.tgate_pid_cfg[(size_t) (g * 5 + 0)]},
+                        {"ki",    cvec_.tgate_pid_cfg[(size_t) (g * 5 + 1)]},
+                        {"kd",    cvec_.tgate_pid_cfg[(size_t) (g * 5 + 2)]},
+                        {"gamma", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 3)]},
+                        {"i_max", cvec_.tgate_pid_cfg[(size_t) (g * 5 + 4)]}
+                    };
+                }
+                gs.push_back(std::move(gj));
+            }
+            tg["gates"] = std::move(gs);
+            o["token_gates"] = std::move(tg);
+        }
+        if (cvec_.has_think_exit()) {
+            Json te;
+            te["enabled"]               = cvec_.cast_think_exit.enabled;
+            te["min_think_tokens"]      = cvec_.cast_think_exit.min_think_tokens;
+            te["max_think_tokens"]      = cvec_.cast_think_exit.max_think_tokens;
+            te["reserve_output_tokens"] = cvec_.cast_think_exit.reserve_output_tokens;
+            te["ramp_tokens"]           = cvec_.cast_think_exit.ramp_tokens;
+            te["bias_start"]            = cvec_.cast_think_exit.bias_start;
+            te["bias_max"]              = cvec_.cast_think_exit.bias_max;
+            o["think_exit"] = std::move(te);
+        }
     }
     return o.dump();
 }
@@ -5432,7 +5853,7 @@ int Engine::run_server() {
                 if (ranks_.empty() || !ranks_[0]->prefix.enabled() || prompt.empty()) return 0;
                 static const std::vector<MMContentKey> kNoMedia;
                 const auto lk = sched_.hold();
-                const CacheHit hit = ranks_[0]->prefix.lookup(prompt, kNoMedia);
+                const CacheHit hit = ranks_[0]->prefix.probe_hit(prompt, kNoMedia);
                 return ranks_[0]->kv.checkpoint_bytes() > 0 ? hit.n_linear_tokens : hit.n_attn_tokens;
             };
         }
@@ -5547,6 +5968,7 @@ int Engine::run_server() {
     o.audio_model = aud_gen_ != nullptr;
     o.video_model = vid_gen_ != nullptr;
     o.shape_model = shp_gen_ != nullptr;
+    o.filter_model = flt_gen_ != nullptr;
     o.decision_type = rad_meta_gets(&meta_, "decision.type", "");
     /* clef's learned scalars, which the server applies to what the head returns (server/clef.h);
      * rad-convert writes them beside decision.type. */
@@ -5583,6 +6005,20 @@ int Engine::run_server() {
             if (std::strncmp(meta_.kv_key[i], tbo.c_str(), tbo.size()) == 0)
                 l.temperature_by_options[meta_.kv_key[i] + tbo.size()] = std::strtod(meta_.kv_val[i], nullptr);
     }
+    /* The readout models' template, temperature and answer codes (server/readout.h); rad-convert
+     * writes them from decision_config.json. */
+    if (o.decision_type == "readout") {
+        server::ReadoutSettings& r = o.readout;
+        r.tmpl = rad_meta_gets(&meta_, "decision.readout.template", "");
+        r.temperature = rad_meta_getf(&meta_, "decision.readout.temperature", 1.0);
+        const std::string codes = rad_meta_gets(&meta_, "decision.readout.codes", "");
+        for (size_t at = 0; at < codes.size();) {
+            const size_t sp = codes.find(' ', at);
+            const size_t end = sp == std::string::npos ? codes.size() : sp;
+            if (end > at) r.codes.push_back(codes.substr(at, end - at));
+            at = end + 1;
+        }
+    }
     o.plugin_words = ranks_.empty() ? 0 : ranks_[0]->program.plugin_words;
     o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
                : meta_.name && *meta_.name       ? meta_.name : "radiance";
@@ -5617,6 +6053,7 @@ int Engine::run_server() {
     o.default_reasoning_effort = cfg_.reasoning_effort;
     o.reasoning_effort_map = cfg_.reasoning_effort_map;
     o.default_thinking_budget = cfg_.thinking_token_budget;
+    o.reasoning_effort_budgets = cfg_.reasoning_effort_budgets;
     if (!gen_) {
         /* The four sampler defaults a file can state: the served value and, per field, its
          * source. A generator samples by its own rules and serves no text requests. */
@@ -6233,6 +6670,27 @@ int Engine::run_server() {
                  (long long)in.default_resolution, (long long)in.min_resolution,
                  (long long)in.max_resolution, (long long)in.default_steps, in.default_guidance);
     }
+    struct FilterBridge final : server::IImageFilter {
+        gen::FilterDriver* drv = nullptr;
+        const gen::FilterInfo& info() const override { return drv->info(); }
+        int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) override {
+            return drv->submit(std::move(r), why);
+        }
+        int64_t queued() const override { return drv->queued(); }
+        int64_t running() const override { return drv->running(); }
+    } filter_bridge;
+    if (flt_gen_) {
+        filter_bridge.drv = flt_gen_;
+        d.filter = &filter_bridge;
+        const gen::FilterInfo& in = flt_gen_->info();
+        if (cfg_.served_model_name.empty() && !in.name.empty()) {
+            o.model_id = in.name;
+            decide("--served-model-name", o.model_id, "an image filter: its own name");
+        }
+        RAD_INFO("filter: '%s', a picture to %dx its size in tiles of %d pixels (%d of halo), up "
+                 "to %lld pixels", in.name.c_str(), (int)in.scale, (int)in.tile, (int)in.halo,
+                 (long long)in.max_pixels);
+    }
     struct VideoBridge final : server::IVideoGen {
         gen::VideoDriver*    drv = nullptr;
         server::VideoGenInfo inf;
@@ -6373,11 +6831,10 @@ int Engine::run_server() {
             return RAD_E_INVAL;
         }
     }
-    /* A thinking budget the model cannot hold stops startup; it would silently apply to no
+    /* Thinking bounds the model cannot hold stop startup; they would silently apply to no
      * request. */
     if (const std::string why = srv.check_thinking_budget(); !why.empty()) {
-        RAD_ERR("--thinking-token-budget %lld: %s", (long long)cfg_.thinking_token_budget,
-                why.c_str());
+        RAD_ERR("thinking token bounds: %s", why.c_str());
         return RAD_E_INVAL;
     }
     if (!cfg_.report_once) print_startup_report(RAD_OK);
@@ -6391,6 +6848,9 @@ int Engine::run_server() {
     else if (vid_gen_)
         RAD_INFO("model %s serves  (/v1/videos; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
+    else if (flt_gen_)
+        RAD_INFO("model %s serves  (/v1/images/edits, one picture upscaled; completions and chat "
+                 "are 501%s)", cfg_.served_model_name.c_str(), keyed);
     else if (shp_gen_)
         RAD_INFO("model %s serves  (/generate, /send and /status/{uid}; completions and "
                  "chat are 501%s)", cfg_.served_model_name.c_str(), keyed);
@@ -6429,14 +6889,21 @@ int Engine::run_server() {
     front_->attach(cfg_.served_model_name, front_aliases_, &srv);
     serving_.store(true, std::memory_order_release);
     RAD_INFO("model %s: ready", cfg_.served_model_name.c_str());
-    while (!front_->stopping() && !stop_requested_.load(std::memory_order_acquire)) {
-        if (loop_status_.load(std::memory_order_acquire) < 0) {
-            RAD_ERR("model %s: stopping: the step loop failed with %s",
-                    cfg_.served_model_name.c_str(),
-                    rad_strerror(loop_status_.load(std::memory_order_acquire)));
-            break;
+    {
+        std::unique_lock<std::mutex> lk(stop_mu_);
+        while (!front_->stopping() && !stop_requested_.load(std::memory_order_acquire)) {
+            if (loop_status_.load(std::memory_order_acquire) < 0) {
+                RAD_ERR("model %s: stopping: the step loop failed with %s",
+                        cfg_.served_model_name.c_str(),
+                        rad_strerror(loop_status_.load(std::memory_order_acquire)));
+                break;
+            }
+            stop_cv_.wait_for(lk, std::chrono::milliseconds(100), [&] {
+                return stop_requested_.load(std::memory_order_acquire) ||
+                       front_->stopping() ||
+                       loop_status_.load(std::memory_order_acquire) < 0;
+            });
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     serving_.store(false, std::memory_order_release);
     /* The responses already handed out run to their end, for as long as the stop allows: a

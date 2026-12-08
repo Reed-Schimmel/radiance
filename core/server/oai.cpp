@@ -1212,7 +1212,7 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
 }
 
 static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions* opt,
-                          ApiError* err) {
+                          std::string* effective_effort, ApiError* err) {
     auto kw = b.find("chat_template_kwargs");
     const bool has_kw = kw != b.end() && !kw->is_null();
     if (has_kw && !kw->is_object()) {
@@ -1328,6 +1328,12 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
         if (is_off_effort(effort))
             apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
+    }
+    effective_effort->clear();
+    if (auto it = opt->template_kwargs.find("reasoning_effort"); it != opt->template_kwargs.end()) {
+        bool over = false, deep = false;
+        const json v = parse_json_bounded(it->second, 0, &over, &deep);
+        if (!over && !deep && v.is_string()) *effective_effort = v.get<std::string>();
     }
     return RAD_OK;
 }
@@ -1900,7 +1906,8 @@ static int clamp_max_tokens(size_t n_prompt, const OaiLimits& lim, const char* f
  * A budget on an unknown span is a 400 naming why, not unbounded reasoning. The deployment's
  * default applies only where the span is known. */
 static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimits& lim,
-                                 const ChatRender& render, SamplingParams* sp, ApiError* err) {
+                                 const ChatRender& render, const std::string& effective_effort,
+                                 SamplingParams* sp, ApiError* err) {
     ReasoningSpan span;
     size_t n_close = 0, n_open = 0;
     if (!render.think_close.empty() && d.tok) {
@@ -1928,6 +1935,14 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
         }
     }
     sp->reasoning = span;
+
+    ThinkingTokenRange range;
+    bool has_range = false;
+    if (auto it = lim.reasoning_effort_budgets.find(effective_effort);
+        !effective_effort.empty() && it != lim.reasoning_effort_budgets.end()) {
+        range = it->second;
+        has_range = true;
+    }
 
     int64_t budget = -1;
     const char* named = nullptr;
@@ -1971,26 +1986,52 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
             named = g.name;
         }
     }
-    if (!named) {
-        if (span.known()) sp->thinking_budget = (int32_t)lim.default_thinking_budget;
-        return RAD_OK;
+    int64_t minimum = range.min_tokens;
+    const char* min_named = nullptr;
+    if (auto ro = b.find("reasoning"); ro != b.end() && ro->is_object()) {
+        auto it = ro->find("min_tokens");
+        if (it != ro->end() && !it->is_null()) {
+            if (!get_int(*ro, "min_tokens", &minimum, err)) return RAD_E_INVAL;
+            if (minimum < 0 || minimum > INT32_MAX) {
+                *err = err_bad("reasoning.min_tokens", "must be between 0 and 2147483647");
+                return RAD_E_INVAL;
+            }
+            min_named = "reasoning.min_tokens";
+        }
     }
-    if (budget < 0) return RAD_OK;
+    if (!named)
+        budget = has_range ? range.max_tokens : lim.default_thinking_budget;
+    if (budget > INT32_MAX) {
+        *err = err_bad(named ? named : "reasoning.max_tokens",
+                       "must be at most 2147483647");
+        return RAD_E_INVAL;
+    }
+    if (budget >= 0 && minimum > budget) {
+        *err = err_bad(min_named ? min_named : named ? named : "reasoning",
+                       "minimum thinking tokens cannot exceed the maximum");
+        return RAD_E_INVAL;
+    }
+    if (minimum == 0 && budget < 0) return RAD_OK;
+    std::string configured = "reasoning-effort-budgets." + effective_effort;
+    const char* field = min_named ? min_named : named ? named : configured.c_str();
+    /* Deployment defaults are conditional on a countable block, as the existing maximum is. */
+    if (!span.known() && !min_named && !named) return RAD_OK;
     if (!span.known()) {
         std::string why;
         if (render.think_close.empty())
-            why = "this model's chat template has no reasoning block to hold a budget on";
+            why = "this model's chat template has no reasoning block to hold bounds on";
         else if (n_close != 1)
             why = "this model's reasoning block ends in `" + render.think_close + "`, which is " +
-                  std::to_string(n_close) + " tokens, and a budget is held by forcing that end "
+                  std::to_string(n_close) + " tokens, and bounds are held by masking that end "
                   "as one token";
         else
             why = "this reply has to open its own reasoning block, and the opener `" +
                   render.think_open + "` is " + std::to_string(n_open) + " tokens and does not "
                   "start with a lone control token, so the block cannot be found by token";
-        *err = err_unsupported(named, why);
+        *err = err_unsupported(field, why);
         return RAD_E_UNSUPPORTED;
     }
+    sp->thinking_min_tokens = (int32_t)minimum;
     sp->thinking_budget = (int32_t)budget;
     return RAD_OK;
 }
@@ -2380,7 +2421,8 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     opt.grammar     = out->sp.grammar;
     opt.json_schema = schema_json;
 
-    RAD_TRY(parse_thinking(b, lim, &opt, err));
+    std::string effective_effort;
+    RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;
@@ -2419,7 +2461,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
-    RAD_TRY(parse_thinking_budget(b, d, lim, render, &out->sp, err));
+    RAD_TRY(parse_thinking_budget(b, d, lim, render, effective_effort, &out->sp, err));
 
     /* The format's end-of-turn markers join the caller's stop strings; both end generation with
      * `finish_reason: "stop"` (sink.cpp). n_client_stops records where the caller's end. */
@@ -2484,6 +2526,20 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
     }
     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
+    if (out->sp.thinking_min_tokens > 0) {
+        /* The body minimum still needs its closer and at least one answer token. A reply that has
+         * to open its own block also spends the opener (and, on Inkling, its frame) here. */
+        int64_t need = (int64_t)out->sp.thinking_min_tokens + 2;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) ++need;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.frame >= 0) ++need;
+        if (out->max_tokens < need) {
+            *err = err_bad("reasoning.min_tokens",
+                           "the request permits " + std::to_string(out->max_tokens) +
+                           " output tokens, but this minimum needs at least " +
+                           std::to_string(need) + " including a close and answer token");
+            return RAD_E_INVAL;
+        }
+    }
     out->prompts.push_back(std::move(p));
     return RAD_OK;
 }

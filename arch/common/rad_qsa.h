@@ -116,7 +116,7 @@ struct QsaIndexer {
     /* Most rows `op_qprep` may be issued over (0 when not declared): `qk_fuse_rows`, a correctness
      * bound, since the cos/sin table is filled only for steps at or under it. */
     int64_t     qprep_rows = 0;
-    rad_op      op_work = 0, op_bkey = 0, op_tail = 0, op_score = 0, op_select = 0;
+    rad_op      op_work = 0, op_bkey = 0, op_tail = 0, op_wpt = 0, op_score = 0, op_select = 0;
 
     bool on() const { return op_rope != 0; }
 
@@ -284,6 +284,32 @@ inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                     RAD_NOWEIGHTS),
                 {w.qk}, {});
 
+    /* Fused key-side pass (qsa_work + qsa_block_key + bounded qsa_tail_store) in one launch on
+     * RDNA4, eliminating the staging buffer round-trip and two dispatch barriers. Declared
+     * optional after qsa_block_key so kv_qsa_bkey keeps qsa_block_key as its KV consumer and
+     * other backends or shapes fall back cleanly to the three unfused ops above. */
+    op_wpt = 0;
+    const bool wpt_mode_ok = !g.rope_mc ||
+                             !std::strcmp(g.rope_mode, "mrope") ||
+                             !std::strcmp(g.rope_mode, "imrope");
+    if (!std::strcmp(g.dtype, "bf16") && (c.head_dim == 128 || c.head_dim == 256) &&
+        c.ratio == 4 && c.rot >= 0 && c.rot <= c.head_dim && (c.rot & 1) == 0 &&
+        wpt_mode_ok && rad_op_declared(b, "qsa_work_bkey_tail")) {
+        const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", c.head_dim),
+                                RAD_INT("ratio", c.ratio), RAD_INT("ring", c.ring),
+                                RAD_INT("seqs", g.max_seqs), RAD_INT("work", c.max_work),
+                                RAD_INT("rotary_dim", c.rot),
+                                RAD_F64("eps", g.eps), RAD_F64("theta", g.theta),
+                                RAD_F64("scale", g.rope_scale), RAD_F64("wadd", g.wadd_qk),
+                                RAD_STR("dtype", g.dtype), RAD_STR("mode", g.rope_mode),
+                                RAD_STR("sections", g.rope_sections) };
+        const int n_ps = (int)(sizeof ps / sizeof ps[0]) - (g.rope_mc ? 0 : 2);
+        const rad_op h = decl_rotary(b, g, "qsa_work_bkey_tail", ps, n_ps, &w_kn, 1,
+                                     /*optional=*/true);
+        if (h && rad_op_resolved(b, h))
+            op_wpt = rw(b, h, {w.qk}, {w.page, w.bpos, w.nc});
+    }
+
     /* M is queries for both, up to a whole prefill chunk: the selection is per query. */
     op_score = rw(b, RAD_OP(b, "qsa_score",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", c.head_dim),
@@ -328,6 +354,38 @@ inline bool QsaIndexer::store_keys(RadCtx* c_, const RadBatch* batch, int part) 
     const bool mc = g.rope_mc && batch->rope_pos;
     RadOperand bpos = g.rope_mc ? RAD_B_COL(w.bpos, 0, mc ? 3 : 1) : brows(w.bpos, work);
     if (g.rope_mc) bpos.rows = work;
+
+    const bool has_ckpt = S == 1 && batch->ckpt_cut > 0 && batch->ckpt_cut < T && batch->ckpt_cu;
+    if (op_wpt && !has_ckpt) {
+        if (part == 1) return true;
+        if (part == 0 || part == 2)
+            RAD_ISSUE_N(c_, op_wpt, T,
+                        bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                        praw(batch->positions, RAD_I32, T),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1),
+                        kv_cache(c.kv_tail, layer),
+                        praw2(tlb->state_index, RAD_I32, S, tw),
+                        praw2(bkb->block_table, RAD_I32, S, bkb->block_table_pitch),
+                        RAD_W(w_kn),
+                        mc ? praw2(batch->rope_pos, RAD_I32, 3, T) : RAD_NONE,
+                        brows(w.page, work),
+                        bpos,
+                        brows(w.nc, S),
+                        kv_cache(kv_bk, layer));
+        if (part == 2) return true;
+        /* Sequences with t1 - t0 <= ring - ratio + 1 already parked their tail alias-free inside
+         * op_wpt; wider chunks finish the tail store in op_tail behind it. */
+        const int64_t max_q = batch->max_q_len > 0 ? batch->max_q_len : T;
+        if (max_q > c.ring - c.ratio + 1)
+            RAD_ISSUE_N(c_, op_tail, T,
+                        bcol_at(w.qk, 0, nw, koff, c.head_dim, T),
+                        praw(batch->positions, RAD_I32, T),
+                        praw(batch->cu_seqlens, RAD_I32, S + 1),
+                        kv_cache(c.kv_tail, layer),
+                        praw2(tlb->state_index, RAD_I32, S, tw));
+        return true;
+    }
+
     if (part <= 1)
         RAD_ISSUE_N(c_, op_work, T,
                     bcol_at(w.qk, 0, nw, koff, c.head_dim, T),

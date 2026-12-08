@@ -417,10 +417,10 @@ void hc_enter_kernel(HC_ENTER_PARAMS) {
  *
  * h[c][i] += inj[c] * y[i], in place on the unnormed stream: the read's normalisation feeds the
  * block input and gates only, never the residual. */
-__global__ __launch_bounds__(kThreads)
-void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short* __restrict__ inj,
-                     unsigned short* __restrict__ h,
-                     long rows, long n, int hc, long yrow, long irow, long hrow) {
+#define HC_WRITE_PARAMS                                                                          \
+    const unsigned short* __restrict__ y, const unsigned short* __restrict__ inj,                \
+    unsigned short* __restrict__ h, long rows, long n, int hc, long yrow, long irow, long hrow
+__device__ __forceinline__ void hc_write_body(HC_WRITE_PARAMS) {
     const long r = blockIdx.y;
     if (r >= rows) return;
     /* Gains go through LDS, not a register array: with a runtime `hc`, `g[c]` would be a dynamic
@@ -439,6 +439,17 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
     }
 }
 
+/* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
+ * chained form (r4d_chain.h). */
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(kThreads)
+void hc_write_kernel(HC_WRITE_PARAMS) {
+    if (CH::on) r4d_chain_wait();
+    hc_write_body(y, inj, h, rows, n, hc, yrow, irow, hrow);
+    if (CH::on) r4d_chain_done();
+}
+#undef HC_WRITE_PARAMS
+
 /* ============================================================== hc_project
  *
  * The control vector (core/cvec.h): h[s] -= scale * (h[s] . v) * v for each of the hc streams of a
@@ -453,19 +464,20 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * own slot's block of the table, and projection and additive rows may share one launch. */
 __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
-                       const int32_t* __restrict__ on, long rows, long n, long hrow, float scale) {
+                       const int32_t* __restrict__ on, long rows, long n, long hrow, long vsep,
+                       float scale) {
     const long r = blockIdx.y;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
     unsigned short* hp = h + r * hrow + (long)blockIdx.x * n;
     if (sw < 0) {
-        const float* __restrict__ d = v + (-(long)sw - 1);
+        const float* __restrict__ d = v + (-(long)sw - 1) + (long)blockIdx.x * vsep;
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
         return;
     }
-    const float* __restrict__ d = v + ((long)sw - 1); /* this row's direction */
+    const float* __restrict__ d = v + ((long)sw - 1) + (long)blockIdx.x * vsep; /* this row's direction */
 
     float acc = 0.0f;
     for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
@@ -601,6 +613,693 @@ __device__ __forceinline__ float wave_dot_swz(const unsigned short* __restrict__
         for (int t = 0; t < 8; ++t) acc += bf2f(gp[t]) * bf2f(wp[t]);
     }
     return acc;
+}
+
+__device__ __forceinline__ float hc_red1(float v, float s_buf[kWaves]) {
+    const float w = r4d_wave_sum(v);
+    if ((threadIdx.x % kWave) == 0) s_buf[threadIdx.x / kWave] = w;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int k = 0; k < kWaves; ++k) tot += s_buf[k];
+        s_buf[0] = tot;
+    }
+    __syncthreads();
+    return s_buf[0];
+}
+
+__device__ __forceinline__ void hc_red3(float v0, float v1, float v2, float s_buf[3][kWaves],
+                                        float* o0, float* o1, float* o2) {
+    const float w0 = r4d_wave_sum(v0);
+    const float w1 = r4d_wave_sum(v1);
+    const float w2 = r4d_wave_sum(v2);
+    if ((threadIdx.x % kWave) == 0) {
+        const int wid = threadIdx.x / kWave;
+        s_buf[0][wid] = w0;
+        s_buf[1][wid] = w1;
+        s_buf[2][wid] = w2;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
+        for (int k = 0; k < kWaves; ++k) {
+            t0 += s_buf[0][k];
+            t1 += s_buf[1][k];
+            t2 += s_buf[2][k];
+        }
+        s_buf[0][0] = t0;
+        s_buf[1][0] = t1;
+        s_buf[2][0] = t2;
+    }
+    __syncthreads();
+    *o0 = s_buf[0][0];
+    *o1 = s_buf[1][0];
+    *o2 = s_buf[2][0];
+}
+
+__device__ __forceinline__ bool hc_geodesic_coeffs(float tot_h, float tot_d, float tot_dot,
+                                                   float target, int is_cos,
+                                                   float* out_a, float* out_b) {
+    const float L_h = sqrtf(tot_h);
+    const float L_d = sqrtf(tot_d);
+    const float c = fminf(1.0f, fmaxf(-1.0f, tot_dot / (L_h * L_d)));
+    const float c_raw = (is_cos != 0) ? target : (target / L_h);
+    const float c_star = fminf(0.999999f, fmaxf(-0.999999f, c_raw));
+    if (c >= c_star) return false;
+    const float sin2_c = 1.0f - c * c;
+    if (sin2_c <= 1e-12f) return false;
+    const float theta = acosf(c);
+    const float theta_star = acosf(c_star);
+    const float dtheta_max = L_d / L_h;
+    const float theta_p = fmaxf(theta_star, theta - dtheta_max);
+    if (theta_p >= theta - 1e-7f) return false;
+    const float c_p = cosf(theta_p);
+    const float sin2_cp = fmaxf(0.0f, 1.0f - c_p * c_p);
+    const float a = sqrtf(sin2_cp / sin2_c);
+    const float b = L_h * (c_p - a * c) / L_d;
+    *out_a = a;
+    *out_b = b;
+    return true;
+}
+
+template <int kMaxReg>
+__device__ __forceinline__ void hc_steer_reg(float hr[kMaxReg], int cnt,
+                                             const float* __restrict__ vs, float eff_scale,
+                                             int mode, float target, int is_cos,
+                                             float s_red[3][kWaves], bool* modified) {
+    if (mode == 0) {
+        for (int k = 0; k < cnt; ++k)
+            hr[k] += eff_scale * vs[(long)k * kThreads + threadIdx.x];
+        *modified = true;
+        return;
+    }
+    float dr[kMaxReg];
+    float ss_h = 0.0f, ss_d = 0.0f, dot_hd = 0.0f;
+    for (int k = 0; k < cnt; ++k) {
+        const float hv = hr[k];
+        const float dv = eff_scale * vs[(long)k * kThreads + threadIdx.x];
+        dr[k] = dv;
+        ss_h += hv * hv;
+        ss_d += dv * dv;
+        dot_hd += hv * dv;
+    }
+    float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
+    hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
+    if (tot_h <= 1e-24f || tot_d <= 1e-24f) return;
+    if (mode == 3) {
+        float ga = 1.0f, gb = 0.0f;
+        if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) return;
+        for (int k = 0; k < cnt; ++k) hr[k] = ga * hr[k] + gb * dr[k];
+        *modified = true;
+        return;
+    }
+    const float L_h = sqrtf(tot_h);
+    float frac = 1.0f;
+    if (mode == 2) {
+        const float L_d = sqrtf(tot_d);
+        const float p = tot_dot / L_d;
+        const float t_star = (is_cos != 0) ? (target * L_h) : target;
+        frac = fminf(1.0f, fmaxf(0.0f, (t_star - p) / L_d));
+        if (frac <= 1e-12f) return;
+    }
+    float tot_u = tot_h + 2.0f * frac * tot_dot + frac * frac * tot_d;
+    if (tot_u <= 1e-4f * fmaxf(tot_h, frac * frac * tot_d)) {
+        float ss_u = 0.0f;
+        for (int k = 0; k < cnt; ++k) {
+            const float u = hr[k] + frac * dr[k];
+            ss_u += u * u;
+        }
+        tot_u = hc_red1(ss_u, s_red[0]);
+    }
+    if (tot_u <= 1e-24f) return;
+    const float g_scale = L_h * rsqrtf(tot_u);
+    for (int k = 0; k < cnt; ++k) hr[k] = (hr[k] + frac * dr[k]) * g_scale;
+    *modified = true;
+}
+
+__device__ __forceinline__ void hc_steer_mem(unsigned short* __restrict__ hp, long n,
+                                             const float* __restrict__ vs, float eff_scale,
+                                             int mode, float target, int is_cos,
+                                             float s_red[3][kWaves]) {
+    if (mode == 0) {
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + eff_scale * vs[i]);
+        return;
+    }
+    float ss_h = 0.0f, ss_d = 0.0f, dot_hd = 0.0f;
+    for (long i = threadIdx.x; i < n; i += kThreads) {
+        const float hv = bf2f(hp[i]);
+        const float dv = eff_scale * vs[i];
+        ss_h += hv * hv;
+        ss_d += dv * dv;
+        dot_hd += hv * dv;
+    }
+    float tot_h = 0.0f, tot_d = 0.0f, tot_dot = 0.0f;
+    hc_red3(ss_h, ss_d, dot_hd, s_red, &tot_h, &tot_d, &tot_dot);
+    if (tot_h <= 1e-24f || tot_d <= 1e-24f) return;
+    if (mode == 3) {
+        float ga = 1.0f, gb = 0.0f;
+        if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) return;
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(ga * bf2f(hp[i]) + gb * eff_scale * vs[i]);
+        return;
+    }
+    const float L_h = sqrtf(tot_h);
+    float frac = 1.0f;
+    if (mode == 2) {
+        const float L_d = sqrtf(tot_d);
+        const float p = tot_dot / L_d;
+        const float t_star = (is_cos != 0) ? (target * L_h) : target;
+        frac = fminf(1.0f, fmaxf(0.0f, (t_star - p) / L_d));
+        if (frac <= 1e-12f) return;
+    }
+    float tot_u = tot_h + 2.0f * frac * tot_dot + frac * frac * tot_d;
+    if (tot_u <= 1e-4f * fmaxf(tot_h, frac * frac * tot_d)) {
+        float ss_u = 0.0f;
+        for (long i = threadIdx.x; i < n; i += kThreads) {
+            const float u = bf2f(hp[i]) + frac * eff_scale * vs[i];
+            ss_u += u * u;
+        }
+        tot_u = hc_red1(ss_u, s_red[0]);
+    }
+    if (tot_u <= 1e-24f) return;
+    const float g_scale = L_h * rsqrtf(tot_u);
+    for (long i = threadIdx.x; i < n; i += kThreads)
+        hp[i] = f2bf((bf2f(hp[i]) + frac * eff_scale * vs[i]) * g_scale);
+}
+
+/* Sequence-latched CAST activation router with optional OOD abstention and trace output. */
+__global__ __launch_bounds__(kThreads)
+void hc_cast_route_kernel(const unsigned short* __restrict__ h,
+                          const float* __restrict__ rtbl,
+                          const int32_t* __restrict__ on,
+                          int32_t* __restrict__ seq_route,
+                          const float* __restrict__ ood_basis,
+                          const float* __restrict__ ood_inv_std,
+                          float* __restrict__ trace_out,
+                          long rows, long n, int hc, long hrow,
+                          int n_routes, int max_slots, float min_margin,
+                          int ood_rank, float ood_max_dist, int ood_norm) {
+    const long r = blockIdx.x;
+    if (r >= rows) return;
+    const int32_t flag = on[r];
+    if ((flag & 0xF) != 1) return;
+    const int slot = (flag >> 8) & 0xFFF;
+    if (slot < 0 || slot >= max_slots) return;
+
+    const long hn = (long)hc * n;
+    const unsigned short* hp = h + r * hrow;
+    const float* mu = rtbl;
+
+    float ss = 0.0f, ss_w = 0.0f;
+    for (long j = threadIdx.x; j < hn; j += kThreads) {
+        const float d = bf2f(hp[j]) - mu[j];
+        ss += d * d;
+        if (ood_inv_std) {
+            const float wd = d * ood_inv_std[j];
+            ss_w += wd * wd;
+        }
+    }
+    __shared__ float s_red[4][kWaves];
+    float tot_ss = 0.0f, tot_ss_w = 0.0f, dummy = 0.0f;
+    if (ood_inv_std) {
+        hc_red3(ss, ss_w, 0.0f, s_red, &tot_ss, &tot_ss_w, &dummy);
+    } else {
+        tot_ss = hc_red1(ss, s_red[0]);
+    }
+    const float inv_norm = rsqrtf(tot_ss + 1e-12f);
+
+    const float* bias = rtbl + (long)(1 + n_routes) * hn;
+    __shared__ float s_scores[16];
+    for (int c = 0; c < n_routes && c < 16; ++c) {
+        const float* wc = rtbl + (long)(1 + c) * hn;
+        float acc = 0.0f;
+        for (long j = threadIdx.x; j < hn; j += kThreads)
+            acc += (bf2f(hp[j]) - mu[j]) * wc[j];
+        const float tot = hc_red1(acc, s_red[0]);
+        if (threadIdx.x == 0) s_scores[c] = bias[c] + tot * inv_norm;
+    }
+
+    const bool eval_ood = (ood_rank > 0 && ood_basis != nullptr) || (ood_inv_std != nullptr);
+    const bool check_ood = eval_ood && (ood_max_dist > 0.0f);
+    float ood_dist = 0.0f;
+    if (eval_ood) {
+        const float norm_sq = ood_inv_std ? tot_ss_w : tot_ss;
+        const float s_ood = ood_norm ? rsqrtf(norm_sq + 1e-12f) : 1.0f;
+        const float z_sq = ood_norm ? (norm_sq * s_ood * s_ood) : norm_sq;
+        float proj_sq = 0.0f;
+        if (ood_basis && ood_rank > 0) {
+            int k = 0;
+            for (; k + 3 < ood_rank; k += 4) {
+                const float* u0 = ood_basis + (long)(k + 0) * hn;
+                const float* u1 = ood_basis + (long)(k + 1) * hn;
+                const float* u2 = ood_basis + (long)(k + 2) * hn;
+                const float* u3 = ood_basis + (long)(k + 3) * hn;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (long j = threadIdx.x; j < hn; j += kThreads) {
+                    const float d = bf2f(hp[j]) - mu[j];
+                    const float z = (ood_inv_std ? d * ood_inv_std[j] : d) * s_ood;
+                    a0 += z * u0[j];
+                    a1 += z * u1[j];
+                    a2 += z * u2[j];
+                    a3 += z * u3[j];
+                }
+                const float w0 = r4d_wave_sum(a0);
+                const float w1 = r4d_wave_sum(a1);
+                const float w2 = r4d_wave_sum(a2);
+                const float w3 = r4d_wave_sum(a3);
+                if ((threadIdx.x % kWave) == 0) {
+                    const int wid = threadIdx.x / kWave;
+                    s_red[0][wid] = w0; s_red[1][wid] = w1;
+                    s_red[2][wid] = w2; s_red[3][wid] = w3;
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+                    for (int q = 0; q < kWaves; ++q) {
+                        t0 += s_red[0][q]; t1 += s_red[1][q];
+                        t2 += s_red[2][q]; t3 += s_red[3][q];
+                    }
+                    proj_sq += t0 * t0 + t1 * t1 + t2 * t2 + t3 * t3;
+                }
+                __syncthreads();
+            }
+            for (; k < ood_rank; ++k) {
+                const float* uk = ood_basis + (long)k * hn;
+                float acc = 0.0f;
+                for (long j = threadIdx.x; j < hn; j += kThreads) {
+                    const float d = bf2f(hp[j]) - mu[j];
+                    const float z = (ood_inv_std ? d * ood_inv_std[j] : d) * s_ood;
+                    acc += z * uk[j];
+                }
+                const float pk = hc_red1(acc, s_red[0]);
+                if (threadIdx.x == 0) proj_sq += pk * pk;
+            }
+        }
+        if (threadIdx.x == 0) ood_dist = sqrtf(fmaxf(0.0f, z_sq - proj_sq));
+    } else {
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        int best = -1;
+        float best_s = -1e30f, second_s = -1e30f;
+        for (int c = 0; c < n_routes && c < 16; ++c) {
+            const float sc = s_scores[c];
+            if (sc > best_s) { second_s = best_s; best_s = sc; best = c; }
+            else if (sc > second_s) { second_s = sc; }
+        }
+        int abstained = 0;
+        const float margin = (n_routes > 1) ? (best_s - second_s) : 0.0f;
+        if (n_routes > 1 && margin < min_margin) { best = -1; abstained = 1; }
+        if (check_ood && ood_dist > ood_max_dist) { best = -1; abstained = 2; }
+        seq_route[slot] = best;
+        if (trace_out) {
+            float* tr = trace_out + (long)slot * 6;
+            tr[0] = (float)best;
+            tr[1] = best_s;
+            tr[2] = (n_routes > 1) ? second_s : 0.0f;
+            tr[3] = margin;
+            tr[4] = ood_dist;
+            tr[5] = (float)abstained;
+        }
+    }
+}
+
+/* Sequence-latched CAST expert steering (register-cached for n <= 4096). */
+__global__ __launch_bounds__(kThreads)
+void hc_cast_add_kernel(unsigned short* __restrict__ h,
+                        const float* __restrict__ v,
+                        const int32_t* __restrict__ on,
+                        const int32_t* __restrict__ seq_route,
+                        const int32_t* __restrict__ rmap,
+                        const float* __restrict__ ecfg,
+                        long rows, long n, int hc, long hrow,
+                        int n_routes, int n_experts, int max_slots, float scale) {
+    const long r = blockIdx.y;
+    if (r >= rows) return;
+    const int32_t flag = on[r];
+    const int phase = flag & 0xF;
+    if (phase < 2 || phase > 4) return;
+    const int slot = (flag >> 8) & 0xFFF;
+    if (slot < 0 || slot >= max_slots) return;
+    const int route = seq_route[slot];
+    if (route < 0 || route >= n_routes) return;
+    const int expert = rmap[route * 3 + (phase - 2)];
+    if (expert < 0 || expert >= n_experts) return;
+
+    int mode = 0, is_cos = 0;
+    float target = 0.0f;
+    if (ecfg) {
+        if (ecfg[expert * 4 + 3] == 0.0f) return;
+        mode   = (int)ecfg[expert * 4 + 0];
+        target = ecfg[expert * 4 + 1];
+        is_cos = (int)ecfg[expert * 4 + 2];
+    }
+
+    const long s = (long)blockIdx.x;
+    const float* vs = v + ((long)expert * hc + s) * n;
+    unsigned short* hp = h + r * hrow + s * n;
+
+    if (mode == 0) {
+        for (long i = threadIdx.x; i < n; i += kThreads)
+            hp[i] = f2bf(bf2f(hp[i]) + scale * vs[i]);
+        return;
+    }
+
+    __shared__ float s_red[3][kWaves];
+    constexpr int kMaxReg = 16;
+    if (n <= (long)kMaxReg * kThreads) {
+        float hr[kMaxReg];
+        int cnt = 0;
+        for (long i = threadIdx.x; i < n; i += kThreads, ++cnt) hr[cnt] = bf2f(hp[i]);
+        bool modified = false;
+        hc_steer_reg<kMaxReg>(hr, cnt, vs, scale, mode, target, is_cos, s_red, &modified);
+        if (modified) {
+            cnt = 0;
+            for (long i = threadIdx.x; i < n; i += kThreads, ++cnt) hp[i] = f2bf(hr[cnt]);
+        }
+    } else {
+        hc_steer_mem(hp, n, vs, scale, mode, target, is_cos, s_red);
+    }
+}
+
+/* Per-token multi-gate cosine soft-ramp evaluator. */
+__global__ __launch_bounds__(kThreads)
+void hc_token_gate_eval_kernel(const unsigned short* __restrict__ h,
+                               const float* __restrict__ gtbl,
+                               const float* __restrict__ gcfg,
+                               const int32_t* __restrict__ on,
+                               float* __restrict__ row_gates,
+                               long rows, long n, int hc, long hrow,
+                               int n_gates, long rgrow,
+                               int eval_mask, int raw_mode) {
+    const int g = (int)blockIdx.x;
+    const long r = (long)blockIdx.y;
+    if (g >= n_gates || r >= rows) return;
+    if (((eval_mask >> g) & 1) == 0) return;
+
+    const int32_t flag = on[r];
+    const int phase = flag & 0xF;
+    const float* cfg = gcfg + (long)g * 5;
+    const int pmask = (int)cfg[4];
+    if (phase < 2 || phase > 4) {
+        if (threadIdx.x == 0) row_gates[r * rgrow + g] = 0.0f;
+        return;
+    }
+    if (pmask <= 0 || ((pmask >> (phase - 2)) & 1) == 0) {
+        if (threadIdx.x == 0) row_gates[r * rgrow + g] = raw_mode ? -1.0f : 0.0f;
+        return;
+    }
+
+    const long hn = (long)hc * n;
+    const unsigned short* hp = h + r * hrow;
+    const float* mu = gtbl + (long)g * hn;
+    const float* c  = gtbl + (long)(n_gates + g) * hn;
+
+    float ss = 0.0f, dot = 0.0f;
+    for (long j = threadIdx.x; j < hn; j += kThreads) {
+        const float d = bf2f(hp[j]) - mu[j];
+        ss  += d * d;
+        dot += d * c[j];
+    }
+    __shared__ float s_ss[kWaves];
+    __shared__ float s_dot[kWaves];
+    const float wss  = r4d_wave_sum(ss);
+    const float wdot = r4d_wave_sum(dot);
+    if ((threadIdx.x % kWave) == 0) {
+        const int wid = threadIdx.x / kWave;
+        s_ss[wid]  = wss;
+        s_dot[wid] = wdot;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot_ss = 0.0f, tot_dot = 0.0f;
+        for (int k = 0; k < kWaves; ++k) {
+            tot_ss  += s_ss[k];
+            tot_dot += s_dot[k];
+        }
+        const float inv_norm = rsqrtf(tot_ss + 1e-12f);
+        const float s      = tot_dot * inv_norm;
+        const float tau_lo = cfg[0];
+        const float tau_hi = cfg[1];
+        const float gscale = cfg[2];
+        const float gsign  = cfg[3];
+        const float v      = gsign * s;
+        float e_t;
+        if (tau_hi > tau_lo) {
+            const float t = (v - tau_lo) / (tau_hi - tau_lo);
+            e_t = fminf(fmaxf(t, 0.0f), 1.0f);
+        } else {
+            e_t = (v >= tau_lo) ? 1.0f : 0.0f;
+        }
+        row_gates[r * rgrow + g] = raw_mode ? e_t : (e_t * gscale);
+    }
+}
+
+/* Rollback-exact card-side rolling-window leaky-PID scan over row_gates. */
+__global__ __launch_bounds__(1)
+void hc_token_gate_pid_kernel(float* __restrict__ row_gates,
+                              const float* __restrict__ pid_cfg,
+                              const float* __restrict__ gcfg,
+                              const int32_t* __restrict__ on,
+                              const int32_t* __restrict__ cu,
+                              const int32_t* __restrict__ num_accepted,
+                              float* __restrict__ pid_state,
+                              long rows, long rgrow, int n_seq,
+                              int n_gates, int max_slots, int pid_hist,
+                              int eval_mask) {
+    const int g = (int)blockIdx.x;
+    const int i = (int)blockIdx.y;
+    if (g >= n_gates || i >= n_seq || ((eval_mask >> g) & 1) == 0) return;
+
+    const int32_t row0 = cu[i], row1 = cu[i + 1];
+    if (row0 < 0 || row0 >= row1 || row0 >= rows) return;
+    const int32_t rend = (row1 < rows) ? row1 : (int32_t)rows;
+    const int32_t f0 = on[row0], fl = on[rend - 1];
+    if ((f0 & 0xF) < 2 && (fl & 0xF) < 2) return;
+    const int32_t active_flag = ((f0 & 0xF) >= 2) ? f0 : fl;
+    if ((active_flag & 0xF) > 4) return;
+    const int32_t slot = (active_flag >> 8) & 0xFFF;
+    if (slot < 0 || slot >= max_slots) return;
+
+    const int32_t n_acc = num_accepted ? num_accepted[i] : 1;
+    int32_t prev_idx = n_acc - 1;
+    if (prev_idx < 0) prev_idx = 0;
+    if (prev_idx >= pid_hist) prev_idx = pid_hist - 1;
+    float* hist = pid_state + (((long)slot * n_gates + g) * pid_hist) * 2;
+    float I_prev = hist[prev_idx * 2 + 0];
+    float e_prev = hist[prev_idx * 2 + 1];
+
+    const float kp = pid_cfg[g * 5 + 0], ki = pid_cfg[g * 5 + 1], kd = pid_cfg[g * 5 + 2];
+    const float gamma = pid_cfg[g * 5 + 3], i_max = pid_cfg[g * 5 + 4];
+    const float gscale = gcfg[g * 5 + 2];
+    const int32_t q_len = rend - row0;
+    const bool is_prefill_chunk = ((f0 & 0x20) != 0) || ((fl & 0x20) != 0) ||
+                                  ((f0 & 0xF) < 2) || (q_len > pid_hist);
+
+    for (int32_t j = 0; j < q_len; ++j) {
+        const int32_t r = row0 + j;
+        const int32_t flg = on[r];
+        if (flg & 0x10) { I_prev = 0.0f; e_prev = 0.0f; }
+        const int32_t ph = flg & 0xF;
+        float* cell = row_gates + (long)r * rgrow + g;
+        const float e_t = *cell;
+        if (ph < 2 || ph > 4 || e_t < 0.0f) {
+            *cell = 0.0f;
+            if (!is_prefill_chunk && j < pid_hist) {
+                hist[j * 2 + 0] = I_prev;
+                hist[j * 2 + 1] = e_prev;
+            }
+            continue;
+        }
+        const float u_t = kp * e_t + ki * I_prev + kd * (e_t - e_prev);
+        const float I_next = fminf(fmaxf(gamma * I_prev + e_t, 0.0f), i_max);
+        const float alpha = fminf(fmaxf(u_t, 0.0f), 1.0f) * gscale;
+        *cell = alpha;
+        I_prev = I_next;
+        e_prev = e_t;
+        if (!is_prefill_chunk && j < pid_hist) {
+            hist[j * 2 + 0] = I_next;
+            hist[j * 2 + 1] = e_t;
+        }
+    }
+    if (is_prefill_chunk) {
+        hist[0] = I_prev;
+        hist[1] = e_prev;
+    }
+}
+
+/* Per-token multi-gate steering (register-cached for n <= 4096). */
+__global__ __launch_bounds__(kThreads)
+void hc_token_gate_add_kernel(unsigned short* __restrict__ h,
+                              const float* __restrict__ v,
+                              const float* __restrict__ row_gates,
+                              const float* __restrict__ gsteer,
+                              long rows, long n, int hc, long hrow,
+                              int n_gates, long rgrow, float scale, int gate_mask) {
+    const long r = (long)blockIdx.y;
+    if (r >= rows) return;
+    const float* rg = row_gates + r * rgrow;
+    float alpha[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];
+    bool any = false, all_mode0 = true;
+    #pragma unroll
+    for (int g = 0; g < RAD_CONTROL_VECTOR_MAX_TOKEN_GATES; ++g) {
+        const bool active = (g < n_gates) && (((gate_mask >> g) & 1) != 0) &&
+                            (!gsteer || gsteer[g * 4 + 0] != 0.0f);
+        const float ag = active ? rg[g] : 0.0f;
+        alpha[g] = ag;
+        if (ag != 0.0f) {
+            any = true;
+            if (gsteer && (int)gsteer[g * 4 + 1] != 0) all_mode0 = false;
+        }
+    }
+    if (!any) return;
+
+    const long s = (long)blockIdx.x;
+    unsigned short* hp = h + r * hrow + s * n;
+    if (all_mode0) {
+        for (long i = threadIdx.x; i < n; i += kThreads) {
+            float delta = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < RAD_CONTROL_VECTOR_MAX_TOKEN_GATES; ++g) {
+                if (g < n_gates && alpha[g] != 0.0f)
+                    delta += alpha[g] * v[((long)g * hc + s) * n + i];
+            }
+            hp[i] = f2bf(bf2f(hp[i]) + scale * delta);
+        }
+        return;
+    }
+
+    __shared__ float s_red[3][kWaves];
+    constexpr int kMaxReg = 16;
+    if (n <= (long)kMaxReg * kThreads) {
+        float hr[kMaxReg];
+        int cnt = 0;
+        for (long i = threadIdx.x; i < n; i += kThreads, ++cnt) hr[cnt] = bf2f(hp[i]);
+        bool modified = false;
+        for (int g = 0; g < n_gates; ++g) {
+            if (alpha[g] == 0.0f) continue;
+            const int mode     = gsteer ? (int)gsteer[g * 4 + 1] : 0;
+            const float target = gsteer ? gsteer[g * 4 + 2] : 0.0f;
+            const int is_cos   = gsteer ? (int)gsteer[g * 4 + 3] : 0;
+            const float* vg    = v + ((long)g * hc + s) * n;
+            hc_steer_reg<kMaxReg>(hr, cnt, vg, scale * alpha[g], mode, target, is_cos, s_red,
+                                  &modified);
+        }
+        if (modified) {
+            cnt = 0;
+            for (long i = threadIdx.x; i < n; i += kThreads, ++cnt) hp[i] = f2bf(hr[cnt]);
+        }
+    } else {
+        for (int g = 0; g < n_gates; ++g) {
+            if (alpha[g] == 0.0f) continue;
+            const int mode     = gsteer ? (int)gsteer[g * 4 + 1] : 0;
+            const float target = gsteer ? gsteer[g * 4 + 2] : 0.0f;
+            const int is_cos   = gsteer ? (int)gsteer[g * 4 + 3] : 0;
+            const float* vg    = v + ((long)g * hc + s) * n;
+            hc_steer_mem(hp, n, vg, scale * alpha[g], mode, target, is_cos, s_red);
+        }
+    }
+}
+
+/* Fused CAST sequence-latched and per-token multi-gate steering on shared layers. */
+__global__ __launch_bounds__(kThreads)
+void hc_cast_tgate_add_kernel(unsigned short* __restrict__ h,
+                              const float* __restrict__ v,
+                              const int32_t* __restrict__ on,
+                              const int32_t* __restrict__ seq_route,
+                              const int32_t* __restrict__ rmap,
+                              const float* __restrict__ tv,
+                              const float* __restrict__ row_gates,
+                              const float* __restrict__ ecfg,
+                              const float* __restrict__ gsteer,
+                              long rows, long n, int hc, long hrow,
+                              int n_routes, int n_experts, int max_slots,
+                              int n_gates, long rgrow,
+                              float scale, float tscale, int gate_mask) {
+    const long r = blockIdx.y;
+    if (r >= rows) return;
+
+    int expert = -1;
+    if (scale != 0.0f) {
+        const int32_t flag = on[r];
+        const int phase = flag & 0xF;
+        const int slot = (flag >> 8) & 0xFFF;
+        if (phase >= 2 && phase <= 4 && slot >= 0 && slot < max_slots) {
+            const int route = seq_route[slot];
+            if (route >= 0 && route < n_routes) {
+                const int cand = rmap[route * 3 + (phase - 2)];
+                if (cand >= 0 && cand < n_experts && (!ecfg || ecfg[cand * 4 + 3] != 0.0f))
+                    expert = cand;
+            }
+        }
+    }
+
+    float alpha[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];
+    bool any_tg = false;
+    if (tscale != 0.0f) {
+        const float* rg = row_gates + r * rgrow;
+        for (int g = 0; g < n_gates; ++g) {
+            const bool active = (((gate_mask >> g) & 1) != 0) && (!gsteer || gsteer[g * 4 + 0] != 0.0f);
+            const float ag = active ? rg[g] : 0.0f;
+            alpha[g] = ag;
+            if (ag != 0.0f) any_tg = true;
+        }
+    }
+    if (expert < 0 && !any_tg) return;
+
+    const long s = (long)blockIdx.x;
+    unsigned short* hp = h + r * hrow + s * n;
+    __shared__ float s_red[3][kWaves];
+    constexpr int kMaxReg = 16;
+
+    if (n <= (long)kMaxReg * kThreads) {
+        float hr[kMaxReg];
+        int cnt = 0;
+        for (long i = threadIdx.x; i < n; i += kThreads, ++cnt) hr[cnt] = bf2f(hp[i]);
+        bool modified = false;
+        if (expert >= 0) {
+            const int mode     = ecfg ? (int)ecfg[expert * 4 + 0] : 0;
+            const float target = ecfg ? ecfg[expert * 4 + 1] : 0.0f;
+            const int is_cos   = ecfg ? (int)ecfg[expert * 4 + 2] : 0;
+            const float* vs    = v + ((long)expert * hc + s) * n;
+            hc_steer_reg<kMaxReg>(hr, cnt, vs, scale, mode, target, is_cos, s_red, &modified);
+        }
+        if (any_tg) {
+            for (int g = 0; g < n_gates; ++g) {
+                if (alpha[g] == 0.0f) continue;
+                const int mode     = gsteer ? (int)gsteer[g * 4 + 1] : 0;
+                const float target = gsteer ? gsteer[g * 4 + 2] : 0.0f;
+                const int is_cos   = gsteer ? (int)gsteer[g * 4 + 3] : 0;
+                const float* vg    = tv + ((long)g * hc + s) * n;
+                hc_steer_reg<kMaxReg>(hr, cnt, vg, tscale * alpha[g], mode, target, is_cos, s_red,
+                                      &modified);
+            }
+        }
+        if (modified) {
+            cnt = 0;
+            for (long i = threadIdx.x; i < n; i += kThreads, ++cnt) hp[i] = f2bf(hr[cnt]);
+        }
+    } else {
+        if (expert >= 0) {
+            const int mode     = ecfg ? (int)ecfg[expert * 4 + 0] : 0;
+            const float target = ecfg ? ecfg[expert * 4 + 1] : 0.0f;
+            const int is_cos   = ecfg ? (int)ecfg[expert * 4 + 2] : 0;
+            const float* vs    = v + ((long)expert * hc + s) * n;
+            hc_steer_mem(hp, n, vs, scale, mode, target, is_cos, s_red);
+        }
+        if (any_tg) {
+            for (int g = 0; g < n_gates; ++g) {
+                if (alpha[g] == 0.0f) continue;
+                const int mode     = gsteer ? (int)gsteer[g * 4 + 1] : 0;
+                const float target = gsteer ? gsteer[g * 4 + 2] : 0.0f;
+                const int is_cos   = gsteer ? (int)gsteer[g * 4 + 3] : 0;
+                const float* vg    = tv + ((long)g * hc + s) * n;
+                hc_steer_mem(hp, n, vg, tscale * alpha[g], mode, target, is_cos, s_red);
+            }
+        }
+    }
 }
 
 /* ============================================================== mtp_enter
@@ -1064,7 +1763,6 @@ __device__ __forceinline__ void hc_read_a_body(const unsigned short* __restrict_
      * and read. `h` is only read in this grid: the publishing block also stores h' to `hw` (the
      * read's `u` scratch), and kernel B, whose blocks partition the stream, reads h' there and
      * writes it to `h`. The gains borrow s_scale, rewritten only after a barrier. */
-    static_assert(F8, "the write-fused prologue is the E4M3 form's natural-order N");
     if (tid < hc) s_scale[tid] = bf2f(injp[r * iprow + tid]);
     __syncthreads();
     const unsigned short* yp = yv + r * yrow;
@@ -1109,24 +1807,44 @@ __device__ __forceinline__ void hc_read_a_body(const unsigned short* __restrict_
         if (pub && scaleout) scaleout[r * kHcMax + tid] = s_scale[tid];
     }
     __syncthreads();
-    /* N in place, the gain's loads issued kPreW at a time as in the plain prologue: one at a time
-     * they are hc * n / kThreads dependent round trips. */
+    /* N in place: transposed per 256-element chunk when `swz` holds for bf16, natural order
+     * otherwise. In the swizzled path, each iteration covers disjoint 256-element chunks and the
+     * LDS barrier separates every lane's natural-order reads from the swizzled 16-byte stores. */
     for (int c = 0; c < hc; ++c) {
         const long  cb = (long)c * n;
         const float sc = s_scale[c];
-        long i = tid;
-        for (; i + (long)(kPreW - 1) * kThreads < n; i += (long)kPreW * kThreads) {
-            float wv[kPreW];
+        if (swz) {
+            for (long base = 0; base < n; base += (long)kThreads * 8) {
+                const long q = base + (long)tid * 8;
+                uint4 packed = make_uint4(0u, 0u, 0u, 0u);
+                if (q < n) {
+                    const long ch = cb + (q & ~(kPer - 1));
+                    float out[8];
 #pragma unroll
-            for (int p = 0; p < kPreW; ++p) wv[p] = w[cb + i + (long)p * kThreads];
-#pragma unroll
-            for (int p = 0; p < kPreW; ++p) {
-                const long e = cb + i + (long)p * kThreads;
-                sN[e] = f2bf(bf2f(sN[e]) * sc * (wv[p] + wadd));
+                    for (int t = 0; t < 8; ++t) {
+                        const long li = ch + lane + (long)t * kWave;
+                        out[t] = bf2f(sN[li]) * sc * (w[li] + wadd);
+                    }
+                    packed = f2bf8(out);
+                }
+                hc_lds_barrier();
+                if (q < n) *(uint4*)(sN + cb + q) = packed;
             }
+        } else {
+            long i = tid;
+            for (; i + (long)(kPreW - 1) * kThreads < n; i += (long)kPreW * kThreads) {
+                float wv[kPreW];
+#pragma unroll
+                for (int p = 0; p < kPreW; ++p) wv[p] = w[cb + i + (long)p * kThreads];
+#pragma unroll
+                for (int p = 0; p < kPreW; ++p) {
+                    const long e = cb + i + (long)p * kThreads;
+                    sN[e] = f2bf(bf2f(sN[e]) * sc * (wv[p] + wadd));
+                }
+            }
+            for (; i < n; i += kThreads)
+                sN[cb + i] = f2bf(bf2f(sN[cb + i]) * sc * (w[cb + i] + wadd));
         }
-        for (; i < n; i += kThreads)
-            sN[cb + i] = f2bf(bf2f(sN[cb + i]) * sc * (w[cb + i] + wadd));
     }
     __syncthreads();
     } else {
@@ -1242,7 +1960,7 @@ __device__ __forceinline__ void hc_read_a_body(const unsigned short* __restrict_
     }
 }
 
-template <bool F8, int HCP = 0, int PER = 0>
+template <bool F8, int HCP = 0, int PER = 0, class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads)
 __attribute__((amdgpu_waves_per_eu(F8 ? 9 : 1, F8 ? 9 : 16)))
 void hc_read_a_kernel(const unsigned short* __restrict__ h, const float* __restrict__ w,
@@ -1252,15 +1970,17 @@ void hc_read_a_kernel(const unsigned short* __restrict__ h, const float* __restr
                       float* __restrict__ scaleout,
                       long rows, long n, int hc, long lr, long ta, long hrow, long irow,
                       float eps, float wadd) {
+    if (CH::on) r4d_chain_wait();
     hc_read_a_body<F8, HCP, PER>(h, w, downv, dld, injw, dout, inj, scaleout, rows, n, hc, lr, ta,
                                  hrow, irow, eps, wadd, blockIdx.x, blockIdx.y, gridDim.x - 1u);
+    if (CH::on) r4d_chain_done();
 }
 
 /* Kernel A with the previous connection's hc_write in front (hc_write_read): reads `h`, stores
  * h' to `hstash` [rows, hc * n] for kernel B. */
-template <int HCP = 0, int PER = 0>
+template <bool F8 = true, int HCP = 0, int PER = 0, class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads)
-__attribute__((amdgpu_waves_per_eu(9, 9)))
+__attribute__((amdgpu_waves_per_eu(F8 ? 9 : 1, F8 ? 9 : 16)))
 void hc_read_aw_kernel(const unsigned short* __restrict__ h, const float* __restrict__ w,
                        const void* __restrict__ downv, long dld,
                        const unsigned short* __restrict__ injw,
@@ -1270,9 +1990,11 @@ void hc_read_aw_kernel(const unsigned short* __restrict__ h, const float* __rest
                        float eps, float wadd, const unsigned short* yv,
                        const unsigned short* __restrict__ injp, unsigned short* hstash, long yrow,
                        long iprow) {
-    hc_read_a_body<true, HCP, PER, true>(h, w, downv, dld, injw, dout, inj, scaleout, rows, n, hc, lr,
-                                     ta, hrow, irow, eps, wadd, blockIdx.x, blockIdx.y,
-                                     gridDim.x - 1u, yv, injp, hstash, yrow, iprow);
+    if (CH::on) r4d_chain_wait();
+    hc_read_a_body<F8, HCP, PER, true>(h, w, downv, dld, injw, dout, inj, scaleout, rows, n, hc, lr,
+                                       ta, hrow, irow, eps, wadd, blockIdx.x, blockIdx.y,
+                                       gridDim.x - 1u, yv, injp, hstash, yrow, iprow);
+    if (CH::on) r4d_chain_done();
 }
 
 /* ============================================================== hc_read, kernel B1
@@ -1436,8 +2158,10 @@ __device__ __forceinline__ void hc_role_wait(unsigned int* __restrict__ sync, un
     }
     __syncthreads();
     /* Every wave, not only thread 0's: a workgroup's waves can sit on both CUs of a WGP, each
-     * with its own vector cache, and `d` must be read past it. */
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+     * with its own vector cache, and `d` must be read past it. Invalidate the scalar data cache
+     * as well: at RG == 1, Role-B's `scalein[r * kHcMax + c]` load is wave-uniform and eligible
+     * for `s_load_b32`, which would otherwise read stale scratch from an earlier layer. */
+    r4d_chain_acquire(true);
 }
 
 /* ============================================================== hc_read, kernels B and B2 as one
@@ -1699,7 +2423,7 @@ __device__ __forceinline__ void hc_up_mix_body(const void* __restrict__ upv, lon
     if (rq) hc_rot_group<I8>(v, lane, rq + r * rqrow + base, rqs + r * rsrow + base / kUpTB);
 }
 
-template <int RG, bool F8, bool I8 = false, int RPT = 1>
+template <int RG, bool F8, bool I8 = false, int RPT = 1, class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads)
 void hc_up_mix_kernel(const void* __restrict__ upv, long uld,
                       const unsigned short* __restrict__ dbuf,
@@ -1711,9 +2435,11 @@ void hc_up_mix_kernel(const void* __restrict__ upv, long uld,
                       long rows, long n, int hc, long lr, long hrow, long xrow,
                       long qrow, long srow, long rqrow, long rsrow, float wadd,
                       unsigned short* __restrict__ hout, long horow) {
+    if (CH::on) r4d_chain_wait();
     hc_up_mix_body<RG, F8, I8, RPT>(upv, uld, dbuf, h, w, scalein, x, q, qs, rq, rqs, ctr, rows, n,
                                     hc, lr, hrow, xrow, qrow, srow, rqrow, rsrow, wadd, blockIdx.x,
                                     blockIdx.y, nullptr, 0u, 0u, hout, horow);
+    if (CH::on) r4d_chain_done();
 }
 
 /* ============================================================== hc_read, decode form G (A')
@@ -2746,7 +3472,7 @@ static inline int hc_up_mix_launch(const RadTensor* up, long uld, bool f8, bool 
                                    long long lr, long long hrow, long long xrow, long long qrow,
                                    long long srow, long long rqrow, long long rsrow, float wadd,
                                    RadStream stream, unsigned short* hout = nullptr,
-                                   long long horow = 0) {
+                                   long long horow = 0, bool chain = false) {
     if (g_hc_decode_form == 1)
         return hc_up_mix_2grid_launch(up, uld, f8, i8, dbuf, h, w, scale, x, q, qs, rq, rqs, ctr,
                                      rows, n, hc, lr, hrow, xrow, qrow, srow, rqrow, rsrow, wadd,
@@ -2757,12 +3483,16 @@ static inline int hc_up_mix_launch(const RadTensor* up, long uld, bool f8, bool 
     const dim3 grid((unsigned)(n / (kUpRows * rpt / hc)), (unsigned)((rows + rg - 1) / rg));
     const unsigned lds = (unsigned)(rg * lr * sizeof(float));
     const void* upp = up->data;
+#define HC_UPMIX_E(RG_, F8_, I8_, RPT_, CH_)                                                     \
+    emit_rc = R4D_EMIT(stream, (hc_up_mix_kernel<RG_, F8_, I8_, RPT_, CH_>), grid,               \
+                       dim3(kThreads), lds, upp, uld, dbuf, h, w, scale, x, q, qs, rq, rqs, ctr, \
+                       (long)rows, (long)n, hc, (long)lr, (long)hrow, (long)xrow, (long)qrow,    \
+                       (long)srow, (long)rqrow, (long)rsrow, wadd, hout, (long)horow)
 #define HC_UPMIX_K(RG_, F8_, I8_, RPT_)                                                          \
-    emit_rc = R4D_EMIT(stream, (hc_up_mix_kernel<RG_, F8_, I8_, RPT_>), grid, dim3(kThreads), lds, \
-                       upp, uld, dbuf, h, w, scale, x, q, qs, rq, rqs, ctr, (long)rows, (long)n,  \
-                       hc,                                                                        \
-                       (long)lr, (long)hrow, (long)xrow, (long)qrow, (long)srow, (long)rqrow,     \
-                       (long)rsrow, wadd, hout, (long)horow)
+    do {                                                                                         \
+        if (chain) HC_UPMIX_E(RG_, F8_, I8_, RPT_, r4dchain);                                    \
+        else       HC_UPMIX_E(RG_, F8_, I8_, RPT_, R4dUnchained);                                \
+    } while (0)
 #define HC_UPMIX_F8(RG_, I8_)                                                                    \
     do { if (rpt == 2) HC_UPMIX_K(RG_, true, I8_, 2); else HC_UPMIX_K(RG_, true, I8_, 1); } while (0)
 #define HC_UPMIX_CASE(RG_)                                                                       \
@@ -2781,6 +3511,7 @@ static inline int hc_up_mix_launch(const RadTensor* up, long uld, bool f8, bool 
 #undef HC_UPMIX_CASE
 #undef HC_UPMIX_F8
 #undef HC_UPMIX_K
+#undef HC_UPMIX_E
     return emit_rc;
 }
 
@@ -4292,19 +5023,22 @@ unsigned int* hc_mix_ctr(RadStream s) {
      * can be inside an all-reduce whose other half the peer rank has yet to issue, so a peer's
      * first call must not wait behind this card's (see split_ctr). */
     static std::mutex m[16];
+    constexpr int kSlots = 64;
     struct Slot { std::atomic<RadStream> key{nullptr}; std::atomic<unsigned int*> ctr{nullptr}; };
-    static Slot slot[16][4];
+    static Slot slot[16][kSlots];
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return nullptr;
-    for (int i = 0; i < 4; ++i)
-        if (slot[dev][i].key.load(std::memory_order_acquire) == s)
-            return slot[dev][i].ctr.load(std::memory_order_acquire);
+    for (int i = 0; i < kSlots; ++i) {
+        unsigned int* const p = slot[dev][i].ctr.load(std::memory_order_acquire);
+        if (p && slot[dev][i].key.load(std::memory_order_relaxed) == s) return p;
+    }
     std::lock_guard<std::mutex> lk(m[dev]);
-    for (int i = 0; i < 4; ++i)
-        if (slot[dev][i].key.load(std::memory_order_relaxed) == s)
-            return slot[dev][i].ctr.load(std::memory_order_relaxed);
+    for (int i = 0; i < kSlots; ++i) {
+        unsigned int* const p = slot[dev][i].ctr.load(std::memory_order_relaxed);
+        if (p && slot[dev][i].key.load(std::memory_order_relaxed) == s) return p;
+    }
     int fi = -1;
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < kSlots; ++i)
         if (slot[dev][i].ctr.load(std::memory_order_relaxed) == nullptr) { fi = i; break; }
     if (fi < 0) return nullptr;
     void* p = nullptr;
@@ -4318,8 +5052,8 @@ unsigned int* hc_mix_ctr(RadStream s) {
         (void)hipFree(p);
         return nullptr;
     }
-    slot[dev][fi].ctr.store((unsigned int*)p, std::memory_order_relaxed);
-    slot[dev][fi].key.store(s, std::memory_order_release);
+    slot[dev][fi].key.store(s, std::memory_order_relaxed);
+    slot[dev][fi].ctr.store((unsigned int*)p, std::memory_order_release);
     return (unsigned int*)p;
 }
 
@@ -5481,9 +6215,10 @@ static inline long long hc_part_bytes(long long M, long long lr, long long HN) {
         const long long b   = ks * M * ncol * 4;
         if (b > worst) worst = b;
     }
-    /* Ensure decode form G/S partials fit when M <= 16. */
-    const long long hcg_nt = (lr + kHcGTile - 1) / kHcGTile;
-    const long long hcg_b  = (hcg_nt + 1) * (long long)kHcMax * (M < 16 ? M : 16) * kHcGTile * 4;
+    /* Ensure decode form G (1..8) and form S (9..16, hcg_rg = 16) partials fit. */
+    const long long hcg_nt   = (lr + kHcGTile - 1) / kHcGTile;
+    const long long hcg_rows = (M > 8) ? 16 : M;
+    const long long hcg_b    = (hcg_nt + 1) * (long long)kHcMax * hcg_rows * kHcGTile * 4;
     if (hcg_b > worst) worst = hcg_b;
     return worst;
 }
@@ -5725,10 +6460,15 @@ extern "C" int r4d_rad_hc_write(const RadArgs* a, RadStream stream) {
     if (yrow < 0 || irow < 0 || yrows < rows || irows < rows) return R4D_NO(RAD_E_STRIDE);
 
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
-    return R4D_EMIT(stream, hc_write_kernel, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,
-                    (const unsigned short*)y->data,
-                    (const unsigned short*)inj->data, (unsigned short*)h->data,
-                    (long)rows, (long)n, (int)hc, (long)yrow, (long)irow, (long)hrow);
+#define R4D_HCW(CH_)                                                                             \
+    R4D_EMIT(stream, hc_write_kernel<CH_>, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,      \
+             (const unsigned short*)y->data, (const unsigned short*)inj->data,                   \
+             (unsigned short*)h->data, (long)rows, (long)n, (int)hc, (long)yrow, (long)irow,     \
+             (long)hrow)
+    const int rc_emit = (r4d_geti_or(a, "chain", 0) != 0 && rows <= 64) ? R4D_HCW(r4dchain)
+                                                                        : R4D_HCW(R4dUnchained);
+#undef R4D_HCW
+    return rc_emit;
 }
 
 enum { HCP_H = 0, HCP_V, HCP_ON };
@@ -5747,14 +6487,245 @@ extern "C" int r4d_rad_hc_project(const RadArgs* a, RadStream stream) {
      * qwen35, gemma4), where the stream loop's single pass is the wanted projection/addition. */
     const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
     if (rc != RAD_OK) return rc;
+    const long long vsep = r4d_geti_or(a, "vsep", 0);
+    if (vsep != 0 && vsep != n) return R4D_NO(RAD_E_SHAPE);
     long long vrows = 0, onrows = 0;
-    if (r4d_rows_pitch(v, n, &vrows) < 0 || vrows != 1) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(v, n, &vrows) < 0 || (vsep == 0 ? vrows != 1 : vrows < hc))
+        return R4D_NO(RAD_E_STRIDE);
     if (r4d_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return R4D_NO(RAD_E_STRIDE);
 
     return R4D_EMIT(stream, hc_project_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
                     0, (unsigned short*)h->data, (const float*)v->data,
-                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow,
+                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, (long)vsep,
                     (float)r4d_getf(a, "scale", 1.0));
+}
+
+extern "C" int r4d_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
+    const RadTensor* h           = r4d_opt(a, 0);
+    const RadTensor* rtbl        = r4d_opt(a, 1);
+    const RadTensor* on          = r4d_opt(a, 2);
+    const RadTensor* seq_route   = r4d_opt(a, 3);
+    const RadTensor* ood_basis   = r4d_opt(a, 4);
+    const RadTensor* ood_inv_std = r4d_opt(a, 5);
+    const RadTensor* trace_out   = r4d_opt(a, 6);
+    if (!h || !rtbl || !on || !seq_route) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(h, RAD_BF16); R4D_DT(rtbl, RAD_F32); R4D_DT(on, RAD_I32); R4D_DT(seq_route, RAD_I32);
+    if (ood_basis)   { R4D_DT(ood_basis, RAD_F32); }
+    if (ood_inv_std) { R4D_DT(ood_inv_std, RAD_F32); }
+    if (trace_out)   { R4D_DT(trace_out, RAD_F32); }
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    const int n_routes  = (int)r4d_geti_or(a, "n_routes", 0);
+    const int max_slots = (int)r4d_geti_or(a, "max_slots", 0);
+    const float min_margin = (float)r4d_getf(a, "min_margin", 0.0);
+    const int ood_rank = (int)r4d_geti_or(a, "ood_rank", 0);
+    const float ood_max_dist = (float)r4d_getf(a, "ood_max_dist", -1.0);
+    const int ood_norm = (int)r4d_geti_or(a, "ood_norm", 1);
+    if (n_routes < 1 || n_routes > 16 || max_slots < 1) return R4D_NO(RAD_E_INVAL);
+    const long long hn = hc * n;
+    if (r4d_numel(rtbl) < (long long)(1 + n_routes) * hn + n_routes ||
+        r4d_numel(on) < rows || r4d_numel(seq_route) < max_slots)
+        return R4D_NO(RAD_E_STRIDE);
+    if (ood_basis && ood_rank > 0 && r4d_numel(ood_basis) < (long long)ood_rank * hn)
+        return R4D_NO(RAD_E_STRIDE);
+    if (ood_inv_std && r4d_numel(ood_inv_std) < hn) return R4D_NO(RAD_E_STRIDE);
+    if (trace_out && r4d_numel(trace_out) < (long long)max_slots * 6) return R4D_NO(RAD_E_STRIDE);
+
+    return R4D_EMIT(stream, hc_cast_route_kernel, dim3((unsigned)rows), dim3(kThreads),
+                    0, (const unsigned short*)h->data, (const float*)rtbl->data,
+                    (const int32_t*)on->data, (int32_t*)seq_route->data,
+                    ood_basis ? (const float*)ood_basis->data : nullptr,
+                    ood_inv_std ? (const float*)ood_inv_std->data : nullptr,
+                    trace_out ? (float*)trace_out->data : nullptr,
+                    (long)rows, (long)n, (int)hc, (long)hrow,
+                    n_routes, max_slots, min_margin,
+                    ood_rank, ood_max_dist, ood_norm);
+}
+
+extern "C" int r4d_rad_hc_cast_add(const RadArgs* a, RadStream stream) {
+    const RadTensor* h         = r4d_opt(a, 0);
+    const RadTensor* v         = r4d_opt(a, 1);
+    const RadTensor* on        = r4d_opt(a, 2);
+    const RadTensor* seq_route = r4d_opt(a, 3);
+    const RadTensor* rmap      = r4d_opt(a, 4);
+    const RadTensor* ecfg      = r4d_opt(a, 5);
+    if (!h || !v || !on || !seq_route || !rmap) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(h, RAD_BF16); R4D_DT(v, RAD_F32); R4D_DT(on, RAD_I32);
+    R4D_DT(seq_route, RAD_I32); R4D_DT(rmap, RAD_I32);
+    if (ecfg) { R4D_DT(ecfg, RAD_F32); }
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    const int n_routes  = (int)r4d_geti_or(a, "n_routes", 0);
+    const int n_experts = (int)r4d_geti_or(a, "n_experts", 0);
+    const int max_slots = (int)r4d_geti_or(a, "max_slots", 0);
+    if (n_routes < 1 || n_routes > 16 || n_experts < 1 || n_experts > 16 || max_slots < 1)
+        return R4D_NO(RAD_E_INVAL);
+    if (r4d_numel(v) < (long long)n_experts * hc * n || r4d_numel(on) < rows ||
+        r4d_numel(seq_route) < max_slots || r4d_numel(rmap) < (long long)n_routes * 3)
+        return R4D_NO(RAD_E_STRIDE);
+    if (ecfg && r4d_numel(ecfg) < (long long)n_experts * 4) return R4D_NO(RAD_E_STRIDE);
+
+    return R4D_EMIT(stream, hc_cast_add_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
+                    0, (unsigned short*)h->data, (const float*)v->data,
+                    (const int32_t*)on->data, (const int32_t*)seq_route->data,
+                    (const int32_t*)rmap->data,
+                    ecfg ? (const float*)ecfg->data : nullptr,
+                    (long)rows, (long)n, (int)hc, (long)hrow,
+                    n_routes, n_experts, max_slots, (float)r4d_getf(a, "scale", 1.0));
+}
+
+extern "C" int r4d_rad_hc_token_gate_eval(const RadArgs* a, RadStream stream) {
+    const RadTensor* h         = r4d_opt(a, 0);
+    const RadTensor* gtbl      = r4d_opt(a, 1);
+    const RadTensor* gcfg      = r4d_opt(a, 2);
+    const RadTensor* on        = r4d_opt(a, 3);
+    const RadTensor* row_gates = r4d_opt(a, 4);
+    if (!h || !gtbl || !gcfg || !on || !row_gates) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(h, RAD_BF16); R4D_DT(gtbl, RAD_F32); R4D_DT(gcfg, RAD_F32);
+    R4D_DT(on, RAD_I32); R4D_DT(row_gates, RAD_F32);
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    const int n_gates   = (int)r4d_geti_or(a, "n_gates", 0);
+    const int eval_mask = (int)r4d_geti_or(a, "eval_mask", -1);
+    const int raw_mode  = (int)r4d_geti_or(a, "raw_mode", 0);
+    if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES) return R4D_NO(RAD_E_INVAL);
+    long long tblelems = 0, cfgrows = 0, onrows = 0, rgrows = 0;
+    if (r4d_rows_pitch(gtbl, 1, &tblelems) < 0 || tblelems < 2LL * n_gates * hc * n)
+        return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(gcfg, 5, &cfgrows) < 0 || cfgrows < n_gates)
+        return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(on, 1, &onrows) < 0 || onrows < rows)
+        return R4D_NO(RAD_E_STRIDE);
+    const long long rgrow = r4d_rows_pitch(row_gates, n_gates, &rgrows);
+    if (rgrow < 0 || rgrows < rows) return R4D_NO(RAD_E_STRIDE);
+
+    return R4D_EMIT(stream, hc_token_gate_eval_kernel, dim3((unsigned)n_gates, (unsigned)rows),
+                    dim3(kThreads), 0, (const unsigned short*)h->data, (const float*)gtbl->data,
+                    (const float*)gcfg->data, (const int32_t*)on->data, (float*)row_gates->data,
+                    (long)rows, (long)n, (int)hc, (long)hrow, n_gates, (long)rgrow,
+                    eval_mask, raw_mode);
+}
+
+extern "C" int r4d_rad_hc_token_gate_pid(const RadArgs* a, RadStream stream) {
+    const RadTensor* row_gates = r4d_opt(a, 0);
+    const RadTensor* pid_cfg   = r4d_opt(a, 1);
+    const RadTensor* gcfg      = r4d_opt(a, 2);
+    const RadTensor* on        = r4d_opt(a, 3);
+    const RadTensor* cu        = r4d_opt(a, 4);
+    const RadTensor* num_acc   = r4d_opt(a, 5);
+    const RadTensor* pid_state = r4d_opt(a, 6);
+    if (!row_gates || !pid_cfg || !gcfg || !on || !cu || !pid_state) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(row_gates, RAD_F32); R4D_DT(pid_cfg, RAD_F32); R4D_DT(gcfg, RAD_F32);
+    R4D_DT(on, RAD_I32); R4D_DT(cu, RAD_I32); R4D_DT(pid_state, RAD_F32);
+    if (num_acc) { R4D_DT(num_acc, RAD_I32); }
+    const int n_gates   = (int)r4d_geti_or(a, "n_gates", 0);
+    const int max_slots = (int)r4d_geti_or(a, "max_slots", 0);
+    const int pid_hist  = (int)r4d_geti_or(a, "pid_hist", RAD_CONTROL_VECTOR_PID_HIST);
+    const int eval_mask = (int)r4d_geti_or(a, "eval_mask", -1);
+    if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES || max_slots < 1 || pid_hist < 1)
+        return R4D_NO(RAD_E_INVAL);
+    long long rgrows = 0, pcrows = 0, gcrows = 0, onrows = 0;
+    const long long rgrow = r4d_rows_pitch(row_gates, n_gates, &rgrows);
+    if (rgrow < 0 || rgrows <= 0) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(pid_cfg, 5, &pcrows) < 0 || pcrows < n_gates) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(gcfg, 5, &gcrows) < 0 || gcrows < n_gates) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_rows_pitch(on, 1, &onrows) < 0 || onrows < rgrows) return R4D_NO(RAD_E_STRIDE);
+    const long long cu_n = r4d_numel(cu);
+    if (cu_n < 2) return R4D_NO(RAD_E_STRIDE);
+    const int n_seq = (int)(cu_n - 1);
+    if (num_acc && r4d_numel(num_acc) < n_seq) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_numel(pid_state) < (long long)max_slots * n_gates * pid_hist * 2)
+        return R4D_NO(RAD_E_STRIDE);
+
+    return R4D_EMIT(stream, hc_token_gate_pid_kernel, dim3((unsigned)n_gates, (unsigned)n_seq),
+                    dim3(1), 0, (float*)row_gates->data, (const float*)pid_cfg->data,
+                    (const float*)gcfg->data, (const int32_t*)on->data, (const int32_t*)cu->data,
+                    num_acc ? (const int32_t*)num_acc->data : nullptr,
+                    (float*)pid_state->data, (long)rgrows, (long)rgrow, n_seq,
+                    n_gates, max_slots, pid_hist, eval_mask);
+}
+
+extern "C" int r4d_rad_hc_token_gate_add(const RadArgs* a, RadStream stream) {
+    const RadTensor* h         = r4d_opt(a, 0);
+    const RadTensor* v         = r4d_opt(a, 1);
+    const RadTensor* row_gates = r4d_opt(a, 2);
+    const RadTensor* gsteer    = r4d_opt(a, 3);
+    if (!h || !v || !row_gates) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(h, RAD_BF16); R4D_DT(v, RAD_F32); R4D_DT(row_gates, RAD_F32);
+    if (gsteer) { R4D_DT(gsteer, RAD_F32); }
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    const int n_gates   = (int)r4d_geti_or(a, "n_gates", 0);
+    const int gate_mask = (int)r4d_geti_or(a, "gate_mask", -1);
+    if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES) return R4D_NO(RAD_E_INVAL);
+    long long vrows = 0, rgrows = 0;
+    if (r4d_rows_pitch(v, n, &vrows) < 0 || vrows < (long long)n_gates * hc)
+        return R4D_NO(RAD_E_STRIDE);
+    const long long rgrow = r4d_rows_pitch(row_gates, n_gates, &rgrows);
+    if (rgrow < 0 || rgrows < rows) return R4D_NO(RAD_E_STRIDE);
+    if (gsteer && r4d_numel(gsteer) < (long long)n_gates * 4) return R4D_NO(RAD_E_STRIDE);
+
+    return R4D_EMIT(stream, hc_token_gate_add_kernel, dim3((unsigned)hc, (unsigned)rows),
+                    dim3(kThreads), 0, (unsigned short*)h->data, (const float*)v->data,
+                    (const float*)row_gates->data,
+                    gsteer ? (const float*)gsteer->data : nullptr,
+                    (long)rows, (long)n, (int)hc, (long)hrow,
+                    n_gates, (long)rgrow, (float)r4d_getf(a, "scale", 1.0), gate_mask);
+}
+
+extern "C" int r4d_rad_hc_cast_tgate_add(const RadArgs* a, RadStream stream) {
+    const RadTensor* h         = r4d_opt(a, 0);
+    const RadTensor* v         = r4d_opt(a, 1);
+    const RadTensor* on        = r4d_opt(a, 2);
+    const RadTensor* seq_route = r4d_opt(a, 3);
+    const RadTensor* rmap      = r4d_opt(a, 4);
+    const RadTensor* tv        = r4d_opt(a, 5);
+    const RadTensor* row_gates = r4d_opt(a, 6);
+    const RadTensor* ecfg      = r4d_opt(a, 7);
+    const RadTensor* gsteer    = r4d_opt(a, 8);
+    if (!h || !v || !on || !seq_route || !rmap || !tv || !row_gates) return R4D_NO(RAD_E_INVAL);
+    R4D_DT(h, RAD_BF16); R4D_DT(v, RAD_F32); R4D_DT(on, RAD_I32);
+    R4D_DT(seq_route, RAD_I32); R4D_DT(rmap, RAD_I32);
+    R4D_DT(tv, RAD_F32); R4D_DT(row_gates, RAD_F32);
+    if (ecfg) { R4D_DT(ecfg, RAD_F32); }
+    if (gsteer) { R4D_DT(gsteer, RAD_F32); }
+    long long rows = 0, n = 0, hc = 0, hrow = 0;
+    const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
+    if (rc != RAD_OK) return rc;
+    const int n_routes  = (int)r4d_geti_or(a, "n_routes", 0);
+    const int n_experts = (int)r4d_geti_or(a, "n_experts", 0);
+    const int max_slots = (int)r4d_geti_or(a, "max_slots", 0);
+    const int n_gates   = (int)r4d_geti_or(a, "n_gates", 0);
+    const int gate_mask = (int)r4d_geti_or(a, "gate_mask", -1);
+    if (n_routes < 1 || n_routes > 16 || n_experts < 1 || n_experts > 16 || max_slots < 1 ||
+        n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+        return R4D_NO(RAD_E_INVAL);
+    if (r4d_numel(v) < (long long)n_experts * hc * n || r4d_numel(on) < rows ||
+        r4d_numel(seq_route) < max_slots || r4d_numel(rmap) < (long long)n_routes * 3)
+        return R4D_NO(RAD_E_STRIDE);
+    long long tvrows = 0, rgrows = 0;
+    if (r4d_rows_pitch(tv, n, &tvrows) < 0 || tvrows < (long long)n_gates * hc)
+        return R4D_NO(RAD_E_STRIDE);
+    const long long rgrow = r4d_rows_pitch(row_gates, n_gates, &rgrows);
+    if (rgrow < 0 || rgrows < rows) return R4D_NO(RAD_E_STRIDE);
+    if (ecfg && r4d_numel(ecfg) < (long long)n_experts * 4) return R4D_NO(RAD_E_STRIDE);
+    if (gsteer && r4d_numel(gsteer) < (long long)n_gates * 4) return R4D_NO(RAD_E_STRIDE);
+
+    return R4D_EMIT(stream, hc_cast_tgate_add_kernel, dim3((unsigned)hc, (unsigned)rows),
+                    dim3(kThreads), 0, (unsigned short*)h->data, (const float*)v->data,
+                    (const int32_t*)on->data, (const int32_t*)seq_route->data,
+                    (const int32_t*)rmap->data, (const float*)tv->data,
+                    (const float*)row_gates->data,
+                    ecfg ? (const float*)ecfg->data : nullptr,
+                    gsteer ? (const float*)gsteer->data : nullptr,
+                    (long)rows, (long)n, (int)hc, (long)hrow,
+                    n_routes, n_experts, max_slots, n_gates, (long)rgrow,
+                    (float)r4d_getf(a, "scale", 1.0), (float)r4d_getf(a, "tscale", 1.0),
+                    gate_mask);
 }
 
 enum { MTE_H = 0, MTE_E, MTE_WH, MTE_WE, MTE_FCH, MTE_FCE, MTE_X };
@@ -6110,8 +7081,10 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
     const bool hcw = hcg && (lr == 320 || lr == 256) && rows <= 16 && (rows <= 8 || hcs) && (n % 128) == 0
                      && (hrow % 2) == 0 && (xrow % 2) == 0;
     const bool tiled  = can_tile && !hcg && rows >= (fuses ? kFusedMaxRows + 1 : kDecMinRows);
-    /* hc_write_read: the write rides kernel A's E4M3 form (hc_read_fused_kernel<..., WR=true> at
-     * n=2048 or hc_read_aw_kernel); any other form runs hc_write_kernel in front (unfused pair). */
+    const bool ch_dec = chain && rows <= 64;
+    /* hc_write_read: the write rides kernel A's per-row form (hc_read_fused_kernel<..., WR=true>
+     * at E4M3 n=2048, or hc_read_aw_kernel for bf16 and other E4M3 shapes); tiled and other forms
+     * run hc_write_kernel in front (unfused pair). */
     bool aw = false;
     long long iprow = 0;
     if (injp) {
@@ -6124,17 +7097,20 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
          * through `u`, unused on that path. */
         const long long ipb_ = (kUpRows % hc) == 0 ? kUpRows / hc : 0;
         const long long rg_  = hc_up_rg(rows, lr);
-        aw = f8 && !tiled && !hcg && !pre_shape && g_hc_decode_form == 0
+        aw = !tiled && !hcg && !pre_shape && g_hc_decode_form == 0
              && inj && inj->data != injp->data && x->data != h->data
              && ipb_ > 0 && (kUpTB % ipb_) == 0 && (n % ipb_) == 0
              && ((rows + rg_ - 1) / rg_) * (n / kUpTB) <= (long long)kMaxMixCtr
              && (!q || hc_mix_ctr(s) != nullptr) && ubytes >= rows * HN * 2;
         if (!aw) {
             const unsigned wb = (unsigned)((n + kThreads - 1) / kThreads);
-            emit_rc = R4D_EMIT(s, hc_write_kernel, dim3(wb, (unsigned)rows), dim3(kThreads), 0,
-                               (const unsigned short*)x->data, (const unsigned short*)injp->data,
-                               (unsigned short*)h->data, (long)rows, (long)n, (int)hc, (long)xrow,
-                               (long)iprow, (long)hrow);
+#define R4D_HCW_F(CH_)                                                                           \
+            R4D_EMIT(s, hc_write_kernel<CH_>, dim3(wb, (unsigned)rows), dim3(kThreads), 0,       \
+                     (const unsigned short*)x->data, (const unsigned short*)injp->data,          \
+                     (unsigned short*)h->data, (long)rows, (long)n, (int)hc, (long)xrow,         \
+                     (long)iprow, (long)hrow)
+            emit_rc = ch_dec ? R4D_HCW_F(r4dchain) : R4D_HCW_F(R4dUnchained);
+#undef R4D_HCW_F
             if (emit_rc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
         }
     }
@@ -6415,11 +7391,26 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
                  (int)hc, (long)lr, (long)ta, (long)hrow, (long)irow, eps, wadd,                 \
                  (const unsigned short*)x->data, (const unsigned short*)injp->data, ubuf,        \
                  (long)xrow, (long)iprow)
-        emit_rc = (pre_per == 8) ? HC_READ_AW((hc_read_aw_kernel<4, 8>)) : HC_READ_AW(hc_read_aw_kernel<>);
+        if (f8) {
+            if (pre_per == 8)
+                emit_rc = ch_dec ? HC_READ_AW((hc_read_aw_kernel<true, 4, 8, r4dchain>))
+                                 : HC_READ_AW((hc_read_aw_kernel<true, 4, 8>));
+            else
+                emit_rc = ch_dec ? HC_READ_AW((hc_read_aw_kernel<true, 0, 0, r4dchain>))
+                                 : HC_READ_AW((hc_read_aw_kernel<true>));
+        } else {
+            emit_rc = ch_dec ? HC_READ_AW((hc_read_aw_kernel<false, 0, 0, r4dchain>))
+                             : HC_READ_AW((hc_read_aw_kernel<false>));
+        }
 #undef HC_READ_AW
-    } else if (pre_per == 10) emit_rc = HC_READ_A((hc_read_a_kernel<true, 4, 10>));
-    else if (pre_per == 8)    emit_rc = HC_READ_A((hc_read_a_kernel<true, 4, 8>));
-    else          emit_rc = f8 ? HC_READ_A(hc_read_a_kernel<true>) : HC_READ_A(hc_read_a_kernel<false>);
+    } else if (pre_per == 10) emit_rc = ch_dec ? HC_READ_A((hc_read_a_kernel<true, 4, 10, r4dchain>))
+                                               : HC_READ_A((hc_read_a_kernel<true, 4, 10>));
+    else if (pre_per == 8)    emit_rc = ch_dec ? HC_READ_A((hc_read_a_kernel<true, 4, 8, r4dchain>))
+                                               : HC_READ_A((hc_read_a_kernel<true, 4, 8>));
+    else if (f8)              emit_rc = ch_dec ? HC_READ_A((hc_read_a_kernel<true, 0, 0, r4dchain>))
+                                               : HC_READ_A((hc_read_a_kernel<true>));
+    else                      emit_rc = ch_dec ? HC_READ_A((hc_read_a_kernel<false, 0, 0, r4dchain>))
+                                               : HC_READ_A((hc_read_a_kernel<false>));
 #undef HC_READ_A
 #undef HC_GS_ARGS
     if (emit_rc != RAD_OK) return R4D_NO(RAD_E_DEVICE);
@@ -6478,7 +7469,7 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
                                    rq ? (unsigned char*)rq->data : nullptr,
                                    rq ? (float*)rqs->data : nullptr, mctr, rows, n, (int)hc, lr,
                                    aw ? HN : hrow, xrow, qrow, srow, rqrow, rsrow, wadd, s,
-                                   aw ? (unsigned short*)h->data : nullptr, hrow);
+                                   aw ? (unsigned short*)h->data : nullptr, hrow, ch_dec);
     else if (aw)
         return R4D_NO(RAD_E_INVAL);   /* h' would not reach `h`: the decision above is out of step */
     else

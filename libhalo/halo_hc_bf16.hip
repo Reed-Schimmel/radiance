@@ -322,19 +322,20 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * own slot's block of the table, and projection and additive rows may share one launch. */
 __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
-                       const int32_t* __restrict__ on, long rows, long n, long hrow, float scale) {
+                       const int32_t* __restrict__ on, long rows, long n, long hrow, long vsep,
+                       float scale) {
     const long r = blockIdx.y;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
     unsigned short* hp = h + r * hrow + (long)blockIdx.x * n;
     if (sw < 0) {
-        const float* __restrict__ d = v + (-(long)sw - 1);
+        const float* __restrict__ d = v + (-(long)sw - 1) + (long)blockIdx.x * vsep;
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
         return;
     }
-    const float* __restrict__ d = v + ((long)sw - 1); /* this row's direction */
+    const float* __restrict__ d = v + ((long)sw - 1) + (long)blockIdx.x * vsep; /* this row's direction */
 
     float acc = 0.0f;
     for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
@@ -440,12 +441,15 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
     long long rows = 0, n = 0, hc = 0, hrow = 0;
     const int rc = hc_common(a, h, &rows, &n, &hc, &hrow, 1);
     if (rc != RAD_OK) return rc;
+    const long long vsep = halo_geti_or(a, "vsep", 0);
+    if (vsep != 0 && vsep != n) return HALO_NO(RAD_E_SHAPE);
     long long vrows = 0, onrows = 0;
-    if (halo_rows_pitch(v, n, &vrows) < 0 || vrows != 1) return HALO_NO(RAD_E_STRIDE);
+    if (halo_rows_pitch(v, n, &vrows) < 0 || (vsep == 0 ? vrows != 1 : vrows < hc))
+        return HALO_NO(RAD_E_STRIDE);
     if (halo_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return HALO_NO(RAD_E_STRIDE);
 
     return HALO_EMIT(stream, hc_project_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
                     0, (unsigned short*)h->data, (const float*)v->data,
-                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow,
+                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, (long)vsep,
                     (float)halo_getf(a, "scale", 1.0));
 }

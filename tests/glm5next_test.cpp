@@ -2369,6 +2369,58 @@ TEST(mla_fused_rmsnorm_kv_store_is_bit_identical_to_the_two_separate_ops) {
     }
 }
 
+TEST(rmsnorm_kv_store_rejects_invalid_y_rank_and_stride) {
+    for (const char* lib : { "libref.so", "libavx.so" }) {
+        NormStoreKernel k;
+        if (!norm_store_open(lib, &k) || !k.fused) {
+            std::fprintf(stderr, "    SKIP: %s's rmsnorm_kv_store is not loadable here\n", lib);
+            continue;
+        }
+        const int64_t M = 2, n = 512, hd = 256, kvh = 1, bs = 4, nb = 3;
+        std::vector<uint16_t> x((size_t)(M * n), 0x3f80u);
+        std::vector<float> gain((size_t)n, 1.0f);
+        std::vector<uint16_t> y((size_t)(M * n * 2), 0xbeefu);
+        std::vector<int32_t> slots = { 0, 1 };
+        std::vector<uint16_t> cache((size_t)(nb * kvh * bs * 2 * hd), 0);
+        RadTensor xt = gemm_fuse_tensor(x.data(), M, n);
+        RadTensor wt{};
+        wt.data = gain.data(); wt.dtype = RAD_F32; wt.rank = 1;
+        wt.shape[0] = n; wt.stride[0] = 1;
+        RadTensor st{};
+        st.data = slots.data(); st.dtype = RAD_I32; st.rank = 1;
+        st.shape[0] = M; st.stride[0] = 1;
+        RadTensor ct{};
+        ct.data = cache.data(); ct.dtype = RAD_BF16; ct.rank = 4;
+        ct.shape[0] = nb; ct.shape[1] = kvh; ct.shape[2] = bs; ct.shape[3] = 2 * hd;
+        ct.stride[3] = 1; ct.stride[2] = 2 * hd; ct.stride[1] = bs * 2 * hd;
+        ct.stride[0] = kvh * bs * 2 * hd;
+        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", n), RAD_INT("head_dim", hd),
+                                RAD_INT("n_head_kv", kvh), RAD_INT("block_size", bs),
+                                RAD_STR("kv_dtype", "bf16"), RAD_F64("eps", 1e-5),
+                                RAD_F64("wadd", 0.0), RAD_STR("dtype", "bf16") };
+
+        /* Non-unit inner stride on y must be rejected before rmsnorm mutates y. */
+        RadTensor yt = gemm_fuse_tensor(y.data(), M, n);
+        yt.stride[0] = n * 2;
+        yt.stride[1] = 2;
+        const RadTensor ts_stride[] = { xt, wt, yt, st, ct };
+        RadArgs a{};
+        a.t = ts_stride; a.n_t = 5; a.p = ps;
+        a.n_p = (int)(sizeof(ps) / sizeof(ps[0])); a.world_size = 1;
+        CHECK_EQ(k.fused(&a, nullptr), (int)RAD_E_STRIDE);
+        CHECK_EQ((int)y[0], 0xbeef);
+
+        /* Rank-1 y must be rejected with RAD_E_SHAPE before rmsnorm mutates y. */
+        RadTensor y1{};
+        y1.data = y.data(); y1.dtype = RAD_BF16; y1.rank = 1;
+        y1.shape[0] = M * n; y1.stride[0] = 1;
+        const RadTensor ts_rank[] = { xt, wt, y1, st, ct };
+        a.t = ts_rank;
+        CHECK_EQ(k.fused(&a, nullptr), (int)RAD_E_SHAPE);
+        CHECK_EQ((int)y[0], 0xbeef);
+    }
+}
+
 TEST(kda_fused_down_projection_is_bit_identical_to_the_three_separate_gemms) {
     for (const char* lib : { "libref.so", "libavx.so" }) {
         GemmFuseKernel k;
@@ -3992,4 +4044,23 @@ TEST(glm_plugin_declines_a_machine_with_only_another_familys_cards) {
     node("120001");                               /* gfx1201 beside it */
     CHECK_EQ(check(root.c_str()), (int)RAD_OK);
     dlclose(h);
+}
+
+TEST(glm5next_probe_guards_enc_merge_overflow) {
+    const RadModelMeta empty{};
+    MetaKV ok(empty);
+    ok.set("vision_config.model_type", "glm5_next_vision")
+      .set("vision_config.spatial_merge_size", "2");
+    RadArchProbe p{};
+    CHECK_OK(glm5next::probe(ok.meta(), &p));
+    CHECK_EQ(p.enc_merge, 4);
+
+    for (const char* bad : { "3037000500", "9223372036854775807" }) {
+        MetaKV ov(empty);
+        ov.set("vision_config.model_type", "glm5_next_vision")
+          .set("vision_config.spatial_merge_size", bad);
+        RadArchProbe q{};
+        CHECK_OK(glm5next::probe(ov.meta(), &q));
+        CHECK_EQ(q.enc_merge, 0);
+    }
 }

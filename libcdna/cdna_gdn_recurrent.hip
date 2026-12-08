@@ -67,7 +67,7 @@ struct GdnRuArgs {
     const uint16_t* z; long z_ld;
     const void* nw; int nw_f32;
     uint16_t* o; long o_ld;
-    uint8_t* oq; long oq_ld; float* os; long os_ld;
+    uint8_t* oq; long oq_ld; float* os; long os_ld; int oq_i8;
     int H, grp;
     float scale, l2eps, neps, spthr;
     int act;
@@ -501,12 +501,14 @@ void gdn_recurrent_kernel(const GdnRuArgs p)
                 float amax = 0.0f;
 #pragma unroll
                 for (int i = 0; i < kNWV; ++i) amax = fmaxf(amax, wred[buf][i]);
-                const float qsc = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+                const float top = p.oq_i8 ? 127.0f : 448.0f;
+                const float qsc = amax > 0.0f ? amax / top : 1.0f;
                 const float inv = 1.0f / qsc;
                 if (tid == 0) p.os[tok * p.os_ld + h] = qsc;
                 if (lead) {
-                    const float c = fminf(fmaxf(ov * inv, -448.0f), 448.0f);
-                    p.oq[tok * p.oq_ld + (size_t)h * kGV + rowf] = f32_to_e4m3(c);
+                    const float c = fminf(fmaxf(ov * inv, -top), top);
+                    p.oq[tok * p.oq_ld + (size_t)h * kGV + rowf] =
+                        p.oq_i8 ? (uint8_t)f32_to_i8_rne(c) : f32_to_e4m3(c);
                 }
             }
 
@@ -584,8 +586,11 @@ extern "C" int cdna_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream)
     if (state->dtype != RAD_F32 && state->dtype != RAD_F16) return CDNA_NO(RAD_E_DTYPE);
     if (cu->dtype != RAD_I32 || sidx->dtype != RAD_I32 || (nacc && nacc->dtype != RAD_I32))
         return CDNA_NO(RAD_E_DTYPE);
-    /* libref quantises with E4M3's 448 whatever the code dtype, so int8 codes are not offered. */
-    if (oq && (oq->dtype != RAD_F8E4M3 || os->dtype != RAD_F32)) return CDNA_NO(RAD_E_UNSUPPORTED);
+    /* E4M3 codes at 448 or int8 at 127, the code dtype picking the quantiser as the arch states
+     * (rad_block_gdn_q.h). libref and libavx quantise int8 at 448 too, saturating most codes:
+     * this side does not copy that. */
+    if (oq && ((oq->dtype != RAD_F8E4M3 && oq->dtype != RAD_I8) || os->dtype != RAD_F32))
+        return CDNA_NO(RAD_E_UNSUPPORTED);
 
     /* Head counts from the operands; `n_head_v` must agree when given. */
     long long Tk = 0, Tq = 0, Tkk = 0, To = 0;
@@ -691,6 +696,7 @@ extern "C" int cdna_rad_gdn_recurrent_update(const RadArgs* a, RadStream stream)
     p.nw = nw ? nw->data : nullptr; p.nw_f32 = nw ? nw->dtype == RAD_F32 : 0;
     p.o = (uint16_t*)o->data; p.o_ld = (long)o_ld;
     p.oq = oq ? (uint8_t*)oq->data : nullptr; p.oq_ld = (long)oq_ld;
+    p.oq_i8 = oq && oq->dtype == RAD_I8;
     p.os = os ? (float*)os->data : nullptr; p.os_ld = (long)os_ld;
     p.H = (int)Hv; p.grp = (int)(Hv / Hg);
     p.scale = (float)cdna_getf_or(a, "scale", 1.0);

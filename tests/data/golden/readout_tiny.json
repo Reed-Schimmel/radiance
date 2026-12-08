@@ -1,0 +1,174 @@
+{
+ "plain": {
+  "weights_fnv": "318cc6590fad409b",
+  "readout_fnv": "ae55e10b653d7784",
+  "request": {
+   "state": {
+    "customer": "Ana",
+    "message": "My parcel arrived two weeks late and the box was crushed. I would like a partial refund for the delay.",
+    "channel": "email"
+   },
+   "questions": {
+    "refund": {
+     "type": "noul",
+     "instructions": "Does the customer ask for money back?"
+    },
+    "team": {
+     "type": "choice",
+     "instructions": "Which team should take this?",
+     "criteria": {
+      "shipping": "Delivery delays and damage in transit",
+      "billing": "Charges and refunds",
+      "product": null,
+      "sales": ""
+     }
+    },
+    "tone": {
+     "type": "score",
+     "instructions": {
+      "task": "rate the tone",
+      "scale": "calm to angry"
+     },
+     "criteria": {
+      "0": "Calm",
+      "1": "Mildly annoyed",
+      "2": "Angry"
+     }
+    }
+   }
+  },
+  "input_tokens": 1193,
+  "keys": {
+   "refund": [
+    "true",
+    "false"
+   ],
+   "team": [
+    "shipping",
+    "billing",
+    "product",
+    "sales"
+   ],
+   "tone": [
+    "0",
+    "1",
+    "2"
+   ]
+  },
+  "answers": {
+   "refund": {
+    "type": "noul",
+    "noul": 0.012488710743684916,
+    "confidence": 0.9750225785126302
+   },
+   "team": {
+    "type": "choice",
+    "choice": "sales",
+    "confidence": 0.9649482110178659,
+    "probabilities": {
+     "shipping": 0.0002992503216027781,
+     "billing": 0.017369837432839555,
+     "product": 1.2863794852237186e-05,
+     "sales": 0.9823180484507055
+    }
+   },
+   "tone": {
+    "type": "score",
+    "score": 1,
+    "expected_level": 0.9830288170419387,
+    "confidence": 0.9632146514441592,
+    "probabilities": {
+     "0": 0.01791884383796743,
+     "1": 0.9811334952821266,
+     "2": 0.0009476608799060547
+    }
+   }
+  }
+ },
+ "midloop": {
+  "weights_fnv": "318cc6590fad409b",
+  "readout_fnv": "ae55e10b653d7784",
+  "request": {
+   "state": {
+    "customer": "Ana",
+    "message": "My parcel arrived two weeks late and the box was crushed. I would like a partial refund for the delay.",
+    "channel": "email"
+   },
+   "questions": {
+    "refund": {
+     "type": "noul",
+     "instructions": "Does the customer ask for money back?"
+    },
+    "team": {
+     "type": "choice",
+     "instructions": "Which team should take this?",
+     "criteria": {
+      "shipping": "Delivery delays and damage in transit",
+      "billing": "Charges and refunds",
+      "product": null,
+      "sales": ""
+     }
+    },
+    "tone": {
+     "type": "score",
+     "instructions": {
+      "task": "rate the tone",
+      "scale": "calm to angry"
+     },
+     "criteria": {
+      "0": "Calm",
+      "1": "Mildly annoyed",
+      "2": "Angry"
+     }
+    }
+   }
+  },
+  "input_tokens": 1193,
+  "keys": {
+   "refund": [
+    "true",
+    "false"
+   ],
+   "team": [
+    "shipping",
+    "billing",
+    "product",
+    "sales"
+   ],
+   "tone": [
+    "0",
+    "1",
+    "2"
+   ]
+  },
+  "answers": {
+   "refund": {
+    "type": "noul",
+    "noul": 0.004267527047605187,
+    "confidence": 0.9914649459047896
+   },
+   "team": {
+    "type": "choice",
+    "choice": "sales",
+    "confidence": 0.8493228292665014,
+    "probabilities": {
+     "shipping": 0.000425361476077534,
+     "billing": 0.07509367954437088,
+     "product": 6.445016867942115e-05,
+     "sales": 0.9244165088108722
+    }
+   },
+   "tone": {
+    "type": "score",
+    "score": 1,
+    "expected_level": 0.9945375257160243,
+    "confidence": 0.9852405687422535,
+    "probabilities": {
+     "0": 0.006740635180574057,
+     "1": 0.9919812039228276,
+     "2": 0.001278160896598346
+    }
+   }
+  }
+ }
+}

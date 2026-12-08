@@ -10,8 +10,10 @@
 # engine picked; the engine's own --profile-ops is host-side and per-issue-site and restores a sync
 # per call, which is what makes it oversell collectives.
 #
-# --kernel-trace WORKS UNMASKED; --pmc DOES NOT WORK AT ALL. There are no hardware counters
-# available here: any counter set, any kernel filter, hangs in queue-sync and aborts. The abort
+# --kernel-trace WORKS UNMASKED. --pmc works on the engine since its streams start at the queue's
+# write index (counter collection hands the queue over with one packet in it; before, every
+# counter run hung at the first stream drain). README.md "The profiler" says which SDK and which
+# counters were checked. This script still runs the kernel trace only. The abort
 # that names an unsupported agent
 #
 #     rocprofiler_iterate_agent_supported_counters failed for agent 3 (gfx1036)

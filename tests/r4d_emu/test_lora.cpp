@@ -433,6 +433,35 @@ static void test_invariance() {
                 "positions, aligned and unaligned)\n", compared);
 }
 
+/* Decode steps, held to libref's bytes: one row on every slot and a base row, then steps of 3, 4
+ * and 8 rows (a chat's verify step, a few chats) with their adapters and base rows mixed. A wide
+ * shape (N 10240, R 128: two of the few-row form's rounds) and ragged ones (R 72: a short last round;
+ * N not a multiple of 64) exercise the few-row decode path against libref. */
+static void test_decode_rows(const Rows& R) {
+    std::mt19937 rng(61);
+    struct Sh { int M, N, R, S; uint32_t ydt; };
+    const Sh shapes[] = { { 1, 10240, 128, 1, RAD_BF16 }, { 1, 1000, 72, 3, RAD_F32 }, { 1, 200, 128, 2, RAD_F16 },
+                          { 4, 10240, 128, 1, RAD_BF16 }, { 3, 1000, 72, 3, RAD_F32 },  { 8, 2560, 48, 4, RAD_BF16 },
+                          { 8, 200, 128, 2, RAD_F16 } };
+    int n = 0;
+    for (const Sh& sh : shapes)
+        for (int al = 0; al < 2; ++al)
+            for (int k = 0; k < (sh.M == 1 ? sh.S + 1 : 4); ++k) {
+                const std::vector<int32_t> slot =
+                    sh.M == 1 ? std::vector<int32_t>{ k - 1 } : rand_slots(rng, sh.M, sh.S, 25);
+                const Expand E = make_expand(rng, sh.M, sh.N, sh.R, sh.S, sh.ydt, slot, al != 0);
+                std::vector<uint8_t> want, got;
+                if (run_expand(E, R.ref_expand, &want) != RAD_OK ||
+                    run_expand(E, EMU_RAD(lora_expand_tiled), &got) != RAD_OK) {
+                    fail("decode rows", "expand rc");
+                    continue;
+                }
+                check_expand("decode rows/expand_tiled", E, got, want);
+                ++n;
+            }
+    std::printf("lora decode rows: %d expands of 1-8 rows against libref's bytes\n", n);
+}
+
 /* Base rows only: a prefill-sized launch of nothing but base rows touches no byte of t or y. */
 static void test_all_base() {
     std::mt19937 rng(5);
@@ -597,6 +626,7 @@ int main() {
     test_shapes(R);
     test_invariance();
     test_all_base();
+    test_decode_rows(R);
     test_codes();
     test_expand_mm();
     std::printf("lora tiled rows: %d failure(s)\n", g_fails);

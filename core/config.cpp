@@ -548,6 +548,63 @@ bool parse_reasoning_effort_map(const char*, const char* v, Config* c, ParseCtx*
     return true;
 }
 
+bool parse_reasoning_effort_budgets(const char*, const char* v, Config* c, ParseCtx*) {
+    const Json j = Json::parse(v, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        RAD_ERR("--reasoning-effort-budgets takes a JSON object");
+        return false;
+    }
+    std::map<std::string, ThinkingTokenRange> parsed;
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (it.key().empty() || !it.value().is_object()) {
+            RAD_ERR("--reasoning-effort-budgets: '%s' must name an object", it.key().c_str());
+            return false;
+        }
+        ThinkingTokenRange r;
+        for (auto b = it.value().begin(); b != it.value().end(); ++b) {
+            if (b.key() != "min-tokens" && b.key() != "max-tokens") {
+                RAD_ERR("--reasoning-effort-budgets: '%s.%s' is not min-tokens or max-tokens",
+                        it.key().c_str(), b.key().c_str());
+                return false;
+            }
+            if (!b.value().is_number_integer()) {
+                RAD_ERR("--reasoning-effort-budgets: '%s.%s' takes a whole number",
+                        it.key().c_str(), b.key().c_str());
+                return false;
+            }
+            if (b.value().is_number_unsigned() && b.value().get<uint64_t>() > INT32_MAX) {
+                RAD_ERR("--reasoning-effort-budgets: '%s.%s' is out of range",
+                        it.key().c_str(), b.key().c_str());
+                return false;
+            }
+            const int64_t n = b.value().get<int64_t>();
+            if ((b.key() == "min-tokens" && (n < 0 || n > INT32_MAX)) ||
+                (b.key() == "max-tokens" && (n < -1 || n > INT32_MAX))) {
+                RAD_ERR("--reasoning-effort-budgets: '%s.%s' is out of range",
+                        it.key().c_str(), b.key().c_str());
+                return false;
+            }
+            if (b.key() == "min-tokens") r.min_tokens = (int32_t)n;
+            else                          r.max_tokens = (int32_t)n;
+        }
+        if (r.max_tokens >= 0 && r.min_tokens > r.max_tokens) {
+            RAD_ERR("--reasoning-effort-budgets: '%s' has min-tokens %d above max-tokens %d",
+                    it.key().c_str(), r.min_tokens, r.max_tokens);
+            return false;
+        }
+        parsed[it.key()] = r;
+    }
+    c->reasoning_effort_budgets = std::move(parsed);
+    return true;
+}
+
+std::string reasoning_effort_budgets_json(const Config& c) {
+    Json j = Json::object();
+    for (const auto& [effort, r] : c.reasoning_effort_budgets)
+        j[effort] = { { "min-tokens", r.min_tokens }, { "max-tokens", r.max_tokens } };
+    return j.empty() ? std::string("none") : j.dump();
+}
+
 bool parse_dry_breakers(const char*, const char* v, Config* c, ParseCtx*) {
     const Json j = Json::parse(v, nullptr, false);
     bool strings = j.is_array();
@@ -929,6 +986,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    asks for the vector is refused",
                 &Config::control_vector, { "off", "on", "disabled" },
                 "off, on or disabled", &Config::control_vector_given),
+        opt_str("--control-vector-file", "PATH",
+                "load a model's control vector at this exact file, instead\n"
+                "                                    of the one discovery finds for the container (sidecar, model dir,\n"
+                "                                    $RADIANCE_HOME/vectors). An empty value reverts to auto-discovery.\n"
+                "                                    A file that does not load is refused at startup",
+                &Config::control_vector_file, "discovery"),
         opt_int_z("--control-vector-slots", "N",
                 "hold N control vectors (1..64; 0, the default: one, found\n"
                 "                                    at startup), uploaded, re-tuned and deleted while serving\n"
@@ -1184,6 +1247,10 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_bin("--draft-depth-stat", "S",
                 "--draft-depth adaptive: top (default, each round's largest\n"
                 "probability) | path (the probability of the token it drew)", &Config::draft_depth_stat, "top", "path"),
+        opt_int_z("--draft-depth-lawless", "N",
+                "--draft-depth adaptive on a coupled block drafter: drafts verified\n"
+                "for a row with no law (default 0 = off, verify all drafts)",
+                &Config::draft_depth_lawless, 0, RAD_MTP_COUPLE_MAX_ROUNDS, "off"),
         opt_bool("--draft-depth-load", "MODE",
                 "off (default) | on -- --draft-depth adaptive with several sequences\n"
                 "                                    in a step: draft round j only for the rows whose expected accepted\n"
@@ -1269,15 +1336,16 @@ const std::vector<ConfigOpt>& config_opts() {
                 },
                 [](const Config& c) { return joined_vec(c.allow_hosts, "the loopback names only"); }),
         opt_flag(g_keyless_remote_flag,
-                "with no --api-key, open every keyless loopback-only route\n"
-                "                                    (/diagnostics, /admin/control-vector, the LoRA and session admin,\n"
-                "                                    /reset_prefix_cache) to any client that can reach the port, a browser\n"
-                "                                    page on another origin excepted. DO NOT USE UNLESS YOU KNOW WHAT YOU\n"
-                "                                    ARE DOING; refused together with --api-key; warns at every start",
+                "with no --api-key, open read-only dashboard and status routes\n"
+                "                                    (GET /diagnostics, /admin/fleet, /history, /admin/control-vector(s),\n"
+                "                                    model paths) to any client that can reach the port, a browser page on\n"
+                "                                    another origin excepted; mutating admin routes (POST/DELETE) still\n"
+                "                                    require loopback. DO NOT USE UNLESS YOU KNOW WHAT YOU ARE DOING;\n"
+                "                                    refused together with --api-key; warns at every start",
                 &Config::keyless_remote_access, true,
                 [](const Config& c) {
                     return std::string(c.keyless_remote_access
-                        ? "ON: the keyless loopback-only routes answer any client without an Origin"
+                        ? "ON: read-only dashboard/status routes answer any client without a foreign Origin"
                         : "not given: those routes answer the machine itself only"); }),
         opt_custom("--trusted-proxy", "CIDR",
                 "a network whose sockets may name the client behind them via\n"
@@ -1351,6 +1419,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    startup; none and minimal turn thinking off, or are passed where the\n"
                 "                                    template has levels by those names. Repeatable",
                 parse_reasoning_effort_map, [](const Config& c) { return joined(c.reasoning_effort_map, "="); }),
+        opt_custom("--reasoning-effort-budgets", "JSON",
+                "per-effective-effort reasoning body bounds as a JSON object; each effort takes\n"
+                "                                    min-tokens (omitted: 0) and max-tokens (omitted: -1, unlimited). The effort\n"
+                "                                    map is applied first; request reasoning.min_tokens/max_tokens override",
+                parse_reasoning_effort_budgets, reasoning_effort_budgets_json),
         opt_int("--thinking-token-budget", "N",
                 "default `thinking_token_budget` for chat requests that do not set one: at\n"
                 "                                    N reasoning tokens the reasoning block is closed and the answer follows,\n"
@@ -1805,6 +1878,15 @@ int config_parse(int argc, char** argv, Config* c) {
             RAD_ERR("--control-vector-slots %d with --control-vector disabled: disabled loads "
                     "nothing, so there would be no slots; say off or on, or leave the flag out",
                     c->control_vector_slots);
+            return RAD_E_INVAL;
+        }
+        c->control_vector = "off";
+    }
+    if (!c->control_vector_file.empty() && c->control_vector == "disabled") {
+        if (c->control_vector_given) {
+            RAD_ERR("--control-vector-file with --control-vector disabled: disabled loads "
+                    "nothing, so the file would be ignored; say off or on, or leave --control-vector "
+                    "out");
             return RAD_E_INVAL;
         }
         c->control_vector = "off";

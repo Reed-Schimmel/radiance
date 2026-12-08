@@ -252,6 +252,9 @@ struct OaiLimits {
      * reply's reasoning block can be counted. */
     int64_t     default_thinking_budget = -1;
 
+    /* Body-token bounds keyed by the effective effort, after reasoning_effort_map. */
+    std::map<std::string, ThinkingTokenRange> reasoning_effort_budgets;
+
     /* The sampler a request that sends no sampler fields is served with, field by field.
      *
      * The struct's own defaults truncate only to the sampler's 1024 candidates (temperature 1,

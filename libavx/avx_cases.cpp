@@ -347,7 +347,8 @@ std::vector<Case> build_cases() {
             add("gemm_nt",      { HI("M", M), HI("N", 96), HI("K", 259), HS("dtype", dt) }, 0, fl);
             add("gemm_nt_bias", { HI("M", M), HI("N", 96), HI("K", 259), HS("dtype", dt) }, 0, fl);
             if (M == 7)
-                for (const char* act : { "none", "gelu", "gelu_tanh" })
+                for (const char* act : { "none", "gelu", "gelu_tanh", "lrelu", "mish", "sigmoid",
+                                         "lrelu001" })
                     add("gemm_nt_bias", { HI("M", M), HI("N", 96), HI("K", 259), HS("dtype", dt),
                                           HS("act", act) }, 0, fl);
             add("logits_gemm",  { HI("M", M), HI("n_vocab", 96), HI("n_embd", 259),
@@ -1044,6 +1045,20 @@ std::vector<Case> build_cases() {
         add("gelu_tanh", { HI("M", 6), HI("n", 645), HS("dtype", dt) });
         add("gelu_quick", { HI("M", 6), HI("n", 645), HS("dtype", dt) });
         add("scatter_add_rows", { HI("M", 6), HI("n", 645), HS("dtype", dt) });
+        /* The upscalers' (arch/esrgan, arch/realplksr, arch/dat). */
+        add("add_scaled", { HI("M", 6), HI("n", 645), HF("alpha", 0.2), HS("dtype", dt) });
+        add("pixel_unshuffle", { HI("M", 64), HI("C", 3), HI("r", 2), HS("dtype", dt) });
+        add("pixel_shuffle", { HI("M", 64), HI("C", 3), HI("r", 4), HS("dtype", dt) });
+        for (const char* act : { "none", "gelu" })
+            add("conv2d_dw", { HI("M", 96), HI("n", 37), HI("width", 12), HI("k", 3), HS("act", act),
+                               HS("dtype", dt) });
+        for (int shift : { 0, 1 })
+            add("attn_swin", { HI("M", 128), HI("head_dim", 6), HI("n_head", 3), HI("width", 16),
+                               HI("win_h", 2), HI("win_w", 4), HI("shift_h", shift),
+                               HI("shift_w", 2 * shift), HF("scale", 0.4), HS("dtype", dt) });
+        add("attn_xca_map", { HI("M", 77), HI("head_dim", 6), HI("n_head", 3), HS("dtype", dt) });
+        add("attn_xca_apply", { HI("M", 77), HI("head_dim", 6), HI("n_head", 3), HS("dtype", dt) });
+        add("gate_mix", { HI("M", 9), HI("n", 645), HS("dtype", dt) });
         struct Conv { int M, cin, cout, k, stride, up; const char* pad; };
         static const Conv kConv[] = {
             { 64, 20, 24, 3, 1, 1, "same" }, { 64, 20, 52, 3, 1, 1, "same" },

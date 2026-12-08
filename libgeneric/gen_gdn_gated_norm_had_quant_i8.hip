@@ -111,14 +111,25 @@ extern "C" int gen_rad_gdn_gated_norm_hq_i8(const RadArgs* args, RadStream strea
   // A rotation block cannot straddle a tensor-parallel shard boundary.
   if (K % had) return GEN_NO(RAD_E_SHAPE);
 
-  const long long xrow = gen_row_pitch(x);
-  const long long zrow = gen_row_pitch(z);
-  if (xrow < 0 || zrow < 0) return GEN_NO(RAD_E_STRIDE);
-
   // Interleaved-gate layout (see the kernel); zgrp 0 means contiguous.
   const long long zgrp = gen_geti_or(args, "zgrp", 0);
   const long long zblk = gen_geti_or(args, "zblk", 0);
-  if (zgrp && (zblk % had || zblk < had || zgrp < zblk)) return GEN_NO(RAD_E_INVAL);
+  if (zgrp < 0 || (zgrp > 0 && (zblk < had || zblk % had || K % zblk || zgrp < zblk)))
+    return GEN_NO(RAD_E_INVAL);
+
+  long long Mx = 0, Mz = 0;
+  const long long xrow = gen_rows_pitch(x, K, &Mx);
+  long long zrow = -1;
+  if (zgrp == 0) {
+    zrow = gen_rows_pitch(z, K, &Mz);
+  } else {
+    const long long z_need = (K / zblk - 1) * zgrp + zblk;
+    if (z->rank < 2 || z->shape[z->rank - 1] < z_need) return GEN_NO(RAD_E_SHAPE);
+    zrow = gen_rows_pitch(z, z->shape[z->rank - 1], &Mz);
+    if (zrow >= 0 && zrow < z_need) return GEN_NO(RAD_E_STRIDE);
+  }
+  if (xrow < 0 || zrow < 0) return GEN_NO(RAD_E_STRIDE);
+  if (Mx < M || Mz < M) return GEN_NO(RAD_E_SHAPE);
 
   const float eps = (float)gen_getf(args, "eps", 1e-6);
   const int thr = gen_act_threads((int)M, (int)K);

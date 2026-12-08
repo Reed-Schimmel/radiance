@@ -110,6 +110,25 @@ inline float round_to(uint32_t dt, float v) {
     }
 }
 
+/* The smallest positive value of a float scale dtype; a scale that would round to zero becomes
+ * this, so its reciprocal stays finite. */
+inline float tiny_of(uint32_t dt) {
+    switch (dt) {
+        case RAD_F16:    return 0x1p-24f;
+        case RAD_F8E4M3: return 0x1p-9f;
+        case RAD_BF16:   return 0x1p-133f;
+        default:         return 0x1p-149f;
+    }
+}
+
+/* `v` rounded to a float scale dtype, never to zero: general-path scales are always finite and
+ * nonzero. */
+inline float round_nz(uint32_t dt, float v) {
+    float r = round_to(dt, v);
+    if (r == 0.0f || !std::isfinite(r)) r = std::copysign(tiny_of(dt), v == 0.0f ? 1.0f : v);
+    return r;
+}
+
 /* Any small float grid by exhaustive nearest search over its codes, ties to the even code. Used for
  * fp6 and e5m2, where speed does not matter. */
 inline uint32_t f32_to_small_float(float v, uint32_t dt) {

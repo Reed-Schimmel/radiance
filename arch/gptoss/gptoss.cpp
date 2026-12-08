@@ -243,6 +243,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     AttnQ::Wire aw{};
     aw.x = m.x; aw.h = m.h; aw.q = m.q; aw.k = m.k; aw.v = m.v; aw.attn = m.attn;
 
+    const bool  plain_h    = !m.h.cq() && !m.h.cs();
+    const char* ar_norm_op = plain_h ? "ar_rmsnorm"
+                           : h_fed   ? "ar_rmsnorm_had_quant_i8g"
+                                     : "ar_rmsnorm_quant_fp8";
+    const bool  ar_fold_ok = g.world != 2 || rad_op_declared(b, ar_norm_op);
+
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer&      lay = m.layers[(size_t)l];
         lay.sliding     = is_sliding[(size_t)l] != 0;
@@ -265,7 +271,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         const rad_kvgroup grp = lay.sliding ? m.kv_win : m.kv_full;
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, grp));
-        const LayerFold f = layer_fold(g, l, g.n_layer, nullptr, 0, false);
+        LayerFold f = layer_fold(g, l, g.n_layer, nullptr, 0, false);
+        if (!ar_fold_ok) {
+            f.mix_ar_in = f.mlp_ar_in = kArNone;
+            f.mix_ar_out = f.mlp_ar_out = false;
+        }
+        if (plain_h) {
+            lay.attn.ar_out_take = kArOutExact;
+            lay.moe.ar_out_take  = kArOutExact;
+        }
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, grp, g.head_dim, aw, as,
                                       f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
 

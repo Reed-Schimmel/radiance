@@ -10,6 +10,7 @@
 #include "rad_builder.h"
 
 #include <cstring>
+#include <dlfcn.h>
 #include <map>
 #include <set>
 #include <string>
@@ -97,18 +98,20 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "bailinghybrid", "gguf_ftype_17" }, { "bailinghybrid", "gguf_ftype_18" },
         { "bailinghybrid", "gguf_ftype_25" },
         { "clef", "fp8_e4m3" }, { "clef", "w8a8_fwht128" }, { "embeddinggemma2", "" }, { "ernie55", "" },
+        { "esrgan", "" },
         { "fishomni", "bsgemm-moe" }, { "flint", "" }, { "flux3", "" }, { "flux3distilled", "" },
-        { "deepseek41", "" }, { "gemma3", "" }, { "gemma4", "" },
+        { "deepseek41", "" }, { "dat", "" }, { "gemma3", "" }, { "gemma4", "" },
         { "gemma4", "compressed-tensors" }, { "glm5next", "" }, { "gptoss", "" },
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
-        { "inkling2", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
+        { "hyv4flash", "" },
+        { "inkling2", "" }, { "kandinskyimagesr", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
         { "llama", "fp8_e4m3" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
         { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" },
         { "museglimmer", "" },
         { "museglimmer", "compressed-tensors" },
         { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" },
         { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
-        { "qwen3asr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
+        { "qwen3asr", "" }, { "readout", "" }, { "readout", "w8a8_fwht128" }, { "realplksr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
         { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" }, { "qwen4exp", "" },
         { "qwen4exp", "gguf_ftype_15" },
         { "qwenimage21", "" }, { "qwenimageeditplus", "" },
@@ -316,13 +319,231 @@ TEST(libr4ds_rows_that_chain_acquire_for_themselves) {
         ARTIFACT_MISSING("libr4d under " + dir_of("kernels"));
     }
     int chained = 0;
+    const RadKernelInfo* hc_read_e4m3 = nullptr;
     for (const KernelRow& k : r.rows()) {
+        if (k.info->name && std::strcmp(k.info->name, "hc_read_e4m3") == 0) hc_read_e4m3 = k.info;
         if (!k.chain) continue;
         ++chained;
         CHECK(k.chain_fenced);
         if (!k.chain_fenced) fprintf(stderr, "    %s chains and answers 1\n", k.info->name);
     }
     CHECK(chained > 0);
+    REQUIRE(hc_read_e4m3 != nullptr);
+
+    /* Form S (9..15 rows) uses hcg_rg = 16 in hc_read_s_down_kernel: scratch must fit 16 rows of
+     * partials (kHcGTile = 16, kHcMax = 4, sizeof(float) = 4) even when the band's M is 9..15. */
+    REQUIRE(hc_read_e4m3->scratch != nullptr);
+    for (int64_t M = 9; M <= 15; ++M) {
+        const RadParam ps[] = { RAD_INT("M", M), RAD_INT("n", 2048), RAD_INT("hc", 4),
+                                RAD_INT("lowrank", 256) };
+        RadArgs a{};
+        a.p = ps;
+        a.n_p = (int)(sizeof(ps) / sizeof(ps[0]));
+        const int64_t got = hc_read_e4m3->scratch(&a);
+        const int64_t fixed = M * (256LL * 2 + 4LL * 4) + M * (4LL * 2048) * 2;
+        const int64_t hcg_nt = (256LL + 15) / 16;
+        const int64_t need_form_s = fixed + (hcg_nt + 1) * 4LL * 16 * 16 * 4;
+        CHECK(got >= need_form_s);
+    }
+
+    /* BF16 -> E4M3 relayout for hc_read_e4m3 must preserve NaN as E4M3FN NaN (0x7f/0xff), not 0. */
+    REQUIRE(hc_read_e4m3->layout != nullptr);
+    REQUIRE(hc_read_e4m3->relayout != nullptr);
+    {
+        const int64_t n = 512, hc = 4, lr = 64, K = hc * n;
+        const RadParam ps[] = { RAD_INT("n", n), RAD_INT("hc", hc), RAD_INT("lowrank", lr) };
+        RadTensor pl{};
+        pl.dtype = RAD_BF16;
+        pl.rank = 2;
+        pl.shape[0] = lr;
+        pl.shape[1] = K;
+        pl.stride[0] = K;
+        pl.stride[1] = 1;
+        RadLayout lay{};
+        const int sel[1] = { 0 };
+        CHECK_OK(hc_read_e4m3->layout(ps, 3, 2 /* mix_down */, nullptr, sel, &pl, 1, &lay));
+        REQUIRE(lay.bytes >= 2);
+        std::vector<uint16_t> src((size_t)(lr * K), 0x3f80u /* 1.0 bf16 */);
+        src[0] = 0x7fc0u; /* +qNaN */
+        src[1] = 0xffc0u; /* -qNaN */
+        pl.data = src.data();
+        std::vector<uint8_t> dst((size_t)lay.bytes, 0);
+        CHECK_OK(hc_read_e4m3->relayout(ps, 3, 2, nullptr, sel, &pl, 1, dst.data(), lay.bytes));
+        CHECK_EQ((int)dst[0], 0x7f);
+        CHECK_EQ((int)dst[1], 0xff);
+    }
+}
+
+/* Host-side parameter and alignment guards on HIP kernel plugins must refuse unsupported
+ * parameters and misaligned buffers before launching any device kernel. */
+TEST(hip_kernel_plugins_reject_unsupported_params_and_misaligned_inputs) {
+    auto find_launch = [](const std::string& so, const char* kname) -> std::pair<void*, RadLaunchFn> {
+        void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!h) return { nullptr, nullptr };
+        auto cnt_fn = (int (*)(void))dlsym(h, "rad_kernel_count");
+        auto at_fn  = (const RadKernelInfo* (*)(int))dlsym(h, "rad_kernel_at");
+        if (!cnt_fn || !at_fn) { dlclose(h); return { nullptr, nullptr }; }
+        const int n = cnt_fn();
+        for (int i = 0; i < n; ++i) {
+            const RadKernelInfo* ki = at_fn(i);
+            if (ki && ki->name && std::strcmp(ki->name, kname) == 0 && ki->launch)
+                return { h, ki->launch };
+        }
+        dlclose(h);
+        return { nullptr, nullptr };
+    };
+    auto mk2d = [](void* ptr, uint32_t dt, int64_t r, int64_t c, int64_t s0, int64_t s1 = 1) {
+        RadTensor t{};
+        t.data = ptr; t.dtype = dt; t.rank = 2;
+        t.shape[0] = r; t.shape[1] = c;
+        t.stride[0] = s0; t.stride[1] = s1;
+        return t;
+    };
+    auto mk1d = [](void* ptr, uint32_t dt, int64_t n) {
+        RadTensor t{};
+        t.data = ptr; t.dtype = dt; t.rank = 1;
+        t.shape[0] = n; t.stride[0] = 1;
+        return t;
+    };
+
+    const std::string kdir = dir_of("kernels");
+    std::vector<uint8_t> buf(4096 * 16 * 4, 0);
+    void* const p0 = buf.data();
+    void* const p1 = buf.data() + 64;
+    void* const p2 = buf.data() + 128;
+    void* const p3 = buf.data() + 192;
+    void* const p4 = buf.data() + 256;
+    void* const p5 = buf.data() + 320;
+    void* const p6 = buf.data() + 384;
+    void* const p7 = buf.data() + 448;
+    void* const p8 = buf.data() + 512;
+    void* const p9 = buf.data() + 576;
+    int checked = 0;
+
+    /* libr3d: r3dh_rad_gated_had_quant_i8g, r3d_rad_gated_had_quant_i8g, r3d_rad_gate_had_quant_i8g */
+    for (const char* kname : { "gated_had_quant_i8g_g128_bf16", "gated_had_quant_i8g_bf16" }) {
+        auto [h, fn] = find_launch(kdir + "/libr3d.so", kname);
+        if (!h) continue;
+        const int64_t n = std::strcmp(kname, "gated_had_quant_i8g_bf16") == 0 ? 128 : 256;
+        const RadTensor ts[] = { mk2d(p0, RAD_BF16, 1, 2 * n, 2 * n),
+                                 mk2d(p1, RAD_I8, 1, n, n),
+                                 mk2d(p2, RAD_F32, 1, n / 128, n / 128) };
+        const RadParam p_situ[] = { RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("group", 128),
+                                    RAD_STR("dtype", "bf16"), RAD_STR("act", "situ") };
+        RadArgs a{}; a.t = ts; a.n_t = 3; a.p = p_situ; a.n_p = 5;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        const RadParam p_cap[] = { RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("group", 128),
+                                   RAD_STR("dtype", "bf16"), RAD_F64("gate_cap", 7.0) };
+        a.p = p_cap;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        const RadParam p_ucap[] = { RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("group", 128),
+                                    RAD_STR("dtype", "bf16"), RAD_F64("up_cap", 7.0) };
+        a.p = p_ucap;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        dlclose(h);
+        ++checked;
+    }
+    if (auto [h, fn] = find_launch(kdir + "/libr3d.so", "gate_had_quant_i8g_bf16"); h) {
+        const RadTensor ts[] = { mk2d(p0, RAD_BF16, 1, 128, 128), mk2d(p1, RAD_BF16, 1, 128, 128),
+                                 mk2d(p2, RAD_I8, 1, 128, 128), mk2d(p3, RAD_F32, 1, 1, 1) };
+        const RadParam ps[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                RAD_STR("dtype", "bf16"), RAD_INT("x_groups", 2) };
+        RadArgs a{}; a.t = ts; a.n_t = 4; a.p = ps; a.n_p = 5;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        dlclose(h);
+        ++checked;
+    }
+
+    /* libcdna: cdna_rad_gated_had_quant_i8g */
+    if (auto [h, fn] = find_launch(kdir + "/libcdna.so", "gated_had_quant_i8g_bf16"); h) {
+        const RadTensor ts[] = { mk2d(p0, RAD_BF16, 1, 256, 256), mk2d(p1, RAD_I8, 1, 128, 128),
+                                 mk2d(p2, RAD_F32, 1, 1, 1) };
+        const RadParam p_cap[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                   RAD_STR("dtype", "bf16"), RAD_F64("gate_cap", 7.0) };
+        RadArgs a{}; a.t = ts; a.n_t = 3; a.p = p_cap; a.n_p = 5;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        const RadParam p_situ[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                    RAD_STR("dtype", "bf16"), RAD_STR("act", "situ") };
+        a.p = p_situ;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        dlclose(h);
+        ++checked;
+    }
+
+    /* libv20: v20_rad_gated_had_quant_i8g & v20_rad_gate_had_quant_i8g */
+    if (auto [h, fn] = find_launch(kdir + "/libv20.so", "v20_gated_had_quant_i8g"); h) {
+        const RadTensor ts[] = { mk2d(p0, RAD_BF16, 1, 256, 256), mk2d(p1, RAD_I8, 1, 128, 128),
+                                 mk2d(p2, RAD_F32, 1, 1, 1) };
+        const RadParam p_cap[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                   RAD_STR("dtype", "bf16"), RAD_F64("gate_cap", 7.0) };
+        RadArgs a{}; a.t = ts; a.n_t = 3; a.p = p_cap; a.n_p = 5;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        const RadParam p_ucap[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                    RAD_STR("dtype", "bf16"), RAD_F64("up_cap", 7.0) };
+        a.p = p_ucap;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        dlclose(h);
+        ++checked;
+    }
+    if (auto [h, fn] = find_launch(kdir + "/libv20.so", "v20_gate_had_quant_i8g"); h) {
+        const RadTensor ts[] = { mk2d(p0, RAD_BF16, 1, 128, 128), mk2d(p1, RAD_BF16, 1, 128, 128),
+                                 mk2d(p2, RAD_I8, 1, 128, 128), mk2d(p3, RAD_F32, 1, 1, 1) };
+        const RadParam ps[] = { RAD_INT("M", 1), RAD_INT("n", 128), RAD_INT("group", 128),
+                                RAD_STR("dtype", "bf16"), RAD_INT("x_groups", 2) };
+        RadArgs a{}; a.t = ts; a.n_t = 4; a.p = ps; a.n_p = 5;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_UNSUPPORTED);
+        dlclose(h);
+        ++checked;
+    }
+
+    /* libgeneric: mhc_pre_rmsnorm_had_quant_i8g alignment/aliasing & rmsnorm_kv_store stride */
+    if (auto [h, fn] = find_launch(kdir + "/libgeneric.so", "mhc_pre_rmsnorm_had_quant_i8g"); h) {
+        const RadParam ps[] = { RAD_INT("M", 1), RAD_INT("n", 4096), RAD_INT("hc", 4),
+                                RAD_INT("iterations", 1), RAD_F64("eps", 1e-6),
+                                RAD_F64("hc_eps", 1e-6), RAD_INT("group", 256),
+                                RAD_F64("wadd", 0.0), RAD_STR("dtype", "bf16") };
+        RadTensor ts[10] = {
+            mk2d(p0, RAD_BF16, 1, 16384, 16384),
+            mk2d(p1, RAD_F32, 24, 16384, 16384),
+            mk1d(p2, RAD_F32, 3),
+            mk1d(p3, RAD_F32, 24),
+            mk1d(p4, RAD_F32, 4096),
+            mk2d(p5, RAD_BF16, 1, 4096, 4096),
+            mk2d(p6, RAD_F32, 1, 4, 4),
+            mk2d(p7, RAD_F32, 1, 16, 16),
+            mk2d((uint8_t*)p8 + 1, RAD_I8, 1, 4096, 4096), /* misaligned q.data */
+            mk2d(p9, RAD_F32, 1, 16, 16),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 10; a.p = ps; a.n_p = 9;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_STRIDE);
+        ts[8] = mk2d(p8, RAD_I8, 1, 4096, 4097); /* misaligned q.stride[0] */
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_STRIDE);
+        ts[8] = mk2d(p8, RAD_I8, 1, 4096, 4096);
+        ts[5].data = p0; /* x aliases h */
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_SHAPE);
+        dlclose(h);
+        ++checked;
+    }
+    if (auto [h, fn] = find_launch(kdir + "/libgeneric.so", "rmsnorm_kv_store_bf16"); h) {
+        const RadParam ps[] = { RAD_INT("M", 2), RAD_INT("n", 512), RAD_INT("head_dim", 256),
+                                RAD_INT("n_head_kv", 1), RAD_INT("block_size", 4),
+                                RAD_STR("kv_dtype", "bf16"), RAD_F64("eps", 1e-5),
+                                RAD_F64("wadd", 0.0), RAD_STR("dtype", "bf16") };
+        RadTensor ts[5] = {
+            mk2d(p0, RAD_BF16, 2, 512, 512),
+            mk1d(p1, RAD_F32, 512),
+            mk2d(p2, RAD_BF16, 2, 512, 1024, 2), /* non-unit inner stride */
+            mk1d(p3, RAD_I32, 2),
+            mk2d(p4, RAD_BF16, 1, 512, 512),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 5; a.p = ps; a.n_p = 9;
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_STRIDE);
+        ts[2] = mk1d(p2, RAD_BF16, 1024); /* rank 1 */
+        CHECK_EQ(fn(&a, nullptr), (int)RAD_E_SHAPE);
+        dlclose(h);
+        ++checked;
+    }
+    if (checked == 0) SKIP("no HIP kernel plugins built here");
 }
 
 /* Every shipped quantiser plugin loads with no clash: quantiser names are unique across plugins,

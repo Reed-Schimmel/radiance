@@ -1,0 +1,10 @@
+# dat-bf16.recipe -- a DAT upscaler (4xFaceUpSharpDAT, 4xRealWebPhoto_v4_dat2, 4xNomos2_hq_dat2, ...) at bf16.
+#
+#   rad-convert <model>.safetensors|.pth --recipe data/recipes/dat-bf16.recipe -o <name>.rad
+#
+# The releases ship f32. The position-bias tables and the channel attention's temperatures stay
+# f32 (the plugin declares them so); every other weight is served bf16.
+*.rpb0                               cast dtype=f32
+*.rpb1                               cast dtype=f32
+*.temperature                        cast dtype=f32
+*                                    cast dtype=bf16

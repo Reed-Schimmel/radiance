@@ -269,7 +269,9 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
     if (!object) {
         if (f.call_end.empty()) return no("call_end is empty: a call must close with its own tag");
         if (f.arg_prefix.empty()) return no("arg_prefix is empty");
-        if (f.arg_value_suffix.empty()) return no("arg_value_suffix is empty");
+        if (trim_ws(f.arg_value_suffix).empty())
+            return no(f.arg_value_suffix.empty() ? "arg_value_suffix is empty"
+                                                 : "arg_value_suffix is only whitespace");
         if (f.arg_name_suffix.empty() && f.arg_value_prefix.empty())
             return no("nothing ends an argument name: arg_name_suffix and arg_value_prefix are "
                       "empty");
@@ -891,6 +893,26 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
     if (f.harmony()) {
         if (!has_rf && !req.require_call) return RAD_OK;
         try {
+            if (!has_rf) {
+                bool any_tool = false;
+                for (const auto& tool : tools) {
+                    if (!chat_function_tool(tool)) continue;
+                    const auto& fn = tool.at("function");
+                    const std::string name = fn.at("name");
+                    if (!req.only_tool.empty() && name != req.only_tool) continue;
+                    any_tool = true;
+                    break;
+                }
+                if (!any_tool) {
+                    out->text.clear();
+                    if (why)
+                        *why = req.only_tool.empty()
+                                   ? "a tool call is required, but there are no callable tools"
+                                   : "the requested tool '" + req.only_tool +
+                                         "' is not among the declared tools";
+                    return RAD_E_INVAL;
+                }
+            }
             out->text = build_grammar([&](const common_grammar_builder& b) {
                 for (const auto& tool : tools) {
                     if (!chat_function_tool(tool)) continue;
@@ -907,7 +929,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 G analysis = seq({ lit("<|channel|>analysis<|message|>"), until_end, lit("<|end|>"),
                                    lit("<|start|>assistant") });
                 G prefix = rep(analysis, 0, -1);
-                G constraint = opt(seq({ lit(" "), opt(lit("<|constrain|>")), lit("json") }));
+                G constraint = opt(alt({ seq({ opt(lit(" ")), lit("<|constrain|>json") }),
+                                         lit(" json") }));
                 if (has_rf) {
                     b.add_rule("response-format",
                                b.add_schema("response-format-schema", *req.json_schema));
@@ -931,10 +954,11 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     G call = seq({ alt({ hdr_role, hdr_chan }), leaf(sch) });
                     choices.push_back(rule_ref(b.add_rule("tool-" + name, render(call))));
                 }
-                if (choices.empty()) return;
+                if (choices.empty()) throw std::runtime_error("no callable tools match the request");
                 b.add_rule("root", render(seq({ prefix, alt(std::move(choices)) })));
             });
         } catch (const std::exception& e) {
+            out->text.clear();
             if (why) *why = std::string("the request's schema cannot be constrained: ") + e.what();
             return RAD_E_INVAL;
         }
@@ -994,6 +1018,12 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             /* The lazy call grammar: only what follows a trigger. */
             const std::string name_end = f.arg_name_suffix.empty() ? f.arg_value_prefix
                                                                    : f.arg_name_suffix;
+            /* A text value: to its suffix, or, where values sit on lines of their own (Qwen's
+             * format) and the request takes several calls, over any suffix too (value-text,
+             * below). With one call allowed, a value that could run on over its suffix could
+             * also take in a second call as text, which that grammar exists to refuse. */
+            const bool widen = f.value_newlines && req.parallel_tool_calls;
+            const std::string value_text = widen ? "value-text" : "until-suffix";
             std::vector<G> choices;
             bool typed = false;
             for (const auto& tool : tools) {
@@ -1039,12 +1069,12 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                      * value; the string tag otherwise. */
                     const std::string* vprefix = &f.arg_value_prefix;
                     if (f.other_value != ChatValue::Json || info.resolves_to_string(pschema)) {
-                        value = wrap(rule_ref("until-suffix"));
+                        value = wrap(rule_ref(value_text));
                     } else {
                         typed = true;
                         const std::string sch = b.add_schema(
                             "tool-" + name + "-arg-" + pname + "-schema", pschema);
-                        value = alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref("until-suffix")) });
+                        value = alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref(value_text)) });
                         if (f.typed_tags()) vprefix = &f.arg_json_value_prefix;
                     }
                     G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
@@ -1069,7 +1099,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix),
                                                   wrap(leaf(until_pattern({ name_end }))),
                                                   lit(f.arg_name_suffix) })),
-                                       tag, wrap(rule_ref("until-suffix")),
+                                       tag, wrap(rule_ref(value_text)),
                                        wrap(lit(f.arg_value_suffix)) }));
                     const std::string rule =
                         b.add_rule("tool-" + name + "-arg-undeclared", render(arm));
@@ -1089,8 +1119,30 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             if (choices.empty() && !req.only_tool.empty())
                 throw std::invalid_argument("no tool named \"" + req.only_tool + "\" to call");
             if (typed) add_json_rules(b);
-            if (!choices.empty() && f.object_args()) add_object_rules(b, f);
-            else if (!choices.empty()) b.add_rule("until-suffix", until_pattern({ f.arg_value_suffix }));
+            if (!choices.empty() && f.object_args()) {
+                add_object_rules(b, f);
+            } else if (!choices.empty()) {
+                std::string value = until_pattern({ f.arg_value_suffix });
+                if (f.string_value == ChatValue::Cdata && f.value_newlines) {
+                    const bool separator = f.value_newlines &&
+                        f.arg_value_suffix.front() != '\n' &&
+                        f.arg_value_suffix.compare(0, 2, "\r\n") != 0;
+                    value = "(\"<![CDATA[\" " + until_pattern({ "]]>" }) +
+                            " \"]]>\"" + (separator ? " (\"\\r\\n\" | \"\\n\")?" : "") +
+                            ") | (" + value + ")";
+                }
+                b.add_rule("until-suffix", value);
+                /* A text value may hold its own suffix: a file written through a tool can quote
+                 * the format (a chat template, a parser's tests, XML with the same tag). The
+                 * grammar admits both readings of each suffix, so the model is never steered out
+                 * of such a value into calls it did not mean; the parser decides by what follows
+                 * (chatparse.cpp, St::ValClose). This is where the grammar differs from the
+                 * vendored one. */
+                if (widen)
+                    b.add_rule("value-text", "until-suffix (" +
+                                                 gbnf_format_literal(f.arg_value_suffix) +
+                                                 " until-suffix)*");
+            }
 
             G choice = alt(choices);
             G calls;

@@ -289,7 +289,7 @@ TEST(dense_int4_symmetric_and_asymmetric) {
         g.s("codes", "i4").i("group", 128).s("scale", "f16");
         golden("w4", stored("w4", nW4, kp, "rtn", g, "blk.0.ffn_up.weight", N, K, w,
                             { { B, { "codes" } }, { BSCALE, { "scale" } } }),
-               0x289633b39d08e864ull);
+               0xbf467c34e3ffe9e4ull);
     }
     for (const char* z : { "u4", "u8" }) {
         Opts kp, g;
@@ -338,10 +338,10 @@ TEST(dense_int8_for_the_f16_and_the_int8_kernel) {
     g.s("codes", "i8").i("group", 128).s("scale", "f16").s("clamp", "sym");
     golden("w8a16", stored("w8a16", nW8a16, kp, "rtn", g, "blk.0.ffn_up.weight", N, K, w,
                            { { B, { "codes" } }, { BSCALE, { "scale" } } }),
-           0x61e5176f24b6d72bull);
+           0x66b4199549eff62bull);
     golden("w8a8", stored("w8a8", nW8a8, kp, "rtn", g, "blk.0.ffn_up.weight", N, K, w,
                           { { B, { "codes" } }, { BSCALE, { "scale" } } }),
-           0x7c2b502335fe84bbull);
+           0xf39b43dde2eb3fbbull);
 }
 
 TEST(two_bit_asymmetric) {

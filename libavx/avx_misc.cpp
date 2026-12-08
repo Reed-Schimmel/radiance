@@ -195,6 +195,12 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
 
     const int64_t state_len = cs->rank >= 3 ? cs->shape[cs->rank - 1] : hist_len;
     if (cs->data && state_len < hist_len) return RAD_E_SHAPE;
+    if ((sidx && numel(sidx) < N) || (hini && numel(hini) < N) || (nacc && numel(nacc) < N))
+        return RAD_E_SHAPE;
+    const int64_t cs_slot = n * state_len;
+    const int64_t n_slots = (cs->data && cs_slot > 0)
+                                ? (cs->rank >= 3 ? cs->shape[0] : numel(cs) / cs_slot)
+                                : 0;
 
     /* Validate every sequence before writing any (an OpenMP body cannot return): the state must
      * be deep enough for the offset and for the window a decode step leaves behind. */
@@ -202,9 +208,16 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
         const int64_t off = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
         if (off < 0) return RAD_E_INVAL;
         if (off + hist_len > state_len) return RAD_E_SHAPE;
-        const int64_t slen = ldi(cu, offlin(cu, s + 1)) - ldi(cu, offlin(cu, s));
+        const int64_t bos = ldi(cu, offlin(cu, s));
+        const int64_t eot = ldi(cu, offlin(cu, s + 1));
+        if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
+        const int64_t slen = eot - bos;
         if (nacc && cs->data && hist_len > 0 && slen > 0 && hist_len - 1 + slen > state_len)
             return RAD_E_SHAPE;
+        if (cs->data && cs_slot > 0 && slen > 0) {
+            const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
+            if (slot >= n_slots) return RAD_E_SHAPE;
+        }
     }
 
     const int64_t xrow = rowoff(x, 1, n), xcol = laststride(x);
@@ -217,7 +230,7 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
     const int64_t hch = dyn ? n / o.heads : 1;   /* channels a head's taps cover */
     const float sdiv = std::sqrt((float)((dyn ? 2 : 1) * wid + 1));
     /* [n_slots, n, state_len], dense, the same layout as gdn's conv state. */
-    const int64_t cs_slot = n * state_len, cs_ch = state_len;
+    const int64_t cs_ch = state_len;
 
     AVX_PARALLEL_FOR_IF(N * n >= 64)
     for (int64_t sc = 0; sc < N * n; ++sc) {
@@ -393,16 +406,27 @@ AVX_KERNEL(ngram_ids) {
 
     const int64_t n_seq = numel(cu) - 1;
     if (n_seq <= 0) return RAD_E_SHAPE;
+    if ((sidx && numel(sidx) < n_seq) || (hini && numel(hini) < n_seq) ||
+        (nacc && numel(nacc) < n_seq))
+        return RAD_E_SHAPE;
     const int64_t W = st->rank >= 2 ? st->shape[st->rank - 1] : ctx;
     if (W < ctx) return RAD_E_SHAPE;
+    const int64_t n_slots = st->rank >= 2 ? st->shape[0] : numel(st) / W;
     /* The state must hold the read window and the window a decode step leaves behind (`ctx - 1`
      * ids of history plus every id of the step). */
     for (int64_t s = 0; s < n_seq; ++s) {
         const int64_t o = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
         if (o < 0) return RAD_E_INVAL;
         if (o + ctx > W) return RAD_E_SHAPE;
-        const int64_t T = ldi(cu, offlin(cu, s + 1)) - ldi(cu, offlin(cu, s));
+        const int64_t bos = ldi(cu, offlin(cu, s));
+        const int64_t eot = ldi(cu, offlin(cu, s + 1));
+        if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
+        const int64_t T = eot - bos;
         if (nacc && T > 0 && ctx - 1 + T > W) return RAD_E_SHAPE;
+        if (T > 0) {
+            const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
+            if (slot >= n_slots) return RAD_E_SHAPE;
+        }
     }
 
     const int64_t ids_ld = rowoff(ids, 1, heads);

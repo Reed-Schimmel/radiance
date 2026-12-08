@@ -66,6 +66,7 @@ struct XpState {
     uint32_t     snap_copied = 0, snap_routed = 0;
     bool         have_snap = false, judge = false;
     int          restore_g  = -1;      /* the group the next step puts back */
+    int          next_g     = 0;       /* monotonic round-robin slot cursor (never collides with restore_g) */
     XpReq        pend;                 /* made at a router, waiting for its mark */
 
     /* The host thread: each mailbox, once the plan has written it, to the DMA queue. */

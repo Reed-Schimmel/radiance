@@ -169,8 +169,14 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
     const long long gp = r3dh_row_pitch(gu), qp = r3dh_row_pitch(q), sp = r3dh_row_pitch(sc);
     const long long yp = y ? r3dh_row_pitch(y) : 0;
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R3DH_NO(RAD_E_STRIDE);
+    if (r3dh_getf(a, "gate_cap", 0.0) != 0.0 || r3dh_getf(a, "up_cap", 0.0) != 0.0)
+        return R3DH_NO(RAD_E_UNSUPPORTED);
     const char* act = r3dh_gets(a, "act");
-    const bool sigmoid = act && 0 == std::strcmp(act, "sigmoid");
+    bool sigmoid = false;
+    if (act && *act) {
+        if (0 == std::strcmp(act, "sigmoid")) sigmoid = true;
+        else if (0 != std::strcmp(act, "silu")) return R3DH_NO(RAD_E_UNSUPPORTED);
+    }
     const unsigned waves = (unsigned)std::min<long long>(nkb, 8);
     const dim3 grid((unsigned)M, (unsigned)((nkb + waves - 1) / waves)), block(waves * kWave);
     auto go = [&](auto kernel) {

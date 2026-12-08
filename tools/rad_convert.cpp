@@ -214,6 +214,127 @@ int clef_metadata(const std::string& in, const std::string& config_dir, const Ch
     return 0;
 }
 
+/* readout (decision.type=readout): the 255-code decision readout models (GLiDE, PKU-KCL-Meteor,
+ * Adjudex, pplx-decider; arch/common/rad_block_readout.h). decision_config.json beside the
+ * checkpoint gives the answer codes, the temperature, how the readout is computed and GLiDE's
+ * recurrent depth; readout.safetensors' `weight` is added to the checkpoint when --add has not.
+ * The prompt is the server's, by `decision.readout.template` (core/server/readout.h): set it with
+ * --set where decision_config.json does not name its prompt. */
+int readout_metadata(const std::string& in, const std::string& config_dir, Checkpoint& ck,
+                     MetaOwn& meta) {
+    if (meta.arch != "readout") {
+        RAD_ERR("%s: decision.type=readout needs the readout plugins: convert with --arch readout "
+                "(the container's architecture is '%s')", in.c_str(), meta.arch.c_str());
+        return -1;
+    }
+    const std::string dir = checkpoint_dir(in, config_dir);
+    const std::string path = dir + "/decision_config.json";
+    std::ifstream f(path);
+    Json c;
+    if (!f) {
+        RAD_ERR("%s: decision.type=readout reads the release's decision_config.json", path.c_str());
+        return -1;
+    }
+    try { f >> c; } catch (const std::exception& e) {
+        RAD_ERR("%s: %s", path.c_str(), e.what());
+        return -1;
+    }
+    auto bad = [&](const char* why) {
+        RAD_ERR("%s: %s", path.c_str(), why);
+        return -1;
+    };
+    if (!c.is_object()) return bad("not an object");
+    const std::string mode = c.value("attention_mode", std::string("causal"));
+    if (mode != "noncausal_full_attention") {
+        /* block_bidirectional (Adjudex 0.8B v7: the prefix up to the state reads itself both ways,
+         * the rest reads everything) needs a per-request prefix length and a masked attention that
+         * are not here; causal is no readout mode of these releases. */
+        const std::string why = "attention_mode is \"" + mode +
+                                "\", not noncausal_full_attention, the one mode served";
+        return bad(why.c_str());
+    }
+    if (c.value("pooling", std::string("last")) != "last")
+        return bad("pooling is not `last`, the one pooling served");
+    if (c.contains("loop")) return bad("`loop` (question-block looping) is not served");
+    const Json& codes = c.contains("codes") ? c["codes"] : Json();
+    if (!codes.is_array() || codes.size() != 255) return bad("`codes` is not 255 answer codes");
+    std::string cs;
+    for (const Json& k : codes) {
+        if (!k.is_string() || k.get<std::string>().empty() ||
+            k.get<std::string>().find_first_of(" \t\n") != std::string::npos)
+            return bad("an answer code is not a word");
+        cs += (cs.empty() ? "" : " ") + k.get<std::string>();
+    }
+    meta.set("decision.readout.codes", cs);
+    const double t = c.value("temperature", 1.0);
+    if (!(t > 0.0) || !std::isfinite(t)) return bad("`temperature` is not a positive number");
+    char num[40];
+    std::snprintf(num, sizeof num, "%.17g", t);
+    meta.set("decision.readout.temperature", num);
+    /* Meteor multiplies in f32 (`readout_dtype`); the others run the Linear in the model's bf16. */
+    meta.set("decision.readout.dtype",
+             c.value("readout_dtype", std::string("bfloat16")) == "float32" ? "f32" : "bf16");
+    if (c.contains("midloop") && !c["midloop"].is_null()) {
+        const Json& ml = c["midloop"];
+        if (!ml.is_object() || ml.value("strategy", std::string("euler")) != "euler" ||
+            ml.value("conv", std::string("A")) != "A" || ml.value("n_gate", 0) != 0 ||
+            ml.value("n_lora", 0) != 0)
+            return bad("`midloop` is not the parameter-free damped-Euler recurrence served");
+        std::vector<std::pair<int, int>> blocks;
+        if (ml.contains("blocks")) {
+            if (!ml["blocks"].is_array()) return bad("midloop `blocks` is not an array");
+            for (const Json& bl : ml["blocks"]) {
+                if (!bl.is_array() || bl.size() != 2 || !bl[0].is_number_integer() ||
+                    !bl[1].is_number_integer())
+                    return bad("a midloop block is not [a, b]");
+                blocks.push_back({ bl[0].get<int>(), bl[1].get<int>() });
+            }
+        } else {
+            blocks.push_back({ ml.value("a", -1), ml.value("b", -1) });
+        }
+        std::sort(blocks.begin(), blocks.end(),
+                  [](const auto& x, const auto& y) { return x.second < y.second; });
+        std::string bs;
+        for (const auto& [a, b] : blocks)
+            bs += (bs.empty() ? "" : " ") + std::to_string(a) + "-" + std::to_string(b);
+        meta.set("decision.readout.midloop.blocks", bs);
+        meta.set("decision.readout.midloop.passes", std::to_string(ml.value("passes", 1)));
+    }
+    /* GLiDE names its prompt; another release's template is given with --set. */
+    if (!meta.get("decision.readout.template")) {
+        const std::string pf = c.value("prompt_format", std::string());
+        if (pf == "glide-v1" || pf.rfind("quick-empty-think", 0) == 0)
+            meta.set("decision.readout.template", "glide");
+        else
+            return bad("names no prompt this converter knows: --set decision.readout.template=NAME, "
+                       "a template the server has (core/server/readout_NAME.cpp)");
+    }
+    /* Meteor, Adjudex and pplx-decider save the bare Qwen3_5Model: `language_model.*` and
+     * `visual.*` where the qwen35 trunk reads the full model's `model.` names. */
+    if (!ck.find("model.language_model.embed_tokens.weight") &&
+        ck.find("language_model.embed_tokens.weight")) {
+        const int a = ck.rename_prefix("language_model.", "model.language_model.");
+        const int v = ck.rename_prefix("visual.", "model.visual.");
+        if (a < 0 || v < 0) return -1;
+        RAD_INFO("readout  %d tensor(s) read under model.: a bare Qwen3_5Model checkpoint", a + v);
+    }
+    if (!ck.find("weight")) {
+        const std::string ro = dir + "/readout.safetensors";
+        if (!file_exists(ro) || ck.add_file(ro) < 0) {
+            RAD_ERR("%s: the readout is not in the checkpoint and cannot be added", ro.c_str());
+            return -1;
+        }
+        RAD_INFO("added    %s", ro.c_str());
+    }
+    RAD_INFO("readout  template %s, temperature %s, %s readout%s%s",
+             meta.get("decision.readout.template"), meta.get("decision.readout.temperature"),
+             meta.get("decision.readout.dtype"),
+             meta.get("decision.readout.midloop.blocks") ? ", midloop " : "",
+             meta.get("decision.readout.midloop.blocks") ? meta.get("decision.readout.midloop.blocks")
+                                                         : "");
+    return 0;
+}
+
 /* The rounding every Laya checkpoint needs: the release ships f16 (laya.train saves .half()), and
  * the laya plugin reads its linears and tables in bf16, as the release computes them on a card.
  * Norms and biases are declared f32, an exact widening of f16, so no rule names them. */
@@ -871,6 +992,9 @@ int main(int argc, char** argv) {
     for (const auto& kv : set_kv) meta.set(kv.first, kv.second);
     if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "clef") &&
                                                      clef_metadata(in, config_dir, ck, meta) < 0)
+        return 1;
+    if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "readout") &&
+                                                     readout_metadata(in, config_dir, ck, meta) < 0)
         return 1;
     if (const char* dt = meta.get("decision.type");
         (meta.arch == "laya" || (dt && !std::strcmp(dt, "laya"))) &&

@@ -64,6 +64,7 @@ int rad_engine_claim(const std::string& arch_plugin, int n_ranks, int* slot_base
 
 void rad_engine_release(const std::string& arch_plugin, int slot_base, int n_ranks) {
     std::lock_guard<std::mutex> lk(g_claim_mu);
+    if (slot_base < 0) return;
     for (int i = 0; i < n_ranks && slot_base + i < RAD_MAX_SLOTS; ++i) g_slot_held[slot_base + i] = false;
     auto it = g_arch_engines.find(arch_plugin);
     if (it != g_arch_engines.end() && --it->second <= 0) g_arch_engines.erase(it);
@@ -317,6 +318,32 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
     }
 
     return pick_arch(r, home, arch_id, quant, out, imported);
+}
+
+int rad_tools_scan_plugin_options(const std::string& home, const std::vector<std::string>& hierarchy,
+                                  std::vector<PluginOptionSchema>* out) {
+    if (!out) return RAD_E_INVAL;
+    out->clear();
+    /* A registry of its own: scanning registers nothing, but a set that had loaded something would
+     * be refused (registry.h). The directories are the ones rad_tools_load_plugins reads. */
+    Registry r;
+    int first_error = RAD_OK;
+    auto scan = [&](const std::vector<std::string>& dirs, const std::vector<std::string>& hier) {
+        std::vector<PluginOptionSchema> part;
+        const int s = r.scan_options(dirs, hier, &part);
+        if (s < 0 && first_error == RAD_OK) first_error = s;
+        out->insert(out->end(), part.begin(), part.end());
+    };
+    const std::string first = rad_home_dirs(home).front();
+    std::vector<std::string> kdirs = home_subdirs(home, "kernels");
+    if (kdirs.empty()) kdirs.push_back(first + "/kernels");
+    scan(kdirs, hierarchy);
+    std::vector<std::string> adirs = home_subdirs(home, "architectures");
+    if (adirs.empty()) adirs.push_back(first + "/architectures");
+    scan(adirs, {});
+    const std::vector<std::string> qdirs = home_subdirs(home, "quantizers");
+    if (!qdirs.empty()) scan(qdirs, {});
+    return first_error;
 }
 
 /* Optional export. Without it, or on failure, every field is zero and the caller uses its own

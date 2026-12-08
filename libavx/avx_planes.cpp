@@ -87,8 +87,9 @@ static inline void zp_emit16(__m128i b, int32_t z, float s, float* dst) {
 /* u5 codes by pdep: eight codes are 40 bits, and one pdep deposits them into the low five bits of
  * eight bytes. BMI2 is not in the level's flags (it is a CPUID bit of its own) and is checked at
  * run time; Zen 1 and 2 microcode pdep, slowly but correctly. Each 40 bits are read as one
- * 8-byte load, masked, except in the last 16 codes, where 3 of those bytes would lie past the
- * ones asked for. Returns the codes decoded, a multiple of 16. */
+ * 8-byte load (requiring at least 13 bytes from `p` for `p[0..7]` and `p[5..12]`, i.e. 20 codes),
+ * masked, except in the tail where fewer than 20 codes remain, where exact 5-byte copies keep
+ * loads in bounds. Returns the codes decoded, a multiple of 16. */
 __attribute__((target("bmi2"))) static int64_t zp_u5_pdep(const uint8_t* src, int64_t n,
                                                           int32_t z, float s, float* dst) {
     const unsigned long long kLow5 = 0x1f1f1f1f1f1f1f1full, k40 = 0xffffffffffull;
@@ -96,7 +97,7 @@ __attribute__((target("bmi2"))) static int64_t zp_u5_pdep(const uint8_t* src, in
     for (; i + 16 <= n; i += 16) {
         const uint8_t* p = src + i / 8 * 5;
         uint64_t v0 = 0, v1 = 0;
-        if (i + 16 < n) {
+        if (i + 20 <= n) {
             std::memcpy(&v0, p, 8);
             std::memcpy(&v1, p + 5, 8);
             v0 &= k40;

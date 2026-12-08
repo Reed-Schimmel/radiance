@@ -79,3 +79,34 @@ __device__ __forceinline__ void r4d_fwht_part(float* v, int lane) {
     if constexpr (LPG > 8)  r4d_fwht_xstage<VPL, 8>(v, lane);
     if constexpr (LPG > 16) r4d_fwht_xstage<VPL, 16>(v, lane);
 }
+template <int NT>
+__device__ __forceinline__ void r4d_fwht_tile(v8f* v, int lane) {
+    static_assert(NT >= 1 && !(NT & (NT - 1)), "NT tiles is a power of two");
+    // strides 1, 2, 4: the eight contiguous values of one register
+#pragma unroll
+    for (int h = 1; h < 8; h <<= 1)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if ((j & h) == 0) {
+                    const float a = v[t][j], b = v[t][j + h];
+                    v[t][j] = a + b;
+                    v[t][j + h] = a - b;
+                }
+    // stride 8: the half of the wave that holds the other eight columns of a tile
+#pragma unroll
+    for (int t = 0; t < NT; ++t) r4d_fwht_xstage<8, 16>((float*)&v[t], lane);
+    // strides 16, 32, ... : register t pairs register t + h
+#pragma unroll
+    for (int h = 1; h < NT; h <<= 1)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if ((t & h) == 0)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float a = v[t][j], b = v[t + h][j];
+                    v[t][j] = a + b;
+                    v[t + h][j] = a - b;
+                }
+}

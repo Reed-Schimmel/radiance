@@ -62,6 +62,7 @@ int on_freed(FreedFn f) {
 /* The memory [base, base + bytes) is free and nothing launched against it runs any more: every
  * block kept for an output inside it goes. */
 extern "C" void rad_plugin_freed(const void* base, int64_t bytes) {
+    if (!base || bytes <= 0) return;
     using namespace r4d;
     const char* lo = static_cast<const char*>(base);
     const char* hi = lo + bytes;
@@ -80,12 +81,14 @@ extern "C" void rad_plugin_freed(const void* base, int64_t bytes) {
         }
         fns = freed_fns();
     }
-    int was = 0;
-    (void)hipGetDevice(&was);
-    for (const Block& b : gone) {
-        (void)hipSetDevice(b.dev);
-        (void)hipFree(b.p);
+    if (!gone.empty()) {
+        int was = 0;
+        const bool had = hipGetDevice(&was) == hipSuccess;
+        for (const Block& b : gone) {
+            (void)hipSetDevice(b.dev);
+            (void)hipFree(b.p);
+        }
+        if (had) (void)hipSetDevice(was);
     }
-    (void)hipSetDevice(was);
     for (FreedFn f : fns) f(lo, hi);
 }

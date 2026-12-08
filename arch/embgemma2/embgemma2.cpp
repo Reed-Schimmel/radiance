@@ -407,7 +407,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     if (Gemma4Vision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.pooling_kernel_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     if (Gemma4Audio::present(meta)) out->audio_frames = Gemma4Audio::frames_for(meta);
     return RAD_OK;

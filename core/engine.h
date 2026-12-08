@@ -30,6 +30,7 @@
 #include "runtime/ctx.h"   /* KVStageRun */
 #include "sched/mem_iface.h"
 #include "sched/scheduler.h"
+#include "sched/derive.h"
 #include "sched/draft_depth.h"       /* --draft-depth adaptive: the stop rule */
 #include "sample/vocab_view.h"
 #include "runtime/rank_barrier.h"
@@ -63,7 +64,8 @@ void sweep_buffers_trim();
 
 class Kld;
 class StallWatch;
-namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; struct IPassDriver; }
+namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
+                struct IPassDriver; }
 namespace server { class Sink; class Front; class Server; }
 struct TierPump;
 struct TierJob;
@@ -106,7 +108,11 @@ public:
      * waited for, and serve() returns. Safe from any thread. */
     void request_stop(int64_t drain_ms = 600000) {
         stop_drain_ms_.store(drain_ms, std::memory_order_relaxed);
-        stop_requested_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(stop_mu_);
+            stop_requested_.store(true, std::memory_order_release);
+        }
+        stop_cv_.notify_all();
     }
     /* The fleet that grants this engine its part of the cards (fleet/broker.h); null splits the
      * cards as a process of one model does. Set before start(). */
@@ -168,7 +174,7 @@ public:
     static constexpr int64_t kRefillStaging = (int64_t)2 << 30;
     static constexpr int64_t kRefillHost = (int64_t)4 << 30;
     /* What release_host_spare gave back and unpark will pin again. */
-    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_cap_ : 0; }
+    int64_t host_spare_released() const { return ck_released_.load(std::memory_order_acquire) ? ck_pinned_ : 0; }
     /* Runs `fn` on the step loop between steps, with nothing of the engine's in flight on any rank
      * (every stream drained), and returns its result; for mapping changes under a serving engine.
      * RAD_E_STATE when the engine stops first. From any thread but the step loop's. */
@@ -462,6 +468,9 @@ private:
     /* This engine's share of the process plugin set (plugin/registry.h, Sharing): its device facts,
      * selection table and kernel instances. Made by load_plugins; plugins_.registry points at it. */
     std::unique_ptr<Registry> reg_;
+    /* This model's resolved plugin options (plugin/options.h): meta_.options points into them, so
+     * they are kept as long as the engine. */
+    std::shared_ptr<const ResolvedPluginOptions> plugin_options_;
     /* The first of this engine's instance slots (RadBuildCtx::slot_base), held from load_plugins
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;
@@ -700,6 +709,8 @@ private:
     server::Front*                front_ = nullptr;
     std::vector<std::string>      front_aliases_;
     std::atomic<bool>             stop_requested_{false};
+    std::mutex                    stop_mu_;
+    std::condition_variable       stop_cv_;
     /* How long a stop lets responses already handed out finish before the server ends them. */
     std::atomic<int64_t>          stop_drain_ms_{600000};
     VramBroker*                   broker_ = nullptr;
@@ -785,6 +796,14 @@ private:
     int64_t              score_embd_ = 0;
     int  stage_scored_rows(const StepPlan& plan, const StepOut& so, std::vector<uint64_t>& cancel);
     int  issue_scored_rows(Rank& r);
+    /* Sampler </think> logit-bias exit (disabled unless configured in control-vector JSON). */
+    struct ThinkExitRow {
+        int32_t row   = 0;
+        int32_t tok   = -1;
+        float   boost = 0.0f;
+    };
+    void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_think_exit_rows(Rank& r);
     int  collect_scored_rows();
 
     /* Gate for the sampler's host work, which runs while the device executes the model.
@@ -896,6 +915,7 @@ private:
     gen::AudioDriver*                 aud_gen_ = nullptr;
     gen::VideoDriver*                 vid_gen_ = nullptr;
     gen::ShapeDriver*                 shp_gen_ = nullptr;
+    gen::FilterDriver*                flt_gen_ = nullptr;
     int  gen_loop();
     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
      * before the step or pass that first reads them. */
@@ -949,6 +969,10 @@ private:
     RadMtpCoupleState* depth_rb_ = nullptr;             /* pinned [rounds, couple_rows_] */
     std::vector<DraftDepthRow> depth_row_;
     std::vector<int32_t>       depth_of_;
+    /* --draft-depth-lawless N on a coupled block drafter: issue_block_drafter cuts each row's
+     * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
+     * drafts the block produced. */
+    int                        df2_lawless_ = 0;
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {
@@ -1132,6 +1156,9 @@ private:
         int64_t     bytes     = 0;
     };
     int save_prefix_cache(const std::string& path, PrefixSaveStats* out, std::string* why);
+    /* Serialises concurrent HTTP /admin/prefix-cache/save calls outside sched_.hold() so two
+     * writers never collide on the same .tmp file while inference continues uninterrupted. */
+    std::mutex prefix_save_mu_;
     /* The KV loan: what the cache is not using, lent to every rank's expert slab at addresses the
      * cache already owns (KVManager, the loan block). Lives here, not in the scheduler, because
      * rank 0's cache sets the amount while every rank's mover fills or empties slots, and a mover
@@ -1225,6 +1252,8 @@ private:
      * reused by a step that would compute different hidden states from the same tokens. */
     ControlVector                  cvec_;
     std::vector<RadControlVector>  cvec_views_;
+    CvecCastState                  cvec_cast_;
+    std::vector<ThinkExitRow>      think_exit_rows_;
     /* Null without --control-vector-slots. With them `cvec_` is the whole [slots, layers, n_embd]
      * table, scale 1 at every layer above 0, and cvec_salt_ is 0: each request carries its own. */
     std::unique_ptr<CvecSlots>     cvec_slots_;
@@ -1275,7 +1304,7 @@ private:
     /* One dispatch of the tiering seam: retire what landed, credit last step's routing, issue
      * what the heat engine proposes. A member because Rank is private; a no-op on a static plan.
      * The definition explains why a step is the unit. */
-    void tiering_dispatch(Rank& r, int step);
+    void tiering_dispatch(Rank& r, int step, bool prefill);
     /* The routing histograms landed since the last drain (tiering_dispatch), and the drain alone
      * for --expert-stats where the heat engine is off. */
     void find_histograms(Rank& r, int before_step);

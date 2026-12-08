@@ -88,8 +88,8 @@ int rad_dflash_couple_args(const RadArgs*, RadDflashCoupleCall*);
 /* The geometry/validation the shape hooks and the arg readers share. `op` 0 proposes, 1 verifies. */
 int rad_couple_validate(const RadArgs*, int op, int64_t* M, int64_t* vocab, int64_t* n_cand);
 
-/* The op set. Three schemas, three device rows and three host-reference rows; row/schema index 2 is
- * dflash_couple_propose. */
+/* The op set. Four schemas, four device rows and four host-reference rows; row/schema index 2 is
+ * dflash_couple_propose, index 3 is mtp_trav_verify. */
 #define RAD_SPECHUB_N_OPS 4
 int rad_spechub_schema_count();
 const RadOpSchema* rad_spechub_schema_at(int i);

@@ -45,6 +45,7 @@
 #include "rad_core.h"
 #include "rad_quant.h"
 #include "../format/tunecache.h"
+#include "options.h"
 
 #include <deque>
 #include <mutex>
@@ -58,6 +59,9 @@
 namespace rad {
 
 inline const char* domain_name(int d) { return d == RAD_DOMAIN_HOST ? "host" : "device"; }
+
+/* The known name closest to `want` within a small edit distance, or "". */
+std::string suggest(std::string_view want, const std::vector<std::string>& known);
 
 
 /* ------------------------------------------------------------------ one loaded .so */
@@ -122,6 +126,10 @@ struct Plugin {
 
     RadPluginCloseFn close = nullptr;
     RadPluginFreedFn freed = nullptr;   /* rad_plugin_freed, optional */
+
+    /* What it lets radiance.yaml set (rad_plugin_option_count / _at, optional): empty for a
+     * plugin that declares none. */
+    std::vector<OptionSpec> options;
 };
 
 /* ------------------------------------------------------------------ one selection question */
@@ -192,6 +200,16 @@ public:
      * orders plugins across all of them, and a file name an earlier directory holds shadows later
      * ones. */
     int load_dirs(const std::vector<std::string>& dirs, const std::vector<std::string>& hierarchy);
+
+    /* The options every plugin `load_dirs(dirs, hierarchy)` would load declares, read without
+     * opening any of them (no rad_plugin_open, nothing registered, every library closed again), so
+     * a configuration can be checked on a machine that serves none of them. A plugin the load
+     * would leave out (`kernels:` does not name it) is not listed; one that fails the ABI or
+     * option checks is reported to load_errors() as in a load. Returns the first negative status
+     * or RAD_OK. Loading into a registry after this is refused as with any other use of it:
+     * scan with a registry of its own. */
+    int scan_options(const std::vector<std::string>& dirs, const std::vector<std::string>& hierarchy,
+                     std::vector<PluginOptionSchema>* out);
 
     /* One plugin at a known hierarchy position (rad-info, rad-kbench); the engine uses load_dir.
      * Returns 1, with nothing registered, when rad_plugin_open answers RAD_E_UNSUPPORTED. */
@@ -336,6 +354,13 @@ public:
      * rank and world size, off the hot path: e.g. libr4d's all-reduce sets up peer signal buffers
      * and IPC handles here. A negative return aborts startup; the caller names the kernel. */
     int  init_instance(Resolved& r, int rank, int world_size);
+    /* The resolved options init_instance hands each kernel plugin, as `option.<key>` parameters
+     * (rad_abi.h). Set once per engine before its first init_instance; unset, every plugin gets
+     * its declared defaults, which is what a tool that runs no model delivers. */
+    void set_plugin_options(std::shared_ptr<const ResolvedPluginOptions> o) {
+        std::lock_guard<std::mutex> lk(mu_);
+        options_ = std::move(o);
+    }
     /* The tensor-parallel group this registry's engine is (its first instance slot,
      * rad_engine_claim). Set, init_instance hands it to every kernel's init as the `tp_group`
      * parameter, so a collective's ranks rendezvous only with their own engine's; unset (-1), as
@@ -370,6 +395,7 @@ private:
         bool                 reference = false;   /* RadPluginReferenceFn answered nonzero */
         bool                 generic = false;     /* RadPluginGenericFn answered nonzero */
         bool                 uses_generic = false;/* RadPluginUsesGenericFn answered nonzero */
+        std::vector<OptionSpec> options;           /* rad_plugin_option_at, copied */
     };
 
     struct SchemaEntry {
@@ -411,6 +437,9 @@ private:
     Geometry  device_facts_;
     long long tp_group_ = -1;
     int       ar_windowed_ = 0;   /* the model asked; see set_ar_windowed */
+    std::shared_ptr<const ResolvedPluginOptions> options_;   /* guarded by mu_ once set */
+    /* Set while scan_options runs load_dirs: plugins are staged and read, never committed. */
+    std::vector<PluginOptionSchema>* scan_ = nullptr;
 
     int  stage_(const std::string& path, Staged* out);
     int  commit_(Staged& s, int order);

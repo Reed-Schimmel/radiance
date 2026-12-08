@@ -670,8 +670,13 @@ TEST(form_one_is_ltx2s_dynamically_shifted_schedule_bit_for_bit) {
                                0x3ec74586u, 0x3dccccd0u, 0u };
     REQUIRE_EQ(s7.sig_v.size(), (size_t)8);
     for (int i = 0; i < 8; ++i) CHECK_EQ(bits(s7.sig_v[(size_t)i]), want7[i]);
-    /* One evaluation is a schedule of form 1. */
-    CHECK_EQ(gen::video_schedule(d, 1, 6144).steps, 1);
+    /* One evaluation is a schedule of form 1 and must stay finite (no 0/0 NaN from shift_terminal). */
+    const gen::VideoSchedule s1 = gen::video_schedule(d, 1, 6144);
+    CHECK_EQ(s1.steps, 1);
+    REQUIRE_EQ(s1.sig_v.size(), (size_t)2);
+    CHECK(std::isfinite(s1.sig_v[0]) && s1.sig_v[0] == 1.0f);
+    CHECK_EQ(s1.sig_v[1], 0.0f);
+    CHECK(s1.sig_a == s1.sig_v);
 }
 
 static const double kDistilled[] = { 1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725,

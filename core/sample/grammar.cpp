@@ -8,9 +8,10 @@
 
 #include <algorithm>
 #include <exception>
-#include <map>
+#include <list>
 #include <mutex>
 #include <new>
+#include <unordered_map>
 
 namespace rad {
 
@@ -40,42 +41,60 @@ namespace {
 
 /* Converted grammars by schema text. A client resends its schema on every request, and
  * conversion is the expensive half of what the compiled-program cache downstream cannot
- * save (it keys on grammar text). Capped like that cache because keys come from clients;
- * only successful conversions are kept, and conversion runs outside the lock. */
+ * save (it keys on grammar text). Bounded O(1) LRU because keys come from clients; only
+ * successful conversions are kept, and conversion runs outside the lock. */
 struct SchemaCache {
+    using LruList = std::list<const std::string*>;
+
     struct Entry {
-        std::string gbnf;
-        uint64_t    used = 0;
+        std::string       gbnf;
+        size_t            bytes = 0;
+        LruList::iterator lru_it;
     };
-    std::mutex                       mu;
-    std::map<std::string, Entry>     by_schema;
-    uint64_t                         clock = 0;
-    static constexpr size_t kMaxEntries = 32;
+
+    using Map = std::unordered_map<std::string, Entry>;
+
+    std::mutex mu;
+    Map        by_schema;
+    LruList    lru;
+    size_t     total_bytes = 0;
+    static constexpr size_t kMaxEntries = 256;
     static constexpr size_t kMaxBytes   = 64ull << 20;  /* schema text plus grammar text */
 
     bool find(const std::string& schema, std::string* out) {
         std::lock_guard<std::mutex> lk(mu);
         const auto it = by_schema.find(schema);
         if (it == by_schema.end()) return false;
-        it->second.used = ++clock;
+        lru.splice(lru.begin(), lru, it->second.lru_it);
         *out = it->second.gbnf;
         return true;
     }
     void put(const std::string& schema, const std::string& gbnf) {
         std::lock_guard<std::mutex> lk(mu);
-        by_schema[schema] = Entry{ gbnf, ++clock };
-        for (;;) {
-            size_t bytes = 0;
-            auto   victim = by_schema.end();
-            for (auto it = by_schema.begin(); it != by_schema.end(); ++it) {
-                bytes += it->first.size() + it->second.gbnf.size();
-                if (victim == by_schema.end() || it->second.used < victim->second.used)
-                    victim = it;
-            }
-            if ((by_schema.size() <= kMaxEntries && bytes <= kMaxBytes) ||
-                by_schema.size() <= 1)
-                break;
-            by_schema.erase(victim);
+        const size_t entry_bytes = schema.size() + gbnf.size();
+        auto it = by_schema.find(schema);
+        if (it != by_schema.end()) {
+            std::string copy = gbnf;  /* allocate before mutating */
+            total_bytes -= it->second.bytes;
+            it->second.gbnf  = std::move(copy);
+            it->second.bytes = entry_bytes;
+            total_bytes += entry_bytes;
+            lru.splice(lru.begin(), lru, it->second.lru_it);
+        } else {
+            LruList node(1, nullptr);  /* pre-allocate LRU node for strong exception safety */
+            auto ins = by_schema.emplace(schema, Entry{ gbnf, entry_bytes, {} });
+            *node.begin() = &ins.first->first;
+            lru.splice(lru.begin(), node);
+            ins.first->second.lru_it = lru.begin();
+            total_bytes += entry_bytes;
+        }
+        while (lru.size() > 1 && (lru.size() > kMaxEntries || total_bytes > kMaxBytes)) {
+            const std::string* victim_key = lru.back();
+            lru.pop_back();
+            auto vit = by_schema.find(*victim_key);
+            if (vit == by_schema.end()) continue;
+            total_bytes -= vit->second.bytes;
+            by_schema.erase(vit);
         }
     }
 };
@@ -166,20 +185,30 @@ private:
 
 int gbnf_ctor(const GrammarSpec& spec, const VocabView& vocab,
               std::unique_ptr<GrammarBackend>* out, std::string* err) {
-    std::string text = spec.text;
-
-    /* A JSON Schema is compiled to GBNF and run on the same machine, not a second backend. */
-    if (spec.kind == GrammarKind::JsonSchema) {
-        std::string gbnf;
-        const int st = grammar_from_json_schema(spec.text, spec.root, &gbnf, err);
-        if (st < 0) return st;
-        text = std::move(gbnf);
-    }
-
+    const std::string root = spec.root.empty() ? "root" : spec.root;
     std::unique_ptr<GbnfGrammar> g;
-    const int st = GbnfGrammar::create(text, spec.root.empty() ? "root" : spec.root, &vocab,
-                                       spec.lazy, spec.trigger_words, spec.trigger_tokens,
-                                       &g, err);
+    int st = RAD_OK;
+
+    if (spec.program && spec.text.empty()) {
+        st = GbnfGrammar::create_from_program(spec.program, &vocab, spec.lazy,
+                                              spec.trigger_words, spec.trigger_tokens, &g, err);
+    } else {
+        std::string text = spec.text;
+        /* A JSON Schema is compiled to GBNF and run on the same machine, not a second backend. */
+        if (spec.kind == GrammarKind::JsonSchema) {
+            std::string gbnf;
+            const int cs = grammar_from_json_schema(spec.text, spec.root, &gbnf, err);
+            if (cs < 0) return cs;
+            text = std::move(gbnf);
+        }
+        if (spec.program && gbnf_program_matches(*spec.program, &vocab, root, text)) {
+            st = GbnfGrammar::create_from_program(spec.program, &vocab, spec.lazy,
+                                                  spec.trigger_words, spec.trigger_tokens, &g, err);
+        } else {
+            st = GbnfGrammar::create(text, root, &vocab,
+                                     spec.lazy, spec.trigger_words, spec.trigger_tokens, &g, err);
+        }
+    }
     if (st < 0) return st;
 
     if (!spec.prefix.empty()) {
@@ -202,7 +231,7 @@ int gbnf_ctor(const GrammarSpec& spec, const VocabView& vocab,
 int grammar_create(const GrammarSpec& spec, const VocabView& vocab,
                    std::unique_ptr<GrammarBackend>* out, std::string* err) {
     if (!out) return RAD_E_INVAL;
-    if (spec.text.empty()) {
+    if (spec.text.empty() && !spec.program) {
         if (err) *err = "empty grammar";
         return RAD_E_INVAL;
     }

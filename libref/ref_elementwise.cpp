@@ -335,6 +335,56 @@ int ref_grid_embed_hw(const RadArgs* a, RadStream) { return grid_embed_bilinear(
 /* Half-pixel-centre bilinear (align_corners=False) with grid_sample's padding_mode="zeros". */
 int ref_grid_embed_pad(const RadArgs* a, RadStream) { return grid_embed_4tap(a, true); }
 
+/* ------------------------------------------------------------------ grid_embed_sf */
+/* Bilinear resample with explicit scale factor (size + offset) / side per axis (align_corners=False). */
+static void sf_taps(int64_t at, int64_t size, int64_t side, double offset, int64_t t[2],
+                    float w[2]) {
+    if (size < 1) size = 1;
+    at = at < 0 ? 0 : (at >= size ? size - 1 : at);
+    const float inv = size == side ? 1.0f : (float)(1.0 / (((double)size + offset) / (double)side));
+    float src = inv * ((float)at + 0.5f) - 0.5f;
+    if (src < 0.0f) src = 0.0f;
+    int64_t i0 = (int64_t)src;
+    if (i0 > side - 1) i0 = side - 1;
+    t[0] = i0;
+    t[1] = i0 < side - 1 ? i0 + 1 : i0;
+    float l = src - (float)i0;
+    l = l < 0.0f ? 0.0f : (l > 1.0f ? 1.0f : l);
+    w[1] = l;
+    w[0] = 1.0f - l;
+}
+
+int ref_grid_embed_sf(const RadArgs* a, RadStream) {
+    GridEmbedCtx G;
+    RAD_REF_TRY(grid_embed_setup(a, &G));
+    const RadParam* po = p_find(a, "offset");
+    const double offset = !po ? 0.0 : po->kind == RAD_P_F64 ? po->dval
+                        : po->kind == RAD_P_INT ? (double)po->ival
+                        : po->kind == RAD_P_STR && po->sval ? std::strtod(po->sval, nullptr) : 0.0;
+    if (!std::isfinite(offset) || offset <= -1.0) return RAD_E_INVAL;
+
+    REF_PAR_FOR(G.rows * G.n * 4)
+    for (int64_t r = 0; r < G.rows; ++r) {
+        int64_t g[4];
+        for (int c = 0; c < 4; ++c) g[c] = ld_int(G.crd->dtype, G.crd->data, c * G.cs + r * G.ms);
+        int64_t th[2], tw[2];
+        float wh[2], ww[2];
+        sf_taps(g[0], g[2], G.side, offset, th, wh);
+        sf_taps(g[1], g[3], G.side, offset, tw, ww);
+        const int64_t xb = rowoff(G.x, r, G.n), xs = laststride(G.x);
+        auto at = [&](int64_t y, int64_t c, int64_t i) {
+            return ldt(G.tab, rowoff(G.tab, y * G.side + c, G.n) + i * G.ts);
+        };
+        for (int64_t i = 0; i < G.n; ++i) {
+            const float r0 = ww[0] * at(th[0], tw[0], i) + ww[1] * at(th[0], tw[1], i);
+            const float r1 = ww[0] * at(th[1], tw[0], i) + ww[1] * at(th[1], tw[1], i);
+            const float pe = round_dt(G.x->dtype, wh[0] * r0 + wh[1] * r1);
+            stt(G.x, xb + i * xs, ldt(G.x, xb + i * xs) + pe);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ posemb_resample */
 /* A learned S_h x S_w position table resampled to a T_h x T_w grid and written out as a table of
  * its own, not added into rows: the vision tower adds it once per image, and a grid other than the

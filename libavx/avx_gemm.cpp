@@ -107,6 +107,9 @@ static const float* pack_rows(const Mat& m, int64_t r0, int64_t nrows, int64_t K
  * With the scales folded into the rows each product rounds once, where libref rounds each
  * group's sub-sum once; the two differ within the tolerance. */
 
+namespace avx {
+inline namespace AVX_SUFFIX {
+
 /* Rows of codes and one scale (avx_planes.h: ScaledRows), `K` wide. */
 struct HeadDec final : RowDecoder {
     avxp::ScaledRows sr;
@@ -160,6 +163,9 @@ struct ZpDec final : RowDecoder {
         *bytes = ((k1 - k0 + gw - 1) / gw) * group * bits / 8;
     }
 };
+
+}  /* inline namespace AVX_SUFFIX */
+}  /* namespace avx */
 
 /* ================================================================== the driver
  *
@@ -314,7 +320,12 @@ static void gemm_epilogue(const RadTensor* Y, const RadTensor* res, int act, int
             else if (act == 2) {
                 v = 0.5f * v * (1.0f + sc_tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
                 stt(Y, o, v);
-            }
+            } else if (act == 3) stt(Y, o, v < 0.0f ? 0.2f * v : v);       /* lrelu (ESRGAN's) */
+            else if (act == 4) {                                              /* mish */
+                const float sp = v > 20.0f ? v : sc_log1p(sc_exp(v));
+                stt(Y, o, v * sc_tanh(sp));
+            } else if (act == 5) stt(Y, o, 1.0f / (1.0f + sc_exp(-v)));     /* sigmoid */
+            else if (act == 6) stt(Y, o, v < 0.0f ? 0.01f * v : v);         /* lrelu001 */
             if (res) stt(Y, o, ldt(res, m * rr + n * rs) + ldt(Y, o));
         }
 }
@@ -362,9 +373,10 @@ static int gemm_nt_impl(const RadArgs* a, bool bias_operand, const char* nkey, c
     const RadTensor *A = &a->t[0], *B = &a->t[1], *Y = &a->t[nt - 1];
     const RadTensor* bias = bias_operand ? rad_arg_in(a, 2) : nullptr;
     const RadTensor* res  = bias_operand ? rad_arg_in(a, 3) : nullptr;
-    static const char* kActs[] = { "none", "gelu", "gelu_tanh" };
-    const int act = bias_operand ? p_enum(a, "act", kActs, 3, 0) : 0;
-    if (act < 0 || act > 2) return RAD_E_INVAL;
+    static const char* kActs[] = { "none", "gelu", "gelu_tanh", "lrelu", "mish", "sigmoid",
+                                   "lrelu001" };
+    const int act = bias_operand ? p_enum(a, "act", kActs, 7, 0) : 0;
+    if (act < 0 || act > 6) return RAD_E_INVAL;
 
     const int64_t K = p_int(a, kkey, B->rank >= 2 ? B->shape[B->rank - 1] : 0);
     const int64_t N = p_int(a, nkey, B->rank >= 2 ? B->shape[B->rank - 2] : 0);

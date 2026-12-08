@@ -1172,7 +1172,7 @@ int m64_part(const Operands& g, void* scratch, long long scratch_bytes, int spli
 }  // namespace
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_m64_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     if (g.M > 64) return R4D_NO(RAD_E_SHAPE);
@@ -1227,6 +1227,7 @@ int gated_operands(const RadArgs* a, Operands* g, GatedOut* go) {
         return R4D_NO(RAD_E_ALIGN);
     const Form f = form(g->word);
     if (is_trellis(f.kind) && g->N % ((long long)1 << f.lrun)) return R4D_NO(RAD_E_SHAPE);
+    g->chain = r4d_geti_or(a, "chain", 0) != 0;
     go->Q = (int8_t*)q->data;
     go->S = (float*)sc->data;
     go->Yb = yb ? (uint16_t*)yb->data : nullptr;
@@ -1264,8 +1265,8 @@ extern "C" int64_t r4d_rad_gemm_iqr_gated_scratch(const RadArgs* a) {
 #endif
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_gated_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
-    GatedOut go;
+    Operands g{};
+    GatedOut go{};
     const int rc = gated_operands(a, &g, &go);
     if (rc != RAD_OK) return rc;
     if (!a->scratch || (long long)a->scratch_bytes < align256(g.M * (g.N / 2) * 2))
@@ -1294,7 +1295,7 @@ extern "C" int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs* a) {
 #endif
 
 extern "C" int R4D_IQR_CAT(r4d_iqr_tiled_p, R4D_IQR_PART)(const RadArgs* a, RadStream s) {
-    Operands g;
+    Operands g{};
     const int rc = operands(a, &g);
     if (rc != RAD_OK) return rc;
     if (g.N % kBlock) return R4D_NO(RAD_E_SHAPE);

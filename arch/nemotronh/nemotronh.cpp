@@ -1231,8 +1231,11 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* The vision encoder's rows per output row, so a pass bound is whole merged rows. */
     if (Radio::present(meta)) {
         const double r = rad_meta_getf(meta, "downsample_ratio", 0.0);
-        const int64_t mg = r > 0.0 ? (int64_t)std::llround(1.0 / r) : 0;
-        out->enc_merge = mg * mg;
+        const double inv = r > 0.0 ? 1.0 / r : 0.0;
+        const int64_t mg = (std::isfinite(inv) && inv <= 4294967296.0)
+                               ? (int64_t)std::llround(inv)
+                               : 0;
+        if (mg > 0 && mg <= INT64_MAX / mg) out->enc_merge = mg * mg;
     }
     return RAD_OK;
 }

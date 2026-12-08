@@ -275,10 +275,19 @@ int AudioDriver::admit_locked() {
         }
         /* Every branch for the whole piece, so nothing in flight ever waits for KV. */
         bool ok = true;
+        bool waiting_for_fleet = false;
         for (int b = 0; b < nb_ && ok; ++b) {
             const int64_t rows = (b ? (int64_t)neg.size() : j.T) + r.max_frames + 1;
             j.seq[b] = ((uint64_t)1 << 61) | next_seq_++;
-            if (kv_->add_sequence(j.seq[b]) < 0 || kv_->ensure(j.seq[b], rows) < 0) ok = false;
+            if (kv_->add_sequence(j.seq[b]) < 0) {
+                ok = false;
+            } else {
+                const int s = kv_->ensure_admission(j.seq[b], rows, -1, &waiting_for_fleet);
+                if (s < 0) {
+                    if (s != RAD_E_FULL) waiting_for_fleet = false;
+                    ok = false;
+                }
+            }
         }
         if (!ok) {
             for (int b = 0; b < 2; ++b)
@@ -286,10 +295,11 @@ int AudioDriver::admit_locked() {
                     if (kv_->has_sequence(j.seq[b])) kv_->free_sequence(j.seq[b]);
                     j.seq[b] = 0;
                 }
-            /* With nothing running to free blocks, waiting would never end. */
+            /* With nothing running to free blocks and no fleet flex growth possible, waiting would
+             * never end. */
             bool running = false;
             for (const auto& o : jobs_) running = running || o->admitted;
-            if (running) break;
+            if (running || waiting_for_fleet) break;
             fail_locked(j, RAD_E_FULL, "the KV cache cannot hold this piece, and nothing is running "
                                        "that would free it; ask for a shorter piece");
             continue;

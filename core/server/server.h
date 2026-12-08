@@ -20,6 +20,7 @@
 #include "http.h"
 #include "iface.h"
 #include "laya.h"
+#include "readout.h"
 #include "mica.h"
 #include "liveview.h"
 #include "metrics.h"
@@ -55,6 +56,7 @@ struct Deps {
     IAudioGen*        audio   = nullptr;   /* absent -> /v1/audio/speech is 501 */
     IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
+    IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
 
     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
@@ -68,11 +70,11 @@ struct Deps {
      * whose every request would fail. Absent, the device never counts as stuck. */
     std::function<int64_t()> stuck_ms;
 
-    /* On-demand prefix-cache dump (`POST /admin/prefix-cache/save`, #655). `path` is optional:
-     * empty saves to the configured `--prefix-cache-save` path. Returns RAD_OK on success (filling
-     * `out`), RAD_E_UNSUPPORTED without a host prefix tier or `.rad` container, RAD_E_INVAL when
-     * neither `path` nor `--prefix-cache-save` is set, or RAD_E_IO on write failure (reason in
-     * `why`). */
+    /* On-demand prefix-cache dump (`POST /admin/prefix-cache/save`, #655). Always saves to the
+     * operator-configured `--prefix-cache-save` path (`path` must be empty; client-supplied paths
+     * are refused). Returns RAD_OK on success (filling `out`), RAD_E_UNSUPPORTED without a host
+     * prefix tier or `.rad` container, RAD_E_INVAL when `--prefix-cache-save` is not set or a
+     * non-empty `path` is supplied, or RAD_E_IO on write failure (reason in `why`). */
     struct PrefixCacheSaveResult {
         std::string path;
         int64_t     entries   = 0;
@@ -156,10 +158,12 @@ struct ServerOptions {
      * endpoints answer 501 naming /generate. A shape made through /send is kept for /status for
      * as long as a video, as many at most. */
     bool        shape_model = false;
+    bool        filter_model = false;
     /* The decision protocol from the container's `decision.type`: "d1" serves /v1/systemone
      * (systemone.h), "clef" serves it through the head on the card (clef.h), "laya" through the
-     * Laya plugin's option logits (laya.h), "mica" through Mica's label logits (mica.h); empty
-     * answers it 501. Never inferred from a name. */
+     * Laya plugin's option logits (laya.h), "mica" through Mica's label logits (mica.h),
+     * "readout" through a readout plugin's 255 values (readout.h); empty answers it 501. Never
+     * inferred from a name. */
     std::string decision_type;
     /* clef: the head's learned scalars from the container header (decision.clef.*, written by
      * rad-convert from joint_head.safetensors), and whether the header carried them. */
@@ -170,6 +174,9 @@ struct ServerOptions {
     LayaSettings laya;
     /* mica: the calibration from the container header (decision.mica.*). */
     MicaSettings mica;
+    /* readout: the template, temperature and answer codes from the container header
+     * (decision.readout.*, written by rad-convert from decision_config.json). */
+    ReadoutSettings readout;
     /* The most words one request may hand the plugin (Program::plugin_words). */
     int64_t     plugin_words = 0;
     /* What --model named, reported as the model entry's `root` as vLLM reports its loaded path
@@ -206,6 +213,8 @@ struct ServerOptions {
     /* Deployment default for `thinking_token_budget`, -1 for none. See
      * OaiLimits::default_thinking_budget. */
     int64_t     default_thinking_budget = -1;
+    /* Per-effective-effort minimum and maximum reasoning body tokens. */
+    std::map<std::string, ThinkingTokenRange> reasoning_effort_budgets;
     /* Sampling for a request that sends no sampler fields; only the sampler knobs are read. See
      * OaiLimits::default_sampling. */
     SamplingParams default_sampling;
@@ -387,6 +396,7 @@ private:
     HttpResponse handle_systemone(const HttpRequest& req);
     HttpResponse handle_clef(const HttpRequest& req);
     HttpResponse handle_laya(const HttpRequest& req);
+    HttpResponse handle_readout(const HttpRequest& req);
     HttpResponse handle_mica(const HttpRequest& req);
     std::optional<HttpResponse> run_scoring_requests(
         const HttpRequest& req, std::vector<Request>& rqs, const std::vector<std::string>& names,
@@ -423,6 +433,7 @@ private:
 
     /* ------------------------------------------------------------------ images.cpp */
     HttpResponse handle_images(const HttpRequest& req, bool edit);
+    HttpResponse handle_filter(const HttpRequest& req, bool edit);
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);

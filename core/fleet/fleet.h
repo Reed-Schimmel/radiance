@@ -23,6 +23,14 @@ namespace rad::fleet {
 /* Serve every model until SIGINT or SIGTERM. The process's exit code. */
 int run(FleetConfig& fc);
 
+/* Check every model's plugin-options against what the plugins declare, reading the declarations
+ * from each model's radiance-home and kernels as the engine will (rad_tools_scan_plugin_options),
+ * without opening a plugin. RAD_OK, or RAD_E_INVAL after logging the setting that is wrong with its
+ * file and line. With `print`, logs each model's resolved options (the model's value, else the
+ * server-wide one, else the plugin's default). A file that sets no plugin option is not checked and
+ * reads no plugin: RAD_OK without scanning. */
+int check_plugin_options(const FleetConfig& fc, bool print);
+
 /* The keys this build reads but does not act on yet, as one message naming them by YAML path, or
  * "". A file setting them is refused rather than half-honoured. */
 std::string unsupported(const FleetConfig& fc);

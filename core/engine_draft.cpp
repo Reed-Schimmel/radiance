@@ -158,6 +158,19 @@ int Engine::step_state_init() {
         depth_cfg_.stat = cfg_.draft_depth_stat;
         depth_cfg_.stop = cfg_.draft_depth_stop;
         depth_cfg_.lawless = std::min(3, depth_cfg_.max);
+        /* --draft-depth-lawless N (1 .. RAD_MTP_COUPLE_MAX_ROUNDS): a coupled block drafter's row
+         * with no law (such as every greedy row) verifies N of its drafts via
+         * draft_depth_block_cut instead of all of them. 0: off. */
+        df2_lawless_ = 0;
+        if (cfg_.draft_depth_lawless > 0) {
+            if (drafter_.kind == RAD_DRAFT_BLOCK && !tree_) {
+                df2_lawless_ = cfg_.draft_depth_lawless;
+                depth_cfg_.lawless = std::min(df2_lawless_, depth_cfg_.max);
+            } else {
+                RAD_WARN("--draft-depth-lawless is for a coupled block drafter with no tree; "
+                         "this drafter ignores it");
+            }
+        }
         /* --draft-depth-load: the rule's tables (built in, or the configured lists) and the online
          * calibration that keeps them. */
         if (cfg_.draft_depth_load) {
@@ -1187,6 +1200,13 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
         RAD_TRY(rad_event_sync(depth_ev_[0]));
         const int mn = std::min(std::max(depth_cfg_.min, 1), steps);
         const int mx = std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps);
+        if (df2_lawless_ > 0) {
+            for (int i = 0; i < n; ++i)
+                depth_of_[(size_t)i] = draft_depth_block_cut(couple_readback_ + i, couple_rows_, mn,
+                                                             mx, depth_cfg_.stat, depth_cfg_.stop,
+                                                             df2_lawless_);
+            return RAD_OK;
+        }
         for (int i = 0; i < n; ++i) {
             double conf = 1.0;
             int k_eff = mn;

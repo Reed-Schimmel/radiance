@@ -983,6 +983,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int64_t qs = m.ks.q(), kvs = m.ks.kv_dim(), qf = m.kf.q(), kvf = m.kf.kv_dim();
     m.b_x    = decl_b(b, nm.f("x"),     RAD_BF16, {T, E});
     m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
     m.b_h    = decl_b(b, nm.f("h"),     RAD_BF16, {T, E});
     m.b_o    = decl_b(b, nm.f("o"),     RAD_BF16, {T, E});
     m.b_qkv  = decl_b(b, nm.f("qkv_s"), RAD_BF16, {T, qs + 2 * kvs});
@@ -1761,7 +1762,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                {m.b_x}, {m.b_x});
         }
         RAD_ARCH_TRY(y.proj.declare(b, nm.f("blk.%lld.proj", ll), g, l, ctx->cvec, m.b_proj_on,
-                                    m.b_x, 1));
+                                    m.b_x, 1, 0, row_gates));
         n_joins += (y.op_join_a || y.op_join_r ? 1 : 0) + (y.op_join_f ? 1 : 0);
         n_route += y.op_join_r ? 1 : 0;
 
@@ -2578,7 +2579,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     (void)dflash_probe(meta, out);
     if (Gemma4Vision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.pooling_kernel_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     return RAD_OK;
 }

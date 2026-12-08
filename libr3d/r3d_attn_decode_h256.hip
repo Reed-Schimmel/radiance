@@ -20,6 +20,8 @@
 #include "r3dh_fwht.h"
 #include "r3dh_chain.h"
 #include "r3dh_attn_args.h"
+#include "rad_kv_i4r.h"   // the rotated caches' ablation switch (rad_kv_i4r_rot_mask)
+#include "r3d_kv_i4r.h"  // the rotated int4 / int6 cache: the query's rotation, the output's un-rotation
 
 #define O_F16    1
 #define O_MSKIP  2
@@ -52,6 +54,20 @@
 #define O_I8    1073741824
 // The int8 cache's bits together, for a launcher's option set.
 #define O_KVI8  (O_V4 | O_K6 | O_I8)
+// O_I4R (with O_V4 | O_K6, whose staging it takes, and never with O_I8): the rotated int4 cache
+// (kv-cache-dtype i4r, abi/rad_kv_i4r.h), a token's row head_dim + 4 bytes: K's nibbles, V's, K's
+// f16 scale, V's. K and V are stored rotated (y = H D x / 16), so the kernel rotates its query once
+// at load (q . k = Rq . Rk) and leaves its partials in the rotated basis; the merge un-rotates each
+// row once (splitkv_combine*, ROT). A code c widens to (c + 0.5) * scale. Head_dim 256. Ported from
+// libr4d's O_I4R / O_R6 (same bits), with the query's rotation on the gfx11 operand map
+// (r3d_kv_i4r.h, rot256_q_ds2).
+#define O_I4R   128
+// O_R6 (with O_I4R): the rotated int6 cache (kv-cache-dtype i6r), the same with 6-bit codes: a
+// token's row 1.5 head_dim + 4 bytes, the low nibbles where i4r's codes are, then K's and V's high
+// pairs (a dword a sixteen-dim chunk, k6_v4's high-bit word), then the two scales.
+#define O_R6    256
+#define O_KVI4R (O_V4 | O_K6 | O_I4R)
+#define O_KVI6R (O_V4 | O_K6 | O_I4R | O_R6)
 // The two views of HaloArgs compiled in only where a row asks for them:
 //   QLD    q rows at HaloArgs::q_ld (attn_paged_qrow), not dense.
 //   KVREP  query group g reads cache head g / HaloArgs::kv_rep, descales per cache head.
@@ -119,12 +135,18 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
     constexpr int V4    = ((OPT & O_V4) && !KVP) ? 1 : 0;
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
     constexpr int I8    = ((OPT & O_I8) && K6) ? 1 : 0;
-    // A token's row in a page, and where in it V's codes, V's scales and K's scales start.
-    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4
+    constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
+    static_assert(!I4R || HEAD_DIM == 256, "the rotated cache's transforms are 256 wide");
+    constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;   // i6r: the high-pair planes
+    // A token's row in a page, and where in it V's codes, V's scales and K's scales start (and,
+    // i6r, K's and V's high-pair planes).
+    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
-    constexpr int VOFF  = I8 ? HEAD_DIM : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
-    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
-    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : HEAD_DIM * 5 / 4;
+    constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
+    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
+    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? KSOFF + 2
+                        : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
+    constexpr int KHOFF = HEAD_DIM, VHOFF = HEAD_DIM + HEAD_DIM / 4;
     constexpr int QLD   = (OPT & O_QLD)   ? 1 : 0;
     constexpr int KVREP = (OPT & O_KVREP) ? 1 : 0;
     constexpr int UNION = (OPT & O_UNION) ? 1 : 0;
@@ -237,6 +259,16 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                                                         + (size_t)qhead * HEAD_DIM
                                  : (const uint16_t*)a.q
                                    + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
+        if constexpr (I4R) {
+            // The query rotated as the cache's keys are (r3d_kv_i4r.h), the scale folded and
+            // narrowed to f16 there; the wave's eight fragments are dims [128 dh, 128 dh + 128).
+            static_assert(!I4R || (DS == 2 && NKD == 8 && F16 && FOLDQ),
+                          "the rotated query is the split-D wave's packed f16 half");
+            uint32_t qw[8][8];
+            r3d_i4r::rot256_q_ds2(qp, dh, mul, qw);
+#pragma unroll
+            for (int t = 0; t < NKD; ++t) qf[t] = D::mk(qw[t]);
+        } else {
         // gfx1151: the lane holds all sixteen dims of the run, so one 32-byte read and no
         // lane-half term.
 #pragma unroll
@@ -252,6 +284,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                                      r3dh_attn_qcvt<D, FOLDQ, F16>(u1.z, mul),
                                      r3dh_attn_qcvt<D, FOLDQ, F16>(u1.w, mul) };
             qf[t] = D::mk(w8);
+        }
         }
     }
 
@@ -328,14 +361,34 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                         v4c[r][2 * j + 1] = cw.y;
                         sc[j]             = *(const uint16_t*)(base + VSOFF);
                     } else {
+                        // i4r: one scale a key; k6_v4 / fp8_v4: one a 32-dim group.
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
-                        sc[j]     = *(const uint16_t*)(base + VSOFF + (o >> 2) * 2);
+                        sc[j]     = *(const uint16_t*)(base + VSOFF + (I4R ? 0 : (o >> 2) * 2));
+                        // i6r: the octet's high pairs from its chunk's word (dims 16 (o / 2) ..): the
+                        // half's nibble of each byte, the four nibbles packed into 16 bits.
+                        if constexpr (R6) {
+                            const uint32_t hb = *(const uint32_t*)(base + VHOFF + (o >> 1) * 4);
+                            const uint32_t n = ((o & 1) ? hb >> 4 : hb) & 0x0F0F0F0Fu;
+                            const uint32_t q = n | (n >> 4);
+                            sc[j] |= ((q & 0xFFu) | ((q >> 8) & 0xFF00u)) << 16;
+                        }
                     }
                 }
                 if constexpr (OLDV4) { v4s[r][0] = sc[0] | (sc[1] << 16); v4s[r][1] = 0; }
                 else                 { v4s[r][0] = sc[0]; v4s[r][1] = sc[1]; }
             }
         }
+    };
+    // i6r: a key's nibble word `c` and its packed high pairs `hs` (the scale word's top half) as
+    // offset-binary bytes, even dims of the octet (`od` 0) or odd (1): the pairs unpacked to a
+    // nibble a byte (dim 2b's pair in bits 0-1 of byte b, 2b+1's in 2-3), each beside its nibble,
+    // ^ 32 (k6x8_to_f16x4w's form). libr4d's, unchanged.
+    auto r6b = [](uint32_t c, uint32_t hs, int od) -> uint32_t {
+        uint32_t t = hs >> 16;
+        t = (t & 0xFFu) | ((t & 0xFF00u) << 8);
+        t = (t | (t << 4)) & 0x0F0F0F0Fu;
+        const uint32_t n = od ? (c >> 4) & 0x0F0F0F0Fu : c & 0x0F0F0F0Fu;
+        return (n | ((od ? t << 2 : t << 4) & 0x30303030u)) ^ 0x20202020u;
     };
     auto storeV4 = [&]() {
         typedef _Float16 h2 __attribute__((ext_vector_type(2)));
@@ -349,22 +402,32 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                 // Two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8: bytes,
                 // ^ 0x80 (value + 128); `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][0], v4s[r][0], 0)
                                        : (v4c[r][0] & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t m0 = I8 ? v4c[r][1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][0], v4s[r][0], 1)
                                        : ((v4c[r][0] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t n1 = I8 ? v4c[r][I8 ? 2 : 1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][1], v4s[r][1], 0)
                                        : (v4c[r][1] & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t m1 = I8 ? v4c[r][I8 ? 3 : 1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][1], v4s[r][1], 1)
                                        : ((v4c[r][1] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
-                const h2 s2 = __builtin_bit_cast(h2, OLDV4 ? v4s[r][0] : (v4s[r][0] | (v4s[r][1] << 16)));
-                const h2 bias = { (_Float16)(I8 ? 1152.0f : 1032.0f), (_Float16)(I8 ? 1152.0f : 1032.0f) };
+                const h2 s2 = __builtin_bit_cast(h2, OLDV4 ? v4s[r][0]
+                                                 : ((R6 ? v4s[r][0] & 0xFFFFu : v4s[r][0]) | (v4s[r][1] << 16)));
+                // i4r's midrise codes: 0x6000 | (2u + 1) is 512 + u + 0.5, less 520 is c + 0.5;
+                // i6r's u runs to 63, less 544.
+                constexpr float VB = I8 ? 1152.0f : R6 ? 544.0f : I4R ? 520.0f : 1032.0f;
+                const h2 bias = { (_Float16)VB, (_Float16)VB };
                 uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp
                                       + (VSK ? 16 * (o & 3) + 8 * ((o >> 2) & 1) + 128 * (o >> 2) : 0)];
 #pragma unroll
                 for (int b = 0; b < 4; ++b) {
                     const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
-                    const uint32_t lo = __builtin_amdgcn_perm(n1, n0, sel) | 0x64006400u;
-                    const uint32_t hi = __builtin_amdgcn_perm(m1, m0, sel) | 0x64006400u;
+                    const uint32_t lo = I4R ? (__builtin_amdgcn_perm(n1, n0, sel) << 1) | 0x60016001u
+                                            : __builtin_amdgcn_perm(n1, n0, sel) | 0x64006400u;
+                    const uint32_t hi = I4R ? (__builtin_amdgcn_perm(m1, m0, sel) << 1) | 0x60016001u
+                                            : __builtin_amdgcn_perm(m1, m0, sel) | 0x64006400u;
                     const h2 vl = (__builtin_bit_cast(h2, lo) - bias) * s2;
                     const h2 vh = (__builtin_bit_cast(h2, hi) - bias) * s2;
                     // The octet's rows: nibbles interleave the dims (2b, 2b+1), bytes run b, 4+b.
@@ -544,7 +607,7 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                      * (KVP ? 2 : 1);
             }
             // i8: the key's one K scale, read once an m-tile.
-            const uint32_t ksb = I8 ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;
+            const uint32_t ksb = (I8 || I4R) ? (uint32_t)*(const uint16_t*)(grow + KSOFF) : 0u;
             v8f s = (v8f){0,0,0,0,0,0,0,0};
 #pragma unroll
             for (int g = 0; g < NKD; g += PF) {
@@ -575,6 +638,18 @@ void r3dh_attn_decode_body(const HaloArgs& a, int splits)
                         const uint4 cw = *(const uint4*)(grow + 16 * t);
                         i8x8_to_f16x4w(make_uint2(cw.x, cw.y), ksb | (ksb << 16), w8 + 0);
                         i8x8_to_f16x4w(make_uint2(cw.z, cw.w), ksb | (ksb << 16), w8 + 4);
+                        kb[j] = D::mk(w8);
+                    } else if constexpr (I4R) {
+                        // i4r: this lane's sixteen dims (16t ..) as nibbles (two dwords), widened
+                        // to their levels at the key's scale -- both halves, since a gfx1151 lane
+                        // holds the whole run; the query is rotated to match. i6r: and the chunk's
+                        // high-pair word.
+                        uint32_t w8[8];
+                        const uint32_t hb = R6 ? *(const uint32_t*)(grow + KHOFF + 4 * t) : 0u;
+                        rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(*(const uint32_t*)(grow + 8 * t),
+                                                       hb, 0, ksb | (ksb << 16), w8 + 0);
+                        rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(*(const uint32_t*)(grow + 8 * t + 4),
+                                                       hb, 1, ksb | (ksb << 16), w8 + 4);
                         kb[j] = D::mk(w8);
                     } else if constexpr (K6) {
                         // k6_v4: this lane's sixteen dims (16t ..) from their low nibbles, the
@@ -810,7 +885,7 @@ void r3dh_r4dchain_attn_decode(const HaloArgs a, int splits)
 // to splitkv_combine_body below; only the thread map differs. One wave owns one output row and each
 // lane HEAD_DIM/32 dims, so a segment is one 16-byte load per lane; a block carries JPB rows. No
 // barrier and no LDS, so rows in one block may have different contexts and segment counts.
-template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN, int GQ>
+template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN, int GQ, int ROT = 0>
 __device__ __forceinline__
 void splitkv_combine_vec_body(const HaloArgs& a, int splits, int tile, const HaloGateQuant& gq)
 {
@@ -962,46 +1037,52 @@ void splitkv_combine_vec_body(const HaloArgs& a, int splits, int tile, const Hal
     const int kvh = (job % a.q_heads) / (a.q_heads / a.kv_heads);   /* the query group */
     const int krep = a.kv_rep > 1 ? a.kv_rep : 1;                    /* its cache head: kvh / krep */
     const float vd = a.v_descale ? a.v_descale[seq * (a.kv_heads / krep) + kvh / krep] : 1.0f;
-    uint16_t ob[DPL];
+    float of[DPL];
 #pragma unroll
     for (int j = 0; j < DPL; ++j) {
         float av = 0.0f;
 #pragma unroll
         for (int i = 0; i < CHAINS; ++i) av += ch[i][j];
         // (av * vd) / tot in this order; folding vd/tot first rounds differently (one bf16 ULP).
-        ob[j] = f32_to_bf16(tot > 0.0f ? av * vd / tot : 0.0f);
+        of[j] = tot > 0.0f ? av * vd / tot : 0.0f;
     }
+    // ROT: the partials are in the rotated cache's basis (O_I4R), so the merged row is un-rotated
+    // once, in f32, before it is rounded (r3d_kv_i4r.h); a lane's DPL dims are r3dh_fwht_wave's map.
+    if constexpr (ROT) r3d_i4r::unrot_wave<HEAD_DIM>(of, lane);
+    uint16_t ob[DPL];
+#pragma unroll
+    for (int j = 0; j < DPL; ++j) ob[j] = f32_to_bf16(of[j]);
     finish(ob);
 }
 
-template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0>
+template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
 void r3dh_attn_splitkv_combine_vec_kernel(const HaloArgs a, int splits, int tile)
 {
-    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, 0>(a, splits, tile,
-                                                                  HaloGateQuant{});
+    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, 0, ROT>(a, splits, tile,
+                                                                       HaloGateQuant{});
 }
-template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0>
+template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
 void r3dh_r4dchain_attn_splitkv_combine_vec(const HaloArgs a, int splits, int tile)
 {
     r3dh_chain_wait();
-    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, 0>(a, splits, tile,
-                                                                  HaloGateQuant{});
+    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, 0, ROT>(a, splits, tile,
+                                                                       HaloGateQuant{});
     r3dh_chain_done();
 }
-template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1>
+template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
 void r3dh_attn_splitkv_combine_vec_gq_kernel(const HaloArgs a, int splits, int tile,
                                              const HaloGateQuant gq)
 {
-    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ>(a, splits, tile, gq);
+    splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ, ROT>(a, splits, tile, gq);
 }
 
 // Merge. PF16=1 reads normalised f16 partials and folds l into the weight; PF16=0 reads
 // unnormalised f32 partials with l summed separately. Both walk segments in fixed index order so
 // rounding never depends on workgroup scheduling.
-template<int HEAD_DIM, int CHAINS, int PF16, int WIN, int GQ>
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN, int GQ, int ROT = 0>
 __device__ __forceinline__
 void splitkv_combine_body(const HaloArgs& a, int splits, int tile, const HaloGateQuant& gq)
 {
@@ -1130,29 +1211,51 @@ void splitkv_combine_body(const HaloArgs& a, int splits, int tile, const HaloGat
     const int kvh = (job % a.q_heads) / (a.q_heads / a.kv_heads);   /* the query group */
     const int krep = a.kv_rep > 1 ? a.kv_rep : 1;                    /* its cache head: kvh / krep */
     const float vd = a.v_descale ? a.v_descale[seq * (a.kv_heads / krep) + kvh / krep] : 1.0f;
-    finish(f32_to_bf16(tot > 0.0f ? av * vd / tot : 0.0f));
+    float x = tot > 0.0f ? av * vd / tot : 0.0f;
+    if constexpr (ROT) {
+        /* The row's un-rotation (O_I4R): its columns through `red`, wave 0 transforms the row a
+         * lane's HEAD_DIM / 32 dims at a time (r3dh_fwht_wave's map, as the vectorised merge holds
+         * it, so both forms give the same bits), and each thread reads its column back. `red` is
+         * free here (the total was read behind a barrier); the last barrier keeps finish's writes
+         * to it behind every read. libr4d's, unchanged. */
+        constexpr int VPL = HEAD_DIM / 32;
+        red[d] = x;
+        __syncthreads();
+        if (d < 32) {
+            float v[VPL];
+#pragma unroll
+            for (int j = 0; j < VPL; ++j) v[j] = red[d * VPL + j];
+            r3d_i4r::unrot_wave<HEAD_DIM>(v, d);
+#pragma unroll
+            for (int j = 0; j < VPL; ++j) red[d * VPL + j] = v[j];
+        }
+        __syncthreads();
+        x = red[d];
+        __syncthreads();
+    }
+    finish(f32_to_bf16(x));
 }
 
-template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0>
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(HEAD_DIM)
 void r3dh_attn_splitkv_combine_kernel(const HaloArgs a, int splits, int tile)
 {
-    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0>(a, splits, tile, HaloGateQuant{});
+    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, ROT>(a, splits, tile, HaloGateQuant{});
 }
-template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0>
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(HEAD_DIM)
 void r3dh_r4dchain_attn_splitkv_combine(const HaloArgs a, int splits, int tile)
 {
     r3dh_chain_wait();
-    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0>(a, splits, tile, HaloGateQuant{});
+    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, ROT>(a, splits, tile, HaloGateQuant{});
     r3dh_chain_done();
 }
-template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1>
+template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1, int ROT = 0>
 __global__ __launch_bounds__(HEAD_DIM)
 void r3dh_attn_splitkv_combine_gq_kernel(const HaloArgs a, int splits, int tile,
                                          const HaloGateQuant gq)
 {
-    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ>(a, splits, tile, gq);
+    splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ, ROT>(a, splits, tile, gq);
 }
 
 // The gated merges are instantiated by the bs4 and gqa12 units that include this body and by this
@@ -1396,41 +1499,44 @@ static int decode_launch(const HaloArgs* a, hipStream_t s, const HaloGateQuant* 
     const int jobs3  = r3dh_q_total(*a) * a->q_heads;
     const bool vec   = splits <= 64 && jobs3 >= VECMIN;
     const int blocks = (jobs3 + JPB - 1) / JPB;
+    // A rotated cache's partials are un-rotated in the merge (ROT), in f32 before the row is
+    // rounded, so a gated merge's gate and quantiser see the model's basis as they do over i8.
+    constexpr int ROT = (OPT & O_I4R) ? 1 : 0;
     if (gq && gq->rot) {
         /* GQ 3: the rotated int8 quantiser (attn_paged_gate_had_quant) */
         if (vec)
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 3>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 3, ROT>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
         else
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 3>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 3, ROT>),
                                dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
                                splits, TILE, *gq);
     } else if (gq) {
         if (vec && gq->i8)
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 2>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 2, ROT>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
         else if (vec)
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 1>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_gq_kernel<HEAD_DIM, 4, PF16, JPB, WIN, 1, ROT>),
                                dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE, *gq);
         else if (gq->i8)
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 2>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 2, ROT>),
                                dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
                                splits, TILE, *gq);
         else
-            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 1>),
+            hipLaunchKernelGGL((r3dh_attn_splitkv_combine_gq_kernel<HEAD_DIM, 4, PF16, WIN, 1, ROT>),
                                dim3(jobs3), dim3(HEAD_DIM), splits * sizeof(float), s, *a,
                                splits, TILE, *gq);
     } else if (vec && a->chain) {
-        hipLaunchKernelGGL((r3dh_r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, WIN>),
+        hipLaunchKernelGGL((r3dh_r4dchain_attn_splitkv_combine_vec<HEAD_DIM, 4, PF16, JPB, WIN, ROT>),
                            dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE);
     } else if (vec) {
-        hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, WIN>),
+        hipLaunchKernelGGL((r3dh_attn_splitkv_combine_vec_kernel<HEAD_DIM, 4, PF16, JPB, WIN, ROT>),
                            dim3(blocks), dim3(32 * JPB), 0, s, *a, splits, TILE);
     } else if (a->chain) {
-        hipLaunchKernelGGL((r3dh_r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, WIN>), dim3(jobs3),
+        hipLaunchKernelGGL((r3dh_r4dchain_attn_splitkv_combine<HEAD_DIM, 4, PF16, WIN, ROT>), dim3(jobs3),
                            dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
     } else {
-        hipLaunchKernelGGL((r3dh_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, WIN>), dim3(jobs3),
+        hipLaunchKernelGGL((r3dh_attn_splitkv_combine_kernel<HEAD_DIM, 4, PF16, WIN, ROT>), dim3(jobs3),
                            dim3(HEAD_DIM), splits * sizeof(float), s, *a, splits, TILE);
     }
     e = hipGetLastError();
@@ -1454,6 +1560,46 @@ extern "C" int r3d_rad_attn_decode_h256_i8(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     return decode_launch<A_HEAD_DIM, A_GQA, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
 }
+
+/* ---- the rotated int4 / int6 caches (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h), head_dim 256,
+ * 6 queries per KV head, 4-token pages (the dense Qwen3.5 / 3.8 under a rotated cache,
+ * arch/qwen35_fp8): a token's row is 260 or 388 bytes. The query is rotated at load and the merge
+ * un-rotates each output row, so q and out stay in the model's basis. Only the default rotation
+ * (K and V, RADIANCE_KV_I4R_ROTATE unset or "kv") is served; the ablation settings refuse. */
+#define A_BS4          4
+#define A_I4R_ROW    260   /* 256 + 4 */
+#define A_I6R_ROW    388   /* 1.5 * 256 + 4 */
+/* The same body serves gqa 4, 8 and 12 (libr4d's rotated gqa4 / gqa8 / gqa12 rows: Qwen4-35B-A3B's
+ * 8 over 1 on QSA pages, Flash-Next's 12): the rotation is per head, so only the head grouping
+ * changes. */
+template <int GQA, int BITS>
+static int decode_rot(const RadArgs* a, RadStream s) {
+    if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT>(
+        a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
+        &r, (hipStream_t)s);
+}
+#define A_ROT_ENTRIES(G)                                                                        \
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa##G##_i4r_scratch(const RadArgs* a) {           \
+    return decode_scratch<A_HEAD_DIM, G, A_BS4, R3DH_D_OPT>(a, A_I4R_ROW);                      \
+}                                                                                               \
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(const RadArgs* a) {           \
+    return decode_scratch<A_HEAD_DIM, G, A_BS4, R3DH_D_OPT>(a, A_I6R_ROW);                      \
+}                                                                                               \
+extern "C" int r3d_rad_attn_decode_h256_gqa##G##_i4r(const RadArgs* a, RadStream s) {          \
+    return decode_rot<G, 4>(a, s);                                                              \
+}                                                                                               \
+extern "C" int r3d_rad_attn_decode_h256_gqa##G##_i6r(const RadArgs* a, RadStream s) {          \
+    return decode_rot<G, 6>(a, s);                                                              \
+}
+A_ROT_ENTRIES(4)
+A_ROT_ENTRIES(6)
+A_ROT_ENTRIES(8)
+A_ROT_ENTRIES(12)   /* Qwen3.8 Flash Next: 48 query heads over 4 KV heads, q_len <= 5 */
+#undef A_ROT_ENTRIES
 
 /* The bf16 cache: a token's row is 2 * 256 = 512 elements, decode_common's default (row 0).
  * KVP 1 is libhalo's halo_attn_decode_h256_gqa6_bf16kv. */
@@ -1535,6 +1681,36 @@ extern "C" int r3d_rad_attn_decode_h256_gqa8_bf16(const RadArgs* a, RadStream s)
     const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT>(a, &r);
     if (rc != RAD_OK) return rc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
+}
+
+/* ---- 12 queries per KV head over a 4-token page (Qwen3.8 Flash Next: 48 heads over 4). The body
+ * is the gqa 8 one (libhalo/halo_attn_paged_gqa8.hip at GQA 12 and block 4): a decode workgroup
+ * holds 64 rows of q_len * gqa, so the verify width is q_len <= 5. The int8 cache's token row is
+ * still 2 * 256 + 4 bytes. */
+#define A_GQA12 12
+
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa12_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, A_I8_ROW);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa12_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
+}
+
+/* The bf16 cache at 12 queries per KV head: a token's row is 2 * 256 elements (decode_common's
+ * default, row 0), KVP 1. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa12_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa12_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
 }
 
 /* head_dim 128, 4 queries per KV head, bf16 cache, windowed: libhalo's halo_rad_attn_decode_h128_bf16
@@ -1647,6 +1823,126 @@ extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_i8(const RadArgs* a, RadStream 
     if (gqrc != RAD_OK) return gqrc;
     return decode_launch<A_HEAD_DIM, A_GQA8, A_BLOCK_SIZE, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
 }
+
+/* The gated form at 12 queries per KV head: the ghq i8 pair above at GQA 12 and page 4. */
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa12_i8_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa12_i8_scratch(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa12_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
+}
+
+/* ghq has no libr3d gqa 8 bf16 twin: the ghq i8 body over the bf16 cache (common without a row,
+ * launch KVP 1). */
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa12_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa12_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA12, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s, &gq);
+}
+
+/* ---- 8 queries per KV head over a 4-token page (Qwen4-35B-A3B: 16 heads over 2), the gqa 8
+ * entries above at a 4-token page: q_len * gqa <= 64, so the verify width is q_len <= 8. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, A_I8_ROW);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s);
+}
+
+/* The bf16 cache at 8 queries per KV head over a 4-token page: a token's row is 2 * 256 elements
+ * (decode_common's default, row 0), KVP 1. */
+extern "C" int64_t r3d_rad_attn_decode_h256_gqa8_bs4_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8_scratch(const RadArgs* a) {
+    return r3d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r, A_I8_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT | O_KVI8, 0>(&r, (hipStream_t)s, &gq);
+}
+
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16_scratch(const RadArgs* a) {
+    return decode_scratch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a);
+}
+
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs* a, RadStream s) {
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT>(a, &r);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, A_GQA8, A_BS4, R3DH_D_OPT, 1>(&r, (hipStream_t)s, &gq);
+}
+
+/* attn_paged_gate_had_quant over the rotated caches at h256 / gqa 6 / 4-token pages: the rotated
+ * decode above, its merge un-rotating each row and then finishing it with the gate and
+ * gate_had_quant_i8g's codes, as the i8 ghq rows do. */
+template <int GQA, int BITS>
+static int decode_ghq_rot(const RadArgs* a, RadStream s) {
+    if (rad_kv_i4r_rot_mask() != (RAD_KV_I4R_ROT_K | RAD_KV_I4R_ROT_V)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    HaloArgs r;
+    const int rc = decode_common<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT>(
+        a, &r, BITS == 6 ? A_I6R_ROW : A_I4R_ROW);
+    if (rc != RAD_OK) return rc;
+    HaloGateQuant gq{};
+    const int gqrc = gate_had_quant_args(a, r, &gq);
+    if (gqrc != RAD_OK) return gqrc;
+    return decode_launch<A_HEAD_DIM, GQA, A_BS4, R3DH_D_OPT | (BITS == 6 ? O_KVI6R : O_KVI4R), 0>(
+        &r, (hipStream_t)s, &gq);
+}
+#define A_GHQ_ROT_ENTRIES(G)                                                                    \
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa##G##_i4r_scratch(const RadArgs* a) {       \
+    return r3d_rad_attn_decode_h256_gqa##G##_i4r_scratch(a);                                    \
+}                                                                                               \
+extern "C" int64_t r3d_rad_attn_decode_ghq_h256_gqa##G##_i6r_scratch(const RadArgs* a) {       \
+    return r3d_rad_attn_decode_h256_gqa##G##_i6r_scratch(a);                                    \
+}                                                                                               \
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa##G##_i4r(const RadArgs* a, RadStream s) {      \
+    return decode_ghq_rot<G, 4>(a, s);                                                          \
+}                                                                                               \
+extern "C" int r3d_rad_attn_decode_ghq_h256_gqa##G##_i6r(const RadArgs* a, RadStream s) {      \
+    return decode_ghq_rot<G, 6>(a, s);                                                          \
+}
+A_GHQ_ROT_ENTRIES(4)
+A_GHQ_ROT_ENTRIES(6)
+A_GHQ_ROT_ENTRIES(8)
+A_GHQ_ROT_ENTRIES(12)
+#undef A_GHQ_ROT_ENTRIES
 
 /* ---- Gemma 4's sliding-window layers: head_dim 256, 2 queries per KV head, paged block 16, window a launch
  * argument (0 = full attention), q_len * gqa <= 64 (q_len <= 32). WIN = 1 picks the windowed split law and

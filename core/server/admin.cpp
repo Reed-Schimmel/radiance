@@ -13,6 +13,7 @@
  * adapter is chosen per request by `model`; vLLM's load and unload routes are in server.cpp).
  */
 #include "server.h"
+#include "gen/filter.h"
 
 #include "rad_internal.h"
 #include "text/tokenizer.h"
@@ -404,10 +405,12 @@ json Server::capabilities() const {
     caps["reasoning"] = !rerank && deps_.chat && deps_.chat->supports_reasoning();
     /* An image model reads pictures only for edits and writes no text a grammar could constrain,
      * whatever its conditioning network's processor would take. */
-    const bool img = opt_.image_model || opt_.video_model || opt_.shape_model;
+    const bool img = opt_.image_model || opt_.video_model || opt_.shape_model || opt_.filter_model;
     caps["grammar"]   = !img && !rerank && deps_.grammar != nullptr;
-    /* Laya runs on the embedding path, but answers /v1/systemone, not /v1/embeddings. */
-    caps["embedding"] = deps_.embed != nullptr && !rerank && opt_.decision_type != "laya";
+    /* Laya and the readout models run on the embedding path, but answer /v1/systemone, not
+     * /v1/embeddings. */
+    caps["embedding"] = deps_.embed != nullptr && !rerank && opt_.decision_type != "laya" &&
+                        opt_.decision_type != "readout";
     if (rerank) caps["rerank"] = true;
     if (is_classifier(deps_.embed)) caps["classify"] = true;
     caps["image"]     = deps_.mm && deps_.mm->accepts(MediaKind::Image);
@@ -416,15 +419,34 @@ json Server::capabilities() const {
     caps["logprobs"]  = opt_.supports_logprobs;
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
+    caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
+                               (deps_.images->info().cond_opts & RAD_GEN_COND_INPAINT);
+    if (deps_.images) {
+        const ImageGenInfo& info = deps_.images->info();
+        caps["image_max_ref_images"] = info.max_refs;
+        caps["image_max_output_pixels"] = info.max_output_pixels();
+        caps["image_size_multiple"] = info.size_multiple;
+    }
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;
     caps["shape_generation"] = deps_.shapes != nullptr;
+    caps["image_upscale"]    = deps_.filter != nullptr;
     /* The decision protocol /v1/systemone serves (ServerOptions::decision_type), so a proxy can
      * route to a decision model without trying a generation; null when it serves none. */
     caps["decision"] = opt_.decision_type.empty() ? json(nullptr) : json(opt_.decision_type);
     /* What a video request may carry. */
     if (deps_.videos) video_caps(caps, deps_.videos);
     if (deps_.shapes) shape_caps(caps, deps_.shapes);
+    if (deps_.filter) {
+        /* What an upscale request may carry: the scales and strength levels the model serves. */
+        const gen::FilterInfo& fi = deps_.filter->info();
+        json sc = json::array();
+        for (int32_t v : { 1, 2, 4, 8 }) if (fi.serves(v)) sc.push_back(v);
+        caps["upscale_scales"] = sc;
+        caps["upscale_scale"] = fi.scale;
+        caps["upscale_levels"] = fi.levels;
+        if (fi.levels) caps["upscale_default_level"] = fi.default_level;
+    }
     /* The efforts a chat request may send, probed from the template at startup; null when it
      * takes any word. "none" and "minimal" are always served: as enable_thinking = false, or as
      * the template's own levels where it has them (OaiLimits::template_off_efforts). */
@@ -492,6 +514,10 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
     defs["reasoning_effort_map"] = std::move(emap);
     defs["thinking_token_budget"] = opt_.default_thinking_budget < 0
                                         ? json(nullptr) : json(opt_.default_thinking_budget);
+    json budgets = json::object();
+    for (const auto& [effort, r] : lim_.reasoning_effort_budgets)
+        budgets[effort] = { { "min_tokens", r.min_tokens }, { "max_tokens", r.max_tokens } };
+    defs["reasoning_effort_budgets"] = std::move(budgets);
     json kw = json::object();
     for (const auto& [k, v] : opt_.default_template_kwargs) {
         json parsed = json::parse(v, nullptr, false);
@@ -637,27 +663,25 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
                           "it from elsewhere"),
             req.peer);
 
-    std::string path;
     if (!req.body.empty()) {
         bool over = false, deep = false;
         const json body = parse_json_bounded(req.body, 0, &over, &deep);
         if (over || deep || body.is_discarded() || !body.is_object()) {
             return error_response(
-                err_bad("body", "body must be a JSON object (optional `path` and `model` fields)"),
+                err_bad("body", "body must be a JSON object (optional `model` field)"),
                 req.peer);
         }
         if (const auto it = body.find("path"); it != body.end() && !it->is_null()) {
-            if (!it->is_string())
-                return error_response(err_bad("path", "`path` must be a string"), req.peer);
-            path = it->get<std::string>();
-            if (path.find('\0') != std::string::npos)
-                return error_response(err_bad("path", "`path` contains a NUL byte"), req.peer);
+            return error_response(
+                err_bad("path", "client-supplied `path` is not allowed; configure "
+                                "--prefix-cache-save on the server"),
+                req.peer);
         }
     }
 
     Deps::PrefixCacheSaveResult res;
     std::string why;
-    const int rc = deps_.save_prefix_cache(path, &res, &why);
+    const int rc = deps_.save_prefix_cache(std::string(), &res, &why);
     if (rc == RAD_E_UNSUPPORTED)
         return error_response(
             err_not_implemented(why.empty() ? "prefix cache save requires a host tier "
@@ -666,8 +690,11 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
             req.peer);
     if (rc == RAD_E_INVAL)
         return error_response(
-            err_bad("path", why.empty() ? "no path given and --prefix-cache-save is not configured"
-                                        : why),
+            err_bad("path", why.empty() ? "--prefix-cache-save is not configured" : why),
+            req.peer);
+    if (rc == RAD_E_STATE)
+        return error_response(
+            err_overloaded(why.empty() ? "a prefix cache save is already in progress" : why),
             req.peer);
     if (rc < 0)
         return error_response(

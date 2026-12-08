@@ -27,16 +27,21 @@
  * RADIANCE_CPU_TAIL_CHECK=1: the card also computes the tail experts (nothing is permuted) and
  * ct_merge compares the CPU rows with the card's instead of copying them (by-value check).
  *
- * A late CPU never yields wrong rows and never fails a request: the merge waits for the CPU up to a
- * watchdog (RADIANCE_CPU_TAIL_WATCHDOG_MS, default 2000; the CPU normally needs ~0.35 ms), and past
- * it the card recomputes the layer's CPU jobs itself from the mailbox (one block a job, the same
- * arithmetic as the CPU), so the step's output is correct; the late CPU rows are never read. The
- * wait is bounded so a stuck worker cannot hold a kernel past the driver's lockup timeout. After
- * RADIANCE_CPU_TAIL_MAX_TIMEOUTS events (default 3) the merge sets the sticky `dead` word and ct_post
- * hands nothing more to the CPU (pure GPU path, in stream order, recorded passes included). The
- * host logs a WARN per event and an ERR at the switch-off (Ctx::ct_poll, from the step loop).
- * RADIANCE_CPU_TAIL_TEST_STALL=<layer> makes rank 0's workers sleep 2.5 s once on that layer (after
- * RADIANCE_CPU_TAIL_TEST_STALL_AFTER layers, default 20000) to prove the path.
+ * A late CPU never yields wrong rows, never corrupts a subsequent layer's mailbox, and never fails
+ * a request: the merge waits for the CPU up to a watchdog (RADIANCE_CPU_TAIL_WATCHDOG_MS, default
+ * 2000; the CPU normally needs ~0.35 ms), and past it the card recomputes the layer's CPU jobs itself
+ * from the mailbox (one block a job, the same arithmetic as the CPU), so the step's output is
+ * correct; the late CPU rows are never read. While that timed-out mailbox is still in flight on the
+ * CPU workers (`ctl->in_flight == 1`), subsequent `ct_post` launches leave all experts on the card
+ * without touching `CtBox` until `*done == ctl->ctr` is observed with acquire ordering. The wait is
+ * bounded so a stuck worker cannot hold a kernel past the driver's lockup timeout. After
+ * RADIANCE_CPU_TAIL_MAX_TIMEOUTS events (default 3) the merge sets the sticky `dead` word and
+ * ct_post hands nothing more to the CPU for this engine (pure GPU path, in stream order, recorded
+ * passes included; sibling TP ranks of the same engine follow via `ct_poll`, without poisoning
+ * unrelated engines in the same process). The host logs a WARN per event and an ERR at the
+ * switch-off (Ctx::ct_poll, from the step loop). RADIANCE_CPU_TAIL_TEST_STALL=<layer> makes rank 0's
+ * workers sleep 2.5 s once on that layer (after RADIANCE_CPU_TAIL_TEST_STALL_AFTER layers, default
+ * 20000) to prove the path.
  */
 #pragma once
 #include <cstdint>
@@ -69,7 +74,7 @@ struct CtBox {
     int32_t  wq0, wq1, wmax, pad3;
     alignas(64) int8_t aq[kCtMaxRows * kCtMaxEmbd];
     alignas(64) float  as[kCtMaxRows * kCtMaxEmbd / 128];
-    alignas(64) volatile uint32_t seq;
+    alignas(64) uint32_t seq;
     uint32_t pad2[15];
 };
 /* The merge's counts (check mode compares instead of copying). */
@@ -92,19 +97,64 @@ struct CtCtl {
     uint32_t dead;                  /* sticky, read by ct_post */
     int32_t  layer;                 /* the layer ct_post last ran for */
     uint32_t verdict_seq, verdict_ok;   /* the merge's block 0 tells the others */
+    uint32_t in_flight;             /* 1 while mailbox `ctr` may still be in use by CPU workers */
+    uint32_t pad_ctl;
 };
 struct CtPools {
     uint64_t lo[kCtMaxPools], hi[kCtMaxPools];
     int32_t  n;
 };
 
+#if defined(__HIPCC__)
+#define RAD_CT_HD __host__ __device__
+#else
+#define RAD_CT_HD
+#endif
+
+RAD_CT_HD inline uint32_t ct_ctl_next_seq(uint32_t ctr) {
+    const uint32_t s = ctr + 1u;
+    return s == 0u ? 1u : s;
+}
+
+/* Returns true if `ct_post` may claim `CtBox` for the next layer. Fast path (`in_flight == 0`)
+ * touches only `ctl` with zero host-memory reads. After a merge timeout (`in_flight == 1`), it
+ * checks `*done == ctl->ctr` with acquire ordering so `ct_post` never overwrites `CtBox` while
+ * late CPU workers may still be reading it. */
+RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if (__hip_atomic_load(&ctl->dead, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0)
+        return false;
+    if (__hip_atomic_load(&ctl->in_flight, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0) {
+        const uint32_t cur = ctl->ctr;
+        if (__hip_atomic_load(done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != cur)
+            return false;
+        __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    return true;
+#else
+    if (__atomic_load_n(&ctl->dead, __ATOMIC_RELAXED) != 0)
+        return false;
+    if (__atomic_load_n(&ctl->in_flight, __ATOMIC_RELAXED) != 0) {
+        const uint32_t cur = ctl->ctr;
+        if (__atomic_load_n(done, __ATOMIC_ACQUIRE) != cur)
+            return false;
+        __atomic_store_n(&ctl->in_flight, 0u, __ATOMIC_RELAXED);
+    }
+    return true;
+#endif
+}
+
+#undef RAD_CT_HD
+
 }  /* namespace rad */
 
+extern "C" int rad_ct_wall_clock_khz(int device);
 extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   int ne, void* const* map, rad::CtPools pools, const int8_t* aq,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
-                                  int cap, int check, rad::CtBox* box, rad::CtCtl* ctl, int layer,
-                                  int wq0, int wq1, int wmax, void* stream);
+                                  int cap, int check, rad::CtBox* box, const uint32_t* done,
+                                  rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax,
+                                  void* stream);
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
                                    const rad::CtBox* box, float* fb, unsigned long long limit,

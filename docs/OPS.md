@@ -26,7 +26,7 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `rmsnorm_add` | `M`(range) `n` `eps`:f64 `dtype` `wadd`:f64/opt | `x`, `residual`, `w`w → `y`, `residual_out` |
 | `hc_enter` | `M`(range) `n` `hc` `dtype` | `x` → `h` |
 | `mhc_pre` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `dtype` | `h`, `fn`w, `scale`w, `base`w → `x`, `post`, `comb` |
-| `mhc_pre_rmsnorm_had_quant_i8g` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `norm_eps`:f64/opt `group` `wadd`:f64 `dtype` | `h`, `fn`w, `scale`w, `base`w, `gain`w → `x`, `post`, `comb`, `q`, `q_scale`, `out_bf16`? |
+| `mhc_pre_rmsnorm_had_quant_i8g` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `eps_outside`/opt `norm_eps`:f64/opt `group` `wadd`:f64 `dtype` | `h`, `fn`w, `scale`w, `base`w, `gain`w → `x` (scratch for projection partials; not populated with collapsed `x`), `post`, `comb`, `q`, `q_scale`, `out_bf16`? |
 | `mhc_pre_partial` | `M`(range) `n` `hc` `chunk` `first` `chunks` `dtype` | `h`, `fn`w → `part` |
 | `mhc_pre_finish` | `M`(range) `n` `hc` `iterations` `eps`:f64 `hc_eps`:f64 `chunk` `eps_outside`/opt `dtype` | `part`, `h`, `scale`w, `base`w → `x`, `post`, `comb` |
 | `mhc_post` | `M`(range) `n` `hc` `dtype` | `x`, `h`, `post`, `comb` → `out` |
@@ -39,7 +39,13 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `hc_read` | `M`(range) `n` `hc` `lowrank` `eps`:f64 `dtype` `wadd`:f64/opt `inject`/opt `group`/opt `rotate`/opt `mix`/opt | `h`, `w`w, `mix_down`w, `mix_up`w, `inject_w`w? → `x`, `inj`?, `q`?, `scale`?, `rq`?, `rscale`? |
 | `hc_write` | `M`(range) `n` `hc` `dtype` | `y`, `inj`, `h`:inout |
 | `hc_write_read` | `M`(range) `n` `hc` `lowrank` `eps`:f64 `dtype` `wadd`:f64/opt `inject`/opt `group`/opt `rotate`/opt `mix`/opt | `h`:inout, `w`w, `mix_down`w, `mix_up`w, `inject_w`w?, `x`:inout, `inj`?, `q`?, `scale`?, `rq`?, `rscale`?, `inj_prev` (device-only: previous `hc_write` fused ahead of `hc_read`) |
-| `hc_project` | `M`(range) `n` `hc` `scale`:f64 `dtype` | `h`:inout, `v`, `on` |
+| `hc_project` | `M`(range) `n` `hc` `vsep`/opt `scale`:f64 `dtype` | `h`:inout, `v`, `on` |
+| `hc_cast_route` | `M`(range) `n` `hc` `n_routes` `max_slots` `min_margin`:f64 `dtype` `ood_rank`/opt `ood_max_dist`:f64/opt `ood_norm`/opt | `h`, `rtbl`, `on` → `seq_route`, `ood_basis`?, `ood_inv_std`?, `trace_out`? |
+| `hc_cast_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `scale`:f64 `dtype` | `h`:inout, `v`, `on`, `seq_route`, `rmap`, `ecfg`? |
+| `hc_token_gate_eval` | `M`(range) `n` `hc` `n_gates` `dtype` `eval_mask`/opt `raw_mode`/opt | `h`, `gtbl`, `gcfg`, `on` → `row_gates` |
+| `hc_token_gate_pid` | `M`(range) `n_gates` `max_slots` `pid_hist` `eval_mask`/opt | `row_gates`:inout, `pid_cfg`, `gcfg`, `on`, `cu_seqlens`, `num_accepted`?, `pid_state`:inout |
+| `hc_token_gate_add` | `M`(range) `n` `hc` `n_gates` `scale`:f64 `dtype` `gate_mask`/opt | `h`:inout, `v`, `row_gates`, `gsteer`? |
+| `hc_cast_tgate_add` | `M`(range) `n` `hc` `n_routes` `n_experts` `max_slots` `n_gates` `scale`:f64 `tscale`:f64 `dtype` `gate_mask`/opt | `h`:inout, `v`, `on`, `seq_route`, `rmap`, `tv`, `row_gates`, `ecfg`?, `gsteer`? |
 | `raon_mhc_route` | `M`(range) `n` `streams` `dtype` `eps`:f64 `post_factor`:f64 | `stream`, `fn`w, `scale`w, `base`w → `h_pre`, `h_post`, `h_res` (fused selector: fn rows phi_pre\|phi_post\|phi_z, scale (a_pre, a_post, a_z, eta), base b_pre\|b_post\|b_z; GEMM in model dtype rounded before its RMS scale; f32 gates and Helmert chart coefficients) |
 | `raon_mhc_agg` | `M`(range) `n` `streams` `dtype` | `stream`, `h_pre` → `y` (gate-weighted sum of the streams, one rounding) |
 | `raon_mhc_mix` | `M`(range) `n` `streams` `dtype` | `stream`, `branch`, `h_post`, `h_res` → `out` (`h_res @ stream + h_post ⊗ branch`, one rounding) |
@@ -76,6 +82,7 @@ Pointwise activations, residual/hyper-connection adds, norms, RoPE variants and 
 | `seg_sinusoid` | `M`(range) `n` `period` `max_timescale`:f64/opt `cu_div`/opt `dtype` | `cu_seqlens` → `y` |
 | `gelu` / `silu` | `M`(range) `n` `dtype` | `x` → `y` |
 | `gelu_quick` | `M`(range) `n` `dtype` | `x` → `y` |
+| `add_scaled` | `M`(range) `n` `alpha`:f64 `dtype` | `a`, `b` → `y` |
 | `cast` | `M`(range) `n` `from` `to` | `x` → `y` |
 | `softmax` | `M`(range) `n` `dtype` | `x` → `y` |
 | `sigmoid` | `M`(range) `n` `dtype` | `x` → `y` |
@@ -217,6 +224,13 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `chan_affine` | `M`(range) `n` `mul` `add` `mode` `dtype` `round`/opt | `x` → `y` |
 | `conv2d_nhwc` | `M`(range) `cin` `cout` `k` `stride` `pad` `up` `dtype` | `x`, `w`w, `b`w → `y` |
 | `im2col_nhwc` | `M`(range) `cin` `k` `stride` `pad` `up` `dtype` | `x` → `y` |
+| `pixel_unshuffle` | `M`(range) `C` `r` `dtype` | `x` → `y` |
+| `pixel_shuffle` | `M`(range) `C` `r` `dtype` | `x`, `res`? → `y` |
+| `conv2d_dw` | `M`(range) `n` `width` `k` `act` `dtype` | `x`, `w`w, `b`w?, `g`? → `y` (depthwise k x k over row-held pixels, then act and gate) |
+| `attn_swin` | `M`(range) `head_dim` `n_head` `width` `win_h` `win_w` `shift_h` `shift_w` `scale`:f64 `dtype` | `q`, `k`, `v`, `bias`w → `out` (shifted-window attention, position-bias table, Swin masks) |
+| `attn_xca_map` | `M`(range) `head_dim` `n_head` `dtype` | `q`, `k`, `temp`w → `A` (channel attention's map, f32) |
+| `attn_xca_apply` | `M`(range) `head_dim` `n_head` `dtype` | `A`, `v` → `out` |
+| `gate_mix` | `M`(range) `n` `dtype` | `a`, `gc`, `b`, `gr` → `y` (a gc[col] + b gr[row]) |
 | `l2norm_chan` | `M`(range) `n` `act` `dtype` `round_length`/opt | `x`, `gamma`w → `y` |
 | `d2s_add` | `M`(range) `cin` `cout` `ft` `dtype` | `x`, `y`:inout |
 | `s2d_avg_add` | `M`(range) `cin` `cout` `ft` `dtype` | `x`, `y`:inout |
@@ -465,6 +479,7 @@ Block-key indexing, top-k block selection and sparse attention passes (see `docs
 | `kv_resolve` | `M`(range) `blocks` `slots` `sel_pitch` `block_bytes` | `sel`:inout, `nsel`, `res`:inout, `slot_block`:inout, `slot_state`:inout, `ctl`:inout, `host`, `kv_cache`:inout |
 | `qsa_tail_store` | `M`(range) `n` `ratio` `ring` `seqs` `dtype` | `k`, `pos`, `cu`, `state`:inout, `sidx` |
 | `qsa_work` | `M`(range) `n` `ratio` `ring` `seqs` `work` `dtype` | `k`, `pos`, `cu`, `state`, `sidx`, `bt`, `rope`? → `stage`, `page`, `bpos`, `nc` |
+| `qsa_work_bkey_tail` | `M`(range) `n` `ratio` `ring` `seqs` `work` `rotary_dim` `eps`:f64 `theta`:f64 `scale`:f64/opt `wadd`:f64/opt `dtype` `mode`/opt `sections`/opt `yarn_factor`:f64/opt `yarn_low`:f64/opt `yarn_high`:f64/opt `yarn_magnitude`:f64/opt | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `w`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout |
 | `vha_postmix` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `u`w, `v`w → `out` |
 | `vha_postmix_partial` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `u`w → `part` |
 | `vha_postmix_finish` | `M`(range) `heads` `head_dim` `rank` `dtype` | `x`, `v`w, `part` → `out` |
@@ -482,6 +497,8 @@ MTP, DFlash2, DSpark, LiliCorr and maximal-coupling (`plugin/spechub`) speculati
 | `dflash_select` | `M` `steps` `top_k` `rank` `n_vocab` `anchor_stride`/opt `dtype` | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w → `tokens` |
 | `dflash_tree` | `M` `steps` `top_k` `rank` `n_vocab` `anchor_stride`/opt `nodes` `temp`:f64/opt `dtype` | `cand`, `unary`, `hp`?, `anchor`, `pred`w, `succ`w → `tokens`, `parents` |
 | `dflash_conv` | `T` `hidden_size` `taps` `group_size` `NG` `block_size` `dtype` | `x`, `delta`, `base`w → `out` |
+| `dflash_conv_had_quant_i8g` | `T`(range) `hidden_size` `taps` `group_size` `NG` `block_size` `group` `dtype` | `x`, `delta`, `base`w → `q`, `scale` |
+| `dflash_conv_add_rmsnorm` | `T`(range) `hidden_size` `taps` `group_size` `NG` `block_size` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `src`, `delta`, `base`w, `x`:inout, `w`w → `y` |
 | `add_rmsnorm` | `M`(range) `n` `eps`:f64 `dtype` `wadd`:f64/opt `mult`:f64/opt | `x`:inout, `a`, `w`w → `y` |
 | `lili_cand` | `M`(range) `k` `world` `steps` `n` `dtype` `eps`:f64/opt `row_k`/opt | `stats`, `pas`, `ln_w`w, `ln_b`w, `up_w`w, `up_b`w, `slot`w, `rank`w → `cand`, `feat`, `base` |
 | `lili_attn` | `M`(range) `steps` `k` `n_head` `head_dim` `dtype` `scale`:f64/opt | `qkv`, `rel`w, `same`w → `out` |
@@ -497,6 +514,40 @@ MTP, DFlash2, DSpark, LiliCorr and maximal-coupling (`plugin/spechub`) speculati
 | `attn_res_mix3` | `M`(range) `n` `n_state` `eps`:f64 `dtype` | `states`?, `cur`, `q0`w, `q1`w, `q2`w → `y0`, `y1`, `y2`, `w0`w?, `w1`w?, `w2`w? |
 | `attn_res_mix4` | `M`(range) `n` `n_state` `eps`:f64 `dtype` | `states`?, `cur`, `q0`w, `q1`w, `q2`w, `q3`w → `y0`, `y1`, `y2`, `y3` |
 | `mtp_enter` | `M`(range) `n` `hc` `eps`:f64 `dtype` `wadd`:f64/opt `ngroup`/opt `fc`/opt | `h`, `e`, `w_h`w, `w_e`w, `fc_h`w, `fc_e`w → `x` |
+
+## Hy4-Flash
+
+Independent hyper-connections, absorbed and dense sink attention, compressed gated indexer, Engram hash/norm/gate, Dragonfly-2 draft page selection, and scale-factor position grid resampling.
+
+| op | params | operands |
+|---|---|---|
+| `attn_kv_sink` | `M`(range) `N` `heads` `head_dim` `window` `scale`:f64 `dtype` | `q`, `k`, `v`, `cu_q`, `cu_k`, `sinks`w → `out` |
+| `dfly_sel` | `M`(range) `blocks_in` `blocks` `ratio` `seqs` | `sel`, `nsel`, `src`, `bt`, `pos`, `cu` → `out`, `len`, `count`? |
+| `dsa_query_i8` | `M`(range) `n` `dtype` | `x` → `q`, `scale` |
+| `engram_gate` | `M`(range) `n` `hc` `eps`:f64 `dtype` | `key`, `val`, `mask`, `w_key`w, `w_query`w, `w_val`w, `w_branch`w, `h`:inout |
+| `engram_gate_ihc_attn` | `M`(range) `n` `hc` `rows` `engram_eps`:f64 `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64 `post_mag`:f64/opt `dtype` `group`/opt | `key`, `val`, `mask`, `w_key`w, `w_query`w, `w_val`w, `w_branch`w, `h`:inout, `fn`w, `scale`w, `base`w, `w_next`w → `xn`, `post`?, `x`?, `xq`?, `xs`? |
+| `engram_ids` | `M`(range) `heads` `ngram` `pad` `map_size` `image`/opt `video`/opt `advance`/opt | `tok`, `state`:inout, `cu`, `pos`, `token_map`w, `mult`w, `vocab_sizes`w, `offsets`w, `num_accepted`?, `cache_idx`? → `ids`, `mask`, `ahead_ids`? |
+| `engram_ids_multi` | `M`(range) `heads` `ngram` `pad` `map_size` `n_layers` `image`/opt `video`/opt `advance`/opt | `tok`, `state`:inout, `cu`, `pos`, `token_map`wt, `mult`wt, `vocab_sizes`wt, `offsets`wt, `num_accepted`?, `cache_idx`? → `ids`, `mask`, `ahead_ids`? |
+| `engram_norm` | `M`(range) `heads` `n` `eps`:f64 `dtype` | `e`, `gain`w → `y` |
+| `gate_mul` | `M`(range) `n` `dtype` | `a`, `g` → `y` |
+| `grid_embed_sf` | `M`(range) `n` `side` `dtype` `offset`:f64/opt | `x`:inout, `table`w, `coord` |
+| `idx_pool_gated` | `M`(range) `n` `ratio` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` | `k`, `wv`w, `wg`w, `ape`w, `gain`w, `pos`, `page`?, `cache`:inout? → `out`? |
+| `idx_pool_gated_fp8` | `M`(range) `n` `ratio` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` | `k`, `wv`w, `wg`w, `ape`w, `gain`w, `pos`, `page`?, `cache`:inout? → `q`?, `scale`? |
+| `idx_pool_gated_i8` | `M`(range) `n` `ratio` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` | `k`, `wv`w, `wg`w, `ape`w, `gain`w, `pos`, `page`?, `cache`:inout? → `q`?, `scale`? |
+| `idx_score` | `M`(range) `n` `heads` `blocks` `seqs` `dtype` | `q`, `gate`, `k`, `bt`, `cu`, `nc` → `score` |
+| `ihc_post` | `M`(range) `n` `hc` `dtype` | `y`, `post`, `h`:inout |
+| `ihc_pre` | `M`(range) `n` `hc` `rows` `eps`:f64 `hc_eps`:f64 `post_mag`:f64/opt `dtype` | `h`, `fn`w, `scale`w, `base`w → `x`, `post`? |
+| `mla_attn_paged_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `block_size` `window` `scale`:f64 `dtype` `stable`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt `kv_dtype`/opt `kv_rot`/opt | `q`, `q_rope`, `kv`, `block_table`, `seqused`, `cu_seqlens`, `sinks`w → `out`, `rope_pos`? |
+| `mla_attn_sel_sink` | `M`(range) `heads` `latent_dim` `rope_dim` `blocks` `block_size` `scale`:f64 `dtype` `stable`/opt `rope_theta`:f64/opt `rope_scale`:f64/opt `rope_mode`/opt `rope_sections`/opt `kv_dtype`/opt `kv_rot`/opt | `q`, `q_rope`, `kv`, `bt`, `length`, `sinks`w → `out`, `rope_pos`? |
+| `mla_expand_gate` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `dtype` `kv_rot`/opt | `x`, `w`w, `g` → `y` |
+| `mla_expand_gate_had_quant_i8g` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `group` `dtype` | `x`, `w`w, `g` → `q`, `scale`, `out_bf16`? |
+| `mla_kv_split` | `M`(range) `heads` `k_dim` `v_dim` `rope_dim` `dtype` | `kvb`, `k_rope` → `k`, `v` |
+| `mla_project_kv` | `M`(range) `heads` `k_dim` `v_dim` `latent_dim` `mode` `dtype` `kv_rot`/opt | `a`, `b`w → `y` |
+| `qsa_norm_work_pool_tail` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt `key_eps`:f64 | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout?, `key_gain`w |
+| `qsa_norm_work_pool_tail_fp8` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt `key_eps`:f64 | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout?, `key_gain`w |
+| `qsa_norm_work_pool_tail_i8` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt `key_eps`:f64 | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout?, `key_gain`w |
+| `qsa_work_pool_tail` | `M`(range) `n` `ratio` `ring` `seqs` `rotary_dim` `eps`:f64 `theta`:f64 `mode` `sections`/opt `block_size`/opt `dtype` `work`/opt | `k`, `pos`, `cu`, `state`:inout, `sidx`, `bt`, `wv`w, `wg`w, `ape`w, `gain`w, `rope`? → `page`, `bpos`, `nc`, `cache`:inout? |
+| `rmsnorm_ihc_junction` | `M`(range) `n` `hc` `rows` `eps`:f64 `ihc_eps`:f64/opt `hc_eps`:f64/opt `post_mag`:f64/opt `tail`/opt `dtype` `group`/opt | `a`:inout, `b`?, `w_post`w, `post`:inout, `h`:inout, `fn`w?, `scale`w?, `base`w?, `w_next`w? → `xn`?, `y`?, `x`?, `xq`?, `xs`? |
 
 ## Adding an Op
 

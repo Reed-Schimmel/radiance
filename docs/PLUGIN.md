@@ -17,7 +17,8 @@ name. `ctest -L oot` (`tests/oot_plugins.sh`) rebuilds them out of tree against 
 same result.
 
 §1-§9 cover kernel libraries, §10 a library for a new card, §11 and §12 architectures and
-quantisers, and §13 building, installing and the search path.
+quantisers, §13 building, installing and the search path, and §14 options an operator can set on
+any kind of plugin.
 
 ---
 
@@ -447,6 +448,16 @@ as `qwen35_fp8`'s `w8a8_fwht128` claims do), and imports keep their plugin.
   language is forced and named, and where the transcript starts in the reply. That is all
   `/v1/audio/transcriptions` knows about a model, so a new speech model is a plugin, not a server
   change. Like `rad_arch_chat_format`, the struct grows only at its end, behind its `struct_size`.
+- **Weights the checkpoint lacks.** An architecture can declare weights its release does not hold,
+  such as an adapter trained later. They ship as a weight sidecar of additions rather than a
+  rewritten container: `rad-sidecar model.rad -o extra.rad --add extra.safetensors` writes each
+  plain bf16 / f16 / f32 tensor under its own name (`blk.N.` names on layer N), and the model's
+  `weight-sidecar:` serves it (`docs/TOOLS.md`). Declare them like any other weight: a name is
+  looked up in the sidecar first, then the container, and the declared shape must match. Probe
+  with `rad_weight_encoding`, which answers `RAD_E_NOTFOUND` when neither file holds the name, to
+  serve without them or to say what is missing. An addition is never an expert's entry. A sidecar
+  of additions alone is not bound to the container it was written from, so it can serve every
+  container of the model with the same architecture id; one that also replaces entries is bound.
 
 ---
 
@@ -535,3 +546,46 @@ matching nothing is warned about by name. Separate entries with commas or colons
 `$RADIANCE_KERNELS` follow this one rule, and an empty `$RADIANCE_KERNELS` counts as unset. A kernel library the list does not
 name is not loaded, so name every library you want, including the host library (`libavx`) and the
 reference (`libref`). With no list every library found loads, a reference library (§1) last.
+
+---
+
+## 14. Plugin options
+
+A plugin that wants a setting from the operator declares it, and the operator sets it in
+`radiance.yaml` under `plugin-options:` (docs/GUIDE.md): no flag, no environment variable, one
+visible answer per model. Any kind of plugin may; export both functions or neither:
+
+```c
+#include "rad_abi.h"
+
+static const char* const kVerify[] = { "auto", "on", "off" };
+static const RadOptionSpec kOptions[] = {
+    { "int8-verify", RAD_OPT_ENUM, "auto", kVerify, 3, "run the int8 verify pass: auto picks by model" },
+    { "block-rows",  RAD_OPT_INT,  "64",   NULL,    0, "rows per block" },
+};
+int                  rad_plugin_option_count(void) { return 2; }
+const RadOptionSpec* rad_plugin_option_at(int i)   { return i >= 0 && i < 2 ? &kOptions[i] : NULL; }
+```
+
+A key is lower case letters, digits and `-`. `type` is `RAD_OPT_BOOL` (`true`/`false`), `RAD_OPT_INT`,
+`RAD_OPT_FLOAT`, `RAD_OPT_ENUM` (`values` lists the allowed text) or `RAD_OPT_STRING`; `deflt` is the
+value as the file would spell it and must be a valid value, or the loader refuses the plugin. The
+plugin's name in the file is its `RadPluginInfo::name`. `rad-info --plugins` prints the table.
+
+Values arrive resolved (the model's, else the server-wide one, else `deflt`) and typed, for every
+declared option, so the code does not repeat the defaults:
+
+- **an architecture plugin** reads `meta->options` / `meta->n_options` in `rad_arch_probe`,
+  `rad_arch_declare` and the other hooks that take the `RadModelMeta`:
+  `rad_param_geti(meta->options, meta->n_options, "block-rows", 64)` (`rad_plugin.h`; bool is an
+  int 0 or 1, float is read with `rad_param_getf`, enum and string with `rad_param_gets`);
+- **a kernel plugin** gets them in `init`, beside the geometry, with the key prefixed by
+  `RAD_OPTION_PARAM_PREFIX`: `rad_param_gets(p, n_p, "option.int8-verify", "auto")`. An engine
+  initialises each of its kernel instances with its own model's values; keep what you read in the
+  instance, not in a global, since one process may serve two models that differ. A tool that runs
+  no model (`rad-kbench`, `rad-tune`) delivers the defaults.
+- **a quantiser plugin** may declare options (`rad-info --plugins` lists them and `--check` validates
+  them), but this ABI delivers them to no quantiser entry point yet.
+
+A setting that changes what the model computes should be an option, not an environment variable,
+and the plugin should say what it did with `auto` when it logs.

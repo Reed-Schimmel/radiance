@@ -23,7 +23,8 @@ struct RadModelMeta;
 
 namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
-                struct ShapeRequest; struct ShapeGenInfo; }
+                struct ShapeRequest; struct ShapeGenInfo;
+                struct FilterRequest; struct FilterInfo; }
 namespace mm { struct Frame; struct Item; }
 namespace server {
 
@@ -459,6 +460,15 @@ public:
     virtual std::unique_ptr<IReplyReader> open() const = 0;
 };
 
+/* Compiled-grammar program cache telemetry. */
+struct GrammarCacheStats {
+    uint64_t hits      = 0;
+    uint64_t misses    = 0;
+    uint64_t evictions = 0;
+    size_t   entries   = 0;
+    size_t   bytes     = 0;
+};
+
 /* JSON-schema -> GBNF (spec §13). Errors are values: RAD_OK, or negative with `err` naming the
  * part of the schema that could not be compiled. */
 class IGrammarCompiler {
@@ -474,6 +484,9 @@ public:
      * 400 naming why. */
     virtual int compile(const std::string& gbnf, std::shared_ptr<const GbnfProgram>* out,
                         std::string& err) const = 0;
+
+    /* Snapshot of compiled-grammar LRU cache stats for this compiler's vocabulary. */
+    virtual GrammarCacheStats cache_stats() const { return {}; }
 };
 
 /* ================================================================== optional backends */
@@ -668,6 +681,9 @@ struct ImageGenInfo {
     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
     /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
     uint32_t cond_opts = 0;
+
+    /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
+    int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
 };
 
 class IImageGen {
@@ -792,6 +808,19 @@ public:
     virtual const gen::ShapeGenInfo& info() const = 0;
     /* Queue a request; refused at once, with `why`, when it can never run. */
     virtual int submit(std::unique_ptr<gen::ShapeRequest> r, std::string* why) = 0;
+    virtual int64_t queued() const = 0;
+    virtual int64_t running() const = 0;
+};
+
+/* The image filter (core/gen/filter_driver.h), for a model that turns a picture into a larger
+ * one: its scale and tiling (gen::FilterInfo) and its request queue. The server decodes the
+ * picture, queues it, and encodes the picture the ticket hands back. */
+class IImageFilter {
+public:
+    virtual ~IImageFilter() = default;
+    virtual const gen::FilterInfo& info() const = 0;
+    /* Queue a request; refused at once, with `why`, when it can never run. */
+    virtual int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) = 0;
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
 };

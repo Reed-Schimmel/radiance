@@ -122,6 +122,18 @@ __device__ __forceinline__ float bf16w_hi(uint32_t w) { return __uint_as_float(w
 typedef __attribute__((address_space(1))) const uint16_t* r3dh_gu16;
 __device__ __forceinline__ uint32_t ldg_u16(const uint16_t* p) { return *(r3dh_gu16)p; }
 
+// Load through the global address space (global_load_*, not flat_load_*): libhalo's halo_ldg, for
+// the sources ported from it (r3dh_hc_read.hip, r3dh_mtp_enter.hip). The pointer must address
+// global memory; host emulation dereferences it normally.
+template <class T>
+__device__ __forceinline__ T r3dh_ldg(const T* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return *(__attribute__((address_space(1))) const T*)p;
+#else
+    return *p;
+#endif
+}
+
 // `lane ^ N` without the LDS pipe. `__shfl_xor` lowers to `ds_bpermute_b32` plus `s_wait_dscnt`,
 // an LDS round trip that dominates a dependency chain (e.g. a dot product closed in a token loop).
 // gfx10+ DPP16 has ROW_XMASK (0x160 | N), so for N < 16 the partner read is a modifier on the

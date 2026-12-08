@@ -290,9 +290,12 @@ struct Dflash2 {
     rad_weight w_fcp[MAX_LAYERS] = {}, w_fcb[MAX_LAYERS] = {};
 
     /* context-pass ops */
-    rad_op op_cfc = 0, op_cnorm = 0, op_crope = 0, op_cstore = 0;
+    rad_op op_cfc = 0, op_cnorm = 0, op_cnorm_q = 0, op_crope = 0, op_cstore = 0;
     rad_op op_cgath = 0;   /* the split fc's all-gather */
     rad_op op_ck[MAX_LAYERS] = {}, op_cv[MAX_LAYERS] = {}, op_cknorm[MAX_LAYERS] = {};
+    /* Plain rotated int8 (i8a8h, group 128) projections in one K-parallel launch at M <= 16. */
+    rad_op op_ckv_multi[MAX_LAYERS] = {};
+    static constexpr int64_t kMultiMaxM = 16;
     /* The k norm, the k rotary and the cache store as one launch a layer (qkv_norm_rope_kv_store
      * with n_head 0 and v_norm 0), issued in place of those three where it resolves. */
     rad_op op_cqkr[MAX_LAYERS] = {};
@@ -309,6 +312,7 @@ struct Dflash2 {
     rad_op op_anorm[MAX_LAYERS] = {}, op_fnorm[MAX_LAYERS] = {};
     rad_op op_acoef[MAX_LAYERS] = {}, op_fcoef[MAX_LAYERS] = {};
     rad_op op_qp[MAX_LAYERS] = {}, op_kp[MAX_LAYERS] = {}, op_vp[MAX_LAYERS] = {};
+    rad_op op_qkv_multi[MAX_LAYERS] = {};
     rad_op op_op[MAX_LAYERS] = {};
     rad_op op_qn[MAX_LAYERS] = {}, op_kn[MAX_LAYERS] = {};
     /* The q and k norms, both rotaries and the cache store as one launch a layer
@@ -332,6 +336,14 @@ struct Dflash2 {
      * op_aan[i] after layer i-1's feed-forward (layer i's attention norm, i >= 1), op_afinal after
      * the last layer's (the final norm). All or none. */
     rad_op op_afn[MAX_LAYERS] = {}, op_aan[MAX_LAYERS] = {}, op_afinal = 0;
+    /* Fused DFlash2 prepare conv + FWHT128 + i8g quantisation (dflash_conv_had_quant_i8g) and
+     * finish conv + residual add + RMSNorm (dflash_conv_add_rmsnorm), for both full and short
+     * blocks. Probed optionally via RAD_OP_OPT, all or none per group; unfused ops stay declared
+     * beside them. */
+    rad_op op_aconv_q[MAX_LAYERS] = {}, op_fconv_q[MAX_LAYERS] = {};
+    rad_op op_aconv_q_lo[MAX_LAYERS] = {}, op_fconv_q_lo[MAX_LAYERS] = {};
+    rad_op op_aconv_an[MAX_LAYERS] = {}, op_fconv_an[MAX_LAYERS] = {}, op_fconv_final = 0;
+    rad_op op_aconv_an_lo[MAX_LAYERS] = {}, op_fconv_an_lo[MAX_LAYERS] = {}, op_fconv_final_lo = 0;
     /* The reads beside the query pass's all-reduces (cfg.prefetch), each the GEMMs that follow
      * in their order: beside the attention's, the feed-forward's coefficient projection, then
      * gate_up; beside the feed-forward's, the next layer's attention coefficient projection, then
@@ -658,12 +670,57 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     } else {
         op_cfc = w_fc.gemm(b, crows, g.n_embd, cfg.n_taps * g.n_embd, {w.srcq, w.srcs}, {w.c});
     }
-    op_cnorm = dflash_decl_rmsnorm(b, g, crows, g.n_embd, g.wadd, g.dtype, w_hnorm, w.c, w.c);
-    op_qc    = dflash_decl_quant(b, qop, crows, g.n_embd, qgr, g.dtype, w.c, w.cq, w.cs);
+    /* Fuse context hidden_norm and activation quantisation into one launch where served
+     * (rmsnorm_had_quant_i8g for rotated int8, rmsnorm_quant_fp8 for fp8/MXFP4 with wadd == 0).
+     * w.c is unread past this point, so out_bf16 is omitted. */
+    {
+        const char* const cnop = cfg.act_i8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8";
+        const bool group_ok = cfg.act_i8
+            ? ((qgr == 128 || qgr == 256) && (g.n_embd % qgr) == 0)
+            : (qgr == RAD_SCALE_GROUP && (g.n_embd % qgr) == 0);
+        if (!std::strcmp(g.dtype, "bf16") && group_ok && (cfg.act_i8 || g.wadd == 0.0f) &&
+            rad_op_declared(b, cnop)) {
+            const rad_op h = RAD_OP_OPT(
+                b, cnop,
+                RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("n", g.n_embd),
+                           RAD_F64("eps", g.eps), RAD_INT("group", qgr),
+                           RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
+                RAD_WEIGHTS(w_hnorm));
+            if (h && rad_op_resolved(b, h)) op_cnorm_q = rw(b, h, {w.c}, {w.cq, w.cs});
+        }
+    }
+    if (!op_cnorm_q) {
+        op_cnorm = dflash_decl_rmsnorm(b, g, crows, g.n_embd, g.wadd, g.dtype, w_hnorm, w.c, w.c);
+        op_qc    = dflash_decl_quant(b, qop, crows, g.n_embd, qgr, g.dtype, w.c, w.cq, w.cs);
+    }
+    const bool multi_ok = cfg.act_i8 && cfg.act_g8 == RAD_SCALE_GROUP &&
+                          (g.n_embd % RAD_SCALE_GROUP) == 0 && (kvd % 16) == 0 &&
+                          rad_op_declared(b, "gemm_nt_q_multi");
+    auto is_plain_i8h = [&](const char* wn) -> bool {
+        RadEncoding enc{};
+        return weight_enc(b, wn, &enc) && lora_plain_view_enc(enc);
+    };
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
         op_ck[i]     = w_k[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.ck});
         op_cv[i]     = w_v[i].gemm(b, crows, kvd, g.n_embd, {w.cq, w.cs}, {w.cv});
+        if (multi_ok && w_k[i].w8h && w_v[i].w8h &&
+            w_k[i].g8 == RAD_SCALE_GROUP && w_v[i].g8 == RAD_SCALE_GROUP &&
+            !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.k_proj.weight", ck, i)) &&
+            !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.v_proj.weight", ck, i)) &&
+            is_plain_i8h(nm.f("dflash.blk.%d.attn_k.weight", i)) &&
+            is_plain_i8h(nm.f("dflash.blk.%d.attn_v.weight", i))) {
+            const int64_t chi = crows < kMultiMaxM ? crows : kMultiMaxM;
+            const rad_op hm = RAD_OP_OPT(
+                b, "gemm_nt_q_multi",
+                RAD_PARAMS(RAD_RANGE("M", 1, chi), RAD_INT("K", g.n_embd),
+                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
+                           RAD_INT("N0", kvd), RAD_INT("N1", kvd),
+                           RAD_INT("src0", 0), RAD_INT("src1", 0)),
+                RAD_WEIGHTS(w_k[i].w, w_k[i].s, w_v[i].w, w_v[i].s));
+            if (hm && rad_op_resolved(b, hm))
+                op_ckv_multi[i] = rw(b, hm, {w.cq, w.cs}, {w.ck, w.cv});
+        }
         op_cknorm[i] = dflash_decl_rmsnorm(b, g, crows * g.n_head_kv, g.head_dim, g.wadd_qk,
                                            g.dtype, w_kn[i], w.ck, w.ck);
     }
@@ -677,8 +734,9 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_qh2 = dflash_decl_quant(b, qop, qrows, g.n_embd, qgr, g.dtype, w.h2,   w.h2q, w.h2s);
     op_qat = dflash_decl_quant(b, qop, qrows, qd,       qgr, g.dtype, w.attn, w.atq, w.ats);
     op_qff = dflash_decl_quant(b, qop, qrows, g.n_ff,   qgr, g.dtype, w.ffn,  w.ffq, w.ffs);
-    if (cfg.act_i8 && rad_op_declared(b, "gated_had_quant_i8g")) {
-        op_act_q = rw(b, RAD_OP(b, "gated_had_quant_i8g",
+    if (cfg.act_i8 && (qgr == 128 || qgr == 256) && !std::strcmp(g.dtype, "bf16") &&
+        g.n_ff % qgr == 0 && rad_op_declared(b, "gated_had_quant_i8g")) {
+        op_act_q = rw(b, RAD_OP_OPT(b, "gated_had_quant_i8g",
                            RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", g.n_ff),
                                       RAD_INT("group", qgr), RAD_STR("dtype", g.dtype),
                                       RAD_STR("act", "silu")),
@@ -697,6 +755,26 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
         op_qp[i] = w_q[i].gemm(b, qrows, qd,  g.n_embd, {w.h2q, w.h2s}, {w.q});
         op_kp[i] = w_k[i].gemm(b, qrows, kvd, g.n_embd, {w.h2q, w.h2s}, {w.k});
         op_vp[i] = w_v[i].gemm(b, qrows, kvd, g.n_embd, {w.h2q, w.h2s}, {w.v});
+        if (multi_ok && (qd % 16) == 0 && w_q[i].w8h && w_k[i].w8h && w_v[i].w8h &&
+            w_q[i].g8 == RAD_SCALE_GROUP && w_k[i].g8 == RAD_SCALE_GROUP &&
+            w_v[i].g8 == RAD_SCALE_GROUP &&
+            !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.q_proj.weight", ck, i)) &&
+            !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.k_proj.weight", ck, i)) &&
+            !rad_lora_source_targeted(b, nm.ckpt("%s.layers.%d.self_attn.v_proj.weight", ck, i)) &&
+            is_plain_i8h(nm.f("dflash.blk.%d.attn_q.weight", i)) &&
+            is_plain_i8h(nm.f("dflash.blk.%d.attn_k.weight", i)) &&
+            is_plain_i8h(nm.f("dflash.blk.%d.attn_v.weight", i))) {
+            const int64_t qhi = qrows < kMultiMaxM ? qrows : kMultiMaxM;
+            const rad_op hm = RAD_OP_OPT(
+                b, "gemm_nt_q_multi",
+                RAD_PARAMS(RAD_RANGE("M", 1, qhi), RAD_INT("K", g.n_embd),
+                           RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "i8a8h"),
+                           RAD_INT("N0", qd), RAD_INT("N1", kvd), RAD_INT("N2", kvd),
+                           RAD_INT("src0", 0), RAD_INT("src1", 0), RAD_INT("src2", 0)),
+                RAD_WEIGHTS(w_q[i].w, w_q[i].s, w_k[i].w, w_k[i].s, w_v[i].w, w_v[i].s));
+            if (hm && rad_op_resolved(b, hm))
+                op_qkv_multi[i] = rw(b, hm, {w.h2q, w.h2s}, {w.q, w.k, w.v});
+        }
         op_qn[i] = dflash_decl_rmsnorm(b, g, qrows * g.n_head, g.head_dim, g.wadd_qk, g.dtype,
                                        w_qn[i], w.q, w.q);
         op_kn[i] = dflash_decl_rmsnorm(b, g, qrows * g.n_head_kv, g.head_dim, g.wadd_qk, g.dtype,
@@ -773,20 +851,20 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * two rmsnorms, the two ropes and kv_store (docs/OPS.md), which stay declared beside it for
      * a library that does not. No YaRN (the fold takes none). */
     {
-        /* Only for a shape a library serves: an op declared for one that resolves to no device
-         * kernel is a hole that refuses startup (Program::device_holes), whether or not it is
-         * issued, so the block asks within libr4d's span for the fold (head_dim 256 to 512 in
-         * steps of 256, bf16 rows, either cache). Qwen3.8's DFlash2 drafter (head_dim 128) keeps
-         * the chain. */
+        /* Probe only shapes the fused kernel serves (head_dim 128, 256 or 512, bf16 rows, bf16
+         * or i8 KV cache) and use RAD_OP_OPT so libraries without a matching device kernel
+         * decline cleanly without recording fatal Program::device_holes(). */
+        const bool kv_ok = g.kv_dtype &&
+                           (!std::strcmp(g.kv_dtype, "bf16") || !std::strcmp(g.kv_dtype, "i8"));
         const bool fold_shape = (g.head_dim == 128 ||
                                  (g.head_dim >= 256 && g.head_dim <= 512 && g.head_dim % 256 == 0)) &&
-                                !std::strcmp(g.dtype, "bf16");
+                                !std::strcmp(g.dtype, "bf16") && kv_ok;
         if (fold_shape && g.yarn.factor == 0.0f &&
             rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const int64_t bsz = rad_kv_block_size(b, kv);
             for (int64_t l = 0; l < g.n_layer; ++l) {
                 const int i = (int)l;
-                op_qkr[i] = RAD_OP(b, "qkv_norm_rope_kv_store",
+                op_qkr[i] = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                                RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("head_dim", g.head_dim),
                                           RAD_INT("n_head", g.n_head),
                                           RAD_INT("n_head_kv", g.n_head_kv),
@@ -806,7 +884,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
              * `q_w` as k's norm, neither read), the context rows' slots. */
             for (int64_t l = 0; op_qkr[0] && l < g.n_layer; ++l) {
                 const int i = (int)l;
-                op_cqkr[i] = RAD_OP(b, "qkv_norm_rope_kv_store",
+                op_cqkr[i] = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                                 RAD_PARAMS(RAD_RANGE("M", 1, crows), RAD_INT("head_dim", g.head_dim),
                                            RAD_INT("n_head", 0), RAD_INT("n_head_kv", g.n_head_kv),
                                            RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),
@@ -878,6 +956,157 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
                                  RAD_STR("dtype", g.dtype)),
                       RAD_NOWEIGHTS),
                   {w.h}, {w.sel_h});
+    /* Fused DFlash2 conv junctions (dflash_conv_had_quant_i8g, dflash_conv_add_rmsnorm). Probed
+     * optionally via RAD_OP_OPT so non-RDNA4 backends fall back to unfused dflash_conv + op_qh2 /
+     * add_rmsnorm without recording device holes. */
+    {
+        const bool conv_common_ok =
+            !std::strcmp(g.dtype, "bf16") && (cfg.taps == 2 || cfg.taps == 4) &&
+            cfg.group > 0 && (cfg.group & (cfg.group - 1)) == 0 &&
+            (g.n_embd % cfg.group) == 0 &&
+            cfg.block > 0 && (cfg.block & (cfg.block - 1)) == 0 &&
+            (!block_lo || (block_lo > 0 && (block_lo & (block_lo - 1)) == 0));
+
+        if (conv_common_ok && cfg.act_i8 && cfg.group >= 4 && cfg.group <= 128 &&
+            (qgr == 128 || qgr == 256) && (g.n_embd % qgr) == 0 &&
+            rad_op_declared(b, "dflash_conv_had_quant_i8g")) {
+            auto decl_cq = [&](int64_t bsz, rad_weight base_w) -> rad_op {
+                const rad_op h = RAD_OP_OPT(b, "dflash_conv_had_quant_i8g",
+                                            RAD_PARAMS(RAD_RANGE("T", 1, qrows),
+                                                       RAD_INT("hidden_size", g.n_embd),
+                                                       RAD_INT("taps", cfg.taps),
+                                                       RAD_INT("group_size", cfg.group),
+                                                       RAD_INT("NG", NG),
+                                                       RAD_INT("block_size", bsz),
+                                                       RAD_INT("group", qgr),
+                                                       RAD_STR("dtype", g.dtype)),
+                                            RAD_WEIGHTS(base_w));
+                return h && rad_op_resolved(b, h)
+                    ? rw(b, h, {w.h, w.coef}, {w.h2q, w.h2s})
+                    : (rad_op)0;
+            };
+            bool all_q = true;
+            for (int64_t l = 0; all_q && l < g.n_layer; ++l) {
+                const int i = (int)l;
+                op_aconv_q[i] = decl_cq(cfg.block, w_acb[i]);
+                op_fconv_q[i] = decl_cq(cfg.block, w_fcb[i]);
+                all_q = op_aconv_q[i] && op_fconv_q[i];
+                if (all_q && block_lo) {
+                    op_aconv_q_lo[i] = decl_cq(block_lo, w_acb[i]);
+                    op_fconv_q_lo[i] = decl_cq(block_lo, w_fcb[i]);
+                    all_q = op_aconv_q_lo[i] && op_fconv_q_lo[i];
+                }
+            }
+            if (!all_q) {
+                for (int i = 0; i < MAX_LAYERS; ++i)
+                    op_aconv_q[i] = op_fconv_q[i] = op_aconv_q_lo[i] = op_fconv_q_lo[i] = 0;
+            }
+        }
+
+        if (conv_common_ok && cfg.group <= 256 && (g.n_embd % 32) == 0 &&
+            rad_op_declared(b, "dflash_conv_add_rmsnorm")) {
+            auto decl_can = [&](int64_t bsz, rad_weight base_w, rad_weight norm_w,
+                                double mult) -> rad_op {
+                const rad_op h = (mult != 1.0)
+                    ? RAD_OP_OPT(b, "dflash_conv_add_rmsnorm",
+                                 RAD_PARAMS(RAD_RANGE("T", 1, qrows),
+                                            RAD_INT("hidden_size", g.n_embd),
+                                            RAD_INT("taps", cfg.taps),
+                                            RAD_INT("group_size", cfg.group),
+                                            RAD_INT("NG", NG),
+                                            RAD_INT("block_size", bsz),
+                                            RAD_F64("eps", g.eps),
+                                            RAD_STR("dtype", g.dtype),
+                                            RAD_F64("wadd", g.wadd),
+                                            RAD_F64("mult", mult)),
+                                 RAD_WEIGHTS(base_w, norm_w))
+                    : RAD_OP_OPT(b, "dflash_conv_add_rmsnorm",
+                                 RAD_PARAMS(RAD_RANGE("T", 1, qrows),
+                                            RAD_INT("hidden_size", g.n_embd),
+                                            RAD_INT("taps", cfg.taps),
+                                            RAD_INT("group_size", cfg.group),
+                                            RAD_INT("NG", NG),
+                                            RAD_INT("block_size", bsz),
+                                            RAD_F64("eps", g.eps),
+                                            RAD_STR("dtype", g.dtype),
+                                            RAD_F64("wadd", g.wadd)),
+                                 RAD_WEIGHTS(base_w, norm_w));
+                return h && rad_op_resolved(b, h)
+                    ? rw(b, h, {w.h, w.coef, w.x}, {w.x, w.h2})
+                    : (rad_op)0;
+            };
+            bool all_an = true;
+            for (int64_t l = 0; all_an && l < g.n_layer; ++l) {
+                const int i = (int)l;
+                op_aconv_an[i] = decl_can(cfg.block, w_acb[i], w_fnorm[i], 1.0);
+                all_an = op_aconv_an[i] != 0;
+                if (all_an && l + 1 < g.n_layer) {
+                    op_fconv_an[i] = decl_can(cfg.block, w_fcb[i], w_anorm[i + 1], 1.0);
+                    all_an = op_fconv_an[i] != 0;
+                }
+                if (all_an && block_lo) {
+                    op_aconv_an_lo[i] = decl_can(block_lo, w_acb[i], w_fnorm[i], 1.0);
+                    all_an = op_aconv_an_lo[i] != 0;
+                    if (all_an && l + 1 < g.n_layer) {
+                        op_fconv_an_lo[i] = decl_can(block_lo, w_fcb[i], w_anorm[i + 1], 1.0);
+                        all_an = op_fconv_an_lo[i] != 0;
+                    }
+                }
+            }
+            if (all_an) {
+                op_fconv_final = decl_can(cfg.block, w_fcb[g.n_layer - 1], w_norm, cfg.omul);
+                all_an = op_fconv_final != 0;
+                if (all_an && block_lo) {
+                    op_fconv_final_lo = decl_can(block_lo, w_fcb[g.n_layer - 1], w_norm, cfg.omul);
+                    all_an = op_fconv_final_lo != 0;
+                }
+            }
+            if (all_an) {
+                /* Extend buffer liveness for w.h2 readers and w.attn across the last fused finish. */
+                for (int64_t l = 0; l < g.n_layer; ++l) {
+                    const int i = (int)l;
+                    if (l > 0 && rad_op_reads(b, op_acoef[i], &w.h2, 1) < 0) return RAD_E_INVAL;
+                    if (rad_op_reads(b, op_fcoef[i], &w.h2, 1) < 0) return RAD_E_INVAL;
+                    if (op_aconv_q[i]) {
+                        if (l > 0) {
+                            if (rad_op_reads(b, op_aconv_q[i], &w.h2, 1) < 0) return RAD_E_INVAL;
+                            if (block_lo && rad_op_reads(b, op_aconv_q_lo[i], &w.h2, 1) < 0)
+                                return RAD_E_INVAL;
+                        }
+                        if (rad_op_reads(b, op_fconv_q[i], &w.h2, 1) < 0) return RAD_E_INVAL;
+                        if (block_lo && rad_op_reads(b, op_fconv_q_lo[i], &w.h2, 1) < 0)
+                            return RAD_E_INVAL;
+                    } else {
+                        if (l > 0) {
+                            if (rad_op_reads(b, op_aconv[i], &w.h2, 1) < 0 ||
+                                rad_op_writes(b, op_aconv[i], &w.h, 1) < 0)
+                                return RAD_E_INVAL;
+                            if (block_lo &&
+                                (rad_op_reads(b, op_aconv_lo[i], &w.h2, 1) < 0 ||
+                                 rad_op_writes(b, op_aconv_lo[i], &w.h, 1) < 0))
+                                return RAD_E_INVAL;
+                        }
+                        if (rad_op_reads(b, op_fconv[i], &w.h2, 1) < 0 ||
+                            rad_op_writes(b, op_fconv[i], &w.h, 1) < 0)
+                            return RAD_E_INVAL;
+                        if (block_lo &&
+                            (rad_op_reads(b, op_fconv_lo[i], &w.h2, 1) < 0 ||
+                             rad_op_writes(b, op_fconv_lo[i], &w.h, 1) < 0))
+                            return RAD_E_INVAL;
+                    }
+                }
+                if (!op_aconv_q[0] && rad_op_reads(b, op_qh2, &w.h, 1) < 0) return RAD_E_INVAL;
+                if (rad_op_reads(b, op_gather, &w.h2, 1) < 0) return RAD_E_INVAL;
+                if (rad_op_reads(b, op_fconv_final, &w.attn, 1) < 0) return RAD_E_INVAL;
+                if (block_lo && rad_op_reads(b, op_fconv_final_lo, &w.attn, 1) < 0)
+                    return RAD_E_INVAL;
+            } else {
+                for (int i = 0; i < MAX_LAYERS; ++i)
+                    op_aconv_an[i] = op_fconv_an[i] = op_aconv_an_lo[i] = op_fconv_an_lo[i] = 0;
+                op_fconv_final = op_fconv_final_lo = 0;
+            }
+        }
+    }
     /* LiLiCorr's head is the plugin's (rad_block_lilicorr.h), over sel_h. */
     if (cfg.lili) return RAD_OK;
     /* The target's head writes f32 logits (logits_gemm); the copies write the activation dtype. */
@@ -1031,15 +1260,30 @@ inline void Dflash2::context(RadCtx* c, const RadBatch* batch) const {
         RAD_ISSUE_N(c, op_cfc, T, brows(w.srcq, T), brows(w.srcs, T), RAD_W(w_fc.w), RAD_W(w_fc.s),
                     brows(w.c, T), RAD_NONE, w_fc.bref());
     }
-    RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(w.c, T));
-    RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
+    if (op_cnorm_q) {
+        RAD_ISSUE_N(c, op_cnorm_q, T, brows(w.c, T), RAD_NONE, RAD_W(w_hnorm),
+                    brows(w.cq, T), brows(w.cs, T), RAD_NONE);
+    } else {
+        RAD_ISSUE_N(c, op_cnorm, T, brows(w.c, T), RAD_W(w_hnorm), brows(w.c, T));
+        RAD_ISSUE_N(c, op_qc, T, brows(w.c, T), brows(w.cq, T), brows(w.cs, T));
+    }
 
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
-        RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
-                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
-        RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
-                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
+        if (op_ckv_multi[i] && T <= kMultiMaxM) {
+            RAD_ISSUE_N(c, op_ckv_multi[i], T,
+                        brows(w.cq, T), brows(w.cs, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(w_k[i].w), RAD_W(w_k[i].s),
+                        RAD_W(w_v[i].w), RAD_W(w_v[i].s),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.ck, T), brows(w.cv, T), RAD_NONE, RAD_NONE, RAD_NONE);
+        } else {
+            RAD_ISSUE_N(c, op_ck[i], T, brows(w.cq, T), brows(w.cs, T),
+                        RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.ck, T), RAD_NONE, w_k[i].bref());
+            RAD_ISSUE_N(c, op_cv[i], T, brows(w.cq, T), brows(w.cs, T),
+                        RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.cv, T), RAD_NONE, w_v[i].bref());
+        }
         if (op_cqkr[i]) {
             RAD_ISSUE_N(c, op_cqkr[i], T, brows(w.ck, T), brows(w.ck, T), brows(w.cv, T),
                         praw(batch->positions, RAD_I32, T), RAD_W(w_kn[i]), RAD_W(w_kn[i]),
@@ -1075,8 +1319,13 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         rad_step_fail(c, "dflash2: a query pass staged at a block this drafter has no ops for");
         return;
     }
-    const rad_op* aconv = lo ? op_aconv_lo : op_aconv;
-    const rad_op* fconv = lo ? op_fconv_lo : op_fconv;
+    const rad_op* aconv    = lo ? op_aconv_lo       : op_aconv;
+    const rad_op* fconv    = lo ? op_fconv_lo       : op_fconv;
+    const rad_op* aconv_q  = lo ? op_aconv_q_lo     : op_aconv_q;
+    const rad_op* fconv_q  = lo ? op_fconv_q_lo     : op_fconv_q;
+    const rad_op* aconv_an = lo ? op_aconv_an_lo    : op_aconv_an;
+    const rad_op* fconv_an = lo ? op_fconv_an_lo    : op_fconv_an;
+    const rad_op  fconv_fn = lo ? op_fconv_final_lo : op_fconv_final;
 
     RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.x, T));
     if (op_embed_ar)
@@ -1096,22 +1345,45 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
         add_pending = false;
     };
 
+    rad_buf cur_h = w.h;
+    norm(op_anorm[0], op_aan[0], w_anorm[0]);
+
     for (int64_t l = 0; l < g.n_layer; ++l) {
         const int i = (int)l;
 
         /* ---- attention, wrapped in the two halves of one convolution */
-        norm(op_anorm[i], op_aan[i], w_anorm[i]);
-        RAD_ISSUE_N(c, op_acoef[i], T, brows(w.h, T), RAD_W(w_acp[i]), brows(w.coef, T));
-        RAD_ISSUE_N(c, aconv[i], T, brows(w.h, T), bcol(w.coef, 0, half, T),
-                    wrow_slice(w_acb[i], 0, 1, cfg.taps * g.n_embd), brows(w.h2, T));
-
-        RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
-        RAD_ISSUE_N(c, op_qp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T), RAD_NONE, w_q[i].bref());
-        RAD_ISSUE_N(c, op_kp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.k, T), RAD_NONE, w_k[i].bref());
-        RAD_ISSUE_N(c, op_vp[i], T, brows(w.h2q, T), brows(w.h2s, T),
-                    RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
+        if (l > 0 && add_pending) {
+            norm(op_anorm[i], op_aan[i], w_anorm[i]);
+            cur_h = w.h;
+        }
+        RAD_ISSUE_N(c, op_acoef[i], T, brows(cur_h, T), RAD_W(w_acp[i]), brows(w.coef, T));
+        if (aconv_q[i]) {
+            RAD_ISSUE_N(c, aconv_q[i], T, brows(cur_h, T), bcol(w.coef, 0, half, T),
+                        wrow_slice(w_acb[i], 0, 1, cfg.taps * g.n_embd),
+                        brows(w.h2q, T), brows(w.h2s, T));
+        } else {
+            const rad_buf conv_out = (cur_h == w.h) ? w.h2 : w.h;
+            RAD_ISSUE_N(c, aconv[i], T, brows(cur_h, T), bcol(w.coef, 0, half, T),
+                        wrow_slice(w_acb[i], 0, 1, cfg.taps * g.n_embd), brows(conv_out, T));
+            RAD_ISSUE_N(c, op_qh2, T, brows(conv_out, T), brows(w.h2q, T), brows(w.h2s, T));
+        }
+        if (op_qkv_multi[i] && T <= kMultiMaxM) {
+            RAD_ISSUE_N(c, op_qkv_multi[i], T,
+                        brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_W(w_q[i].w), RAD_W(w_q[i].s),
+                        RAD_W(w_k[i].w), RAD_W(w_k[i].s),
+                        RAD_W(w_v[i].w), RAD_W(w_v[i].s),
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
+                        brows(w.q, T), brows(w.k, T), brows(w.v, T), RAD_NONE, RAD_NONE);
+        } else {
+            RAD_ISSUE_N(c, op_qp[i], T, brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_W(w_q[i].w), RAD_W(w_q[i].s), brows(w.q, T), RAD_NONE, w_q[i].bref());
+            RAD_ISSUE_N(c, op_kp[i], T, brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_W(w_k[i].w), RAD_W(w_k[i].s), brows(w.k, T), RAD_NONE, w_k[i].bref());
+            RAD_ISSUE_N(c, op_vp[i], T, brows(w.h2q, T), brows(w.h2s, T),
+                        RAD_W(w_v[i].w), RAD_W(w_v[i].s), brows(w.v, T), RAD_NONE, w_v[i].bref());
+        }
         prefetch_beside(c, op_pfo[i], pfo_w[i], T);
         if (op_qkr[i]) {
             RAD_ISSUE_N(c, op_qkr[i], T, brows(w.q, T), brows(w.k, T), brows(w.v, T),
@@ -1150,16 +1422,31 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
          * replicated norm, so either order gives the same result; reducing first keeps x's
          * update agreed across ranks. */
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-        RAD_ISSUE_N(c, aconv[i], T, brows(w.h, T), bcol(w.coef, half, half, T),
-                    wrow_slice(w_acb[i], 1, 1, cfg.taps * g.n_embd), brows(w.h2, T));
-        add_pending = true;
+        if (aconv_an[i]) {
+            RAD_ISSUE_N(c, aconv_an[i], T, brows(w.h, T), bcol(w.coef, half, half, T),
+                        wrow_slice(w_acb[i], 1, 1, cfg.taps * g.n_embd),
+                        brows(w.x, T), RAD_W(w_fnorm[i]), brows(w.h2, T));
+            cur_h = w.h2;
+        } else {
+            RAD_ISSUE_N(c, aconv[i], T, brows(w.h, T), bcol(w.coef, half, half, T),
+                        wrow_slice(w_acb[i], 1, 1, cfg.taps * g.n_embd), brows(w.h2, T));
+            add_pending = true;
+            /* ---- the feed-forward, wrapped in the other convolution */
+            norm(op_fnorm[i], op_afn[i], w_fnorm[i]);
+            cur_h = w.h;
+        }
 
-        /* ---- the feed-forward, wrapped in the other convolution */
-        norm(op_fnorm[i], op_afn[i], w_fnorm[i]);
-        RAD_ISSUE_N(c, op_fcoef[i], T, brows(w.h, T), RAD_W(w_fcp[i]), brows(w.coef, T));
-        RAD_ISSUE_N(c, fconv[i], T, brows(w.h, T), bcol(w.coef, 0, half, T),
-                    wrow_slice(w_fcb[i], 0, 1, cfg.taps * g.n_embd), brows(w.h2, T));
-        RAD_ISSUE_N(c, op_qh2, T, brows(w.h2, T), brows(w.h2q, T), brows(w.h2s, T));
+        RAD_ISSUE_N(c, op_fcoef[i], T, brows(cur_h, T), RAD_W(w_fcp[i]), brows(w.coef, T));
+        if (fconv_q[i]) {
+            RAD_ISSUE_N(c, fconv_q[i], T, brows(cur_h, T), bcol(w.coef, 0, half, T),
+                        wrow_slice(w_fcb[i], 0, 1, cfg.taps * g.n_embd),
+                        brows(w.h2q, T), brows(w.h2s, T));
+        } else {
+            const rad_buf conv_out = (cur_h == w.h) ? w.h2 : w.h;
+            RAD_ISSUE_N(c, fconv[i], T, brows(cur_h, T), bcol(w.coef, 0, half, T),
+                        wrow_slice(w_fcb[i], 0, 1, cfg.taps * g.n_embd), brows(conv_out, T));
+            RAD_ISSUE_N(c, op_qh2, T, brows(conv_out, T), brows(w.h2q, T), brows(w.h2s, T));
+        }
         if (op_gug[i] && T <= gated_rows) {
             RAD_ISSUE_N(c, op_gug[i], T, brows(w.h2q, T), brows(w.h2s, T),
                         RAD_W(w_gu[i].w), RAD_W(w_gu[i].s), brows(w.ffq, T), brows(w.ffs, T),
@@ -1178,17 +1465,31 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_W(w_dn[i].w), RAD_W(w_dn[i].s), brows(w.h, T), RAD_NONE, w_dn[i].bref());
         for (int j = 0; j < 2; ++j) prefetch_beside(c, op_pff[i][j], pff_w[i][j], T);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h, T), RAD_NONE);
-        RAD_ISSUE_N(c, fconv[i], T, brows(w.h, T), bcol(w.coef, half, half, T),
-                    wrow_slice(w_fcb[i], 1, 1, cfg.taps * g.n_embd), brows(w.h2, T));
-        add_pending = true;
+        {
+            const rad_op     fin_op = (l + 1 < g.n_layer) ? fconv_an[i] : fconv_fn;
+            const rad_weight fin_wt = (l + 1 < g.n_layer) ? w_anorm[i + 1] : w_norm;
+            if (fin_op) {
+                RAD_ISSUE_N(c, fin_op, T, brows(w.h, T), bcol(w.coef, half, half, T),
+                            wrow_slice(w_fcb[i], 1, 1, cfg.taps * g.n_embd),
+                            brows(w.x, T), RAD_W(fin_wt), brows(w.h2, T));
+                cur_h = w.h2;
+            } else {
+                RAD_ISSUE_N(c, fconv[i], T, brows(w.h, T), bcol(w.coef, half, half, T),
+                            wrow_slice(w_fcb[i], 1, 1, cfg.taps * g.n_embd), brows(w.h2, T));
+                add_pending = true;
+            }
+        }
     }
 
-    norm(op_final, op_afinal, w_norm);
+    if (add_pending) {
+        norm(op_final, op_afinal, w_norm);
+        cur_h = w.h;
+    }
 
     /* The predicting rows, `steps` per sequence, named by the scheduler through out_ids. */
     const int64_t S = batch->n_out;
     if (S <= 0) return;
-    RAD_ISSUE_N(c, op_gather, S, RAD_B(w.h), praw(batch->out_ids, RAD_I32, S), brows(w.sel_h, S));
+    RAD_ISSUE_N(c, op_gather, S, RAD_B(cur_h), praw(batch->out_ids, RAD_I32, S), brows(w.sel_h, S));
     if (cfg.lili) return;   /* the plugin's correlator takes sel_h from here */
 
     dhead.step_logits(c, S, w.sel_h, w.dq, w.ds, w.dsum, w.dlog, w_thead);

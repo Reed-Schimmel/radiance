@@ -384,7 +384,11 @@ void r4d_ar_hc_write_4rank(long peer_scratch0, long peer_scratch1, long peer_scr
                            long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                            long y, long inj, long h, long M, long n, long hc, long irow,
                            long hrow, long rank, long stream, long nblocks, long nthreads,
-                           long drain, long acq, long pub, long gate, long gate_ctr);
+                           long drain, long acq, long pub, long gate, long gate_ctr, long chain,
+                           long reg);
+// `chain`: the chained form (r4d_chain.h). `reg`: the register form may serve (the caller passes 0
+// for a host mailbox) when every thread owns at most one word at the grid given. Both forms and
+// both chain forms are byte-identical and share the instance's handshake, slots and partition.
 // r4d_ar_hc_write_4rank with the MoE gather as its prologue, byte-identical to moe_gather, the
 // 4-rank exact all-reduce, then hc_write. Gather operands, `inv` and the grid rule are
 // r4d_ar_gather_hc_write's; buffers, peer order, flag values and slots are
@@ -397,7 +401,7 @@ void r4d_ar_gather_hc_write_4rank(long peer_scratch0, long peer_scratch1, long p
                                   long sh, long sg, long ye_ld, long ew_ld, long sh_ld,
                                   long sg_ld, long top_k, long sig, long rank, long stream,
                                   long nblocks, long nthreads, long drain, long acq, long pub,
-                                  long inv, long gate, long gate_ctr);
+                                  long inv, long gate, long gate_ctr, long chain, long reg);
 // The inverse slot table both widths' gather forms read at a prefill-sized call: inv[f] = the
 // sorted row holding slot f, -1 where none does, over T = M*top_k int32. One block, on `stream`.
 // Returns 0 or a negative / HIP error code.
@@ -692,6 +696,10 @@ void r4d_mla_rows_pin_form(int form);
 // push ~20 us later, so each reader finds a flag whose bytes have not landed; the push check
 // (r4d_ar_seq.h) must still give exact sums. 0 is the normal order.
 void r4d_ar_late_push_pin(int on);
+// Test hook: the form of r4d_ar_hc_write_4rank and r4d_ar_gather_hc_write_4rank at one word a
+// thread. -1 is the launchers' rule (register form on P2P), 0 pins the plain kernels, 1 the
+// register form (r4d_ar_oneshot_Nrank_exact.hip). r4d_selftest compares them byte for byte.
+void r4d_ar4_form_pin(int form);
 // Test hook: records the function each launch dispatches into `fns[0..cap)`, in order, until the
 // next call, and returns how many launches the previous recording saw (which may exceed its cap).
 // Null `fns` stops recording. r4d_selftest uses it to show that a pinned form dispatches a kernel

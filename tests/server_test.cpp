@@ -1386,6 +1386,7 @@ TEST(a_mapped_effort_reaches_the_template_as_the_deployments_word) {
         d.chat = &f.tmpl;
         ServerOptions o;
         o.reasoning_effort_map = m;
+        o.reasoning_effort_budgets["xhigh"] = ThinkingTokenRange{ 8, 64 };
         Server srv(d, o);
         const json j = json::parse(srv.router().call("GET", "/server_info").body);
         CHECK_EQ(j["request_defaults"]["reasoning_effort_map"].size(), m.size());
@@ -2174,6 +2175,48 @@ TEST(a_thinking_budget_reaches_the_engine_or_is_refused_by_name) {
 /* The deployment's budget applies to a request that names none, loses to one that does, and is
  * not applied where the block cannot be counted (it could not be held there). The startup check
  * says why a model cannot take it at all. */
+TEST(effort_ranges_follow_the_mapped_effort_and_requests_override_each_bound) {
+    Fixture f;
+    f.tmpl.think_close = "|";
+    f.tmpl.think_starts_open = true;
+    OaiLimits lim = f.limits();
+    lim.default_max_tokens = 1024;
+    lim.reasoning_effort_map = { { "medium", "high" } };
+    lim.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 64, 512 };
+
+    OaiRequest mapped = chat_with(f, lim, R"("reasoning_effort":"medium")");
+    CHECK_EQ(mapped.sp.thinking_min_tokens, 64);
+    CHECK_EQ(mapped.sp.thinking_budget, 512);
+
+    OaiRequest each = chat_with(f, lim,
+        R"("reasoning_effort":"medium","reasoning":{"min_tokens":96,"max_tokens":384})");
+    CHECK_EQ(each.sp.thinking_min_tokens, 96);
+    CHECK_EQ(each.sp.thinking_budget, 384);
+
+    OaiRequest max_only = chat_with(f, lim,
+        R"("reasoning_effort":"medium","thinking_token_budget":256)");
+    CHECK_EQ(max_only.sp.thinking_min_tokens, 64);
+    CHECK_EQ(max_only.sp.thinking_budget, 256);
+
+    OaiRequest unlimited = chat_with(f, lim,
+        R"("reasoning_effort":"medium","reasoning":{"max_tokens":-1})");
+    CHECK_EQ(unlimited.sp.thinking_min_tokens, 64);
+    CHECK_EQ(unlimited.sp.thinking_budget, -1);
+
+    OaiRequest r;
+    ApiError e;
+    const std::string bad = R"({"messages":[{"role":"user","content":"hi"}],
+                                  "reasoning_effort":"medium",
+                                  "reasoning":{"min_tokens":513}})";
+    CHECK_EQ(parse_chat_request(bad, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+
+    const std::string short_output =
+        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium","max_tokens":65})";
+    CHECK_EQ(parse_chat_request(short_output, f.odeps(), lim, &r, &e), RAD_E_INVAL);
+    CHECK_EQ(e.param, std::string("reasoning.min_tokens"));
+}
+
 TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     Fixture f;
     f.tmpl.think_close = "|";
@@ -2203,6 +2246,16 @@ TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
     g.tmpl.think_close = "|";
     g.tmpl.think_starts_open = true;
     CHECK(s.check_thinking_budget().empty());
+
+    o.default_thinking_budget = -1;
+    o.reasoning_effort_budgets["high"] = ThinkingTokenRange{ 8, 64 };
+    Server ranged(d, o);
+    CHECK(ranged.check_thinking_budget().empty());
+    const json info = json::parse(ranged.router().call("GET", "/server_info").body);
+    CHECK_EQ(info["request_defaults"]["reasoning_effort_budgets"]["high"]["min_tokens"], 8);
+    CHECK_EQ(info["request_defaults"]["reasoning_effort_budgets"]["high"]["max_tokens"], 64);
+    g.tmpl.think_close.clear();
+    CHECK(ranged.check_thinking_budget().find("effort 'high'") != std::string::npos);
 }
 
 /* ================================================================== timings */
@@ -3188,13 +3241,15 @@ TEST(local_operator_reads_all_three_legs) {
     CHECK(!ask("192.168.1.20:50122", "localhost:8000", nullptr, "0.0.0.0"));
 }
 
-/* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs at the one
- * predicate every guard reads, and keeps the Origin leg: a page in a LAN user's browser is still
- * refused, curl and the same-origin dashboard are not. */
+/* The keyless remote switch (a trusted LAN, no key) drops the socket and Host legs for read-only
+ * (GET/HEAD) dashboard and status routes only, keeps the Origin leg on every route, and keeps
+ * mutating methods (POST/PUT/DELETE) restricted to loopback. */
 TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_origin) {
     const std::vector<std::string> pinned = {};
-    auto ask = [&](const char* peer, const char* host, const char* origin, bool remote_ok) {
+    auto ask = [&](const char* peer, const char* host, const char* origin, bool remote_ok,
+                   const char* method = "GET") {
         HttpRequest q;
+        q.method = method;
         q.peer = q.raw_peer = peer;
         if (host) q.headers["Host"] = host;
         if (origin) q.headers["Origin"] = origin;
@@ -3206,28 +3261,48 @@ TEST(local_operator_with_keyless_remote_access_drops_socket_and_host_but_keeps_o
     CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, false));
     CHECK(!ask("127.0.0.1:50122", "box.lan:8000", nullptr, false));
     /* On: a LAN client with no Origin (curl, a script) and one whose Origin is its own Host (the
-     * dashboard served by this server) pass, under any Host. */
-    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true));
-    CHECK(ask("192.168.1.20:50122", "192.168.1.5:8000", "http://192.168.1.5:8000", true));
-    CHECK(ask("127.0.0.1:50122", "public.example:8000", nullptr, true));   /* the localhost proxy */
+     * dashboard served by this server) pass on GET/HEAD, under any Host. */
+    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "GET"));
+    CHECK(ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "HEAD"));
+    CHECK(ask("192.168.1.20:50122", "192.168.1.5:8000", "http://192.168.1.5:8000", true, "GET"));
+    CHECK(ask("127.0.0.1:50122", "public.example:8000", nullptr, true, "GET"));
+    /* On: mutating methods from remote peers (or through a non-loopback Host) remain refused;
+     * loopback callers on localhost still pass. */
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "POST"));
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "DELETE"));
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", nullptr, true, "PUT"));
+    CHECK(!ask("127.0.0.1:50122", "public.example:8000", nullptr, true, "POST"));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "POST"));
+    CHECK(ask("127.0.0.1:50122", "localhost:8000", nullptr, true, "DELETE"));
     /* On: a foreign Origin is still refused, from the LAN and from loopback alike. */
-    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", "http://evil.test", true));
-    CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", true));
+    CHECK(!ask("192.168.1.20:50122", "box.lan:8000", "http://evil.test", true, "GET"));
+    CHECK(!ask("127.0.0.1:50122", "localhost:8000", "http://evil.test", true, "GET"));
 }
 
-/* The same switch through a real guarded route: /diagnostics, off and on. */
+/* The same switch through real routes: read-only dashboard/status routes open to the LAN, while
+ * mutating admin routes stay restricted to loopback even when keyless_remote_access is on. */
 TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
     FakeScheduler sched;
     FakeTokenizer tok;
     Deps d;
     d.sched = &sched;
     d.tok = &tok;
+    d.save_prefix_cache = [](const std::string&, Deps::PrefixCacheSaveResult*, std::string* err) {
+        if (err) err->clear();
+        return RAD_OK;
+    };
     ServerOptions o;
     o.model_id = "test-model";
+    o.max_seqs = 8;
     o.diagnostics_json = [] { return std::string(R"({"findings":[]})"); };
-    auto from = [](Server& s, const char* peer, const char* host, const char* origin = nullptr) {
+    o.lora_load = [](const std::string&, const std::string&, std::string*) { return RAD_OK; };
+    o.lora_unload = [](const std::string&, std::string*, int*) { return RAD_OK; };
+    auto call = [](Server& s, const char* method, const char* path, const char* peer,
+                   const char* host, const char* body = "", const char* origin = nullptr) {
         HttpRequest q;
-        q.path = "/diagnostics";
+        q.method = method;
+        q.path = path;
+        q.body = body;
         q.peer = peer;
         q.raw_peer = peer;
         q.headers["Host"] = host;
@@ -3235,13 +3310,31 @@ TEST(diagnostics_opens_to_the_lan_only_with_keyless_remote_access) {
         return s.router().dispatch(q).status;
     };
     Server off(d, o);
-    CHECK_EQ(from(off, "192.168.1.20:50122", "box.lan:8000"), 403);
-    CHECK_EQ(from(off, "127.0.0.1:50122", "localhost:8000"), 200);
+    CHECK_EQ(call(off, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(off, "GET", "/diagnostics", "127.0.0.1:50122", "localhost:8000"), 200);
     o.keyless_remote_access = true;
     Server on(d, o);
-    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000"), 200);
-    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000", "http://box.lan:8000"), 200);
-    CHECK_EQ(from(on, "192.168.1.20:50122", "box.lan:8000", "http://evil.test"), 403);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000"), 200);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000", "",
+                  "http://box.lan:8000"), 200);
+    CHECK_EQ(call(on, "GET", "/diagnostics", "192.168.1.20:50122", "box.lan:8000", "",
+                  "http://evil.test"), 403);
+    /* Mutating admin routes stay 403 for remote callers even with keyless_remote_access on. */
+    CHECK_EQ(call(on, "POST", "/admin/prefix-cache/save", "192.168.1.20:50122", "box.lan:8000",
+                  "{}"), 403);
+    CHECK_EQ(call(on, "POST", "/admin/max-in-flight", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"max_in_flight":2})"), 403);
+    CHECK_EQ(call(on, "POST", "/reset_prefix_cache", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(on, "POST", "/admin/control-vector", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"enabled":true})"), 403);
+    CHECK_EQ(call(on, "DELETE", "/sessions/s1", "192.168.1.20:50122", "box.lan:8000"), 403);
+    CHECK_EQ(call(on, "POST", "/v1/load_lora_adapter", "192.168.1.20:50122", "box.lan:8000",
+                  R"({"lora_name":"a","lora_path":"/tmp/a"})"), 403);
+    /* Loopback without an API key still reaches mutating admin routes. */
+    CHECK_EQ(call(on, "POST", "/admin/max-in-flight", "127.0.0.1:50122", "localhost:8000",
+                  R"({"max_in_flight":2})"), 200);
+    CHECK_EQ(call(on, "POST", "/admin/prefix-cache/save", "127.0.0.1:50122", "localhost:8000",
+                  "{}"), 200);
 }
 
 /* The warning names the switch, the bind address and each concrete risk, and is logged at warn
@@ -3257,10 +3350,8 @@ TEST(the_keyless_remote_access_warning_names_the_risks_and_the_bind_address) {
     CHECK(has(wide, "port 8000"));
     CHECK(has(wide, "listens on 0.0.0.0"));
     CHECK(has(wide, "NEVER face the public internet"));
-    CHECK(has(wide, "load LoRA adapters and switch the control vector"));
-    CHECK(has(wide, "malicious adapter file"));
     CHECK(has(wide, "kernel, boot parameters, PCI layout, memory limits"));
-    CHECK(has(wide, "delete other clients' sessions and the prefix cache"));
+    CHECK(has(wide, "restricted to loopback"));
     CHECK(has(wide, "foreign Origin"));
     CHECK(has(one, "listens on 192.168.1.5"));
 }
@@ -4838,8 +4929,7 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
         "model":"m","instructions":"Be terse.","max_output_tokens":7,
         "reasoning":{"effort":"low"},"top_k":5,
         "text":{"format":{"type":"json_schema","name":"a","schema":{"type":"object"}}},
-        "tools":[{"type":"function","name":"get","parameters":{"type":"object"}},
-                 {"type":"web_search"}],
+        "tools":[{"type":"function","name":"get","parameters":{"type":"object"}}],
         "input":[
           {"role":"user","content":"weather?"},
           {"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"think"}]},
@@ -4852,7 +4942,7 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
     CHECK_EQ(c["messages"][2].value("reasoning_content", ""), std::string("think"));
     CHECK_EQ(c["messages"][2]["tool_calls"][0].value("id", ""), std::string("c1"));
     CHECK_EQ(c["messages"][3].value("role", ""), std::string("tool"));
-    CHECK_EQ(c["tools"].size(), (size_t)1);                       /* web_search left out */
+    CHECK_EQ(c["tools"].size(), (size_t)1);
     CHECK_EQ(c.value("max_tokens", 0), 7);
     CHECK_EQ(c.value("reasoning_effort", ""), std::string("low"));
     CHECK_EQ(c.value("top_k", 0), 5);                             /* passed through */
@@ -4871,6 +4961,32 @@ TEST(a_responses_request_becomes_the_chat_request_it_means) {
 
     CHECK(responses_to_chat(R"({"input":"x","previous_response_id":"resp_1"})", lim, &chat,
                             &echo, &e) < 0);
+
+    /* Unsupported tool types (tool_search, web_search, non-function inside a namespace) are
+     * refused with 400 rather than silently dropped. */
+    CHECK_EQ(responses_to_chat(R"({"input":"x","tools":[{"type":"tool_search"}]})",
+                               lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+    CHECK_EQ(e.param, std::string("tools"));
+    CHECK(has(e.message, "tool_search"));
+
+    CHECK_EQ(responses_to_chat(R"({"input":"x","tools":[{"type":"web_search"}]})",
+                               lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+
+    CHECK_EQ(responses_to_chat(
+                 R"({"input":"x","tools":[{"type":"namespace","name":"crm","tools":[{"type":"custom","name":"raw"}]}]})",
+                 lim, &chat, &echo, &e), RAD_E_UNSUPPORTED);
+    CHECK_EQ(e.status, 400);
+    CHECK_EQ(e.param, std::string("tools[].tools"));
+
+    Fixture f;
+    const HttpResponse r = f.post("/v1/responses",
+                                  R"({"model":"m","input":"x","tools":[{"type":"tool_search"}]})");
+    CHECK_EQ(r.status, 400);
+    const json err = json::parse(r.body)["error"];
+    CHECK_EQ(str_at(err, "param"), std::string("tools"));
+    CHECK(has(str_at(err, "message"), "tool_search"));
 }
 
 /* A namespace groups function tools (Codex sends every MCP server's tools that way). They reach
@@ -4884,15 +5000,14 @@ TEST(a_namespaces_tools_are_offered_flat_and_answered_apart) {
     CHECK_OK(responses_to_chat(R"({
         "tools":[{"type":"function","name":"plain","parameters":{"type":"object"}},
                  {"type":"namespace","name":"crm","description":"d","tools":[
-                    {"type":"function","name":"find","parameters":{"type":"object"}},
-                    {"type":"custom","name":"raw"}]}],
+                    {"type":"function","name":"find","parameters":{"type":"object"}}]}],
         "tool_choice":{"type":"function","namespace":"crm","name":"find"},
         "input":[{"role":"user","content":"x"},
                  {"type":"function_call","call_id":"c1","namespace":"crm","name":"find","arguments":"{}"},
                  {"type":"function_call_output","call_id":"c1","output":"y"}]})",
         lim, &chat, &echo, &e, &ns));
     const json c = json::parse(chat);
-    CHECK_EQ(c["tools"].size(), (size_t)2);                       /* the custom tool left out */
+    CHECK_EQ(c["tools"].size(), (size_t)2);
     CHECK_EQ(c["tools"][1]["function"].value("name", ""), std::string("crm__find"));
     CHECK_EQ(c["messages"][1]["tool_calls"][0]["function"].value("name", ""), std::string("crm__find"));
     CHECK_EQ(c["tool_choice"]["function"].value("name", ""), std::string("crm__find"));
@@ -7856,23 +7971,25 @@ TEST(admin_prefix_cache_save) {
         CHECK_EQ(j["bytes"].get<int64_t>(), 65536);
     }
 
-    /* Explicit path (and optional model field) passes through. */
+    /* Optional model field (and explicit null path) saves to the configured path. */
     {
         const HttpResponse r = f.post("/admin/prefix-cache/save",
-                                      R"({"model":"test","path":"/tmp/on-demand.pcs"})");
+                                      R"({"model":"test","path":null})");
         CHECK_EQ(r.status, 200);
-        CHECK_EQ(last_path, "/tmp/on-demand.pcs");
+        CHECK_EQ(last_path, "");
         const json j = json::parse(r.body);
-        CHECK_EQ(j["path"].get<std::string>(), "/tmp/on-demand.pcs");
+        CHECK_EQ(j["path"].get<std::string>(), "/var/cache/default.pcs");
     }
 
-    /* Bad body and non-string path return 400. */
+    /* Client-supplied path is rejected with 400 so HTTP callers cannot overwrite arbitrary files. */
     {
+        CHECK_EQ(f.post("/admin/prefix-cache/save",
+                        R"({"model":"test","path":"/tmp/on-demand.pcs"})").status, 400);
         CHECK_EQ(f.post("/admin/prefix-cache/save", "not-json").status, 400);
         CHECK_EQ(f.post("/admin/prefix-cache/save", R"({"path":123})").status, 400);
     }
 
-    /* Error code mapping: RAD_E_INVAL -> 400, RAD_E_UNSUPPORTED -> 501, RAD_E_IO -> 500. */
+    /* Error code mapping: RAD_E_INVAL -> 400, RAD_E_UNSUPPORTED -> 501, RAD_E_STATE -> 429, RAD_E_IO -> 500. */
     {
         next_rc = RAD_E_INVAL;
         next_why = "no path given";
@@ -7880,6 +7997,9 @@ TEST(admin_prefix_cache_save) {
         next_rc = RAD_E_UNSUPPORTED;
         next_why = "no host tier";
         CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 501);
+        next_rc = RAD_E_STATE;
+        next_why = "already saving";
+        CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 429);
         next_rc = RAD_E_IO;
         next_why = "disk full";
         CHECK_EQ(f.post("/admin/prefix-cache/save", "{}").status, 500);

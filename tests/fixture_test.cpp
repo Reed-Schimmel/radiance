@@ -2027,4 +2027,66 @@ TEST(a_hook_describing_an_impossible_operand_is_refused) {
     CHECK_EQ(rad_operand_shapes_hook(&ki, Geometry{}, 2, &sh), RAD_E_UNSUPPORTED);
 }
 
+/* Synthetic MAD-trellis fixtures must keep the trellis table consistent with trellis.mad so IQR
+ * layout validation accepts them (kernelcommon/rad_iqr_layout.h kTrellisMad), and non-MAD
+ * trellis/grid tables must avoid int8_t(-128). */
+TEST(kf_draw_planes_derives_mad_trellis_consistently) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int ti = rad_enc_add_table(&e, "trellis", RAD_I8, 65536, 1);
+    e.plane[ti].block[0] = 128;
+    const int mi = rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    REQUIRE(rad_enc_valid(&e));
+
+    KfOperand d;
+    d.has_enc = true;
+    d.enc = e;
+    d.dtype = RAD_BF16;
+    d.shape = { 128, 256 };
+    for (int i = 0; i < (int)e.n_planes; ++i) {
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&e.plane[i], 128, 256, &pr, &pc);
+        d.sel.push_back(i);
+        d.sel_rows.push_back(pr);
+        d.sel_cols.push_back(pc);
+    }
+
+    std::vector<std::vector<uint8_t>> p1, p2;
+    kf_draw_planes(d, 42, &p1);
+    kf_draw_planes(d, 42, &p2);
+    CHECK(p1 == p2);
+    REQUIRE_EQ(p1[(size_t)mi].size(), 8u);
+    REQUIRE_EQ(p1[(size_t)ti].size(), 65536u);
+
+    uint32_t ab[2];
+    std::memcpy(ab, p1[(size_t)mi].data(), 8);
+    CHECK((ab[0] & 1u) == 1u);
+    const int8_t* t = reinterpret_cast<const int8_t*>(p1[(size_t)ti].data());
+    int mismatches = 0;
+    for (uint32_t st = 0; st < 65536u; ++st) {
+        const uint32_t h = ((st & 0xFFFFFFu) * (ab[0] & 0xFFFFFFu) + ab[1]) & 0x3F3F3F3Fu;
+        const int want = (int)((h & 0xFFu) + ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) +
+                               (h >> 24)) - 126;
+        if (t[st] != want || t[st] < -127) ++mismatches;
+    }
+    CHECK_EQ(mismatches, 0);
+
+    /* Without trellis.mad, a drawn trellis table must stay in [-127, 127]. */
+    KfOperand plain = d;
+    plain.sel.erase(plain.sel.begin() + mi);
+    plain.sel_rows.erase(plain.sel_rows.begin() + mi);
+    plain.sel_cols.erase(plain.sel_cols.begin() + mi);
+    std::vector<std::vector<uint8_t>> p3;
+    kf_draw_planes(plain, 99, &p3);
+    const int8_t* t3 = reinterpret_cast<const int8_t*>(p3[(size_t)ti].data());
+    int neg128 = 0;
+    for (int i = 0; i < 65536; ++i) if (t3[i] < -127) ++neg128;
+    CHECK_EQ(neg128, 0);
+}
+
 RAD_TEST_MAIN()

@@ -32,6 +32,7 @@ int grid_of(const RadParam* o, int n_o, const RadQuantWeight* w, Grid* g, bool v
     if (g->tcq_L && !vq_ok) return refuse(w, "tcq= is quantised by gptq");
     if (!w || w->cols <= 0 || w->rows <= 0) return RAD_E_SHAPE;
     if (g->fwht && w->cols % g->fwht) return RAD_E_SHAPE;
+    if (g->vdim && w->cols % g->vdim) return RAD_E_SHAPE;
     return RAD_OK;
 }
 

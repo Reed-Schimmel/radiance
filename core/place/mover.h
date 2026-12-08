@@ -462,8 +462,25 @@ public:
     int init(const Program& prog, const Plan& plan, const MoverConfig& cfg, Pools* budget = nullptr);
 
     /* The compute stream this rank issues on. Transfers are ordered against it and the
-     * quarantine barrier is recorded on it; without one the mover refuses to move. */
-    int bind_compute_stream(RadStream s);
+     * quarantine barrier is recorded on it; without one the mover refuses to move. When `device`
+     * has a prefetch DMA queue (rad_xp_supported), the mover shares the compute stream and sends
+     * stage and swap copies to the DMA engine, eliminating the idle second compute queue. */
+    int bind_compute_stream(RadStream s, int device = -1);
+    /* The compute context's second lane, by address, since the context makes it on first use.
+     * When DMA copies are active, the system-scope acquire after a landed copy goes on it too. */
+    void bind_lane1(RadStream const* lane1) { lane1_ = lane1; }
+    /* When DMA copies are active: sends any queued copies and makes the compute stream wait for
+     * every DMA copy in flight, so a sync of the compute stream after this covers them. A no-op
+     * otherwise. Every drain before memory leaves the card calls it first. */
+    int drain_dma();
+    /* Drops unissued queued copies, drains any DMA or stream copy already in flight, and forgets
+     * the compute stream before its owner destroys it. An error means a copy may still be in
+     * flight: the caller must not free memory it could reach. */
+    int detach_compute();
+    /* Whether copies go to the DMA engine (bound device supports a prefetch DMA queue). */
+    bool dma_active() const { return mover_dma_; }
+    /* Whether transfer_stream() is currently sharing the compute stream. */
+    bool shares_compute_stream() const { return mover_shared_; }
 
     /* One-time fill of every resident movable unit's host copy from its slab slot, run after the
      * load phase has written the slabs and the compute stream is bound. Makes the resident's later
@@ -832,15 +849,27 @@ private:
 
     RadStream mover_ = nullptr;
     RadStream compute_ = nullptr;
+    bool      mover_shared_ = false;   /* mover_ is compute_ (DMA mover shares compute stream) */
+    /* Copies out of pinned host memory and swap copies go to the card's prefetch DMA queue
+     * (dma_copy), which waits for the compute stream via a ride, overlapping compute without a
+     * second compute queue parked on an unmet barrier. */
+    bool      mover_dma_ = false;
+    int       device_ = -1;
+    RadEvent  wb_ = nullptr;           /* recorded at system scope: writes the L2 back for the engine */
+    RadStream const* lane1_ = nullptr; /* the compute context's second lane, null until it has one */
+    int  dma_copy(const RadCopySeg* segs, const int32_t* recs, int n);
+    int  dma_batch(const RadCopySeg* segs, const int32_t* recs, int k, int* words);
+    int  dma_wait_on_stream();
     RadEvent  gate_ = nullptr;          /* recorded on compute, waited on by the mover stream */
     std::vector<RadCopySeg> stage_segs_;   /* stage_units' list, kept so a layer allocates nothing */
     struct StagePick { const char* src; int32_t u; int64_t bytes, need; char* dst; };
     std::vector<StagePick>  stage_picks_;  /* the units stage_units may take, in pool order */
     int       gate_dispatch_ = -1;
 
-    /* A dispatch's swap copies (demotions, promotions, migrations) go to the card's DMA engine as
-     * one list (flush_moves), sent at the end of balance() and before anything reads their
-     * events. Each move's event is recorded after the list. */
+    /* A dispatch's swap copies (demotions, promotions, migrations) go to the card's DMA engine
+     * (flush_moves), sent at the end of balance() and before anything reads their events: as one
+     * list per move completing the move's event itself on the DMA queue (dma_batch), or on a
+     * backend without a DMA queue as one list with each move's event recorded after it. */
     std::vector<RadCopySeg> move_segs_;
     std::vector<int32_t>    move_recs_;
     void queue_move_copy(void* dst, const void* src, int64_t bytes, int rec);

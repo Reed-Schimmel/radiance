@@ -243,17 +243,25 @@ int r3d_rad_moe_scatter(const RadArgs*, RadStream);
 int r3d_rad_moe_router_topk_bf16(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 3) return R3D_NO(RAD_E_INVAL);
-    const long long M = r3d_geti_or(a, "M", 0), ne = r3d_geti_or(a, "n_expert", 0),
+    const long long M_band = r3d_geti_or(a, "M", 0), ne = r3d_geti_or(a, "n_expert", 0),
                     tk = r3d_geti_or(a, "top_k", 0);
     const long long norm_ll = r3d_geti_or(a, "norm", 0);
     const int norm = (int)norm_ll;
-    if (M <= 0 || ne <= 0 || tk <= 0 || tk > kW) return R3D_NO(RAD_E_SHAPE);
+    if (ne <= 0 || tk <= 0 || tk > kW || tk > ne) return R3D_NO(RAD_E_SHAPE);
     if (ne > (long long)16 * kW) return R3D_NO(RAD_E_SHAPE);   // MAXOWN=16 for this row
     const RadTensor* L = r3d_opt(a, 0), *I = r3d_opt(a, 1), *W = r3d_opt(a, 2);
     if (!r3d_p(L) || !r3d_wp(I) || !r3d_wp(W)) return R3D_NO(RAD_E_INVAL);
-    if (L->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
-    const uint32_t lg_ld = (uint32_t)r3d_row_pitch(L);
-    if (lg_ld < ne) return R3D_NO(RAD_E_SHAPE);
+    if (L->dtype != RAD_BF16 || W->dtype != RAD_BF16 || I->dtype != RAD_I32)
+        return R3D_NO(RAD_E_DTYPE);
+
+    /* M is the runtime row count of L; the "M" parameter is only the declared band upper bound. */
+    long long M = 0;
+    const long long lg_ld_ll = r3d_rows_pitch(L, ne, &M);
+    if (lg_ld_ll < ne || M <= 0) return R3D_NO(RAD_E_STRIDE);
+    if (M_band > 0 && M > M_band) return R3D_NO(RAD_E_SHAPE);
+    if (!r3d_contig(I) || !r3d_contig(W)) return R3D_NO(RAD_E_STRIDE);
+    if (r3d_numel(I) < M * tk || r3d_numel(W) < M * tk) return R3D_NO(RAD_E_SHAPE);
+    const uint32_t lg_ld = (uint32_t)lg_ld_ll;
 
     dim3 grid((unsigned)M), blk(kW);           // one block (one wave) per row
     const unsigned short* lg = (const unsigned short*)r3d_p(L);
@@ -278,10 +286,10 @@ int r3d_rad_moe_router_topk_bf16(const RadArgs* a, RadStream s)
 int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 6) return R3D_NO(RAD_E_INVAL);
-    const long long M = r3d_geti_or(a, "M", 0), ne = r3d_geti_or(a, "n_expert", 0),
+    const long long M_band = r3d_geti_or(a, "M", 0), ne = r3d_geti_or(a, "n_expert", 0),
                     tk = r3d_geti_or(a, "top_k", 0), nl = r3d_geti_or(a, "n_local", ne);
     const int norm = (int)r3d_geti_or(a, "norm", 0);
-    if (M <= 0 || ne <= 0 || tk <= 0 || tk > (long long)kW || tk > ne) return R3D_NO(RAD_E_SHAPE);
+    if (ne <= 0 || tk <= 0 || tk > (long long)kW || tk > ne) return R3D_NO(RAD_E_SHAPE);
     if (nl <= 0 || nl > ne) return R3D_NO(RAD_E_SHAPE);
     if (ne > (long long)16 * kW) return R3D_NO(RAD_E_SHAPE);
 
@@ -289,9 +297,22 @@ int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s)
                     *ST = r3d_opt(a, 3), *OFF = r3d_opt(a, 4), *CNT = r3d_opt(a, 5);
     if (!r3d_p(L) || !r3d_wp(I) || !r3d_wp(W) || !r3d_wp(ST) || !r3d_wp(OFF) || !r3d_wp(CNT))
         return R3D_NO(RAD_E_INVAL);
-    if (L->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
-    const uint32_t lg_ld = (uint32_t)r3d_row_pitch(L);
-    if (lg_ld < ne) return R3D_NO(RAD_E_SHAPE);
+    if (L->dtype != RAD_BF16 || W->dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
+    if (I->dtype != RAD_I32 || ST->dtype != RAD_I32 || OFF->dtype != RAD_I32 ||
+        CNT->dtype != RAD_I32)
+        return R3D_NO(RAD_E_DTYPE);
+
+    long long M = 0;
+    const long long lg_ld_ll = r3d_rows_pitch(L, ne, &M);
+    if (lg_ld_ll < ne || M <= 0) return R3D_NO(RAD_E_STRIDE);
+    if (M_band > 0 && M > M_band) return R3D_NO(RAD_E_SHAPE);
+    if (!r3d_contig(I) || !r3d_contig(W) || !r3d_contig(ST) || !r3d_contig(OFF) ||
+        !r3d_contig(CNT))
+        return R3D_NO(RAD_E_STRIDE);
+    const long long T = M * tk;
+    if (r3d_numel(I) < T || r3d_numel(W) < T || r3d_numel(ST) < T) return R3D_NO(RAD_E_SHAPE);
+    if (r3d_numel(OFF) < nl + 1 || r3d_numel(CNT) < nl) return R3D_NO(RAD_E_SHAPE);
+    const uint32_t lg_ld = (uint32_t)lg_ld_ll;
 
     // Phase 1: the top-k selection (the router_topk kernel, over the whole n_expert).
     dim3 grid((unsigned)M), blk(kW);
@@ -310,7 +331,15 @@ int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s)
     if (hipGetLastError() != hipSuccess) return R3D_NO(RAD_E_INVAL);
 
     // Phase 2: the counting sort over this rank's slice (n_local), via moe_scatter's dispatch.
-    RadTensor t2[4] = { *I, *ST, *OFF, *CNT };
+    RadTensor i_view = *I;
+    if (r3d_numel(&i_view) > T) {
+        i_view.rank = 2;
+        i_view.shape[0] = M;
+        i_view.shape[1] = tk;
+        i_view.stride[0] = tk;
+        i_view.stride[1] = 1;
+    }
+    RadTensor t2[4] = { i_view, *ST, *OFF, *CNT };
     RadParam sp[4] = {
         { "n_expert", RAD_P_INT, (long long)nl, 0, nullptr, 0.0 },
         { "top_k", RAD_P_INT, (long long)tk, 0, nullptr, 0.0 },
@@ -320,6 +349,7 @@ int r3d_rad_router_topk_scatter(const RadArgs* a, RadStream s)
     RadArgs sa;
     std::memset(&sa, 0, sizeof(sa));
     sa.t = t2; sa.n_t = 4; sa.p = sp; sa.n_p = 4;
+    sa.scratch = a->scratch; sa.scratch_bytes = a->scratch_bytes;
     sa.rank = a->rank; sa.world_size = a->world_size;
     return r3d_rad_moe_scatter(&sa, s);
 }

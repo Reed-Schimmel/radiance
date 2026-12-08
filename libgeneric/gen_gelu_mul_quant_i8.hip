@@ -101,8 +101,10 @@ static int rad_gelu_mul_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
     if (Mg < M) return GEN_NO(RAD_E_SHAPE);
     if (gen_numel(s) != M * (grp ? n / 128 : 1) || !gen_contig(s)) return GEN_NO(RAD_E_SHAPE);
     if (y && gen_numel(y) != M * n) return GEN_NO(RAD_E_SHAPE);
-    const long long yp = y ? gen_row_pitch(y) : n;
+    long long My = M;
+    const long long yp = y ? gen_rows_pitch(y, n, &My) : n;
     if (yp < 0) return GEN_NO(RAD_E_STRIDE);
+    if (My < M) return GEN_NO(RAD_E_SHAPE);
     const size_t lds = (size_t)n * sizeof(uint16_t);
     if (lds > 60 * 1024) return GEN_NO(RAD_E_SHAPE);
     const int thr = gen_act_threads((int)M, (int)n);

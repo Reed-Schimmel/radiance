@@ -758,6 +758,7 @@ static inline uint8_t hc_f32_to_e4m3fn(float x) {
     std::memcpy(&u, &x, sizeof u);
     const uint8_t sign = (uint8_t)((u >> 24) & 0x80u);
     const uint32_t au = u & 0x7FFFFFFFu;
+    if (au > 0x7F800000u) return (uint8_t)(sign | 0x7Fu); /* NaN -> E4M3FN NaN */
     float ax;
     std::memcpy(&ax, &au, sizeof ax);
     if (!(ax > 0.0f)) return sign;

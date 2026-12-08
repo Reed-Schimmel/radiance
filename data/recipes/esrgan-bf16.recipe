@@ -1,0 +1,6 @@
+# esrgan-bf16.recipe -- an ESRGAN upscaler (RRDBNet: Real-ESRGAN, 4x-UltraSharp, NMKD, ...) at bf16.
+#
+#   rad-convert <model>.pth|.safetensors --recipe data/recipes/esrgan-bf16.recipe -o <name>.rad
+#
+# The releases ship f32 (some fp16); every convolution is served bf16.
+*                                    cast dtype=bf16

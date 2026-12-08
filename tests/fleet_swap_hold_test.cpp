@@ -218,6 +218,47 @@ struct FleetSwapHoldTestAccess {
         }
         CHECK_EQ(stamp.load(std::memory_order_relaxed), 0u);
     }
+
+    static void together_group_preserves_keep_from_non_first_member() {
+        const std::string yaml =
+            "scheduler: {swap-hold: 5s}\n"
+            "groups:\n  pair: {together: [primary, secondary]}\n"
+            "models:\n"
+            "  primary:\n    model: /m/primary.rad\n"
+            "  secondary:\n    model: /m/secondary.rad\n"
+            "  tertiary:\n    model: /m/tertiary.rad\n";
+        FleetConfig config;
+        REQUIRE_EQ(parse(yaml, "together-keep.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        for (const auto& entry : config.models)
+            fleet.front_.add(entry.name, {}, config.load_timeout_ms, false);
+        server::Server srv1(server::Deps{}, server::ServerOptions{});
+        server::Server srv2(server::Deps{}, server::ServerOptions{});
+        fleet.front_.attach("primary", {}, &srv1);
+        fleet.front_.attach("secondary", {}, &srv2);
+        Fleet::Model* primary = fleet.find("primary");
+        Fleet::Model* secondary = fleet.find("secondary");
+        Fleet::Model* tertiary = fleet.find("tertiary");
+        REQUIRE(primary != nullptr && secondary != nullptr && tertiary != nullptr);
+        primary->engine = std::make_shared<Engine>(primary->entry.cfg);
+        primary->resident = true;
+        primary->cards = { 0 };
+        primary->on_ns = 1;
+        secondary->engine = std::make_shared<Engine>(secondary->entry.cfg);
+        secondary->resident = true;
+        secondary->cards = { 0 };
+        secondary->on_ns = 1;
+
+        /* Primary (member 0) is idle (keep == false), while secondary (member 1) has an active
+         * lease under swap-hold (keep == true). Merging the together group must preserve keep. */
+        auto lease = fleet.front_.hold_active_job(&srv2);
+        REQUIRE(bool(lease));
+        const std::vector<Resident> res = fleet.residents(tertiary);
+        REQUIRE_EQ(res.size(), 1u);
+        CHECK_EQ(res[0].members.size(), 2u);
+        CHECK(res[0].busy);
+        CHECK(res[0].keep);
+    }
 };
 
 }  // namespace
@@ -249,6 +290,10 @@ TEST(swap_hold_reload_updates_duration) {
 
 TEST(wait_clock_is_reentrant_across_sequential_waits) {
     rad::fleet::FleetSwapHoldTestAccess::wait_clock_reentrant_across_sequential_waits();
+}
+
+TEST(together_group_preserves_keep_from_non_first_member) {
+    rad::fleet::FleetSwapHoldTestAccess::together_group_preserves_keep_from_non_first_member();
 }
 
 RAD_TEST_MAIN()

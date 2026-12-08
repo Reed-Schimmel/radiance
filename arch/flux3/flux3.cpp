@@ -768,6 +768,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.slot_rows = 1;
         d.max_tokens = m.max_img;
         d.max_refs = m.max_refs;
+        d.cond_opts = RAD_GEN_COND_INPAINT;
         d.ref_area = kRefArea;
         d.ref_shrink_only = 1;
         /* 1024 x 1024, or the largest square under --image-gen-max-pixels. */

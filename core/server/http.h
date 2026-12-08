@@ -96,9 +96,10 @@ bool ip_in_cidr(const std::string& addr, const std::string& cidr);
  * routes read (see the definition in http.cpp for why the socket alone forges). Every guard that
  * answers loopback callers keyless reads this, the fleet's front included.
  * `keyless_remote_access` (the DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey
- * switch, never together with an API key) drops the loopback socket and loopback Host legs: any
- * client that can reach the port is the operator. The foreign-Origin leg stays, so a hostile page
- * in a LAN user's browser still cannot drive these routes. */
+ * switch, never together with an API key) drops the loopback socket and loopback Host legs for
+ * read-only (GET/HEAD) dashboard and status routes only. Mutating routes (POST/PUT/DELETE) still
+ * require loopback (or an API key), and the foreign-Origin leg stays on every route so a hostile
+ * page in a LAN user's browser cannot read or drive these routes. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
                     const std::vector<std::string>& local_hosts, bool keyless_remote_access);
 

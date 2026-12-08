@@ -39,6 +39,7 @@
 #include "util/json.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -739,6 +740,67 @@ TEST(a_bare_call_differs_from_the_old_path_only_where_the_old_path_was_wrong) {
     }
 }
 
+/* A value holding its own suffix: a file written through a tool can quote the format (a chat
+ * template, a tool parser's tests, XML whose element is named `parameter`). The suffix closes the
+ * value only where the next argument or the call's close follows; anywhere else it is the value's
+ * text. Each file below reads back whole, at every cut, and the grammar admits the call, where the
+ * vendored one ended the value at its first suffix and then held the model to calls it did not
+ * mean (a second `write`, or tools it never named). */
+TEST(a_value_holds_its_own_suffix_where_what_follows_does_not_fit_the_call) {
+    const std::string T = "Thinking it over.\n</think>\n\n";
+    const std::vector<std::string> files = {
+        /* tool-call markup: the call's close, then a wrapper that opens no call */
+        "<parameter=path>oops</parameter>\n</function>\n<tool_call>{\"name\": \"x\"}</tool_call>",
+        /* XML with an element of the same name */
+        "<settings>\n  <parameter name=\"timeout\">30</parameter>\n"
+        "  <parameter name=\"retries\">3</parameter>\n</settings>",
+        /* the call's close, followed by text rather than the wrapper's close */
+        "a</parameter>\nb</parameter>\n</function>\nc",
+        /* an argument tag the call has already given: a second call to the same tool */
+        "x\n</parameter>\n<parameter=path>\n/b",
+        /* the call's close alone, and a suffix in mid-line, as before */
+        "</function>",
+        "a </parameter> b",
+    };
+    int checked = 0;
+    for (const Model& m : models()) {
+        if (!is_qwen(m)) continue;
+        Bench* b = bench(m, ChatRequest{});
+        if (!b) continue;
+        const ChatGrammar g = make_grammar(b->format(), agent_tools(),
+                                           b->prompt().generation_prompt);
+        for (const std::string& file : files) {
+            const std::string reply = T + C(m, "write", { { "path", "/a" }, { "content", file } });
+            run(b, reply, "a value holding its suffix");
+            const ReplyMessage r = b->new_parse(reply);
+            REQUIRE_EQ(r.calls.size(), (size_t)1);
+            CHECK(r.calls[0].closed);
+            const json a = json::parse(r.calls[0].arguments, nullptr, false);
+            REQUIRE(a.is_object());
+            CHECK_EQ(a.at("path").get<std::string>(), std::string("/a"));
+            CHECK_EQ(a.at("content").get<std::string>(), file);
+            CHECK_EQ(r.content, std::string());
+            CHECK_EQ(gbnf_admits(g.text, reply.substr(reply.find("<tool_call>"))), 1);
+            ++checked;
+        }
+        /* The vendored grammar refuses the first two: its value ends at the first suffix. */
+        for (size_t k = 0; k < 2; ++k) {
+            const std::string calls = C(m, "write", { { "path", "/a" }, { "content", files[k] } });
+            CHECK_EQ(gbnf_admits(b->prompt().grammar, calls), 0);
+        }
+        /* A suffix the next argument follows, or the call's close and the wrapper's, or another
+         * call, still closes its value. */
+        const std::string two = T + C(m, "write", { { "path", "/a" }, { "content", "x" } }) + "\n" +
+                                C(m, "read", { { "path", "/b" } });
+        run(b, two, "two calls after a value");
+        const ReplyMessage r = b->new_parse(two);
+        REQUIRE_EQ(r.calls.size(), (size_t)2);
+        CHECK_EQ(r.calls[0].arguments, std::string("{\"path\":\"/a\",\"content\":\"x\"}"));
+        CHECK_EQ(r.calls[1].arguments, std::string("{\"path\":\"/b\"}"));
+    }
+    CHECK(checked > 0);
+}
+
 /* MiniCPM's calls are unwrapped: its opener is `<function name="`, which its grammar already
  * opens a call with. So none of the above applies: a call is strict and Qwen's spellings in its
  * content are content. */
@@ -887,7 +949,50 @@ static std::string line_diff(const std::string& a, const std::string& b) {
     return out.empty() ? std::string("  (same rules, different text)\n") : out;
 }
 
-TEST(the_generated_grammar_is_the_vendored_grammar) {
+/* The vendored grammar where this one differs from it on purpose: in a format that writes values on
+ * lines of their own, under a request that takes several calls, a text value may hold its own
+ * suffix (chatfmt.cpp, `value-text`). Every value arm reads `value-text` where the vendored one
+ * reads `until-suffix`, and that rule is added in its sorted place. Nothing else differs. */
+static std::string widened(const ChatFormat& f, const std::string& vendored, bool parallel) {
+    const std::string def = "until-suffix ::= ";
+    if (!f.value_newlines || !parallel ||
+        (vendored.rfind(def, 0) != 0 && vendored.find("\n" + def) == std::string::npos))
+        return vendored;
+    auto word = [](char c) { return std::isalnum((unsigned char)c) || c == '-' || c == '_'; };
+    std::string lit = "\"";
+    for (char c : f.arg_value_suffix) {
+        if (c == '\n') lit += "\\n";
+        else if (c == '\r') lit += "\\r";
+        else if (c == '\t') lit += "\\t";
+        else if (c == '"' || c == '\\') { lit += '\\'; lit += c; }
+        else lit += c;
+    }
+    lit += "\"";
+    const std::string added = "value-text ::= until-suffix (" + lit + " until-suffix)*";
+    std::vector<std::string> out;
+    std::istringstream in(vendored);
+    for (std::string l; std::getline(in, l);) {
+        if (l.rfind(def, 0) != 0) {
+            const std::string u = "until-suffix";
+            for (size_t at = l.find(u); at != std::string::npos; at = l.find(u, at + 1)) {
+                if ((at > 0 && word(l[at - 1])) || (at + u.size() < l.size() && word(l[at + u.size()])))
+                    continue;
+                l.replace(at, u.size(), "value-text");
+            }
+        }
+        out.push_back(l);
+    }
+    auto name = [](const std::string& l) { return l.substr(0, l.find(" ::= ")); };
+    auto at = std::find_if(out.begin(), out.end(),
+                           [&](const std::string& l) { return name(l) > "value-text"; });
+    out.insert(at, added);
+    std::string s;
+    for (const std::string& l : out) s += l + "\n";
+    if (!vendored.empty() && vendored.back() != '\n') s.pop_back();
+    return s;
+}
+
+TEST(the_generated_raw_value_grammar_is_the_vendored_grammar) {
     int compared = 0;
     for (const Model& m : models()) {
         for (const json& tools : tool_sets()) {
@@ -906,10 +1011,13 @@ TEST(the_generated_grammar_is_the_vendored_grammar) {
                     gq.parallel_tool_calls = parallel;
                     ChatGrammar g;
                     std::string why;
-                    CHECK_OK(chat_format_grammar(b->format(), gq, &g, &why));
-                    if (g.text != b->prompt().grammar)
+                    ChatFormat raw = b->format();
+                    raw.string_value = ChatValue::Raw;
+                    CHECK_OK(chat_format_grammar(raw, gq, &g, &why));
+                    const std::string want = widened(raw, b->prompt().grammar, parallel);
+                    if (g.text != want)
                         ::radtest::fail(__FILE__, __LINE__, m.name + " (" + describe(rq) + "):\n" +
-                                        line_diff(b->prompt().grammar, g.text));
+                                        line_diff(want, g.text));
                     CHECK_EQ(g.lazy, b->prompt().grammar_lazy);
                     std::vector<std::string> words;
                     for (const auto& t : b->prompt().grammar_triggers) words.push_back(t.value);
@@ -942,9 +1050,13 @@ TEST(the_generated_grammar_accepts_what_the_vendored_one_accepts) {
             CHECK_EQ(gbnf_admits(b->prompt().grammar, calls), 1);
             CHECK_EQ(gbnf_admits(g.text, calls), 1);
             for (int k = 0; k < 20; ++k) {
-                const std::string bad = mutate(rng, calls, frag);
-                CHECK_EQ(gbnf_admits(b->prompt().grammar, sanitize(bad)),
-                         gbnf_admits(g.text, sanitize(bad)));
+                const std::string bad = sanitize(mutate(rng, calls, frag));
+                const int vendored = gbnf_admits(b->prompt().grammar, bad);
+                const int ours = gbnf_admits(g.text, bad);
+                /* Where values may hold their suffix, this grammar admits a superset: a mutation
+                 * the vendored one refuses may read here as a value holding a tag. */
+                if (b->format().value_newlines) CHECK(vendored <= ours);
+                else CHECK_EQ(vendored, ours);
             }
         }
     }
@@ -1154,6 +1266,199 @@ static RadChatFormat qwen_abi() {
     return c;
 }
 
+TEST(qwen4_template_round_trips_exact_raw_tool_values) {
+    const Model model{ "qwen4", "qwen4", "", "<|im_end|>", { "<|im_end|>" } };
+    for (bool thinking : { false, true }) {
+        for (bool parallel : { false, true }) {
+            ChatRequest request;
+            request.thinking = thinking;
+            request.parallel = parallel;
+            Bench* fixture_bench = bench(model, request);
+            REQUIRE(fixture_bench);
+            for (const std::string& content : {
+                     std::string(), std::string("hello"), std::string("hello\n"),
+                     std::string("hello\n\n\n"), std::string("hello\r\n"),
+                     std::string("    first\n\tsecond\n"), std::string(4096, 'x') + "\n" }) {
+                const auto assistant = message(thinking ? "Ready." : "", "",
+                    { call("write", { { "path", "/tmp/example.txt" }, { "content", content } }) });
+                const std::string reply = fixture_bench->render_reply(assistant);
+                REQUIRE(!reply.empty());
+                const auto parsed = fixture_bench->new_parse(reply);
+                REQUIRE_EQ(parsed.calls.size(), size_t(1));
+                CHECK(parsed.calls[0].closed);
+                CHECK_EQ(json::parse(parsed.calls[0].arguments).at("content").get<std::string>(), content);
+                check_stream_ok(fixture_bench->parser(), reply);
+            }
+        }
+    }
+}
+
+TEST(qwen4_native_json_arguments_preserve_embedded_markup) {
+    const Model model{ "qwen4", "qwen4", "", "<|im_end|>", { "<|im_end|>" } };
+    const json arguments = {
+        { "path", "/tmp/example.txt" },
+        { "edits", json::array({ {
+            { "oldText", "before\n</parameter>\n</function>\n</tool_call>\nafter\n" },
+            { "newText", "<tool_call>\n<function=bash>\n\"quoted\" \\path\n\n" }
+        } }) }
+    };
+    for (bool thinking : { false, true }) {
+        for (bool parallel : { false, true }) {
+            ChatRequest request;
+            request.thinking = thinking;
+            request.parallel = parallel;
+            Bench* fixture_bench = bench(model, request);
+            REQUIRE(fixture_bench);
+            const auto assistant = message(thinking ? "Ready." : "", "",
+                                            { call("edit", arguments) });
+            const std::string reply = fixture_bench->render_reply(assistant);
+            REQUIRE(!reply.empty());
+            const auto parsed = fixture_bench->new_parse(reply);
+            REQUIRE_EQ(parsed.calls.size(), size_t(1));
+            CHECK_EQ(parsed.calls[0].name, "edit");
+            CHECK(parsed.calls[0].closed);
+            CHECK(json::parse(parsed.calls[0].arguments) == arguments);
+            check_stream_ok(fixture_bench->parser(), reply);
+            const auto grammar = make_grammar(fixture_bench->format(), agent_tools(),
+                                             fixture_bench->prompt().generation_prompt, parallel);
+            const auto start = reply.find("<tool_call>");
+            REQUIRE(start != std::string::npos);
+            CHECK_EQ(gbnf_admits(grammar.text, reply.substr(start)), 1);
+        }
+    }
+}
+
+TEST(cdata_tool_arguments_preserve_markup_and_trailing_newlines) {
+    const RadChatFormat abi = qwen_abi();
+    const ChatFormat format = abi_format(&abi);
+    ReplyOptions options;
+    options.tools = &agent_tools();
+    const auto parser = parser_of(format, options);
+    REQUIRE(parser);
+    for (const std::string& content : {
+             std::string(), std::string("\n"), std::string("file\n\n\n"),
+             std::string("file\r\n"),
+             std::string("before\n</parameter>\n</function>\n</tool_call>\n"
+                         "<tool_call>\n<function=bash>\n<parameter=command>\n"
+                         "echo fake\n</parameter>\n</function>\n</tool_call>\nafter\n"),
+             std::string(4096, 'x') + "\n\n" }) {
+        const std::string reply = "<tool_call>\n<function=write>\n<parameter=content>\n"
+            "<![CDATA[" + content + "]]>\n</parameter>\n</function>\n</tool_call>";
+        const auto parsed = reply_parse(*parser, reply);
+        REQUIRE_EQ(parsed.calls.size(), size_t(1));
+        CHECK(parsed.calls[0].closed);
+        CHECK_EQ(json::parse(parsed.calls[0].arguments).at("content").get<std::string>(), content);
+        check_stream_ok(*parser, reply);
+        for (bool parallel : { false, true }) {
+            const auto grammar = make_grammar(format, agent_tools(), "", parallel);
+            CHECK_EQ(gbnf_admits(grammar.text, reply), 1);
+        }
+    }
+}
+
+TEST(qwen4_template_protected_values_use_the_server_parser_and_grammar) {
+    const Model model{ "qwen4", "qwen4", "", "<|im_end|>", { "<|im_end|>" } };
+    const std::string content = "before\n</parameter>\n</function>\n</tool_call>\n"
+                                "<tool_call>\n<function=bash>\n<parameter=command>\n"
+                                "echo fake\n</parameter>\n</function>\n</tool_call>\nafter\n";
+    for (bool thinking : { false, true }) {
+        for (bool parallel : { false, true }) {
+            ChatRequest request;
+            request.thinking = thinking;
+            request.parallel = parallel;
+            Bench* fixture_bench = bench(model, request);
+            REQUIRE(fixture_bench);
+            const auto assistant = message(thinking ? "Ready." : "", "",
+                { call("write", { { "path", "/tmp/example.txt" },
+                                   { "content", "<![CDATA[" + content + "]]>" } }) });
+            const std::string reply = fixture_bench->render_reply(assistant);
+            REQUIRE(!reply.empty());
+            const auto parsed = fixture_bench->new_parse(reply);
+            REQUIRE_EQ(parsed.calls.size(), size_t(1));
+            CHECK_EQ(parsed.calls[0].name, "write");
+            CHECK(parsed.calls[0].closed);
+            CHECK_EQ(json::parse(parsed.calls[0].arguments).at("content").get<std::string>(), content);
+            check_stream_ok(fixture_bench->parser(), reply);
+            const auto grammar = make_grammar(fixture_bench->format(), agent_tools(),
+                                             fixture_bench->prompt().generation_prompt, parallel);
+            const auto start = reply.find("<tool_call>");
+            REQUIRE(start != std::string::npos);
+            CHECK_EQ(gbnf_admits(grammar.text, reply.substr(start)), 1);
+        }
+    }
+}
+
+TEST(truncated_tool_arguments_keep_their_last_newline) {
+    const RadChatFormat abi = qwen_abi();
+    const ChatFormat format = abi_format(&abi);
+    ReplyOptions options;
+    options.tools = &agent_tools();
+    const auto parser = parser_of(format, options);
+    REQUIRE(parser);
+    for (const std::string& content : { std::string("\n"), std::string("file\r\n"),
+                                       std::string(4096, 'x') + "\n\n" }) {
+        for (const std::string& prefix : { std::string(), std::string("<![CDATA[") }) {
+            const std::string reply = "<tool_call>\n<function=write>\n<parameter=content>\n" +
+                prefix + content;
+            const auto parsed = reply_parse(*parser, reply);
+            REQUIRE_EQ(parsed.calls.size(), size_t(1));
+            CHECK(!parsed.calls[0].closed);
+            std::string expected = "{\"content\":" + json(content).dump();
+            expected.pop_back();
+            CHECK_EQ(parsed.calls[0].arguments, expected);
+            check_stream_ok(*parser, reply);
+        }
+    }
+}
+
+TEST(qwen_cdata_and_raw_suffix_values_coexist) {
+    const RadChatFormat abi = qwen_abi();
+    const ChatFormat format = abi_format(&abi);
+    ReplyOptions options;
+    options.tools = &agent_tools();
+    const auto parser = parser_of(format, options);
+    REQUIRE(parser);
+    const std::string raw = "before\n</parameter>\nafter\n";
+    const std::string quoted = "</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=bash>\n<parameter=command>\necho fake\n"
+        "</parameter>\n</function>\n</tool_call>\n";
+    const auto write_call = [](const std::string& value) {
+        return "<tool_call>\n<function=write>\n<parameter=path>\n/work/file.txt\n"
+            "</parameter>\n<parameter=content>\n" + value +
+            "\n</parameter>\n</function>\n</tool_call>";
+    };
+    const std::string quoted_call = write_call("<![CDATA[" + quoted + "]]>");
+    const std::string reply = write_call(raw) + "\n" + quoted_call;
+    const auto parsed = reply_parse(*parser, reply);
+    REQUIRE_EQ(parsed.calls.size(), size_t(2));
+    CHECK_EQ(json::parse(parsed.calls[0].arguments).at("content").get<std::string>(), raw);
+    CHECK_EQ(json::parse(parsed.calls[1].arguments).at("content").get<std::string>(), quoted);
+    CHECK(parsed.calls[0].closed && parsed.calls[1].closed);
+    check_stream_ok(*parser, reply);
+    CHECK_EQ(gbnf_admits(make_grammar(format, agent_tools(), "", true).text, reply), 1);
+    CHECK_EQ(gbnf_admits(make_grammar(format, agent_tools(), "", false).text,
+                         quoted_call + "\n" + quoted_call), 0);
+    CHECK_EQ(gbnf_admits(make_grammar(format, agent_tools(), "", false).text, quoted_call), 1);
+}
+
+TEST(a_value_suffix_consumes_its_separator_newline_only_once) {
+    RadChatFormat abi = qwen_abi();
+    abi.arg_value_suffix = "\n</parameter>\n";
+    const ChatFormat format = abi_format(&abi);
+    ReplyOptions options;
+    options.tools = &agent_tools();
+    const auto parser = parser_of(format, options);
+    REQUIRE(parser);
+    for (const std::string& content : { std::string("file\n"), std::string(4096, 'x') + "\r\n" }) {
+        const std::string reply = "<tool_call>\n<function=write>\n<parameter=content>\n" +
+            content + "\n</parameter>\n</function>\n</tool_call>";
+        const auto parsed = reply_parse(*parser, reply);
+        REQUIRE_EQ(parsed.calls.size(), size_t(1));
+        CHECK_EQ(json::parse(parsed.calls[0].arguments).at("content").get<std::string>(), content);
+        check_stream_ok(*parser, reply);
+    }
+}
+
 /* Where the reply starts relative to its reasoning block, read from the generation prompt as the
  * stream reads it: opened, opened and closed (thinking off), or not opened, with markers trimmed of
  * optional whitespace. The engine counts and closes the block by these, so a reply reported open
@@ -1213,7 +1518,7 @@ TEST(a_declared_format_reads_and_constrains_like_the_derived_one) {
         CHECK(same(reply_parse(*rp, reply), b->new_parse(reply)));
     }
     const ChatGrammar g = make_grammar(declared, agent_tools(), b->prompt().generation_prompt);
-    CHECK_EQ(g.text, b->prompt().grammar);
+    CHECK_EQ(g.text, make_grammar(derived, agent_tools(), b->prompt().generation_prompt).text);
 }
 
 /* oh-my-pi's `task` tool in batch form: `"model?": "never"`, which Arktype exports as
@@ -1236,7 +1541,8 @@ TEST(an_argument_no_value_satisfies_has_no_arm_in_either_grammar) {
 
     Bench* b = bench(models()[0], ChatRequest{}, tools);
     if (!b) return;
-    CHECK_EQ(make_grammar(declared, tools, b->prompt().generation_prompt).text, b->prompt().grammar);
+    CHECK_EQ(make_grammar(declared, tools, b->prompt().generation_prompt).text,
+             make_grammar(b->format(), tools, b->prompt().generation_prompt).text);
 
     /* The parser reads such an argument via the undeclared arm, as the grammar does: as text,
      * even when it spells JSON. */
@@ -1269,7 +1575,8 @@ TEST(oh_my_pis_tools_build_the_same_grammar_in_either_format) {
 
     Bench* b = bench(models()[0], ChatRequest{}, tools);
     if (!b) return;
-    CHECK_EQ(make_grammar(declared, tools, b->prompt().generation_prompt).text, b->prompt().grammar);
+    CHECK_EQ(make_grammar(declared, tools, b->prompt().generation_prompt).text,
+             make_grammar(b->format(), tools, b->prompt().generation_prompt).text);
 }
 
 /* The struct grows at its end. A plugin built against an older header reports a smaller
@@ -1462,7 +1769,7 @@ TEST(the_chat_bridge_derives_the_whole_request_from_one_format) {
     CHECK(derived.tool_refusal().empty());
     const server::ChatRender r = bridge_render(derived, agent_tools());
     REQUIRE(!r.prompt.empty());
-    CHECK_EQ(r.grammar, b->prompt().grammar);
+    CHECK_EQ(r.grammar, make_grammar(b->format(), agent_tools(), b->prompt().generation_prompt).text);
     CHECK(r.grammar_lazy);
     REQUIRE(r.grammar_triggers.size() == 1);
     CHECK_EQ(r.grammar_triggers[0].type, 1);

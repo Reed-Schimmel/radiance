@@ -134,23 +134,22 @@ CDNA_HD uint16_t f32_to_f16(float f)
 
 CDNA_HD float e4m3_to_f32(uint8_t c)
 {
+    /* Branchless (a branch and a loop for subnormals made this the cost of the small E4M3 GEMVs):
+     * a normal's f32 bits are its exponent-mantissa bits << 20 with the exponent rebased by 120;
+     * a subnormal m * 2^-9 is 2^-6 * (1 + m / 8) - 2^-6, exactly; 0x7f is NaN. */
     const uint32_t s = (uint32_t)(c & 0x80U) << 24;
-    const uint32_t e = (c >> 3) & 0x0fU;
-    const uint32_t m = c & 0x07U;
+    const uint32_t a = c & 0x7fU;
+    const uint32_t nb = (a << 20) + (120U << 23);
+    const uint32_t sb = (121U << 23) | ((a & 7U) << 20);
+    float fn, fs;
+    __builtin_memcpy(&fn, &nb, sizeof(fn));
+    __builtin_memcpy(&fs, &sb, sizeof(fs));
+    fs -= 0.015625f;
+    const float mag = (a >> 3) ? fn : fs;
     uint32_t u;
-    if (e == 15U && m == 7U) {
-        u = s | 0x7fc00000U;
-    } else if (e == 0U) {
-        if (m == 0U) {
-            u = s;
-        } else {
-            uint32_t mm = m, ee = 127U - 6U;
-            while ((mm & 0x08U) == 0U) { mm <<= 1; --ee; }
-            u = s | (ee << 23) | ((mm & 0x07U) << 20);
-        }
-    } else {
-        u = s | ((e + (127U - 7U)) << 23) | (m << 20);
-    }
+    __builtin_memcpy(&u, &mag, sizeof(u));
+    const uint32_t nan = 0U - (uint32_t)(a == 0x7fU);       /* a mask: no branch */
+    u = ((u | s) & ~nan) | ((s | 0x7fc00000U) & nan);
     float f;
     __builtin_memcpy(&f, &u, sizeof(f));
     return f;

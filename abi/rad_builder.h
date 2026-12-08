@@ -49,6 +49,16 @@ typedef struct RadModelMeta {
     int         n_kv;
     const char* const* kv_key;
     const char* const* kv_val;
+
+    /* ---- appended in ABI 49 (plugin options) */
+    /* The architecture plugin's own options for this model, resolved (rad_abi.h, "plugin
+     * options"): one entry per option the plugin declares, key without a prefix, value typed as
+     * the declaration says. Read with rad_param_geti / gets / getf (rad_plugin.h). Null / 0 for a
+     * plugin that declares none and for a caller that resolves none (the tools).
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    const RadParam* options;
+    int             n_options;
 } RadModelMeta;
 
 long long   rad_meta_geti(const RadModelMeta* m, const char* key, long long dflt);
@@ -381,11 +391,64 @@ static inline int rad_ctx_draft_head(const RadBuildCtx* ctx) {
  * and layer range are folded into the slot's directions (length sqrt(|d_l| * strength / base_l)
  * for project, signed |d_l| * strength / base_l for add, zero outside the range). A plugin
  * declares the same ops either way. */
+enum {
+    RAD_CVEC_MODE_PROJECT = 0,
+    RAD_CVEC_MODE_ADD     = 1,
+    RAD_CVEC_MODE_CAST    = 2
+};
+
 typedef struct RadControlVector {
-    const float* dir;        /* device, [n_layers, n_embd] f32, unit rows */
-    const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale; 0 = not steered */
+    const float* dir;        /* device, [n_layers, rank, n_embd] f32; unit rows for project, raw for add/cast */
+    const float* scales;     /* host,    [n_layers]     f32, |d_l| * user scale (project) or user scale (add/cast); 0 = not steered */
     int64_t      n_embd;
     int64_t      n_layers;
+    /* Directions per layer. `dir` holds layer l's direction k at ((l*rank)+k)*n_embd. 0 is
+     * treated as 1 so a package built against the 4-field struct steers identically.
+     * All fields from `rank` onward are trailing and zero-defaulted. */
+    int64_t      rank;
+    /* 1: `dir` is per-stream ([n_layers, rank/hc, hc, n_embd]); 0: shared across streams. */
+    int64_t      per_stream;
+    /* RAD_CVEC_MODE_PROJECT (0), RAD_CVEC_MODE_ADD (1), or RAD_CVEC_MODE_CAST (2). */
+    int64_t      mode;
+    /* CAST sequence-latched routing fields (nonzero only when mode == RAD_CVEC_MODE_CAST). */
+    const float*   cast_router;       /* device: packed [(1 + n_routes) * hc * n_embd + n_routes] f32 (mu, W, bias) */
+    const int32_t* cast_rmap;         /* device: [n_routes * 3] i32: (route, phase_bucket) -> expert_id or -1 */
+    int32_t*       cast_seq_route;    /* device (mutable): [cast_max_slots] i32 latched per sequence card */
+    int64_t        cast_router_layer; /* layer at which hc_cast_route latches seq_route on last prefill tok */
+    int64_t        cast_n_routes;     /* number of routes in router.w / route_map */
+    int64_t        cast_n_experts;    /* number of per-stream experts stored in direction.<l> */
+    int64_t        cast_think_after;  /* think token boundary between THINK_EARLY and THINK_LATE */
+    int64_t        cast_max_slots;    /* capacity of cast_seq_route (e.g. 256) */
+    float          cast_min_margin;   /* min (top1 - top2) router margin; below -> -1 (stock fallback) */
+    int32_t        _cast_pad;
+    /* Per-token soft-ramp gate fields (nonzero only when tgate_n_gates > 0). */
+    const float*   tgate_tbl;         /* device: packed [2 * tgate_n_gates * hc * n_embd] f32 ([mu, c]) */
+    const float*   tgate_cfg;         /* device: [tgate_n_gates, 5] f32 ({tau_lo, tau_hi, scale, sign, phase_mask}) */
+    const float*   tgate_dir;         /* device: [(tgate_last - tgate_first + 1), tgate_n_gates * hc, n_embd] f32 */
+    int64_t        tgate_gate_layer;  /* layer at which hc_token_gate_eval reads unsteered h */
+    int64_t        tgate_first;       /* inclusive first layer steered by hc_token_gate_add (>= tgate_gate_layer) */
+    int64_t        tgate_last;        /* inclusive last layer steered by hc_token_gate_add */
+    int64_t        tgate_n_gates;     /* number of independent per-token gates (0 = disabled, 1..8) */
+    float          tgate_scale;       /* global multiplier applied by hc_token_gate_add */
+    int32_t        _tgate_pad;
+    /* Geometry-preserving steering, OOD abstention, and rollback-exact PID fields. */
+    const int32_t* cast_expert_mode;     /* device [cast_n_experts] i32 (RAD_STEER_*) */
+    const float*   cast_expert_target;   /* device [n_layers, cast_n_experts, 4] f32 ecfg table */
+    const float*   cast_ood_basis;       /* device [cast_ood_rank, hc * n_embd] f32 */
+    const float*   cast_ood_whiten;      /* device [hc * n_embd] f32 (diag inv_std) or null */
+    float*         cast_route_trace;     /* device [cast_max_slots, 6] f32 {route,top1,top2,margin,ood_dist,abstained} */
+    int64_t        cast_ood_rank;        /* 0 = OOD basis disabled */
+    int64_t        cast_ood_whiten_mode; /* 0 = unit L2 (ood_norm=1), 1 = diag_inv_std (ood_norm=1), 2 = raw Mahalanobis (ood_norm=0) */
+    float          cast_ood_max_dist;    /* > 0 && finite -> OOD threshold (<= 0 = disabled) */
+    int32_t        _v3_pad0;
+    const int32_t* tgate_steer_mode;     /* device [tgate_n_gates] i32 (RAD_STEER_*) */
+    const float*   tgate_target;         /* device [n_layers, tgate_n_gates, 4] f32 gsteer table */
+    const float*   tgate_pid_cfg;        /* device [tgate_n_gates, 5] f32 {kp,ki,kd,gamma,i_max} */
+    float*         tgate_pid_state;      /* device [cast_max_slots, tgate_n_gates, 65, 2] f32 */
+    int64_t        tgate_has_pid;        /* 1 if any gate has non-default PID parameters */
+    int32_t        tgate_gate_layers[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES]; /* per-gate eval layer */
+    int32_t        tgate_gate_first[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];  /* per-gate first layer */
+    int32_t        tgate_gate_last[RAD_CONTROL_VECTOR_MAX_TOKEN_GATES];   /* per-gate last layer */
 } RadControlVector;
 
 /* ================================================================== weights */
@@ -551,7 +614,8 @@ typedef struct RadKVGroupDecl {
  * from the dtype's default formula); 0 keeps rad_kv_row_elems(). RAD_KV_LINEAR never takes this
  * path: there state_dim is the state's geometry. Additive; prebuilt plugins leave it zero. */
 static inline int64_t rad_kv_group_row_elems(const RadKVGroupDecl* d) {
-    if (d && d->kind != RAD_KV_LINEAR && d->state_dim[0] > 0) return d->state_dim[0];
+    if (!d) return 0;
+    if (d->kind != RAD_KV_LINEAR && d->state_dim[0] > 0) return d->state_dim[0];
     return rad_kv_row_elems(d->dtype, d->head_dim);
 }
 
@@ -1766,6 +1830,74 @@ typedef struct RadShapeGenDecl {
 
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d);
 
+/* ================================================================== the image filter */
+/* A program that turns a picture into another, `scale` times its size a side, by a network that
+ * reads pixels and writes pixels (a super-resolution model: ESRGAN's RRDBNet, SRVGGNet). There
+ * is no prompt, no latent and no sampler. The core drives one pass kind (RadBatch::gen,
+ * RadFilterBatch), one tile a pass:
+ *
+ *   RAD_GEN_PASS_FILTER  a `tile` x `tile` piece of the picture, RGB in [0, 1], through the
+ *                        network into `image_out`, `tile * scale` a side.
+ *
+ * The picture is cut into tiles that overlap their neighbours by `halo` pixels on each side: the
+ * core keeps each result's centre, (tile - 2 halo) * scale a side, and stitches the centres
+ * edge to edge, so a picture of any size runs through buffers of a fixed size and the network
+ * sees `halo` pixels of context past every cut. Where a tile overhangs the picture the core
+ * repeats its edge pixels (a replicate pad), so every pass is a whole tile and the plugin's
+ * shapes never change. The network's receptive field past `halo` is what a seam can show; a
+ * plugin picks `halo` from it.
+ *
+ * A program declares exactly one of this, the generators, logits or pooled vectors. */
+enum { RAD_GEN_PASS_FILTER = 19 };
+
+/* How a filter's pass reads its tile (RadImageFilterDecl::input). */
+enum {
+    /* The tile is `tile` input pixels a side; the network makes tile * scale. */
+    RAD_FILTER_INPUT_NATIVE = 0,
+    /* The core resizes `tile / scale` input pixels up to `tile` (bicubic, torch's: a = -0.75, no
+     * corner alignment, the edge repeated) and the network maps tile -> tile, the result's size:
+     * a restorer of an already upsampled picture (Kandinsky ImageSR). */
+    RAD_FILTER_INPUT_PRESCALED = 1,
+};
+
+/* How the core joins a filter's tiles (RadImageFilterDecl::blend). */
+enum {
+    /* Tiles overlap by `halo` input pixels and each keeps its centre. */
+    RAD_FILTER_BLEND_CROP = 0,
+    /* Tiles overlap by `overlap` percent of an input tile and are averaged under a Hann window,
+     * flat along the picture's edges (a tile on the first row is 1 over its top half, ...). */
+    RAD_FILTER_BLEND_HANN = 1,
+};
+
+typedef struct RadImageFilterDecl {
+    const char* name;             /* "4x-ultrasharp" -- messages */
+    /* The output side over the input side: 1, 2, 4 or 8. The default when `scales` offers more. */
+    int32_t     scale;
+    /* A pass's tile side in pixels and the halo, both in input pixels for NATIVE; for PRESCALED
+     * `tile` is the network's side (the result's) and must be a multiple of every scale served.
+     * CROP needs tile > 2 halo. */
+    int32_t     tile;
+    int32_t     halo;
+    /* The largest picture a request may send, in input pixels (0: 16384 x 16384). */
+    int64_t     max_pixels;
+    /* A device f32 buffer of at least out^2 * 3 elements, out the pass's result side (tile * s
+     * for NATIVE at the largest scale s served, tile for PRESCALED). */
+    rad_buf     image_out;
+    /* The scales a request may ask for: bit s for scale s (1, 2, 4, 8). 0 is `scale` alone. The
+     * pass's RadFilterBatch::scale says which one it runs. */
+    uint32_t    scales;
+    int32_t     input;            /* RAD_FILTER_INPUT_* */
+    int32_t     blend;            /* RAD_FILTER_BLEND_* */
+    int32_t     overlap;          /* HANN: the overlap, 0..90 percent of an input tile */
+    /* Strength levels a request may pick, 0..levels-1 (0: none), and the default. The pass's
+     * RadFilterBatch::level carries the choice; the plugin gives it meaning (Kandinsky's
+     * "creativity": a timestep). */
+    int32_t     levels;
+    int32_t     default_level;
+} RadImageFilterDecl;
+
+int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d);
+
 /* ================================================================== diagnostics */
 /* A plugin may annotate the graph dump. Free-form, printed under --debug-graph. */
 void rad_note(RadBuilder* b, const char* fmt, ...);
@@ -1964,6 +2096,11 @@ typedef struct RadArchProbe {
      * - every plugin predating the field - keeps the whole-message slot of today. A row whose entry
      * has no window loop keeps its whole slot whatever this says. */
     int32_t ar_slots_bounded;
+
+    /* ---- appended in ABI 49 (the image filter) */
+    /* Nonzero for an image filter (rad_declare_image_filter), which the engine sizes as it does a
+     * shape generator from `gen_rows` (a tile's pixels). It keeps no KV. */
+    int32_t gen_filter;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

@@ -30,10 +30,14 @@ extern "C" int rad_event_create_local(RadEvent* out);
  * RAD_EVENT_HOST_WAIT records complete with an interrupt a host thread can block on; without it
  * records complete silently and only a stream can wait on them. rad_event_create is
  * RAD_EVENT_HOST_WAIT, rad_event_create_local is RAD_EVENT_LOCAL alone, and rad_event_sync refuses
- * an event made without RAD_EVENT_HOST_WAIT. */
+ * an event made without RAD_EVENT_HOST_WAIT. RAD_EVENT_ACQUIRE_SYSTEM makes every wait on the
+ * event acquire at system scope, for an event a DMA list completes (rad_event_dma): the engine
+ * writes past the L2, which may still hold the destination's previous bytes, and an agent-scope
+ * acquire would let the waiting stream read them. */
 enum : unsigned {
-    RAD_EVENT_LOCAL     = 1u,
-    RAD_EVENT_HOST_WAIT = 2u,
+    RAD_EVENT_LOCAL          = 1u,
+    RAD_EVENT_HOST_WAIT      = 2u,
+    RAD_EVENT_ACQUIRE_SYSTEM = 4u,
 };
 extern "C" int rad_event_create_as(RadEvent* out, unsigned flags);
 /* The host has just written memory that a kernel issued after this call reads, with no host wait
@@ -155,12 +159,17 @@ extern "C" void* rad_link_gate(RadStream s);
  * (rad_dev_alloc_uncached): the engine writes it and kernels read it, so no cache may hold a
  * slot's previous contents. */
 /* An event a DMA list completes instead of a dispatch. `*word` is its completion word, for
- * rad_xp_list to write 0 to as the list's `done`; the caller arms it with a 1 in stream order (the
+ * rad_xp_list to write 0 to as the list's `done`. It starts at 1, so rad_event_query reports the
+ * event pending until the list has run; the caller still arms it with a 1 in stream order (the
  * weight table's patch dispatch). `rad_event_wait(s, ev)` then holds `s` on the device until the
  * copy has landed. The caller waits for the previous copy before arming the next, so an older 0
  * cannot release a later wait. RAD_E_STATE while a tape records: the caller re-runs it with the
  * tape paused (core/kvstream/stage.cpp). */
 extern "C" int     rad_event_dma(RadEvent ev, RadStream s, uint32_t** word);
+/* For a copy that went elsewhere after rad_event_dma (no list was given the word): completes the
+ * event in stream order on `s`, behind what `s` already holds, and lets its word return to the
+ * signal pool. RAD_E_STATE when no DMA word is outstanding. */
+extern "C" int     rad_event_dma_complete(RadEvent ev, RadStream s);
 extern "C" int     rad_xp_supported(int device);
 extern "C" int     rad_xp_stream_create(RadStream* out);
 extern "C" int     rad_ride(RadStream s, void** token);
@@ -169,6 +178,9 @@ extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packet
 /* `flags` RAD_XP_NO_YIELD: the list does not yield the link to a hold by a stream of this card. A
  * copy the compute stream waits on must set it, since the hold's release is behind that wait. */
 #define RAD_XP_NO_YIELD 1u
+/* `flags` RAD_XP_NO_WAIT: RAD_E_FULL, with nothing written, when the ring has no room for the
+ * whole list now, instead of waiting on the host for the engine to make room. */
+#define RAD_XP_NO_WAIT  2u
 extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
@@ -434,6 +446,9 @@ struct DeviceBackend {
     int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
                                    int64_t spitch, int src_dtype, int64_t n, int64_t height,
                                    RadStream s);
+    /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
+     * table by position leaves it null. */
+    int     (*event_dma_complete)(RadEvent e, RadStream s);
 };
 
 

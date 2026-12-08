@@ -147,6 +147,10 @@ void BatchBuilder::carve(Set& s, char* h) {
     /* Each sequence's words for the plugin, carved only when the program declared a bound. */
     pair(&s.h_pw,    &s.d_pw,    pw_cap_ ? S * pw_cap_ : 0);
     pair(&s.h_pwcu,  &s.d_pwcu,  pw_cap_ ? S + 1 : 0);
+    static_assert(sizeof(AdvCvecInit) % sizeof(int32_t) == 0, "AdvCvecInit must be int32-aligned");
+    pair(&s.h_cvec_init, &s.d_cvec_init,
+         proj_on_handle_ != RAD_NULL_HANDLE
+             ? S * (int64_t)(sizeof(AdvCvecInit) / sizeof(int32_t)) : 0);
     /* Host-only (derived metadata is copied into the planned arena), but carved on both sides to
      * keep device offsets equal to host offsets. */
     {
@@ -419,6 +423,7 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
     /* ------------------------------------------------------------ derived buffers */
     derived_.clear();
     derived_bytes_ = 0;
+    proj_on_handle_ = RAD_NULL_HANDLE;
     for (size_t bi = 1; bi < prog.buffers.size(); ++bi) {
         BufferInfo& b = prog.buffers[bi];
         if (b.decl.kind != RAD_BUF_DERIVED) continue;
@@ -455,6 +460,8 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
         d.capacity = n;
         d.buf = &b;
         d.off = derived_bytes_;
+        if (std::strcmp(d.name, "projection_on_rows") == 0 && proj_on_handle_ == RAD_NULL_HANDLE)
+            proj_on_handle_ = d.handle;
 
         /* `conv_state_index` reads a rolling window, and conv groups may differ in depth, so the
          * buffer names its group; 0 means the only conv group. With several conv groups and no
@@ -693,7 +700,7 @@ void BatchBuilder::fini() {
 }
 
 /* ------------------------------------------------------------------ derivations */
-int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
+int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
@@ -703,6 +710,8 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
     in.n_tok = plan.n_tok;
     in.n_seq = (int64_t)plan.e.size();
     in.state_chunk = geo_.state_chunk;
+    in.cvec_cast = cvec_cast_;
+    in.step = step;
 
     /* derived_ is sorted by (derivation, group), so an entry matching the previous one on both
      * reuses its result. Different groups never share. */
@@ -1136,7 +1145,16 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         }
         /* The same rows derive.cpp's projection_on_rows sets (RadBatch::control_vector):
          * bit 0 is pass 1 (row 0), bit 1 is pass 2 (row 1, stacked second slot). */
-        if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) {
+        if (cvec_cast_ && cvec_cast_->enabled) {
+            if (cvec_cast_entry_active(e, *cvec_cast_)) cvec_rows |= 1;
+            if (s.h_cvec_init) {
+                AdvCvecInit* ci = reinterpret_cast<AdvCvecInit*>(s.h_cvec_init);
+                if (plan.draft_pass == 0 && !e.dev && e.produces_token)
+                    cvec_fill_init(e, *cvec_cast_, &ci[i]);
+                else
+                    ci[i] = AdvCvecInit{};
+            }
+        } else if (e.req && e.req->sp.use_control_vector && e.n_tokens > 0) {
             cvec_rows |= 1;
             if (e.req->cvec_on2) cvec_rows |= 2;
         }
@@ -1381,7 +1399,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
-    if (const int st = run_derivations(plan, s); st < 0) {
+    if (const int st = run_derivations(plan, s, step); st < 0) {
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");
     }
@@ -1585,6 +1603,14 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
     if (mm_on_) {
         a.rope_off   = off(s.d_rope);
         a.rope_pitch = (int32_t)last_n_tok_;
+    }
+    if (cvec_cast_ && cvec_cast_->enabled) {
+        if (s.d_cvec_init) a.cvec_init_off = off(s.d_cvec_init);
+        if (proj_on_handle_ != RAD_NULL_HANDLE && ranks_[(size_t)rank].prog &&
+            (size_t)proj_on_handle_ < ranks_[(size_t)rank].prog->buffers.size()) {
+            a.proj_on = static_cast<int32_t*>(
+                ranks_[(size_t)rank].prog->buffers[proj_on_handle_].ptr);
+        }
     }
     return a;
 }

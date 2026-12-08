@@ -177,7 +177,8 @@ __device__ __forceinline__ void scatter_small_place(
 }
 
 /* moe_scatter's small form: the slot list from `ids`, then the sort. A template only so a unit that
- * includes this header and does not launch it compiles no kernel. */
+ * includes this header and does not launch it compiles no kernel. CH = r4dchain is the chained form
+ * (r4d_chain.h): one workgroup, waiting before its first read and adding once after the sort. */
 constexpr uint32_t kScatWaves = 8;          /* 256 threads */
 template <bool INV, class CH = R4dUnchained>
 __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(

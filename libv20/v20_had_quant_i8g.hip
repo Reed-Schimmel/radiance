@@ -728,6 +728,8 @@ extern "C" int v20_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream stream)
 /* ------------------------------------------------------------------ 3. gated_had_quant_i8g */
 extern "C" int v20_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     if (!a) return V20_NO(RAD_E_INVAL);
+    if (v20_getf(a, "gate_cap", 0.0) != 0.0 || v20_getf(a, "up_cap", 0.0) != 0.0)
+        return V20_NO(RAD_E_UNSUPPORTED);
     const RadTensor* gu = v20_opt(a, 0);
     const RadTensor* q  = v20_opt(a, 1);
     const RadTensor* sc = v20_opt(a, 2);
@@ -806,6 +808,7 @@ extern "C" int v20_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
 /* ------------------------------------------------------------------ 4. gate_had_quant_i8g */
 extern "C" int v20_rad_gate_had_quant_i8g(const RadArgs* a, RadStream stream) {
     if (!a) return V20_NO(RAD_E_INVAL);
+    if (v20_geti_or(a, "x_groups", 1) != 1) return V20_NO(RAD_E_UNSUPPORTED);
     const RadTensor* g  = v20_opt(a, 0);
     const RadTensor* x  = v20_opt(a, 1);
     const RadTensor* q  = v20_opt(a, 2);

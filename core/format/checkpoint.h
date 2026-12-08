@@ -149,6 +149,11 @@ public:
      * as separate single files (ComfyUI's split_files: a diffusion model, a text encoder and a
      * VAE). A name already present is refused. */
     int add_file(const std::string& path);
+    /* Every tensor whose name starts with `from` renamed to start with `to` instead: a release
+     * saved from the bare model (transformers' Qwen3_5Model writes `language_model.*`) read under
+     * the names its full model's checkpoint has (`model.language_model.*`). A name it would land on
+     * that is already present is refused. Returns how many were renamed. */
+    int rename_prefix(const std::string& from, const std::string& to);
     /* Before open(): read config.json, generation_config.json and the tokenizer from `dir` rather
      * than from beside the checkpoint, for a single-file checkpoint that ships none of them (the
      * text encoder's repository describes such a release). */
@@ -273,8 +278,13 @@ private:
                   const std::unordered_map<std::string, std::string>* owner = nullptr);
     int open_safetensors(const std::string& path);
     int open_diffusers();
+    int finish_kandinsky_sr();
     int open_sgm();
     int open_hy3d(const std::string& weights);
+    int load_single_file(bool torch);
+    int open_esrgan(bool torch);
+    int open_realplksr(bool torch);
+    int open_dat(bool torch);
     int add_companions();
     int add_torch_files();
     int open_gguf(const std::string& path);

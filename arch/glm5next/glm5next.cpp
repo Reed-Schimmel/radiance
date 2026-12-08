@@ -844,7 +844,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     // The tower's merged block, so a pass size the core picks itself is whole output rows.
     if (GlmVision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
-        if (k > 0) out->enc_merge = k * k;
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
     }
     out->shape_probe_ok = 1;
     out->tp_attn_rows_ok = 1;

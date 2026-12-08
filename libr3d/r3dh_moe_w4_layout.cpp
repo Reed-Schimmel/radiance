@@ -74,6 +74,14 @@ static int moe_w4_rot(const RadParam* p, int n_p) {
     return d && (std::strcmp(d, "w4a8h") == 0 || std::strcmp(d, "w4a8i8h") == 0 ||
                  moe_w4_nl(p, n_p));
 }
+/* Store the code plane kb-major for the w4nl forms (`w4nl64a8i8h` /
+ * `w4nl32a8i8h`) when K is a whole number of 64 B kb chunks; every other dtype and shape keeps
+ * the row-major plane. */
+static bool moe_w4_kt(const RadParam* p, int n_p, long long K) {
+    if (K % 128) return false;
+    const char* d = r3dh_pgets(p, n_p, "dtype");
+    return d && (std::strcmp(d, "w4nl64a8i8h") == 0 || std::strcmp(d, "w4nl32a8i8h") == 0);
+}
 
 /* ================================================================== moe_gemm_q's two classes
  *
@@ -174,6 +182,10 @@ int moew4_enc_layout(const RadParam* p, int n_p, int operand, const RadEncoding*
         fill(out, "r4d.moew5nh64.w", R3DH_DT_MOEW5, g.N, g.K, g.N * (g.K / 8) * 5);
         return RAD_OK;
     }
+    if (moe_w4_kt(p, n_p, g.K)) {
+        fill(out, "r4d.moew4k.w", R3DH_DT_MOEW4K, g.N, g.K, g.N * g.K / 2);
+        return RAD_OK;
+    }
     fill(out, g64 == 4 ? "r4d.moew4nh32.w" : g64 ? "r4d.moew4nh64.w" : nl ? "r4d.moew4nh.w.g128"
                     : moe_w4_rot(p, n_p) ? "r4d.moew4h.w.g128" : "r4d.moew4.w.g128",
          R3DH_DT_MOEW4, g.N, g.K, g.N * g.K / 2);
@@ -227,6 +239,26 @@ void moew4_permute(const uint8_t* s, uint8_t* d, int64_t bytes, bool forward) {
         x = forward ? moew4_nibbles(moew4_bytes(x)) : moew4_bytes(moew4_nibbles(x));
         w = (uint32_t)x;
         std::memcpy(d + i, &w, 4);
+    }
+}
+/* The stored plane kb-major, [kb][n][64 B], bytes unchanged. `moew4_permute` gives
+ * row n's K/2 bytes; each kb chunk of 64 B (K/128 of them) is then placed at (kb*N + n)*64 so the
+ * kernel's per-kb fetch of a row is contiguous. */
+void moew4_to_kmajor(const uint8_t* s, uint8_t* d, int64_t N, int64_t K) {
+    std::vector<uint8_t> row((size_t)(K / 2));
+    for (int64_t n = 0; n < N; ++n) {
+        moew4_permute(s + n * (K / 2), row.data(), K / 2, true);
+        for (int64_t kb = 0; kb < K / 128; ++kb)
+            std::memcpy(d + (kb * N + n) * 64, row.data() + kb * 64, 64);
+    }
+}
+/* The inverse: gather a row's kb chunks, then undo the nibble permutation. */
+void moew4_from_kmajor(const uint8_t* s, uint8_t* d, int64_t N, int64_t K) {
+    std::vector<uint8_t> row((size_t)(K / 2));
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t kb = 0; kb < K / 128; ++kb)
+            std::memcpy(row.data() + kb * 64, s + (kb * N + n) * 64, 64);
+        moew4_permute(row.data(), d + n * (K / 2), K / 2, false);
     }
 }
 /* One w5nl64a8h row between container and kernel. Stored, a row is K five-bit codes, LSB first
@@ -318,7 +350,10 @@ int moew4_relayout_by(MoeViewFn view, const RadParam* p, int n_p, int operand,
         return RAD_OK;
     }
     if (moe_w4_nl(v.p, v.n) && !moew4_table_is_kernels(pl[1])) return RAD_E_DTYPE;
-    moew4_permute(pdata(pl[0]), (uint8_t*)dst, g.N * (g.K / 2), true);
+    if (L.dtype == R3DH_DT_MOEW4K)
+        moew4_to_kmajor(pdata(pl[0]), (uint8_t*)dst, g.N, g.K);
+    else
+        moew4_permute(pdata(pl[0]), (uint8_t*)dst, g.N * (g.K / 2), true);
     return RAD_OK;
 }
 
@@ -346,7 +381,10 @@ int moew4_unrelayout_by(MoeViewFn view, const RadParam* p, int n_p, int operand,
         std::memcpy(pl[1].data, kW5nlTable, sizeof kW5nlTable);
         return RAD_OK;
     }
-    moew4_permute((const uint8_t*)src, (uint8_t*)pl[0].data, g.N * (g.K / 2), false);
+    if (L.dtype == R3DH_DT_MOEW4K)
+        moew4_from_kmajor((const uint8_t*)src, (uint8_t*)pl[0].data, g.N, g.K);
+    else
+        moew4_permute((const uint8_t*)src, (uint8_t*)pl[0].data, g.N * (g.K / 2), false);
     /* The table the stored codes index is the kernel's: the relayout refused any other. */
     if (moe_w4_nl(v.p, v.n)) std::memcpy(pl[1].data, kW4nlTable, sizeof kW4nlTable);
     return RAD_OK;

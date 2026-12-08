@@ -54,6 +54,8 @@ models:
     flex: true            # allow KV pool to flex when sharing cards
     max-num-seqs: 16
     max-model-len: 131072
+    plugin-options:       # settings plugins declare (docs/GUIDE.md); over a top-level plugin-options
+      exl3i: { int8-verify: "on" }
 
   minicpm:
     model: /models/minicpm5-2b-iq8r.rad
@@ -74,7 +76,15 @@ groups:
 
 ### Key Fleet Features
 
+- **Per-Model Preload (`preload: auto | true | false`):** Controls whether a model loads before the listener opens and is required for `/health` (also accepted under `defaults:`). `auto` (the default) preloads pinned models and the sole model of a one-model file; `true` always preloads; `false` defers loading until the first request names the model (keeping `/health` at 200 while cold or idle-evicted, useful with `ttl:` + `park: unload` on single-model desktops).
 - **Virtual Pool IDs (`pool:`):** A `models:` entry that lists `pool: [id, id]` and names no `model:` file is a virtual id: a request naming it rides whichever member is resident — joining a load in flight, or loading the list's first member when none is — so a consumer that does not care which member answers never starts a swap. Members keep their own names; the scheduler never loads or parks the virtual id.
+- **Balanced Pools (`balance: true`):** Beside `pool:`, `balance: true` lets the resident members share a virtual id's requests: each goes to the member with the fewest requests in flight (dashboard reads and probes are not load), the earlier listed on a tie, so an idle pool still answers from its first member. It suits copies of one model on different cards; a member that is not resident is not loaded to share the load. Without it (the default), the earliest resident member in the list answers every request. `/admin/reload` applies a change.
+  ```yaml
+  models:
+    embed-gpu0: {model: /models/embed-1b, cards: [0]}
+    embed-gpu1: {model: /models/embed-1b, cards: [1]}
+    embed:      {pool: [embed-gpu0, embed-gpu1], balance: true}
+  ```
 - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
 - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight` (`1..4096`; omit for unlimited), or updated live at runtime via `POST /admin/max-in-flight` (global; `0` clears the cap) and `POST /admin/models/:name/max-in-flight` (per-model).
 - **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <linux/futex.h>
 #include <memory>
+#include <set>
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
@@ -131,12 +132,12 @@ struct Pool {
         x.plane = plane.data();
         x.hst = &st;
         x.layers.resize(kCtMaxLayers);
-        x.a_abs.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
-        x.a_neg.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 64), 0);
+        x.a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
+        x.a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
         x.a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
         x.gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
-        x.q_abs.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
-        x.q_neg.assign((size_t)kCtMaxSlots * (kCtMaxFf / 64), 0);
+        x.q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
+        x.q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
         x.q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
         x.last_log_ns = rad_mono_ns();
         x.eng_idle.store(0);   /* as after Ctx::ct_kick: thread 0 polls */
@@ -146,12 +147,7 @@ struct Pool {
         for (int i = 0; i < x.nthr; ++i) x.thr.emplace_back([xs, i] { ct_worker(*xs, i); });
     }
     void stop() {
-        x.stop = true;
-        x.kick.fetch_add(1);
-        futex_wake(&x.kick);
-        futex_wake(&x.go);
-        for (auto& t : x.thr)
-            if (t.joinable()) t.join();
+        ct_stop_workers(x);
     }
     ~Pool() { stop(); }
     bool wait_done(uint32_t seq, int ms) {
@@ -301,6 +297,339 @@ TEST(an_idle_pool_sleeps_and_a_kick_wakes_it) {
     CHECK(rel < 1e-2);
     CHECK(p.x.t0_sleeps >= 1);
     CHECK(ms < 500.0);
+}
+
+TEST(ctbox_in_flight_gate_blocks_repost_until_late_worker_finishes) {
+    /* Verify the CtCtl::in_flight protocol with a live worker pool (0-job mailboxes need no VNNI,
+     * so this regression test runs on every host): after a merge timeout leaves `in_flight = 1`,
+     * subsequent posts must be blocked without touching CtBox until the late worker publishes
+     * `*done == ctl.ctr`, after which offloading resumes cleanly. */
+    CHECK_EQ(ct_ctl_next_seq(0u), 1u);
+    CHECK_EQ(ct_ctl_next_seq(0xFFFFFFFFu), 1u);
+
+    Pool p(3);
+    p.x.idle_ns = 1000000ull;   /* 1 ms */
+    p.x.idle_since_ns.store(0);
+    p.x.eng_idle.store(1);
+    p.start();
+
+    /* Case A: thread 0 is asleep on `kick` when mailbox 1 is posted and times out. */
+    const auto sleep_t0 = std::chrono::steady_clock::now();
+    while (!p.x.t0_sleeping.load() &&
+           std::chrono::steady_clock::now() - sleep_t0 < std::chrono::seconds(3))
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    REQUIRE(p.x.t0_sleeping.load() == 1);
+    /* Give thread 0 a short margin past `t0_sleeping = 1` to enter `futex_wait`. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    CtCtl ctl{};
+    REQUIRE(ct_ctl_try_claim_box(&ctl, p.done));
+    CtBox* b = p.box.get();
+    b->n_jobs = 0; b->rows = 0; b->top_k = 1; b->layer = 7;
+    b->n_embd = 128; b->a_group = 128; b->check = 0;
+    const uint32_t s1 = ct_ctl_next_seq(ctl.ctr);
+    ctl.ctr = s1;
+    ctl.in_flight = 1u;
+    __atomic_store_n(&b->seq, s1, __ATOMIC_RELEASE);
+
+    /* Simulate a merge timeout before thread 0 wakes: `ctl.in_flight` stays 1. */
+    CHECK(!p.wait_done(s1, 10));
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        CHECK(!ct_ctl_try_claim_box(&ctl, p.done));
+        CHECK_EQ(ctl.in_flight, 1u);
+        CHECK_EQ(ctl.ctr, s1);
+        CHECK_EQ(b->layer, 7);
+    }
+
+    /* Wake thread 0: it reads the intact mailbox 1 and publishes `*done = s1`. */
+    p.x.eng_idle.store(0);
+    p.x.kick.fetch_add(1);
+    futex_wake(&p.x.kick);
+    REQUIRE(p.wait_done(s1, 5000));
+
+    /* Next post observes `*done == ctl.ctr`, clears `in_flight`, and posts mailbox 2. */
+    REQUIRE(ct_ctl_try_claim_box(&ctl, p.done));
+    CHECK_EQ(ctl.in_flight, 0u);
+    b->layer = 8;
+    const uint32_t s2 = ct_ctl_next_seq(ctl.ctr);
+    ctl.ctr = s2;
+    ctl.in_flight = 1u;
+    __atomic_store_n(&b->seq, s2, __ATOMIC_RELEASE);
+    REQUIRE(p.wait_done(s2, 5000));
+    ctl.in_flight = 0u;   /* normal non-timeout merge clears in_flight */
+
+    /* Case B: thread 0 is actively stalled mid-layer (stall_ms = 200) when merge times out. */
+    p.x.stall_layer = 9;
+    p.x.stall_after = 0;
+    p.x.stall_ms = 200;
+    p.x.stalled = false;
+    REQUIRE(ct_ctl_try_claim_box(&ctl, p.done));
+    b->layer = 9;
+    const uint32_t s3 = ct_ctl_next_seq(ctl.ctr);
+    ctl.ctr = s3;
+    ctl.in_flight = 1u;
+    __atomic_store_n(&b->seq, s3, __ATOMIC_RELEASE);
+
+    CHECK(!p.wait_done(s3, 15));
+    CHECK(!ct_ctl_try_claim_box(&ctl, p.done));
+    CHECK_EQ(ctl.in_flight, 1u);
+    CHECK_EQ(b->layer, 9);
+
+    REQUIRE(p.wait_done(s3, 5000));
+    REQUIRE(ct_ctl_try_claim_box(&ctl, p.done));
+    CHECK_EQ(ctl.in_flight, 0u);
+    b->layer = 10;
+    const uint32_t s4 = ct_ctl_next_seq(ctl.ctr);
+    ctl.ctr = s4;
+    ctl.in_flight = 1u;
+    __atomic_store_n(&b->seq, s4, __ATOMIC_RELEASE);
+    REQUIRE(p.wait_done(s4, 5000));
+    ctl.in_flight = 0u;
+
+    /* Sticky `dead` permanently blocks claims even when `in_flight == 0`. */
+    ctl.dead = 1u;
+    CHECK(!ct_ctl_try_claim_box(&ctl, p.done));
+
+    p.stop();
+    CHECK_EQ(p.x.n_layers, 4ull);
+}
+
+TEST(timeout_repost_with_vnni_preserves_box_pointers_and_accuracy) {
+    if (!have_vnni()) SKIP("the host has no AVX-512 VNNI");
+    const int64_t E = 128;
+    std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
+    Pool p(3);
+    p.x.layers[0].wq[0] = p.x.layers[0].wq[1] = p.x.layers[0].wmax = 128;
+    p.x.stall_layer = 0;
+    p.x.stall_after = 0;
+    p.x.stall_ms = 200;
+    p.start();
+
+    CtCtl ctl{};
+    const Pass ps1 = make_pass(2, 2, E, 128, 2);
+    REQUIRE(ct_ctl_try_claim_box(&ctl, p.done));
+    CtBox* b = p.box.get();
+    int row = 0;
+    b->n_jobs = (int32_t)ps1.jobs.size();
+    for (size_t j = 0; j < ps1.jobs.size(); ++j) {
+        const Pass::Job& jb = ps1.jobs[j];
+        const Expert& e = ex[(size_t)jb.ex];
+        CtJob& o = b->jobs[j];
+        o.gu = (uint64_t)(uintptr_t)e.gu.data();
+        o.gus = (uint64_t)(uintptr_t)e.gus.data();
+        o.dn = (uint64_t)(uintptr_t)e.dn.data();
+        o.dns = (uint64_t)(uintptr_t)e.dns.data();
+        o.cls = jb.cls; o.row0 = row; o.n = (int32_t)jb.slots.size(); o.pad = 0;
+        for (int s : jb.slots) b->slot[row++] = s;
+    }
+    b->rows = ps1.rows; b->top_k = ps1.top_k; b->layer = 0;
+    b->n_embd = (int32_t)E; b->a_group = ps1.a_group; b->check = 0;
+    std::memcpy(b->aq, ps1.aq.data(), ps1.aq.size());
+    std::memcpy(b->as, ps1.as.data(), ps1.as.size() * sizeof(float));
+    ctl.ctr = ct_ctl_next_seq(ctl.ctr);
+    ctl.in_flight = 1u;
+    __atomic_store_n(&b->seq, ctl.ctr, __ATOMIC_RELEASE);
+
+    /* Timeout while worker is mid-stall: reposts are blocked, keeping weight pointers intact. */
+    CHECK(!p.wait_done(ctl.ctr, 15));
+    CHECK(!ct_ctl_try_claim_box(&ctl, p.done));
+    REQUIRE(p.wait_done(ctl.ctr, 5000));
+
+    /* Next layer claims cleanly and matches scalar reference. */
+    REQUIRE(ct_ctl_try_claim_box(&ctl, p.done));
+    const Pass ps2 = make_pass(2, 2, E, 128, 2);
+    double rel = 1.0;
+    run_pass(p, ps2, ex, 0, ct_ctl_next_seq(ctl.ctr), &rel);
+    CHECK(rel < 1e-2);
+    p.stop();
+}
+
+TEST(dead_state_is_isolated_per_engine_group) {
+    int eng_a = 0, eng_b = 0;
+    CtStats st_a0{}, st_a1{}, st_b0{};
+    CtState a0, a1, b0;
+    a0.rank = 0; a0.hst = &st_a0; a0.group_key = &eng_a; a0.group_dead = ct_group_dead_acquire(&eng_a);
+    a1.rank = 1; a1.hst = &st_a1; a1.group_key = &eng_a; a1.group_dead = ct_group_dead_acquire(&eng_a);
+    b0.rank = 0; b0.hst = &st_b0; b0.group_key = &eng_b; b0.group_dead = ct_group_dead_acquire(&eng_b);
+
+    CHECK(a0.group_dead.get() == a1.group_dead.get());
+    CHECK(a0.group_dead.get() != b0.group_dead.get());
+
+    /* Rank 0 of engine A dies: rank 1 of engine A follows, while engine B stays alive. */
+    st_a0.timeouts = 3;
+    st_a0.dead = 1;
+    CHECK(!ct_poll_dead(a0));
+    CHECK(a0.dead_told);
+    CHECK_EQ(a0.group_dead->load(), 1);
+
+    CHECK(ct_poll_dead(a1));
+    CHECK(a1.dead_told);
+    CHECK(!ct_poll_dead(a1));   /* fires only once */
+
+    CHECK(!ct_poll_dead(b0));
+    CHECK(!b0.dead_told);
+    CHECK_EQ(b0.group_dead->load(), 0);
+
+    /* After engine A closes all ranks, reusing the same key address starts clean (not poisoned). */
+    ct_group_dead_release(a0.group_key, a0.group_dead);
+    ct_group_dead_release(a1.group_key, a1.group_dead);
+    auto fresh_a = ct_group_dead_acquire(&eng_a);
+    CHECK_EQ(fresh_a->load(), 0);
+    ct_group_dead_release(&eng_a, fresh_a);
+    ct_group_dead_release(b0.group_key, b0.group_dead);
+
+    /* Null key creates strictly private dead flags. */
+    auto p0 = ct_group_dead_acquire(nullptr);
+    auto p1 = ct_group_dead_acquire(nullptr);
+    CHECK(p0.get() != p1.get());
+    p0->store(1);
+    CHECK_EQ(p1->load(), 0);
+}
+
+TEST(worker_cpu_affinity_handles_nthr_over_8_without_negatives_or_collisions) {
+    /* Default CCD-top placement preserved for nthr <= 8. */
+    for (int id = 0; id < 7; ++id) {
+        CHECK_EQ(ct_worker_cpu(0, 7, id, -1, 32), 1 + id);
+        CHECK_EQ(ct_worker_cpu(1, 7, id, -1, 32), 9 + id);
+    }
+    for (int id = 0; id < 8; ++id) {
+        CHECK_EQ(ct_worker_cpu(0, 8, id, -1, 32), id);
+        CHECK_EQ(ct_worker_cpu(1, 8, id, -1, 32), 8 + id);
+    }
+
+    /* nthr > 8: never negative and strictly disjoint across ranks. */
+    for (int nthr : { 9, 12, 16, 32 }) {
+        std::set<int> seen;
+        for (int rank = 0; rank < 4; ++rank) {
+            for (int id = 0; id < nthr; ++id) {
+                const int cpu = ct_worker_cpu(rank, nthr, id, -1, 256);
+                CHECK(cpu >= 0);
+                CHECK(cpu < 256);
+                CHECK(seen.insert(cpu).second);
+            }
+        }
+    }
+
+    /* Beyond online CPU count: leave unpinned (-1) rather than colliding or passing invalid CPU. */
+    CHECK_EQ(ct_worker_cpu(1, 12, 0, -1, 16), 12);
+    CHECK_EQ(ct_worker_cpu(1, 12, 3, -1, 16), 15);
+    CHECK_EQ(ct_worker_cpu(1, 12, 4, -1, 16), -1);
+
+    /* Explicit RADIANCE_CPU_TAIL_CPU0 base, invalid args, and overflow guard. */
+    CHECK_EQ(ct_worker_cpu(0, 12, 0, 4, 64), 4);
+    CHECK_EQ(ct_worker_cpu(1, 12, 0, 4, 64), 16);
+    CHECK_EQ(ct_worker_cpu(-1, 7, 0, -1, 32), -1);
+    CHECK_EQ(ct_worker_cpu(0, 0, 0, -1, 32), -1);
+    CHECK_EQ(ct_worker_cpu(0, 7, 7, -1, 32), -1);
+    CHECK_EQ(ct_worker_cpu(1, 8, 0, INT_MAX, 32), -1);
+}
+
+TEST(watchdog_ticks_scales_with_device_wall_clock_rate) {
+    unsigned long long khz = 0;
+    /* 100 MHz (RDNA 3/4): 2000 ms = 200,000,000 ticks. */
+    CHECK_EQ(ct_watchdog_ticks(2000, 100000, &khz), 200000000ull);
+    CHECK_EQ(khz, 100000ull);
+    /* 25 MHz (CDNA / Vega): 2000 ms = 50,000,000 ticks (not 4x too slow). */
+    CHECK_EQ(ct_watchdog_ticks(2000, 25000, &khz), 50000000ull);
+    CHECK_EQ(khz, 25000ull);
+    /* Invalid wall_khz falls back safely to 100000 kHz. */
+    CHECK_EQ(ct_watchdog_ticks(1500, 0, &khz), 150000000ull);
+    CHECK_EQ(khz, 100000ull);
+    CHECK_EQ(ct_watchdog_ticks(1500, -5, &khz), 150000000ull);
+    CHECK_EQ(khz, 100000ull);
+    /* watchdog_ms clamps to [1, 5000]. */
+    CHECK_EQ(ct_watchdog_ticks(0, 25000, &khz), 25000ull);
+    CHECK_EQ(ct_watchdog_ticks(99999, 25000, &khz), 125000000ull);
+}
+
+TEST(shutdown_wakes_sleeping_helpers_without_one_second_stall) {
+    /* Wait until thread 0 and all helper threads are blocked in futex_wait, then verify
+     * ct_stop_workers() wakes every thread promptly instead of stalling for the 1 s timeout. */
+    for (int iter = 0; iter < 5; ++iter) {
+        Pool p(4);
+        p.x.idle_ns = 1000000ull;   /* 1 ms */
+        p.x.idle_since_ns.store(0);
+        p.x.eng_idle.store(1);
+        p.start();
+        const auto wait_t0 = std::chrono::steady_clock::now();
+        while ((p.x.t0_sleeping.load() == 0 || p.x.sleepers.load() < 3) &&
+               std::chrono::steady_clock::now() - wait_t0 < std::chrono::seconds(3))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(p.x.t0_sleeping.load() == 1);
+        REQUIRE(p.x.sleepers.load() == 3);
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        p.stop();
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - stop_t0).count();
+        CHECK(ms < 200.0);
+    }
+
+    /* Rapid shutdowns right across the idle threshold to stress the futex-entry race window. */
+    for (int iter = 0; iter < 10; ++iter) {
+        Pool p(4);
+        p.x.idle_ns = 1000000ull;   /* 1 ms */
+        p.x.idle_since_ns.store(0);
+        p.x.eng_idle.store(1);
+        p.start();
+        if (iter & 3) std::this_thread::sleep_for(std::chrono::milliseconds(iter & 3));
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        p.stop();
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - stop_t0).count();
+        CHECK(ms < 200.0);
+    }
+}
+
+TEST(shutdown_during_stalled_layer_does_not_deadlock) {
+    /* Stop while thread 0 is stalled between reading `box->seq` and publishing `x.go`: helpers
+     * must stay alive through the layer's barriers (via `go_stop`, not `stop`) and then exit
+     * cleanly once thread 0 completes the layer, never deadlocking at `barrier()`. */
+    Pool p(4);
+    p.x.stall_layer = 3;
+    p.x.stall_after = 0;
+    p.x.stall_ms = 120;
+    p.start();
+
+    CtBox* b = p.box.get();
+    b->n_jobs = 0; b->rows = 0; b->top_k = 1; b->layer = 3;
+    b->n_embd = 128; b->a_group = 128; b->check = 0;
+    __atomic_store_n(&b->seq, 1u, __ATOMIC_RELEASE);
+
+    /* Wait until thread 0 enters the stall before calling stop(). */
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    p.stop();
+    const double ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - stop_t0).count();
+    CHECK_EQ(__atomic_load_n(p.done, __ATOMIC_ACQUIRE), 1u);
+    CHECK_EQ(p.x.n_layers, 1ull);
+    CHECK(ms < 2000.0);
+}
+
+/* Regression test: weights equal to int8_t(-128) (valid under libquant clamp=full) paired with
+ * negative activations must not overflow 8-bit signed negation and flip the product sign. */
+TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
+    if (!have_vnni()) SKIP("the host has no AVX-512 VNNI");
+    const int64_t E = 256;
+    std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
+    /* Populate gate_up and down weights heavily with -128 (0x80) and activations with negative codes. */
+    for (Expert& e : ex) {
+        for (size_t i = 0; i < e.gu.size(); ++i) e.gu[i] = (i % 3 == 0) ? (int8_t)-128 : code();
+        for (size_t i = 0; i < e.dn.size(); ++i) e.dn[i] = (i % 3 == 0) ? (int8_t)-128 : code();
+    }
+    Pool p(2);
+    const int layer = 2;
+    p.x.layers[(size_t)layer].wq[0] = p.x.layers[(size_t)layer].wq[1] = p.x.layers[(size_t)layer].wmax = 128;
+    p.start();
+    Pass ps = make_pass(4, 2, E, 128, 2);
+    for (size_t i = 0; i < ps.aq.size(); ++i)
+        ps.aq[i] = (i % 2 == 0) ? (int8_t)-128 : (int8_t)-64;
+    double rel = 1;
+    run_pass(p, ps, ex, layer, 1, &rel);
+    p.stop();
+    std::printf("  int8(-128) weights + negative activations: rel l2 %.3e\n", rel);
+    CHECK(rel < 1e-2);
 }
 
 RAD_TEST_MAIN()

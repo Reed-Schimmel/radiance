@@ -639,7 +639,12 @@ int TierExec::wait_copy() {
     if (!copy_out_) return 1;
     (void)rad_dev_set(device_);
     const int st = rad_event_sync(ev_copy_);
-    if (st != RAD_OK) warn_once("waiting for the copy to host memory", st);
+    if (st != RAD_OK) {
+        warn_once("waiting for the copy to host memory", st);
+        copy_out_ = false;
+        verify_pending_.clear();
+        return st;
+    }
     return copy_state();
 }
 
@@ -740,6 +745,21 @@ int TierExec::issue_restore(std::vector<TierJob>& jobs, RadStream compute,
     if (!from && !p2p_in && arena)
         for (size_t i = 0; i < m; ++i)
             verify_check(jobs[i].key, (const char*)arena->at(jobs[i].host_slot));
+
+    /* Order restores on `stream_` after prior work on `compute` (e.g. a non-final prefill chunk
+     * whose window/cancelled blocks were just recycled) so scatter writes cannot race in-flight
+     * reads or writes on `compute`. */
+    if (compute && compute != stream_) {
+        if (rad_event_record(ev_compute_, compute) != RAD_OK ||
+            rad_event_wait(stream_, ev_compute_) != RAD_OK) {
+            const int fence = rad_stream_sync(compute);
+            if (fence < 0) {
+                warn_once("ordering the restore after the step", fence);
+                if (leader_ && !reserved) unreserve(jobs);
+                return fence;
+            }
+        }
+    }
 
     /* From here a failure leaves blocks partly overwritten. Mark jobs started first, so report()
      * drops a failed started job instead of trusting its host copy. The compute stream waits on

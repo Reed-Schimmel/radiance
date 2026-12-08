@@ -2974,11 +2974,17 @@ int main(int argc, char** argv) {
                  * n-gram table would need ~150 GB). */
                 {
                     int64_t want = 0;
-                    for (size_t k = 0; k < sh.size(); ++k)
-                        if (!sh[k].absent)
-                            want += 3 * rad_dtype_bytes(sh[k].dtype, rad_numel(sh[k].shape));
-                    if (want > max_case_bytes) {
-                        skipped_ops[o.op + "  (one case needs " + humanb(want) +
+                    for (size_t k = 0; k < sh.size(); ++k) {
+                        if (sh[k].absent) continue;
+                        const int64_t n = rad_numel(sh[k].shape);
+                        const int64_t b = n > 0 ? rad_dtype_bytes(sh[k].dtype, n) : 0;
+                        if (b < 0 || b > (INT64_MAX - want) / 3) { want = -1; break; }
+                        want += 3 * b;
+                    }
+                    if (want < 0 || want > max_case_bytes) {
+                        skipped_ops[o.op + "  (one case needs " +
+                                    (want < 0 ? std::string("invalid/unknown dtype or > int64")
+                                              : humanb(want)) +
                                     ", over the " + humanb(max_case_bytes) +
                                     " budget -- raise --max-bytes to check it)"]++;
                         ++st.skipped;

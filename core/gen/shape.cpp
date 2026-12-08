@@ -262,7 +262,12 @@ int shape_picture(const ShapeGenInfo& g, const mm::FrameRGBA& rgba, std::vector<
     if (h == 0 || w == 0)
         return no("the picture's opaque part is a single row or column: nothing to make a shape "
                   "of");
-    const int32_t size = std::max(H, W);
+    const int32_t C = (int32_t)g.canvas;
+    if (C < 1) return no("the shape canvas size is invalid");
+    /* The recentered square is immediately downsampled to C x C; capping its side bounds host RAM
+     * on extreme aspect-ratio inputs (e.g. 131072x3) while staying identical up to max(4*C, 4096). */
+    const int32_t max_side = std::max<int32_t>(C <= INT32_MAX / 4 ? C * 4 : INT32_MAX, 4096);
+    const int32_t size = std::min(std::max(H, W), max_side);
     const int32_t desired = (int32_t)(size * (1.0 - g.border_ratio));
     const double scale = (double)desired / std::max(h, w);
     const int32_t h2 = (int32_t)(h * scale), w2 = (int32_t)(w * scale);
@@ -293,7 +298,6 @@ int shape_picture(const ShapeGenInfo& g, const mm::FrameRGBA& rgba, std::vector<
         }
     });
     /* ---- the canvas, INTER_CUBIC */
-    const int32_t C = (int32_t)g.canvas;
     Img can;
     resize_cubic(sq, C, C, &can);
     /* ---- the encoder's transform: 0..1, bilinear (antialiased) to enc_size, normalised */

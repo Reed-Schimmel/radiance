@@ -474,17 +474,32 @@ int Registry::init_instance(Resolved& r, int rank, int world_size) {
 
     void* inst = nullptr;
     /* The parameters init reads: the frozen geometry, plus what this engine is - its
-     * tensor-parallel group, and whether it serves bounded all-reduce scratch. Both are per engine
-     * and neither is an op's to declare: one process serves several models, and a model that asked
-     * for neither must not be answered for. The extended copy lives as long as the instance, as the
-     * frozen geometry does, since an init may keep pointers into what it was handed. */
+     * tensor-parallel group, and whether it serves bounded all-reduce scratch - and the plugin's
+     * options (rad_abi.h). The first two are per engine and neither is an op's to declare: one
+     * process serves several models, and a model that asked for neither must not be answered for.
+     * The options ride beside the geometry as `option.<key>`; unset for this engine, the declared
+     * defaults. The extended copy lives as long as the instance, as the frozen geometry does, since
+     * an init may keep pointers into what it was handed. */
     const Geometry* g = &r.geom;
-    if (tp_group_ >= 0 || ar_windowed_) {
+    std::shared_ptr<const ResolvedPluginOptions> opts;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!options_) {
+            std::vector<PluginOptionSchema> declared;
+            for (const Plugin& p : set_->plugins) declared.push_back({ p.name, p.options });
+            auto d = std::make_shared<ResolvedPluginOptions>();
+            resolve_plugin_options(declared, {}, d.get());
+            options_ = std::move(d);
+        }
+        opts = options_;
+    }
+    if (tp_group_ >= 0 || ar_windowed_ || opts->of(r.row->plugin)) {
         std::lock_guard<std::mutex> lk(mu_);
         init_geoms_.push_back(r.geom);
         Geometry& x = init_geoms_.back();
         if (tp_group_ >= 0) x.set_i("tp_group", tp_group_);
         if (ar_windowed_)   x.set_i("ar_windowed", 1);
+        opts->add_to(r.row->plugin, &x);
         g = &x;
     }
     const int st = k->init(g->params(), g->n_params(), rank, world_size, &inst);

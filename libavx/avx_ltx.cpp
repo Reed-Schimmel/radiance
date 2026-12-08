@@ -248,7 +248,9 @@ AVX_KERNEL(s2d3d) {
         return RAD_E_SHAPE;
     const int64_t T = at_i(G, 0), H = at_i(G, 1), W = at_i(G, 2), P = C * st * sh * sw;
     const int64_t Tv = T + tpre;
-    if (T <= 0 || Tv % st || H % sh || W % sw || (mode == 1 && P % grp)) return RAD_E_SHAPE;
+    if (T <= 0 || H <= 0 || W <= 0 || tpre > T || Tv % st || H % sh || W % sw ||
+        (mode == 1 && P % grp))
+        return RAD_E_SHAPE;
     const int64_t To = Tv / st, Ho = H / sh, Wo = W / sw, Co = mode == 1 ? P / grp : P;
     if (rows_of(X, C) < T * H * W || rows_of(Y, Co) < To * Ho * Wo) return RAD_E_SHAPE;
     const int64_t xs = laststride(X), ys = laststride(Y);

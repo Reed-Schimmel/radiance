@@ -85,7 +85,7 @@ static const RadConstraint cGdnConvRecurrent[] = {
 static const RadConstraint cGdnRecurrent[] = { C_EQ("head_k", 128), C_EQ("head_v", 128) };
 static const RadConstraint cGemmNtBias[]    = { C_IN("dtype", "bf16"), C_GE("M", 1), C_GE("N", 1), C_GE("K", 1) };
 static const RadConstraint cAttnDenseBf16[] = {
-    C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 512), C_GE("gqa", 1)
+    C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 1152), C_GE("gqa", 1)
 };
 static const RadConstraint cQuantFp8[] = {
     C_IN("dtype", "bf16"), C_EQ("group", CDNA_FP8_BLOCK), C_DIV("n", 4)
@@ -194,15 +194,15 @@ static const RadConstraint cGemmQFp8a8Tiled[] = {
 #define CDNA_ATTN_CONSTRAINTS(hd, gqa)                                                         \
     static const RadConstraint cAttnBf16_h##hd##_gqa##gqa[] = {                                \
         C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),                                     \
-        C_EQ("head_dim", hd), C_EQ("gqa", gqa), C_EQ("block_size", 16), C_GE("q_len", 1)       \
+        C_EQ("head_dim", hd), C_EQ("gqa", gqa), C_DIV("block_size", 4), C_LE("block_size", 16), C_GE("q_len", 1)       \
     };                                                                                         \
     static const RadConstraint cAttnFp8_h##hd##_gqa##gqa[] = {                                 \
         C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "fp8_e4m3"),                                 \
-        C_EQ("head_dim", hd), C_EQ("gqa", gqa), C_EQ("block_size", 16), C_GE("q_len", 1)       \
+        C_EQ("head_dim", hd), C_EQ("gqa", gqa), C_DIV("block_size", 4), C_LE("block_size", 16), C_GE("q_len", 1)       \
     };                                                                                         \
     static const RadConstraint cAttnI8_h##hd##_gqa##gqa[] = {                                  \
         C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "i8"),                                       \
-        C_EQ("head_dim", hd), C_EQ("gqa", gqa), C_EQ("block_size", 16), C_GE("q_len", 1)       \
+        C_EQ("head_dim", hd), C_EQ("gqa", gqa), C_DIV("block_size", 4), C_LE("block_size", 16), C_GE("q_len", 1)       \
     };
 
 CDNA_ATTN_CONSTRAINTS(128, 1)
@@ -230,7 +230,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
 #define CDNA_ATTN_ROWS(hd, gqa)                                                                \
     { "attn_paged_bf16_h" #hd "_gqa" #gqa, "attn_paged", "attn",                               \
       "Wave64 paged attention over a bf16 KV cache, causal/non-causal and sliding window",     \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q, kv_cache and out, i32 block_table and seqused, fp32 softmax",                   \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnBf16_h##hd##_gqa##gqa), NOTUNE,                                                 \
@@ -238,7 +238,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_fp8_h" #hd "_gqa" #gqa, "attn_paged", "attn",                                \
       "Wave64 paged attention over an E4M3 KV cache, causal/non-causal and sliding window",    \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q and out, fp8_e4m3 kv_cache, optional f32 descales, fp32 softmax",                \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnFp8_h##hd##_gqa##gqa), NOTUNE,                                                  \
@@ -246,7 +246,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_qrow_bf16_h" #hd "_gqa" #gqa, "attn_paged_qrow", "attn",                     \
       "Wave64 paged attention with q read at its own row pitch (bf16 cache)",                  \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q, kv_cache and out, i32 block_table and seqused, fp32 softmax",                   \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnBf16_h##hd##_gqa##gqa), NOTUNE,                                                 \
@@ -254,7 +254,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_qrow_fp8_h" #hd "_gqa" #gqa, "attn_paged_qrow", "attn",                      \
       "Wave64 paged attention with q read at its own row pitch (E4M3 cache)",                  \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q and out, fp8_e4m3 kv_cache, optional f32 descales, fp32 softmax",                \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnFp8_h##hd##_gqa##gqa), NOTUNE,                                                  \
@@ -262,7 +262,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_ahead_bf16_h" #hd "_gqa" #gqa, "attn_paged_ahead", "attn",                   \
       "Wave64 non-causal paged attention with sliding window behind query (bf16 cache)",       \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q, kv_cache and out, i32 block_table and seqused, fp32 softmax",                   \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnBf16_h##hd##_gqa##gqa), NOTUNE,                                                 \
@@ -270,7 +270,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_ahead_fp8_h" #hd "_gqa" #gqa, "attn_paged_ahead", "attn",                    \
       "Wave64 non-causal paged attention with sliding window behind query (E4M3 cache)",       \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q and out, fp8_e4m3 kv_cache, optional f32 descales, fp32 softmax",                \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnFp8_h##hd##_gqa##gqa), NOTUNE,                                                  \
@@ -278,7 +278,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_qrow_ahead_bf16_h" #hd "_gqa" #gqa, "attn_paged_qrow_ahead", "attn",         \
       "Wave64 non-causal pitched-q paged attention with sliding window behind query (bf16)",   \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q, kv_cache and out, i32 block_table and seqused, fp32 softmax",                   \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnBf16_h##hd##_gqa##gqa), NOTUNE,                                                 \
@@ -286,7 +286,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_qrow_ahead_fp8_h" #hd "_gqa" #gqa, "attn_paged_qrow_ahead", "attn",          \
       "Wave64 non-causal pitched-q paged attention with sliding window behind query (E4M3)",   \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q and out, fp8_e4m3 kv_cache, optional f32 descales, fp32 softmax",                \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnFp8_h##hd##_gqa##gqa), NOTUNE,                                                  \
@@ -294,7 +294,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_i8_h" #hd "_gqa" #gqa, "attn_paged", "attn",                                 \
       "Wave64 paged attention over an int8 KV cache with per-token-head f16 scales",           \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q and out, i8 kv_cache [blocks, kv_heads, 16, 2*hd+4], fp32 softmax",              \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnI8_h##hd##_gqa##gqa), NOTUNE,                                                   \
@@ -302,7 +302,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_qrow_i8_h" #hd "_gqa" #gqa, "attn_paged_qrow", "attn",                       \
       "Wave64 paged attention with q read at its own row pitch (int8 cache)",                  \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q and out, i8 kv_cache [blocks, kv_heads, 16, 2*hd+4], fp32 softmax",              \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnI8_h##hd##_gqa##gqa), NOTUNE,                                                   \
@@ -310,7 +310,7 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_ahead_i8_h" #hd "_gqa" #gqa, "attn_paged_ahead", "attn",                     \
       "Wave64 non-causal paged attention with sliding window behind query (int8 cache)",       \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q and out, i8 kv_cache [blocks, kv_heads, 16, 2*hd+4], fp32 softmax",              \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnI8_h##hd##_gqa##gqa), NOTUNE,                                                   \
@@ -318,14 +318,43 @@ CDNA_ATTN_CONSTRAINTS(512, 16)
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged }, \
     { "attn_paged_qrow_ahead_i8_h" #hd "_gqa" #gqa, "attn_paged_qrow_ahead", "attn",           \
       "Wave64 non-causal pitched-q paged attention with sliding window behind query (int8)",   \
-      "head_dim " #hd ", gqa " #gqa ", block_size 16; split-KV at decode",                     \
+      "head_dim " #hd ", gqa " #gqa ", block_size 16 or 4; split-KV at decode",                     \
       "bf16 q and out, i8 kv_cache [blocks, kv_heads, 16, 2*hd+4], fp32 softmax",              \
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,                                                \
       ROW(cAttnI8_h##hd##_gqa##gqa), NOTUNE,                                                   \
       nullptr, nullptr, cdna_rad_attn_qrow_ahead_h##hd##_gqa##gqa,                             \
       cdna_rad_attn_win_h##hd##_gqa##gqa##_scratch, nullptr, nullptr, cdna_shape_attn_paged },
 
+static const RadConstraint cLoraShrink[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "bf16 f16 f32 fp8_e4m3 fp8_e5m2 i8")
+};
+static const RadConstraint cLoraExpand[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16 f16 f32")
+};
+
+static const RadConstraint cAttnPS[]      = { C_GE("head_dim", 64), C_LE("head_dim", 128), C_DIV("head_dim", 64), C_GE("gqa", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16") };
+
 /* ================================================================== the rows */
+
+static const RadConstraint cLogitRerank[] = { C_GE("R", 1), C_LE("R", 32), C_DIV("n_embd", 8) };
+
+static const RadConstraint cHcBf16[]     = { C_IN("dtype", "bf16"), C_GE("hc", 2) };
+static const RadConstraint cMoeScatter[] = { C_GE("n_expert", 1), C_LE("n_expert", 512) };
+static const RadConstraint cMoeGather[]  = { C_IN("dtype", "bf16") };
+static const RadConstraint cGemvSmallN[] = { C_IN("dtype", "bf16"), C_LE("N", 4), C_DIV("K", 8) };
+static const RadConstraint cRouterGemm[] = { C_IN("dtype", "bf16"), C_LE("n_expert", 512), C_LE("top_k", 32), C_DIV("K", 8) };
+static const RadConstraint cHcRead[]   = { C_IN("dtype", "bf16"), C_GE("hc", 2), C_LE("hc", 8), C_DIV("lowrank", 32), C_DIV("n", 16) };
+static const RadConstraint cMtpEnter[] = { C_IN("dtype", "bf16"), C_GE("hc", 2), C_LE("hc", 8), C_DIV("n", 32) };
+static const RadConstraint cMoeW4nl[] = { C_IN("dtype", "w4nl64a8i8h w4nl32a8i8h"), C_DIV("K", 128), C_IN("a_order", "token sorted") };
+static const RadConstraint cQsaScore[]   = { C_IN("dtype", "bf16"), C_LE("n", 128), C_DIV("n", 2) };
+static const RadConstraint cFiltElem[]   = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
+static const RadConstraint cUnshuffle[]  = { C_IN("dtype", "bf16 f32"), C_GE("C", 1), C_GE("r", 1) };
+static const RadConstraint cConv2dDw[]   = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("width", 1), C_GE("k", 1), C_IN("act", "none gelu") };
+static const RadConstraint cAttnSwin[]   = { C_IN("dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 64), C_GE("n_head", 1) };
+static const RadConstraint cXca[]        = { C_IN("dtype", "bf16"), C_GE("head_dim", 1), C_LE("head_dim", 64), C_GE("n_head", 1) };
+static const RadConstraint cGateMix[]    = { C_IN("dtype", "bf16"), C_GE("n", 1) };
+static const RadConstraint cPoolWide[]   = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("k", 1024) };
 
 static const RadKernelInfo kKernels[] = {
     { "rmsnorm_quant_fp8_bf16", "rmsnorm_quant_fp8", "quant",
@@ -408,7 +437,7 @@ static const RadKernelInfo kKernels[] = {
     { "gated_quant_fp8_bf16", "gated_quant_fp8", "quant",
       "act(gate) * up over a fused [M, 2n] projection, then per-group E4M3 quantiser",
       "group 128, n a multiple of 128",
-      "bf16 gate_up, fp8_e4m3 q, f32 scale, optional bf16 out_bf16",
+      "bf16 gate_up, fp8_e4m3 or int8 q, f32 scale, optional bf16 out_bf16",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGateQuantFp8), NOTUNE,
       nullptr, nullptr, cdna_rad_gated_quant_fp8, nullptr, nullptr, nullptr,
       cdna_shape_gated_quant_fp8 },
@@ -475,7 +504,7 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_gemm_nt_bf16_tiled, nullptr, nullptr, nullptr, cdna_shape_gemm_nt },
     { "gemm_nt_bias_bf16", "gemm_nt_bias", "gemm",
       "y = res + act(a @ b^T + bias) via CDNA1 MFMA 16x16x16bf16_1k 64x64 tiled GEMM",
-      "any M, N, K; optional gelu/gelu_tanh and residual add",
+      "any M, N, K; optional gelu/gelu_tanh/lrelu/lrelu001/mish/sigmoid and residual add",
       "bf16 a, b, res and y, bf16 or f32 bias, fp32 accumulation",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY,
       ROW(cGemmNtBias), NOTUNE,
@@ -495,6 +524,16 @@ static const RadKernelInfo kKernels[] = {
       ROW(cLogitsGemm), tImpl2, NELEM(tImpl2), impl_tune_valid,
       nullptr, nullptr, cdna_rad_logits_gemm_bf16, nullptr,
       cdna_layout_logits_head, cdna_relayout_logits_head, cdna_shape_logits_gemm },
+
+    { "logit_rerank_head", "logit_rerank", "vocab",
+      "R candidate ids a row rescored exactly against the lm_head logits_gemm_bf16 reads, then sorted "
+      "descending, ties to the lower id",
+      "R <= 32, n_embd a multiple of 8 (of 128 for a quantised head); one block a row",
+      "bf16 x, the plain bf16 or joined E4M3/int8 lm_head (logits_gemm_bf16's stored form), i32 ids, "
+      "f32 values",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLogitRerank), NOTUNE,
+      nullptr, nullptr, cdna_rad_logit_rerank, nullptr,
+      cdna_layout_logits_head, cdna_relayout_logits_head, nullptr },
     { "logits_gemm_vocab_iqr", "logits_gemm_vocab", "vocab",
       "the vocabulary-weighted IQR head: the input rotated by fwht128 and held at sixteen bits "
       "(hi and lo int8 planes a (token, 128)), each class's computed-trellis rows decoded where "
@@ -513,11 +552,17 @@ static const RadKernelInfo kKernels[] = {
       nullptr, nullptr, cdna_rad_attn_cross, nullptr, nullptr, nullptr, cdna_shape_attn_cross },
     { "attn_dense_mfma_bf16", "attn_dense", "attn",
       "unpaged varlen attention over cu_seqlens segments, MFMA flash attention (scalar fallback)",
-      "head_dim 64/128/192/256 MFMA without window/block/cu_div; else the scalar kernel (head_dim <= 512)",
+      "head_dim 64/128/192/256/384/512 MFMA without window/block/cu_div; else the scalar kernel (head_dim <= 1152)",
       "bf16 q, k, v and out, i32 cu_seqlens, f16 MFMA products, fp32 softmax",
       RAD_DOMAIN_DEVICE, CDNA_PRIO_ATTN_DECODE,
       ROW(cAttnDenseBf16), NOTUNE,
       nullptr, nullptr, cdna_rad_attn_dense_mfma, nullptr, nullptr, nullptr, cdna_shape_attn_dense },
+    { "attn_prefix_self", "attn_prefix_self", "attn",
+      "MFMA flash attention over a paged prefix plus the step's own rows (Qwen-Image's DiT)",
+      "head_dim 64 or 128, any gqa, causal or not; qk bf16 or i8; no descales, pv bf16",
+      "bf16 q, k, v, cache and out; i8 own-key codes, f32 scales; f16 MFMA, f32 softmax",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnPS), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_prefix_self, nullptr, nullptr, nullptr, nullptr },
     { "conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
       "an image convolution as an implicit GEMM on the bf16 MFMA over (tap, cin), the weight read as "
       "stored ([cout][cin][k][k]); nearest-2x upsampling, same/down/causal padding and stride folded "
@@ -600,7 +645,9 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
       ROW(cGemmQW4a16M64), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_q_w4a16_m64, nullptr,
-      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr },
+      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr,
+      cdna_unrelayout_gemm_nt_q_w4 },
+
     { "gemm_nt_q_w4a8i8_tiled", "gemm_nt_q", "gemm",
       "CDNA1 MFMA 16x16x16i8 64x64 tiled GEMM for asymmetric 4-bit weight against per-group i8 activation",
       "M >= 1, group 128, K a multiple of 128",
@@ -608,7 +655,9 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_TILED,
       ROW(cGemmQW4a8i8), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_q_w4a8i8, nullptr,
-      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr },
+      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr,
+      cdna_unrelayout_gemm_nt_q_w4 },
+
     { "gemm_nt_q_w2a8_mfma", "gemm_nt_q", "gemm",
       "CDNA1 MFMA 16x16x16i8 GEMM for 2-bit asymmetric draft head against quant_act_i8 activation",
       "M >= 1, group 128, K a multiple of 128",
@@ -616,7 +665,9 @@ static const RadKernelInfo kKernels[] = {
       RAD_DOMAIN_DEVICE, CDNA_PRIO_GEMM_M16,
       ROW(cGemmQW2a8), NOTUNE,
       nullptr, nullptr, cdna_rad_gemm_nt_q_w2a8, nullptr,
-      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr },
+      cdna_layout_gemm_nt_q_w4, cdna_relayout_gemm_nt_q_w4, nullptr,
+      cdna_unrelayout_gemm_nt_q_w4 },
+
     { "gemm_nt_q_fp8a16_m16", "gemm_nt_q", "gemm",
       "bf16 activation against block-scaled E4M3 weight at decode heights (M <= 8)",
       "M <= 8, group 128, K a multiple of 128",
@@ -660,6 +711,152 @@ static const RadKernelInfo kKernels[] = {
     CDNA_ATTN_ROWS(512, 4)
     CDNA_ATTN_ROWS(512, 8)
     CDNA_ATTN_ROWS(512, 16)
+    /* Runtime LoRA (cdna_lora.hip): kept out of the replay's overlap analysis (rad_kernel_concurrent),
+     * since the core appends them behind the GEMM whose y they update. */
+    { "lora_shrink", "lora_shrink", "gemm",
+      "t = x A[slot]^T per row, base rows untouched: bf16 a on the 16x16x8 bf16 MFMA (16 rows a "
+      "wave, one pass a distinct slot, K in 32-wide chunks); other dtypes one block a row, one wave "
+      "a column, the k of a lane in order and a fixed xor butterfly over the 64 lanes",
+      "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a, a_scale and t "
+      "honoured",
+      "bf16 / f16 / f32 a, or fp8_e4m3 / fp8_e5m2 / i8 a with its f32 scale stream; bf16 lora_a; "
+      "i32 slot; f32 t",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoraShrink), NOTUNE,
+      nullptr, nullptr, cdna_rad_lora_shrink, nullptr, nullptr, nullptr, nullptr },
+    { "lora_expand_scalar", "lora_expand", "gemm",
+      "y += scale * (t B[slot]^T) per row, base rows neither read nor written: one thread an output, "
+      "j in order",
+      "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+      "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoraExpand), NOTUNE,
+      nullptr, nullptr, cdna_rad_lora_expand, nullptr, nullptr, nullptr, nullptr },
+    { "lora_expand_mm", "lora_expand_mm", "gemm",
+      "y += scale * (bf16(t) B[slot]^T) per row, base rows neither read nor written: the 16x16x8 "
+      "bf16 MFMA over 16-row x 64-column wave tiles, one pass a distinct slot",
+      "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured",
+      "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cLoraExpand), NOTUNE,
+      nullptr, nullptr, cdna_rad_lora_expand_mm, nullptr, nullptr, nullptr, nullptr },
+
+    /* ---- the image filters' (upscalers') ops, cdna_filter_ops.hip */
+    { "add_scaled", "add_scaled", "elem", "a + alpha b, one rounding (ESRGAN's residuals)",
+      "any M and n, row pitches honoured", "bf16 a, b and y, or f32 all three",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cFiltElem), NOTUNE,
+      nullptr, nullptr, cdna_rad_add_scaled, nullptr, nullptr, nullptr, nullptr },
+    { "pixel_unshuffle", "pixel_unshuffle", "elem", "space to depth in torch's channel order",
+      "any C and r dividing the image, x's row pitch honoured", "bf16 or f32 x and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cUnshuffle), NOTUNE,
+      nullptr, nullptr, cdna_rad_pixel_unshuffle, nullptr, nullptr, nullptr, nullptr },
+    { "pixel_shuffle", "pixel_shuffle", "elem", "depth to space in torch's order, + a residual",
+      "any C and r, x's and res's row pitches honoured", "bf16 or f32 x, res and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cUnshuffle), NOTUNE,
+      nullptr, nullptr, cdna_rad_pixel_shuffle, nullptr, nullptr, nullptr, nullptr },
+
+    /* ---- DAT's ops, cdna_dat_ops.hip */
+    { "conv2d_dw", "conv2d_dw", "conv", "depthwise k x k over row-held pixels, gelu, gate (DAT)",
+      "any n, width and odd k; x's, g's and y's row pitches honoured", "bf16 x, g and y; bf16 or f32 w and b",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cConv2dDw), NOTUNE,
+      nullptr, nullptr, cdna_rad_conv2d_dw, nullptr, nullptr, nullptr, nullptr },
+    { "attn_swin", "attn_swin", "attn", "shifted-window attention, position-bias table (DAT)",
+      "head_dim <= 64, the window's K and V within 64 KiB of LDS; row pitches honoured",
+      "bf16 q, k, v and out; bf16 or f32 bias",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cAttnSwin), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_swin, nullptr, nullptr, nullptr, nullptr },
+    { "attn_xca_map", "attn_xca_map", "attn", "channel attention's map, a block a channel row",
+      "head_dim <= 64; q's and k's row pitches honoured", "bf16 q and k; bf16 or f32 temp; f32 A",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cXca), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_xca_map, nullptr, nullptr, nullptr, nullptr },
+    { "attn_xca_apply", "attn_xca_apply", "attn", "channel attention's map applied",
+      "n_head head_dim^2 <= 16384; row pitches honoured", "f32 A; bf16 v and out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cXca), NOTUNE,
+      nullptr, nullptr, cdna_rad_attn_xca_apply, nullptr, nullptr, nullptr, nullptr },
+    { "gate_mix", "gate_mix", "elem", "a gc[col] + b gr[row], one rounding (DAT)",
+      "any M and n, row pitches honoured", "bf16 throughout",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGateMix), NOTUNE,
+      nullptr, nullptr, cdna_rad_gate_mix, nullptr, nullptr, nullptr, nullptr },
+    { "pool_rows_wide", "pool_rows", "elem", "mean over few long windows (DAT's global pool)",
+      "k >= 1024: 32 columns a block, 32 lanes of rows a column, an LDS tree over the lanes",
+      "bf16 in and out, f32 sum (tree order: within rounding of libref's), two roundings",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cPoolWide), NOTUNE,
+      nullptr, nullptr, cdna_rad_pool_rows_wide, nullptr, nullptr, nullptr, nullptr },
+    /* ---- cdna_hc_moe.hip: Qwen4's wide residual stream, MoE routing glue, QSA scores ---- */
+    { "hc_enter_bf16", "hc_enter", "norm", "h[s] = x for each of the hc streams",
+      "any rows, n <= 2^20", "bf16 x and h",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cHcBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_hc_enter, nullptr, nullptr, nullptr, nullptr },
+
+    { "hc_write_bf16", "hc_write", "norm", "h[s] += inj[s] * y, in place",
+      "any rows, n <= 2^20", "bf16 y, inj and h",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cHcBf16), NOTUNE,
+      nullptr, nullptr, cdna_rad_hc_write, nullptr, nullptr, nullptr, nullptr },
+
+    { "moe_scatter_i32", "moe_scatter", "moe",
+      "stable counting sort of the (token, slot) pairs by expert",
+      "n_expert <= 512, no `protect` list; one 1024-thread block", "i32 ids, sorted, offsets, counts",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeScatter), NOTUNE,
+      nullptr, nullptr, cdna_rad_moe_scatter, nullptr, nullptr, nullptr, nullptr },
+
+    { "moe_gather_bf16", "moe_gather", "moe",
+      "the sorted expert rows weighted back to token order, slots ascending, plus the gated shared "
+      "expert",
+      "any n; an inverse-index pass, then one thread a (token, column)",
+      "bf16 y_expert, shared and y, bf16 or f32 weights, i32 sorted",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeGather), NOTUNE,
+      nullptr, nullptr, cdna_rad_moe_gather, cdna_rad_moe_gather_scratch, nullptr, nullptr, nullptr },
+
+    { "qsa_score_bf16", "qsa_score", "attn",
+      "QSA block scores: per-head relu dots against the block keys, summed over the heads",
+      "n <= 128 even, heads * n <= 512; 32 rows x 64 blocks a tile",
+      "bf16 q and block keys, i32 tables, f32 scores",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cQsaScore), NOTUNE,
+      nullptr, nullptr, cdna_rad_qsa_score, nullptr, nullptr, nullptr, nullptr },
+
+    { "gemm_nt_bf16_smalln", "gemm_nt", "gemm",
+      "y = x @ w^T at N <= 4 (the shared expert's gate), bf16 out",
+      "N <= 4, K a multiple of 8; one wave a column over 64 rows", "bf16 x, w and y",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cGemvSmallN), NOTUNE,
+      nullptr, nullptr, cdna_rad_gemm_nt_bf16_smalln, nullptr, nullptr, nullptr, nullptr },
+
+    { "router_gemm_topk_scatter_bf16", "router_gemm_topk_scatter", "moe",
+      "the router GEMM (and the shared gate's), softmax top-k, and the stable sort by expert",
+      "n_expert <= 512, top_k <= 32, K a multiple of 8; four launches",
+      "bf16 x, router, logits and weights, i32 ids and sort",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cRouterGemm), NOTUNE,
+      nullptr, nullptr, cdna_rad_router_gemm_topk_scatter, nullptr, nullptr, nullptr, nullptr },
+
+    { "hc_read_e4m3", "hc_read", "norm",
+      "gated residual read: grouped norm, low-rank E4M3 gate, stream mix, inject gates, and the "
+      "output's int8 group quantisation (plain and Hadamard-rotated) where bound",
+      "hc <= 8, lowrank a multiple of 32; 256 rows a pass, the mix matrices through the head GEMM",
+      "bf16 h, x and inj; joined E4M3 (or int8) mix matrices with f32/bf16 scales per 64/128 of K",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cHcRead), NOTUNE,
+      nullptr, nullptr, cdna_rad_hc_read, cdna_rad_hc_read_scratch,
+      cdna_layout_hc_mix, cdna_relayout_hc_mix, nullptr, cdna_unrelayout_hc_mix },
+
+    { "hc_write_read_e4m3", "hc_write_read", "norm",
+      "the previous connection's write (h[s] += inj_prev[s] * x), then hc_read of the updated h",
+      "hc_read's: hc <= 8, lowrank a multiple of 32; hc_write's kernel then hc_read's",
+      "bf16 h, x, inj and inj_prev; hc_read's joined E4M3 mix matrices",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cHcRead), NOTUNE,
+      nullptr, nullptr, cdna_rad_hc_write_read, cdna_rad_hc_read_scratch,
+      cdna_layout_hc_mix, cdna_relayout_hc_mix, nullptr, cdna_unrelayout_hc_mix },
+
+    { "mtp_enter_e4m3", "mtp_enter", "norm",
+      "MTP head entry: the embedding's norm and fc, the wide stream's grouped norm and fc, summed",
+      "hc <= 8, n a multiple of 32; 256 rows a pass, the fc matrices through the head GEMM",
+      "bf16 h, e and x; joined E4M3 (or int8) fc matrices",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMtpEnter), NOTUNE,
+      nullptr, nullptr, cdna_rad_mtp_enter, cdna_rad_mtp_enter_scratch,
+      cdna_layout_mtp_fc, cdna_relayout_mtp_fc, nullptr, cdna_unrelayout_mtp_fc },
+
+    { "moe_gemm_w4nl_i8", "moe_gemm_q", "moe",
+      "grouped GEMM over the expert-sorted rows: Hadamard-rotated u4 codebook experts (E4M3 scale "
+      "per 64/32 of K) against Hadamard-rotated int8 activations",
+      "K a multiple of 128; device pointer tables (one joined blob an expert); f16 LUT + dot2",
+      "u4 codes into an f32 16-level table, int8 activations with f32 scales per 128, bf16 out",
+      RAD_DOMAIN_DEVICE, CDNA_PRIO_ONLY, ROW(cMoeW4nl), NOTUNE,
+      nullptr, nullptr, cdna_rad_moe_gemm_w4nl, cdna_rad_moe_gemm_w4nl_scratch,
+      cdna_layout_moe_cb, cdna_relayout_moe_cb, nullptr, cdna_unrelayout_moe_cb },
 };
 
 #undef CDNA_ATTN_ROWS
@@ -700,6 +897,8 @@ extern "C" int rad_kernel_concurrent(int i)
 {
     const RadKernelInfo* k = rad_kernel_at(i);
     if (!k) return 0;
+    /* lora_*: ordered behind the GEMM whose y they update, out of the overlap analysis. */
+    if (std::strncmp(k->name, "lora_", 5) == 0) return 0;
     return k->scratch == nullptr;
 }
 
@@ -731,12 +930,16 @@ extern "C" int rad_plugin_open(void)
         const std::string path = std::string(root) + "/" + e->d_name + "/properties";
         FILE* f = std::fopen(path.c_str(), "r");
         if (!f) continue;
-        char key[64];
-        unsigned long long v = 0;
-        while (std::fscanf(f, "%63s %llu", key, &v) == 2)
-            if (!std::strcmp(key, "gfx_target_version") && v == 90008ull)
-                gfx908 = true;
+        char line[128];
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long v = 0;
+            if (std::sscanf(line, "gfx_target_version %llu", &v) == 1) {
+                if (v == 90008ull) gfx908 = true;
+                break;
+            }
+        }
         std::fclose(f);
+        if (gfx908) break;
     }
     closedir(d);
     return gfx908 ? RAD_OK : RAD_E_UNSUPPORTED;

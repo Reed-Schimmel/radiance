@@ -1,0 +1,6 @@
+# realplksr-bf16.recipe -- a RealPLKSR upscaler (4xNomosWebPhoto_RealPLKSR, 4x-UltraSharpV2_Lite, ...) at bf16.
+#
+#   rad-convert <model>.safetensors|.pth --recipe data/recipes/realplksr-bf16.recipe -o <name>.rad
+#
+# The releases ship f32; every convolution and norm is served bf16.
+*                                    cast dtype=bf16

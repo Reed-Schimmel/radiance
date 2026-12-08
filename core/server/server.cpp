@@ -46,6 +46,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
     lim_.supports_logprobs = opt_.supports_logprobs;
     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
     lim_.default_thinking_budget = opt_.default_thinking_budget;
+    lim_.reasoning_effort_budgets = opt_.reasoning_effort_budgets;
     lim_.default_sampling = opt_.default_sampling;
     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
     lim_.default_template_kwargs = opt_.default_template_kwargs;
@@ -368,6 +369,7 @@ std::string Server::check_reasoning_effort_map() const {
     l.default_template_kwargs.clear();
     l.default_reasoning_effort.clear();
     l.reasoning_effort_map.clear();
+    l.reasoning_effort_budgets.clear();
     l.probe = true;
     for (const auto& [from, to] : lim_.reasoning_effort_map) {
         const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
@@ -381,13 +383,34 @@ std::string Server::check_reasoning_effort_map() const {
 }
 
 std::string Server::check_thinking_budget() const {
-    if (!deps_.chat || lim_.default_thinking_budget < 0) return std::string();
-    const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
-                             R"("thinking_token_budget":)" +
-                             std::to_string(lim_.default_thinking_budget) + "}";
-    OaiRequest r;
-    ApiError e;
-    return parse_chat_request(body, odeps_, lim_, &r, &e) < 0 ? e.message : std::string();
+    if (!deps_.chat) return std::string();
+    auto check = [&](const std::string& body, const OaiLimits& l) {
+        OaiRequest r;
+        ApiError e;
+        return parse_chat_request(body, odeps_, l, &r, &e) < 0 ? e.message : std::string();
+    };
+    if (lim_.default_thinking_budget >= 0) {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
+            R"("thinking_token_budget":)" + std::to_string(lim_.default_thinking_budget) + "}";
+        if (std::string why = check(body, lim_); !why.empty()) return why;
+    }
+    OaiLimits l = lim_;
+    l.default_reasoning_effort.clear();
+    l.reasoning_effort_map.clear();
+    l.reasoning_effort_budgets.clear();
+    for (const auto& [effort, range] : lim_.reasoning_effort_budgets) {
+        /* Enough for a possible frame, opener, closer and answer around the body. */
+        const int64_t output = (int64_t)range.min_tokens + 4;
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":)" +
+            std::to_string(output) + R"(,"reasoning_effort":)" + json(effort).dump() +
+            R"(,"reasoning":{"min_tokens":)" + std::to_string(range.min_tokens) +
+            R"(,"max_tokens":)" + std::to_string(range.max_tokens) + "}}";
+        if (std::string why = check(body, l); !why.empty())
+            return "effort '" + effort + "': " + why;
+    }
+    return std::string();
 }
 
 void Server::stop() {
@@ -1749,6 +1772,8 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
                                      "no text"
         : opt_.shape_model         ? "this is a 3-D shape model: it serves /generate and generates "
                                      "no text"
+        : opt_.filter_model        ? "this is an image upscaler: it serves /v1/images/edits and "
+                                     "generates no text"
                                    : nullptr;
     if (!why) return std::nullopt;
     return error_response(err_not_implemented(why), peer, shape);
@@ -2034,10 +2059,12 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
     if (classify && !is_classifier(deps_.embed))
         return error_response(err_not_implemented(
             "/classify requires a sequence classification model"), req.peer);
-    /* Laya runs on the embedding path, but its pooled row is option logits, not a vector. */
-    if (opt_.decision_type == "laya")
+    /* Laya and the readout models run on the embedding path, but their pooled rows are option
+     * logits, not vectors. */
+    if (opt_.decision_type == "laya" || opt_.decision_type == "readout")
         return error_response(err_not_implemented("/v1/embeddings requires an embedding model; "
-                                                  "this one is Laya, which answers /v1/systemone"),
+                                                  "this one is a decision model, which answers "
+                                                  "/v1/systemone"),
                               req.peer);
     if (rerank && (!is_reranker(deps_.embed) || deps_.embed->dim() != 1))
         return error_response(err_not_implemented("/rerank requires a reranking model"), req.peer);
@@ -2049,6 +2076,8 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
             : opt_.audio_model ? "/v1/embeddings requires an embedding model; this one makes audio"
             : opt_.video_model ? "/v1/embeddings requires an embedding model; this one makes video"
             : opt_.shape_model ? "/v1/embeddings requires an embedding model; this one makes shapes"
+            : opt_.filter_model ? "/v1/embeddings requires an embedding model; this one upscales "
+                                  "pictures"
                                : "/v1/embeddings requires an embedding model; this one generates "
                                  "text"), req.peer);
 
@@ -2196,13 +2225,15 @@ HttpResponse Server::handle_systemone(const HttpRequest& req) {
         return error_response(err_not_implemented("the server has no engine attached"), req.peer);
     if (opt_.decision_type == "clef") return handle_clef(req);
     if (opt_.decision_type == "laya") return handle_laya(req);
+    if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
     if (opt_.decision_type != "d1")
         return error_response(err_not_implemented(
             "/v1/systemone serves a decision model; this container does not declare one "
             "(convert d1 with --set decision.type=d1, clef with --set decision.type=clef; "
             "rad-convert sets laya for a Laya checkpoint directory, mica with --set "
-            "decision.type=mica)"),
+            "decision.type=mica, the readout models with --arch readout --set "
+            "decision.type=readout)"),
             req.peer);
 
     DecisionRequest r;
@@ -2533,6 +2564,70 @@ HttpResponse Server::handle_laya(const HttpRequest& req) {
     return HttpResponse::json_body(200, json_dump(json{ { "model", opt_.model_id },
                                                         { "answers", std::move(answers) },
                                                         { "usage", laya_usage(r) } }));
+}
+
+/* The readout models (readout.h): one engine request a question, each its own prompt with the
+ * state in it, submitted together. The readout plugins (arch/readout_bf16, readout_w8a8) declare a
+ * pooled output, so each request runs whole on the embedding path and comes back as its pooled
+ * row, the 255 readout values of its last token. */
+HttpResponse Server::handle_readout(const HttpRequest& req) {
+    if (!opt_.readout.ok() || !deps_.embed || deps_.embed->dim() < 255)
+        return error_response(err_internal("this container declares the readout but carries no "
+                                           "complete decision.readout.* settings or no readout "
+                                           "plugin; convert it again with rad-convert --arch "
+                                           "readout --set decision.type=readout"), req.peer);
+    ReadoutRequest r;
+    ApiError err;
+    if (parse_readout_request(req.body, odeps_, lim_, opt_.model_id, opt_.readout,
+                              deps_.embed->max_input(), &r, &err) < 0)
+        return error_response(err, req.peer);
+    const int n = (int)r.questions.size();
+    if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
+    RAD_INFO("systemone (readout) admitted%s questions=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(), n, (long long)r.input_tokens);
+    /* Which prompt each question read, comparable with the release's own tokenisation: FNV-1a
+     * over the ids' little-endian int32 bytes. */
+    if (log_level() >= Log::Debug)
+        for (const ReadoutQuestion& q : r.questions) {
+            uint64_t h = 1469598103934665603ull;
+            for (int32_t id : q.tokens)
+                for (int k = 0; k < 4; ++k) {
+                    h ^= (uint64_t)(((uint32_t)id >> (8 * k)) & 0xff);
+                    h *= 1099511628211ull;
+                }
+            RAD_DEBUG("systemone (readout) question %s: %zu prompt tokens, ids fnv1a %016llx",
+                      q.name.c_str(), q.tokens.size(), (unsigned long long)h);
+        }
+
+    std::vector<Request> rqs((size_t)n);
+    std::vector<std::string> names((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        rqs[(size_t)i].prompt = r.questions[(size_t)i].tokens;
+        rqs[(size_t)i].media = r.questions[(size_t)i].media;
+        rqs[(size_t)i].embed = true;
+        names[(size_t)i] = r.questions[(size_t)i].name;
+    }
+    std::vector<std::vector<float>> embs((size_t)n);
+    if (auto no = run_scoring_requests(req, rqs, names, /*two_stage=*/false,
+                                       [&](const std::vector<Generation>& gens) {
+                                           for (int i = 0; i < n; ++i)
+                                               embs[(size_t)i] = gens[(size_t)i].sink->embedding();
+                                       }))
+        return std::move(*no);
+
+    json answers = json::object();
+    for (int i = 0; i < n; ++i) {
+        const ReadoutQuestion& q = r.questions[(size_t)i];
+        json a;
+        if (readout_answer(q, embs[(size_t)i], opt_.readout, &a, &err) < 0)
+            return error_response(err, req.peer);
+        answers[q.name] = std::move(a);
+    }
+    metrics_.observe_http(200);
+    return HttpResponse::json_body(200, json_dump(json{
+        { "model", opt_.model_id },
+        { "answers", std::move(answers) },
+        { "usage", { { "input_tokens", r.input_tokens }, { "output_tokens", 0 } } } }));
 }
 
 HttpResponse Server::handle_models(const HttpRequest& req) {

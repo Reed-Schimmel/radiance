@@ -279,11 +279,12 @@ bool topk_next_f32(const float* v, int64_t n, float* pv, int64_t* pi) {
 #if AVX_LEVEL == 3
             const __mmask16 ok = _kand_mask16(_mm512_cmp_ps_mask(x, vprev, _CMP_NGT_UQ),
                                               _mm512_cmp_ps_mask(x, vprev, _CMP_NEQ_UQ));
-            acc = vf_max(acc, _mm512_mask_blend_ps(ok, vneg, x));
+            /* Second operand of vmaxps wins on NaN: keep acc second so NaN candidates are skipped. */
+            acc = vf_max(_mm512_mask_blend_ps(ok, vneg, x), acc);
 #else
             const __m256 ok = _mm256_and_ps(_mm256_cmp_ps(x, vprev, _CMP_NGT_UQ),
                                             _mm256_cmp_ps(x, vprev, _CMP_NEQ_UQ));
-            acc = vf_max(acc, _mm256_blendv_ps(vneg, x, ok));
+            acc = vf_max(_mm256_blendv_ps(vneg, x, ok), acc);
 #endif
         }
         for (; i < split; ++i) {
@@ -296,10 +297,10 @@ bool topk_next_f32(const float* v, int64_t n, float* pv, int64_t* pi) {
             const vf x = vf_loadu(v + i);
 #if AVX_LEVEL == 3
             const __mmask16 ok = _mm512_cmp_ps_mask(x, vprev, _CMP_NGT_UQ);
-            acc = vf_max(acc, _mm512_mask_blend_ps(ok, vneg, x));
+            acc = vf_max(_mm512_mask_blend_ps(ok, vneg, x), acc);
 #else
             const __m256 ok = _mm256_cmp_ps(x, vprev, _CMP_NGT_UQ);
-            acc = vf_max(acc, _mm256_blendv_ps(vneg, x, ok));
+            acc = vf_max(_mm256_blendv_ps(vneg, x, ok), acc);
 #endif
         }
         const float vm = vf_hmax(acc);

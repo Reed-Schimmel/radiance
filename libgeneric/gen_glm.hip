@@ -140,8 +140,8 @@ int gemm_f32_body(const RadArgs* a, RadStream stream) {
 }
 
 constexpr long kSwiRowsGrid = 65535;
-__global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
-                                      float limit, long rows) {
+__device__ __forceinline__ void swiglu_clamped_rows(const uint16_t* gu, uint16_t* y, long gp, long yp,
+                                                    int n, float limit, long rows) {
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n) return;
     for (long r = blockIdx.x; r < rows; r += gridDim.x) {
@@ -149,6 +149,16 @@ __global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, 
         const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
         y[r * yp + i] = f32_to_bf16((g / (1.0f + expf(-g))) * u);
     }
+}
+
+/* Chained form (gen_chain.h): per-lane reads allow the vector acquire; the body is a device helper
+ * so every block reaches gen_chain_done(). */
+template <class CH = GenUnchained>
+__global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
+                                      float limit, long rows) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    swiglu_clamped_rows(gu, y, gp, yp, n, limit, rows);
+    if constexpr (CH::on) gen_chain_done();
 }
 
 __global__ void swiglu_step_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
@@ -180,8 +190,13 @@ int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
     if (step)
         return GEN_EMIT(stream, swiglu_step_kernel, grid, dim3(256), 0, (const uint16_t*)gu.data,
                         (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n, limit, rows);
-    return GEN_EMIT(stream, swiglu_clamped_kernel, grid, dim3(256), 0, (const uint16_t*)gu.data,
-                    (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n, limit, rows);
+    if (gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows))
+        return GEN_EMIT(stream, swiglu_clamped_kernel<r4dchain>, grid, dim3(256), 0,
+                        (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n,
+                        limit, rows);
+    return GEN_EMIT(stream, swiglu_clamped_kernel<GenUnchained>, grid, dim3(256), 0,
+                    (const uint16_t*)gu.data, (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n,
+                    limit, rows);
 }
 
 __global__ void __launch_bounds__(256)

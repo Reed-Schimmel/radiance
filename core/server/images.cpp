@@ -141,6 +141,7 @@ std::vector<uint8_t> on_white(const std::vector<uint8_t>& rgba, int32_t w, int32
 }  /* namespace */
 
 HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+    if (deps_.filter) return handle_filter(req, edit);
     if (!deps_.images || !deps_.tok)
         return error_response(err_not_implemented(
             "the images API requires an image generation model; this one generates text"),
@@ -436,8 +437,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             r.images.push_back(std::move(f));
         }
         if (have_mask) {
-            if (info.refs_fit_output || info.vit_ref_area > 0)
-                return error_response(err_unsupported("mask", "masks are not supported for instruction edits"), req.peer);
+            if (!(info.cond_opts & RAD_GEN_COND_INPAINT))
+                return error_response(err_unsupported("mask", info.refs_fit_output || info.vit_ref_area > 0
+                    ? "masks are not supported for instruction edits"
+                    : "this model does not support masked edits"), req.peer);
             std::string why;
             if (mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(), kMaxSourcePixels,
                                       &r.mask, &why) < 0)
@@ -491,7 +494,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                  (double)last.w / (double)last.h, mult, &r.w, &r.h);
         /* Rounding the aspect-preserving size to the nearest grid can cross a tight
          * deployment limit. Trim the longer side by grid units so auto remains usable. */
-        const int64_t max_pixels = info.max_tokens * info.latent_scale * info.latent_scale;
+        const int64_t max_pixels = info.max_output_pixels();
         if ((int64_t)r.w * r.h > max_pixels) {
             int32_t& longer = r.w >= r.h ? r.w : r.h;
             const int32_t shorter = std::min(r.w, r.h);
@@ -510,7 +513,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if ((r.w / ls) * (r.h / ls) > info.max_tokens)
         return error_response(err_bad("size", std::to_string(r.w) + "x" + std::to_string(r.h) +
                                                   " is larger than this model makes (" +
-                                                  std::to_string(info.max_tokens * ls * ls) +
+                                                  std::to_string(info.max_output_pixels()) +
                                                   " pixels)"), req.peer);
     if (!r.seed_given) {
         /* 53 bits: the seed is returned for reuse, and JavaScript reads JSON numbers as doubles,
@@ -529,7 +532,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->scheduler = r.scheduler;
     g->seed = r.seed;
     g->previews = r.previews;
-    g->cond_opts = r.rebalance;
+    g->cond_opts = r.rebalance | (r.has_mask ? RAD_GEN_COND_INPAINT : 0);
     if (body.contains("ref_boost")) {
         if (!edit || !info.refs_fit_output)
             return error_response(err_unsupported("ref_boost", "this model has no reference boost"),
@@ -848,7 +851,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     std::string lora_s;
     for (const auto& [n, w] : loras) lora_s += (lora_s.empty() ? " loras=" : ",") + n + fmt(":%g", w);
     RAD_INFO("images: %s %dx%d n=%d steps=%d seed=%llu%s%s%s%s", edit ? "edit" : "generation", r.w,
-             r.h, r.n, r.steps, (unsigned long long)r.seed, r.has_neg ? " guided" : "",
+             r.h, r.n, r.steps > 0 ? r.steps : (int)info.default_steps,
+             (unsigned long long)r.seed, r.has_neg ? " guided" : "",
              r.has_mask ? " masked" : "", r.stream ? " streamed" : "", lora_s.c_str());
 
     /* ---- one finished picture to a file */

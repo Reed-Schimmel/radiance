@@ -35,6 +35,7 @@ static const char* pass_name(int gen) {
     case RAD_GEN_PASS_SSTEP:   return "sstep";
     case RAD_GEN_PASS_SLATENT: return "slatent";
     case RAD_GEN_PASS_SQUERY:  return "squery";
+    case RAD_GEN_PASS_FILTER:  return "filter";
     default:                   return "";
     }
 }
@@ -42,6 +43,8 @@ static const char* pass_name(int gen) {
 int Engine::gen_loop() {
     if (rad_dev_set(ranks_[0]->device) < 0)
         RAD_ERR("generator loop: could not bind rank 0's device");
+    const std::vector<int> tp_cards = rank_devices();
+    const TpGateActive tp_active(tp_cards);
     int step = 0, idle = 0;
     /* An error ends the driver's requests, then the loop. */
     auto stop = [&](int st) {
@@ -51,7 +54,9 @@ int Engine::gen_loop() {
     while (!stopping_.load(std::memory_order_acquire)) {
         /* A round of the loop, idle or not: what lets a freed adapter slot cool (lora/slots.h). */
         lora_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        flex_service();
         quiet_service();
+        flex_room_tick(rad_mono_ns());
         /* A failed memory handoff can wake a parked generator. Do not let next() stage
          * another pass against allocations whose ownership is still unresolved. */
         if (memory_fence_status() < 0) return stop(memory_fence_status());
@@ -72,6 +77,7 @@ int Engine::gen_loop() {
             continue;
         }
         idle = 0;
+        TpStepLock tp_lock(tp_cards, tp_cards.size() > 1);
         /* A hybrid model's recurrent state: the slots a newly admitted request was granted. */
         clear_fresh_states();
         if (const int ps = prepare_release(b); ps < 0) return stop(ps);

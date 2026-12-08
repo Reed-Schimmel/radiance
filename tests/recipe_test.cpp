@@ -821,4 +821,49 @@ TEST(the_raon1mini_dflash2_recipes_decide_the_trunk_and_the_drafter) {
     for (const char* n : kept) CHECK(r.match(n) == nullptr);
 }
 
+/* The self-calibrated Qwen4-35B-A3B IQ5R / IQ6R + DFlash2 recipes: every routed expert a GPTQ-fitted
+ * MAD trellis at u5 or u6, except IQ6R's 38 high-energy experts, which stay BF16; the trunk rotated
+ * int8; the PLE n-gram table, hyper-connections, router and vision tower BF16; no FP8 anywhere. */
+TEST(the_qwen4_35b_a3b_iq5r_and_iq6r_df2_recipes_decide_the_model_they_were_written_for) {
+    struct V { const char* file; const char* codes; const char* gain; bool protects; };
+    for (const V& v : { V{ "qwen4-35b-a3b-iq5r-df2.recipe", "u5", "1.16", false },
+                        V{ "qwen4-35b-a3b-iq6r-df2.recipe", "u6", "1.24", true } }) {
+        Recipe r;
+        REQUIRE(load_shipped(v.file, &r, "CALIB", "/tmp/qwen4-calib"));
+        const std::initializer_list<OptPair> trellis = {
+            { "codes", v.codes }, { "tcq", "16" }, { "tcq_code", "mad" }, { "tcq_rows", "128" },
+            { "tcq_gain", v.gain }, { "transform", "fwht128" }, { "calib", "/tmp/qwen4-calib" } };
+        check_rules(r, { "blk.0.ffn_gate_up_exps.0.weight", "blk.39.ffn_gate_up_exps.255.weight",
+                         "blk.0.ffn_down_exps.0.weight", "blk.39.ffn_down_exps.255.weight",
+                         "blk.1.ffn_down_exps.119.weight" }, "gptq", trellis);
+        const std::initializer_list<const char*> outliers = {
+            "blk.1.ffn_gate_up_exps.118.weight", "blk.1.ffn_down_exps.47.weight",
+            "blk.39.ffn_down_exps.204.weight" };
+        if (v.protects)
+            check_rules(r, outliers, "cast", { { "dtype", "bf16" } });
+        else
+            check_rules(r, outliers, "gptq", trellis);
+
+        check_rules(r, { "blk.3.attn_qg.weight", "blk.3.attn_k.weight", "blk.3.attn_output.weight",
+                         "blk.0.ssm_inz.weight", "blk.0.ssm_out.weight",
+                         "blk.7.ffn_gate_up_shexp.weight" }, "gptq",
+                    { { "codes", "i8" }, { "group", "128" }, { "transform", "fwht128" },
+                      { "calib", "/tmp/qwen4-calib" } });
+        check_rule(r, "output.weight", "gptq", { { "codes", "i8" }, { "calib", "/tmp/qwen4-calib" } });
+        CHECK(!has_key(r.match("output.weight"), "transform"));
+        check_rules(r, { "blk.7.ffn_down_shexp.weight", "blk.1.ple_key.weight", "blk.1.ple_value.weight",
+                         "blk.40.attn_qg.weight", "blk.40.ffn_gate_up_exps.3.weight", "dflash.fc.weight",
+                         "dflash.blk.0.attn_q.weight", "dflash.blk.4.ffn_down.weight" }, "rtn",
+                    { { "codes", "i8" }, { "transform", "fwht128" } });
+        check_rules(r, { "blk.1.ple_ngram.weight", "blk.5.attn_hc_down.weight", "blk.5.ffn_hc_up.weight" },
+                    "cast", { { "dtype", "bf16" } });
+        check_kept(r, { "blk.5.ffn_gate_inp.weight", "blk.5.attn_hc_inject.weight",
+                        "blk.5.attn_hc_norm.weight", "token_embd.weight", "v.blk.0.fc1.weight",
+                        "v.merger.fc1.weight" });
+        for (const RecipeRule& rule : r.rules())
+            for (const auto& [k, val] : rule.options)
+                CHECK(val.rfind("fp8", 0) != 0);
+    }
+}
+
 RAD_TEST_MAIN()

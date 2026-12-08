@@ -2548,8 +2548,9 @@ static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv)
     int32_t* ip = inv ? (int32_t*)inv->data : nullptr;
 
     if (T <= (long long)kScatterSmall) {
-        const long long M =
-            r4d_geti_or(a, "M", ids->rank >= 2 ? (long long)ids->shape[0] : T);
+        /* The step's rows from the ids operand: the args' "M" is the band's frozen upper bound (the
+         * declared range's top where the op has one band), which no decode step is under. */
+        const long long M = ids->rank >= 2 ? (long long)ids->shape[0] : T;
         const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
         auto launch = [&](auto k) {
             hipLaunchKernelGGL(k, dim3(1), dim3(kScatWaves * kWave), 0, (hipStream_t)s, idp, sp,

@@ -325,8 +325,16 @@ int rad_gated_had_quant_impl(const RadArgs* a, RadStream s)
         if (y->rank >= 2 && y->shape[1] > n) y_ld = (uint32_t)y->shape[1];
     }
 
+    if constexpr (Fmt == HadOutFmt::I8) {
+        if (r3d_getf(a, "gate_cap", 0.0) != 0.0 || r3d_getf(a, "up_cap", 0.0) != 0.0)
+            return R3D_NO(RAD_E_UNSUPPORTED);
+    }
     const char* act = r3d_gets(a, "act");
-    const long long mode = act && 0 == std::strcmp(act, "sigmoid") ? 1 : 0;
+    long long mode = 0;
+    if (act && *act) {
+        if (0 == std::strcmp(act, "sigmoid")) mode = 1;
+        else if (0 != std::strcmp(act, "silu")) return R3D_NO(RAD_E_UNSUPPORTED);
+    }
     const uint32_t gu_ld = (uint32_t)(gu->rank >= 2 ? gu->shape[1] : gu->stride[0]);
     if constexpr (Fmt == HadOutFmt::I8) {
         if (grp == 256) {
@@ -430,6 +438,7 @@ int r3d_rad_had_quant_act_i8g(const RadArgs* a, RadStream s)
 int r3d_rad_gate_had_quant_i8g(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 4) return R3D_NO(RAD_E_INVAL);
+    if (r3d_geti_or(a, "x_groups", 1) != 1) return R3D_NO(RAD_E_UNSUPPORTED);
     const RadTensor* g = r3d_opt(a, 0), *x = r3d_opt(a, 1), *q = r3d_opt(a, 2), *sc = r3d_opt(a, 3);
     const RadTensor* y = r3d_has(r3d_opt(a, 4)) ? r3d_opt(a, 4) : nullptr;
     if (!r3d_p(g) || !r3d_p(x) || !r3d_wp(q) || !r3d_wp(sc)) return R3D_NO(RAD_E_INVAL);

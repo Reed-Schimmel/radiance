@@ -7,6 +7,7 @@
 #pragma once
 #include "rad_internal.h"
 #include "lora/config.h"
+#include "plugin/options.h"
 
 #include <map>
 #include <memory>
@@ -517,10 +518,15 @@ public:
     RadShapeGenDecl shape_gen{};
     std::string     sgen_name;
     bool is_shape_generator() const { return shape_gen.max_lanes != 0; }
-    /* Driven by passes, not token steps: any generator. */
+    /* The declared image filter (rad_declare_image_filter); `scale` 0 when none. Its name points
+     * at `filt_name`. */
+    RadImageFilterDecl filter{};
+    std::string        filt_name;
+    bool is_image_filter() const { return filter.scale != 0; }
+    /* Driven by passes, not token steps: any generator, and the image filter. */
     bool is_pass_driven() const {
         return is_generator() || is_audio_generator() || is_video_generator() ||
-               is_shape_generator();
+               is_shape_generator() || is_image_filter();
     }
 
     /* Two arenas, because a host-site activation cannot index device memory. The buffer plan
@@ -663,6 +669,12 @@ struct ReasoningSpan {
     bool known() const { return close >= 0; }
 };
 
+/* Bounds on a reasoning block's body. A negative maximum is unbounded. */
+struct ThinkingTokenRange {
+    int32_t min_tokens = 0;
+    int32_t max_tokens = -1;
+};
+
 /* A reply's position relative to its ReasoningSpan, advanced one emitted token at a time. Shared
  * by the server's count and the sampler's budget so both agree where the block ends. */
 struct ReasoningCount {
@@ -735,10 +747,11 @@ struct SamplingParams {
     std::string grammar;             /* GBNF, or "" */
     std::vector<std::string> dry_seq_breakers;
 
-    /* The reasoning block and its body's token limit (-1 = none). At the limit the sampler masks
-     * every position still inside the block to `reasoning.close`, so the answer follows (vLLM's
-     * `thinking_token_budget`). A budget needs a known span; the server refuses one otherwise. */
+    /* Bounds on the reasoning block's body. Before the minimum the close token is suppressed; at
+     * the maximum the sampler masks every position still inside the block to `reasoning.close`.
+     * Bounds need a known span; the server refuses them otherwise. */
     ReasoningSpan reasoning;
+    int32_t       thinking_min_tokens = 0;
     int32_t       thinking_budget = -1;
 
     /* A lazy grammar constrains nothing until a trigger fires. That is the only way to enforce a
@@ -1128,6 +1141,10 @@ struct Config {
     /* --control-vector was given: without it, --control-vector-slots turns the feature on with
      * the default off. */
     bool control_vector_given = false;
+    /* --control-vector-file PATH: load a model's control vector at this exact file, instead
+     * of the one discovery finds for the container (sidecar, model dir, $RADIANCE_HOME/vectors).
+     * An empty value reverts to auto-discovery. A file that does not load is refused at startup. */
+    std::string control_vector_file;
     /* --control-vector-slots: 0 is the one vector found at startup; N holds N vectors on each
      * card, uploaded and replaced while serving (core/cvec.h, CvecSlots). */
     int control_vector_slots = 0;
@@ -1349,6 +1366,10 @@ struct Config {
     int         draft_depth_lag = 1;
     int         draft_depth_stat = 0;
     double      draft_depth_stop = 0.85;
+    /* --draft-depth-lawless N: on a coupled block drafter under --draft-depth adaptive, cap the
+     * verified drafts of a row with no law (such as a greedy row) via draft_depth_block_cut.
+     * 0 (default): off (verify all drafts produced by the block). */
+    int         draft_depth_lawless = 0;
     /* --draft-depth-load on|off (core/sched/draft_depth.h): the load-aware depth rule. A step that
      * drafts for draft_depth_load_from sequences or more runs round j only for the rows whose
      * expected accepted drafts pay their verify rows, the kernel tile those rows open and the
@@ -1452,8 +1473,10 @@ struct Config {
     /* --reasoning-effort-map FROM=TO,...: an effort a request sends, replaced before the template
      * sees it. */
     std::map<std::string, std::string> reasoning_effort_map;
-    /* --thinking-token-budget: the chat endpoint's default `thinking_token_budget`, -1 for none. */
+    /* --thinking-token-budget: the chat endpoint's default maximum, -1 for none. */
     int64_t     thinking_token_budget = -1;
+    /* --reasoning-effort-budgets: body-token ranges selected after reasoning-effort-map. */
+    std::map<std::string, ThinkingTokenRange> reasoning_effort_budgets;
     int         port = 8000;
     /* --api-key: the bearer key every request but the probes and the dashboard page must carry.
      * Empty serves without one. */
@@ -1613,6 +1636,11 @@ struct Config {
      * line" or the supplying environment variable. Absent means default or resolved at startup;
      * the startup report (core/diag/diag.h) prints this beside every value. */
     std::map<std::string, std::string> given;
+
+    /* plugin-options: from the YAML file (docs/GUIDE.md): the server-wide level with this model's
+     * laid over it, unchecked until the plugins are known (plugin/options.h). Empty from the
+     * command-line tools, whose plugins then run on their declared defaults. */
+    PluginOptionSettings plugin_options;
 };
 
 }  /* namespace rad */

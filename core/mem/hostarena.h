@@ -43,17 +43,32 @@ public:
      * count; the caller asks again for the rest. -1 when full. */
     int32_t alloc_run(int32_t want, int32_t* got);
     void    free(int32_t slot);
-    bool    in_use(int32_t slot) const { return slot >= 0 && slot < cap_slots_ && is_used(slot); }
+    /* Pin a live slot so free() defers recycling until unpin(). Used by off-lock persistence so
+     * multi-GB disk writes can read immutable host/checkpoint slots without holding scheduler locks.
+     * unpin() returns true if a deferred free completed and the slot returned to the free bitmap. */
+    bool    pin(int32_t slot);
+    bool    unpin(int32_t slot);
+    bool    is_pinned(int32_t slot) const {
+        return slot >= 0 && slot < cap_slots_ && !pin_cnt_.empty() && pin_cnt_[(size_t)slot] > 0;
+    }
+    bool    in_use(int32_t slot) const {
+        return slot >= 0 && slot < cap_slots_ && is_used(slot) && !is_deferred(slot);
+    }
     void*   at(int32_t slot) const;
 
 private:
     bool    is_used(int64_t s) const { return (bits_[(size_t)(s >> 6)] >> (s & 63)) & 1ull; }
+    bool    is_deferred(int64_t s) const {
+        return !deferred_free_.empty() && ((deferred_free_[(size_t)(s >> 6)] >> (s & 63)) & 1ull);
+    }
     void*   base_ = nullptr;
     int64_t slot_bytes_ = 0;
     int64_t used_ = 0;
     int64_t cap_slots_ = 0;
     int64_t cursor_ = 0;
     std::vector<uint64_t> bits_;
+    std::vector<uint32_t> pin_cnt_;
+    std::vector<uint64_t> deferred_free_;
 };
 
 }  /* namespace rad */

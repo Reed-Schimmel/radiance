@@ -316,10 +316,10 @@ AVX_KERNEL(window_order) {
     const int64_t M = p_int(a, "M", 0);
     const int64_t win = p_int(a, "window", 0);
     if (M <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] < M) return RAD_E_SHAPE;
-    if (numel(cu) < 2 || numel(idx) < M || numel(inv) < M || numel(pos) < 2 * M ||
+    const int64_t P = crd->shape[1];
+    if (numel(cu) < 2 || numel(idx) < P || numel(inv) < P || numel(pos) < 2 * P ||
         numel(cuw) < M + 1)
         return RAD_E_SHAPE;
-    const int64_t P = crd->shape[1];
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     auto gx = [&](int c, int64_t p) { return ldi(crd, (int64_t)c * cs + p * ms); };
     auto sti = [](const RadTensor* t, int64_t i, int64_t v) { st_int_dt(t->dtype, t->data, i, v); };
@@ -352,7 +352,7 @@ AVX_KERNEL(window_order) {
         return RAD_OK;
     }
 
-    std::vector<int64_t> seg((size_t)M), seg_nw, seg_first_win;
+    std::vector<int64_t> seg((size_t)M, -1), seg_nw, seg_first_win;
     std::vector<int64_t> wbase((size_t)M);
     int64_t nwin = 0, slot = 0;
     const int64_t S = numel(cu) - 1;
@@ -360,15 +360,19 @@ AVX_KERNEL(window_order) {
         const int64_t start = ldi(cu, s);
         if (start >= M) break;
         int64_t end = ldi(cu, s + 1);
+        if (start < 0 || end < start) return RAD_E_SHAPE;
         if (end > M) end = M;
-        const int64_t gh = start < end ? gx(2, start) : 1;
-        const int64_t gw = start < end ? gx(3, start) : 1;
+        if (start == end) continue;
+        const int64_t gh = gx(2, start);
+        const int64_t gw = gx(3, start);
+        if (gh <= 0 || gw <= 0) return RAD_E_SHAPE;
         const int64_t nh = (gh + win - 1) / win, nw = (gw + win - 1) / win;
         seg_first_win.push_back(nwin);
         seg_nw.push_back(nw);
         for (int64_t p = start; p < end; ++p) seg[(size_t)p] = (int64_t)seg_first_win.size() - 1;
         for (int64_t wr = 0; wr < nh; ++wr)
             for (int64_t wc = 0; wc < nw; ++wc) {
+                if (nwin >= M) return RAD_E_SHAPE;
                 const int64_t rows_in = std::min(win, gh - wr * win);
                 const int64_t cols_in = std::min(win, gw - wc * win);
                 sti(cuw, nwin, slot);
@@ -388,14 +392,17 @@ AVX_KERNEL(window_order) {
             sti(pos, P + p, 1);
             continue;
         }
+        const int64_t sid = seg[(size_t)p];
+        if (sid < 0) return RAD_E_SHAPE;
         const int64_t r = gx(0, p), c = gx(1, p), gw = gx(3, p);
         int64_t wr = r / win, wc = c / win;
         if (wr < 0) wr = 0;
         if (wc < 0) wc = 0;
         const int64_t cols_in = std::min(win, gw - wc * win);
-        const int64_t wid = seg_first_win[(size_t)seg[(size_t)p]] +
-                            wr * seg_nw[(size_t)seg[(size_t)p]] + wc;
+        const int64_t wid = seg_first_win[(size_t)sid] + wr * seg_nw[(size_t)sid] + wc;
+        if (wid < 0 || wid >= nwin) return RAD_E_SHAPE;
         const int64_t at = wbase[(size_t)wid] + (r - wr * win) * cols_in + (c - wc * win);
+        if (at < 0 || at >= M) return RAD_E_SHAPE;
         sti(idx, at, p);
         sti(inv, p, at);
         sti(pos, at, c + 1);
@@ -525,6 +532,54 @@ AVX_KERNEL(grid_embed_cpe) { return grid_embed_bilinear(a, true); }
 
 /* grid_embed_hw: each axis onto the grid's own extent (Inkling 2's position embedding). */
 AVX_KERNEL(grid_embed_hw) { return grid_embed_bilinear(a, false); }
+
+/* ------------------------------------------------------------------ grid_embed_sf */
+static void sf_taps(int64_t at, int64_t size, int64_t side, double offset, int64_t t[2],
+                    float w[2]) {
+    if (size < 1) size = 1;
+    at = at < 0 ? 0 : (at >= size ? size - 1 : at);
+    const float inv = size == side ? 1.0f : (float)(1.0 / (((double)size + offset) / (double)side));
+    float src = inv * ((float)at + 0.5f) - 0.5f;
+    if (src < 0.0f) src = 0.0f;
+    int64_t i0 = (int64_t)src;
+    if (i0 > side - 1) i0 = side - 1;
+    t[0] = i0;
+    t[1] = i0 < side - 1 ? i0 + 1 : i0;
+    float l = src - (float)i0;
+    l = l < 0.0f ? 0.0f : (l > 1.0f ? 1.0f : l);
+    w[1] = l;
+    w[0] = 1.0f - l;
+}
+
+AVX_KERNEL(grid_embed_sf) {
+    GridEmbedCtx c;
+    if (int rc = grid_embed_init(a, &c)) return rc;
+    const RadParam* po = p_find(a, "offset");
+    const double offset = !po ? 0.0 : po->kind == RAD_P_F64 ? po->dval
+                        : po->kind == RAD_P_INT ? (double)po->ival : 0.0;
+    if (!std::isfinite(offset) || offset <= -1.0) return RAD_E_INVAL;
+
+    AVX_PARALLEL_FOR_IF(c.rows * c.n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < c.rows; ++r) {
+        int64_t g[4];
+        for (int k = 0; k < 4; ++k) g[k] = ldi(c.crd, k * c.cs + r * c.ms);
+        int64_t th[2], tw[2];
+        float wh[2], ww[2];
+        sf_taps(g[0], g[2], c.side, offset, th, wh);
+        sf_taps(g[1], g[3], c.side, offset, tw, ww);
+        const int64_t xb = rowoff(c.x, r, c.n), xs = laststride(c.x);
+        auto at = [&](int64_t y, int64_t col, int64_t i) {
+            return ldt(c.tab, rowoff(c.tab, y * c.side + col, c.n) + i * c.ts);
+        };
+        for (int64_t i = 0; i < c.n; ++i) {
+            const float r0 = ww[0] * at(th[0], tw[0], i) + ww[1] * at(th[0], tw[1], i);
+            const float r1 = ww[0] * at(th[1], tw[0], i) + ww[1] * at(th[1], tw[1], i);
+            const float pe = round_act(c.x->dtype, wh[0] * r0 + wh[1] * r1);
+            stt(c.x, xb + i * xs, ldt(c.x, xb + i * xs) + pe);
+        }
+    }
+    return RAD_OK;
+}
 
 /* ------------------------------------------------------------------ posemb_resample */
 /* The table resampled to a T_h x T_w grid as its own table (libref's posemb_resample), operation

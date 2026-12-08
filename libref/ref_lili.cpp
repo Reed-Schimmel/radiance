@@ -133,7 +133,7 @@ int ref_lili_attn(const RadArgs* a, RadStream) {
     const int64_t M = rows_of(qkv, 3 * n);
     if (M <= 0 || M % L || rows_of(o, n) < M) return RAD_E_SHAPE;
     const int64_t rw = rel->rank ? rel->shape[rel->rank - 1] : 0;
-    if (rw < 2 * steps - 1 || rows_of(rel, rw) < nh || numel(same) < nh) return RAD_E_SHAPE;
+    if (rw < 2 * steps || rows_of(rel, rw) < nh || numel(same) < nh) return RAD_E_SHAPE;
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)hd));
     const int64_t qs = laststride(qkv), os = laststride(o);
 

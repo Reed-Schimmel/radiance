@@ -32,15 +32,12 @@ void raon_mhc_route_kernel(const unsigned short* __restrict__ stream,
                            float* __restrict__ hres,
                            long rows, long n, int s, float eps, float pf,
                            long srow, long frow, long hrow, long prow, long rrow) {
-    const long r = blockIdx.y;
-    if (r >= rows) return;
     const long hn = n * s;
     const int nm = s - 1, m = nm * nm, sel = 2 * s + m;
     __shared__ float s_q[kMaxStreams][kMaxStreams - 1];
     __shared__ float s_b[kMaxStreams][kMaxStreams];
     __shared__ float s_z[kMaxSel];
     __shared__ float s_inv;
-    const unsigned short* sp = stream + r * srow;
     if (threadIdx.x == 0) {
         for (int i = 0; i < kMaxStreams; ++i)
             for (int c = 0; c < kMaxStreams - 1; ++c) s_q[i][c] = 0.0f;
@@ -54,60 +51,66 @@ void raon_mhc_route_kernel(const unsigned short* __restrict__ stream,
         for (int i = 0; i < s; ++i)
             for (int j = 0; j < s; ++j)
                 s_b[i][j] = 0.5f * ((i == j) ? 1.0f + invs : invs);
-        double sq = 0.0;
-        for (long i = 0; i < hn; ++i) {
-            const double v = (double)bf16_to_f32(sp[i]);
-            sq += v * v;
-        }
-        s_inv = 1.0f / std::sqrt((float)(sq / (double)hn) + eps);
     }
-    if (threadIdx.x > 0 && (int)threadIdx.x <= sel) {
-        const unsigned short* fp = fn + ((long)threadIdx.x - 1) * frow;
-        float acc = 0.0f;
-        for (long i = 0; i < hn; ++i) acc += bf16_to_f32(sp[i]) * bf16_to_f32(fp[i]);
-        s_z[threadIdx.x - 1] = bf16_to_f32(f32_to_bf16(acc));
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const float inv = s_inv;
-        const float alp = scale[0], app = scale[1], az = scale[2], gam = rr_sig(scale[3]);
-        for (int k = 0; k < sel; ++k) s_z[k] *= inv;
-        float* hp = hpre + r * hrow;
-        float* ho = hpost + r * prow;
-        for (int c = 0; c < s; ++c) {
-            hp[c] = rr_sig(alp * s_z[c] + base[c]);
-            ho[c] = pf * rr_sig(app * s_z[s + c] + base[s + c]);
+    for (long r = (long)blockIdx.y; r < rows; r += (long)gridDim.y) {
+        const unsigned short* sp = stream + r * srow;
+        if (threadIdx.x == 0) {
+            double sq = 0.0;
+            for (long i = 0; i < hn; ++i) {
+                const double v = (double)bf16_to_f32(sp[i]);
+                sq += v * v;
+            }
+            s_inv = 1.0f / std::sqrt((float)(sq / (double)hn) + eps);
         }
-        float tz[kMaxStreams - 1][kMaxStreams - 1];
-        for (int k = 0; k < nm; ++k)
-            for (int b = 0; b < nm; ++b)
-                tz[k][b] = az * s_z[2 * s + k * nm + b] + base[2 * s + k * nm + b];
-        float mq[kMaxStreams][kMaxStreams - 1];
-        for (int i = 0; i < s; ++i)
-            for (int b = 0; b < nm; ++b) {
-                float acc = 0.0f;
-                for (int k = 0; k < nm; ++k) acc += s_q[i][k] * tz[k][b];
-                mq[i][b] = acc;
-            }
-        float e[kMaxStreams][kMaxStreams];
-        for (int i = 0; i < s; ++i)
-            for (int j = 0; j < s; ++j) {
-                float acc = 0.0f;
-                for (int k = 0; k < nm; ++k) acc += mq[i][k] * s_q[j][k];
-                e[i][j] = acc;
-            }
-        float rho = 0.0f;
-        for (int k = 0; k < s * s; ++k) {
-            const float v = -e[k / s][k % s] / s_b[k / s][k % s];
-            if (v > rho) rho = v;
+        if (threadIdx.x > 0 && (int)threadIdx.x <= sel) {
+            const unsigned short* fp = fn + ((long)threadIdx.x - 1) * frow;
+            float acc = 0.0f;
+            for (long i = 0; i < hn; ++i) acc += bf16_to_f32(sp[i]) * bf16_to_f32(fp[i]);
+            s_z[threadIdx.x - 1] = bf16_to_f32(f32_to_bf16(acc));
         }
-        const float esc = 1.0f / (1.0f + rho);
-        float* hr = hres + r * rrow;
-        for (int i = 0; i < s; ++i)
-            for (int j = 0; j < s; ++j) {
-                const float phi = s_b[i][j] + esc * e[i][j];
-                hr[i * s + j] = (1.0f - gam) * (i == j ? 1.0f : 0.0f) + gam * phi;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const float inv = s_inv;
+            const float alp = scale[0], app = scale[1], az = scale[2], gam = rr_sig(scale[3]);
+            for (int k = 0; k < sel; ++k) s_z[k] *= inv;
+            float* hp = hpre + r * hrow;
+            float* ho = hpost + r * prow;
+            for (int c = 0; c < s; ++c) {
+                hp[c] = rr_sig(alp * s_z[c] + base[c]);
+                ho[c] = pf * rr_sig(app * s_z[s + c] + base[s + c]);
             }
+            float tz[kMaxStreams - 1][kMaxStreams - 1];
+            for (int k = 0; k < nm; ++k)
+                for (int b = 0; b < nm; ++b)
+                    tz[k][b] = az * s_z[2 * s + k * nm + b] + base[2 * s + k * nm + b];
+            float mq[kMaxStreams][kMaxStreams - 1];
+            for (int i = 0; i < s; ++i)
+                for (int b = 0; b < nm; ++b) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < nm; ++k) acc += s_q[i][k] * tz[k][b];
+                    mq[i][b] = acc;
+                }
+            float e[kMaxStreams][kMaxStreams];
+            for (int i = 0; i < s; ++i)
+                for (int j = 0; j < s; ++j) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < nm; ++k) acc += mq[i][k] * s_q[j][k];
+                    e[i][j] = acc;
+                }
+            float rho = 0.0f;
+            for (int k = 0; k < s * s; ++k) {
+                const float v = -e[k / s][k % s] / s_b[k / s][k % s];
+                if (v > rho) rho = v;
+            }
+            const float esc = 1.0f / (1.0f + rho);
+            float* hr = hres + r * rrow;
+            for (int i = 0; i < s; ++i)
+                for (int j = 0; j < s; ++j) {
+                    const float phi = s_b[i][j] + esc * e[i][j];
+                    hr[i * s + j] = (1.0f - gam) * (i == j ? 1.0f : 0.0f) + gam * phi;
+                }
+        }
+        __syncthreads();
     }
 }
 
@@ -116,17 +119,18 @@ __global__ __launch_bounds__(kThreads)
 void raon_mhc_agg_kernel(const unsigned short* __restrict__ stream, const float* __restrict__ hpre,
                          unsigned short* __restrict__ y,
                          long rows, long n, int s, long srow, long hrow, long yrow) {
-    const long r = blockIdx.y;
-    if (r >= rows) return;
     __shared__ float s_g[kMaxStreams];
-    if ((int)threadIdx.x < s) s_g[threadIdx.x] = hpre[r * hrow + threadIdx.x];
-    __syncthreads();
-    const unsigned short* sp = stream + r * srow;
-    unsigned short*       yp = y + r * yrow;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < n; i += (long)gridDim.x * kThreads) {
-        float acc = 0.0f;
-        for (int c = 0; c < s; ++c) acc += s_g[c] * bf16_to_f32(sp[(long)c * n + i]);
-        yp[i] = f32_to_bf16(acc);
+    for (long r = (long)blockIdx.y; r < rows; r += (long)gridDim.y) {
+        if ((int)threadIdx.x < s) s_g[threadIdx.x] = hpre[r * hrow + threadIdx.x];
+        __syncthreads();
+        const unsigned short* sp = stream + r * srow;
+        unsigned short*       yp = y + r * yrow;
+        for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < n; i += (long)gridDim.x * kThreads) {
+            float acc = 0.0f;
+            for (int c = 0; c < s; ++c) acc += s_g[c] * bf16_to_f32(sp[(long)c * n + i]);
+            yp[i] = f32_to_bf16(acc);
+        }
+        __syncthreads();
     }
 }
 
@@ -138,23 +142,24 @@ void raon_mhc_mix_kernel(const unsigned short* __restrict__ stream,
                          unsigned short* __restrict__ out,
                          long rows, long n, int s, long srow, long brow, long prow, long rrow,
                          long orow) {
-    const long r = blockIdx.y;
-    if (r >= rows) return;
     __shared__ float s_post[kMaxStreams];
     __shared__ float s_res[kMaxStreams][kMaxStreams];
-    for (int t = threadIdx.x; t < s; t += kThreads) s_post[t] = hpost[r * prow + t];
-    for (int t = threadIdx.x; t < s * s; t += kThreads) s_res[t / s][t % s] = hres[r * rrow + t];
-    __syncthreads();
     const long bps = (n + kThreads - 1) / kThreads;
     const int  i   = blockIdx.x / bps;
     const long k0  = ((long)blockIdx.x - (long)i * bps) * kThreads + threadIdx.x;
-    const unsigned short* sp = stream + r * srow;
-    const unsigned short* bp = branch + r * brow;
-    unsigned short*       op = out + r * orow;
-    for (long k = k0; k < n; k += bps * kThreads) {
-        float acc = s_post[i] * bf16_to_f32(bp[k]);
-        for (int j = 0; j < s; ++j) acc += s_res[i][j] * bf16_to_f32(sp[(long)j * n + k]);
-        op[(long)i * n + k] = f32_to_bf16(acc);
+    for (long r = (long)blockIdx.y; r < rows; r += (long)gridDim.y) {
+        for (int t = threadIdx.x; t < s; t += kThreads) s_post[t] = hpost[r * prow + t];
+        for (int t = threadIdx.x; t < s * s; t += kThreads) s_res[t / s][t % s] = hres[r * rrow + t];
+        __syncthreads();
+        const unsigned short* sp = stream + r * srow;
+        const unsigned short* bp = branch + r * brow;
+        unsigned short*       op = out + r * orow;
+        for (long k = k0; k < n; k += bps * kThreads) {
+            float acc = s_post[i] * bf16_to_f32(bp[k]);
+            for (int j = 0; j < s; ++j) acc += s_res[i][j] * bf16_to_f32(sp[(long)j * n + k]);
+            op[(long)i * n + k] = f32_to_bf16(acc);
+        }
+        __syncthreads();
     }
 }
 
@@ -169,19 +174,20 @@ __global__ __launch_bounds__(kThreads)
 void rda_v_scale_kernel(const unsigned short* __restrict__ v, const float* __restrict__ beta,
                         const float* __restrict__ delta, unsigned short* __restrict__ o,
                         long rows, long H, long D, long vrow, long brow, long drow, long orow) {
-    const long r = blockIdx.y;
-    if (r >= rows) return;
     const int h = (int)blockIdx.x;
     __shared__ float s_scale;
-    if (threadIdx.x == 0) {
-        const float b = beta[r * brow + h];
-        const float d = delta[r * drow + h];
-        s_scale = (float)exp((double)(rv_logsig(b + d) - rv_logsig(b)));
+    for (long r = (long)blockIdx.y; r < rows; r += (long)gridDim.y) {
+        if (threadIdx.x == 0) {
+            const float b = beta[r * brow + h];
+            const float d = delta[r * drow + h];
+            s_scale = (float)exp((double)(rv_logsig(b + d) - rv_logsig(b)));
+        }
+        __syncthreads();
+        const unsigned short* vp = v + r * vrow + (long)h * D;
+        unsigned short*       op = o + r * orow + (long)h * D;
+        for (long i = threadIdx.x; i < D; i += kThreads) op[i] = f32_to_bf16(bf16_to_f32(vp[i]) * s_scale);
+        __syncthreads();
     }
-    __syncthreads();
-    const unsigned short* vp = v + r * vrow + (long)h * D;
-    unsigned short*       op = o + r * orow + (long)h * D;
-    for (long i = threadIdx.x; i < D; i += kThreads) op[i] = f32_to_bf16(bf16_to_f32(vp[i]) * s_scale);
 }
 
 }  // namespace
@@ -209,7 +215,8 @@ extern "C" int gen_rad_raon_mhc_route(const RadArgs* a, RadStream stream) {
     if (gen_numel(scale) < 4 || gen_numel(base) < sel || !gen_contig(scale) || !gen_contig(base))
         return GEN_NO(RAD_E_SHAPE);
 
-    return GEN_EMIT(stream, raon_mhc_route_kernel, dim3(1, (unsigned)rows), dim3(kThreads), 0,
+    const unsigned gy = (unsigned)(rows < 65535 ? rows : 65535);
+    return GEN_EMIT(stream, raon_mhc_route_kernel, dim3(1, gy), dim3(kThreads), 0,
                     (const unsigned short*)stm->data, (const unsigned short*)fn->data,
                     (const float*)scale->data, (const float*)base->data,
                     (float*)hpre->data, (float*)hpost->data, (float*)hres->data,
@@ -227,11 +234,13 @@ extern "C" int gen_rad_raon_mhc_agg(const RadArgs* a, RadStream stream) {
     const long long srow = gen_rows_pitch(stm, n * s, &srows);
     const long long hrow = gen_rows_pitch(hpre, s, &rows);
     const long long yrow = gen_rows_pitch(y, n, &yrows);
+    if (rows <= 0) return GEN_NO(RAD_E_SHAPE);
     if (srow < 0 || hrow < 0 || yrow < 0 || srows < rows || yrows < rows)
         return GEN_NO(RAD_E_STRIDE);
 
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
-    return GEN_EMIT(stream, raon_mhc_agg_kernel, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,
+    const unsigned gy = (unsigned)(rows < 65535 ? rows : 65535);
+    return GEN_EMIT(stream, raon_mhc_agg_kernel, dim3(blocks, gy), dim3(kThreads), 0,
                     (const unsigned short*)stm->data, (const float*)hpre->data,
                     (unsigned short*)y->data, (long)rows, (long)n, (int)s,
                     (long)srow, (long)hrow, (long)yrow);
@@ -251,12 +260,14 @@ extern "C" int gen_rad_raon_mhc_mix(const RadArgs* a, RadStream stream) {
     const long long prow = gen_rows_pitch(hpost, s, &prows);
     const long long rrow = gen_rows_pitch(hres, s * s, &rrows);
     const long long orow = gen_rows_pitch(out, n * s, &rows);
+    if (rows <= 0) return GEN_NO(RAD_E_SHAPE);
     if (srow < 0 || brow < 0 || prow < 0 || rrow < 0 || orow < 0 || srows < rows ||
         brows < rows || prows < rows || rrows < rows)
         return GEN_NO(RAD_E_STRIDE);
 
     const unsigned bps = (unsigned)((n + kThreads - 1) / kThreads);
-    return GEN_EMIT(stream, raon_mhc_mix_kernel, dim3((unsigned)s * bps, (unsigned)rows),
+    const unsigned gy = (unsigned)(rows < 65535 ? rows : 65535);
+    return GEN_EMIT(stream, raon_mhc_mix_kernel, dim3((unsigned)s * bps, gy),
                     dim3(kThreads), 0,
                     (const unsigned short*)stm->data, (const unsigned short*)br->data,
                     (const float*)hpost->data, (const float*)hres->data,
@@ -276,11 +287,13 @@ extern "C" int gen_rad_rda_v_scale(const RadArgs* a, RadStream stream) {
     const long long orow = gen_rows_pitch(o, H * D, &orows);
     const long long brow = gen_rows_pitch(beta, H, &brows);
     const long long drow = gen_rows_pitch(delta, H, &drows);
+    if (rows <= 0) return GEN_NO(RAD_E_SHAPE);
     if (vrow < 0 || orow < 0 || brow < 0 || drow < 0 || orows < rows || brows < rows ||
         drows < rows)
         return GEN_NO(RAD_E_STRIDE);
 
-    return GEN_EMIT(stream, rda_v_scale_kernel, dim3((unsigned)H, (unsigned)rows), dim3(kThreads),
+    const unsigned gy = (unsigned)(rows < 65535 ? rows : 65535);
+    return GEN_EMIT(stream, rda_v_scale_kernel, dim3((unsigned)H, gy), dim3(kThreads),
                     0, (const unsigned short*)v->data, (const float*)beta->data,
                     (const float*)delta->data, (unsigned short*)o->data,
                     (long)rows, (long)H, (long)D, (long)vrow, (long)brow, (long)drow, (long)orow);

@@ -139,7 +139,10 @@ static inline bool hist_window(const RadSampleParams& sp, int32_t last_n, int64_
 int ref_sample_penalties(const RadArgs* a, RadStream) {
     LogitsCtx C;
     RAD_REF_TRY(logits_ctx(a, 3, true, true, &C));
-    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
+    const RadTensor* const lg = C.lg;
+    const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
+    const RadSampleParams* const rp = C.p;
     const RadTensor* hist = &a->t[2];
 
     REF_PAR_FOR(M * (n_vocab + hmax))
@@ -211,7 +214,10 @@ static inline float dry_penalty(float multiplier, float base, int64_t e) {
 int ref_sample_dry(const RadArgs* a, RadStream) {
     LogitsCtx C;
     RAD_REF_TRY(logits_ctx(a, 3, true, true, &C));
-    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
+    const RadTensor* const lg = C.lg;
+    const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
+    const RadSampleParams* const rp = C.p;
     const RadTensor *hist = &a->t[2], *brk = t_in(a, 3);
     /* The breaker plane matches the history position for position. */
     if (brk && numel(brk) < M * hmax) return RAD_E_SHAPE;
@@ -294,7 +300,10 @@ int ref_sample_dry(const RadArgs* a, RadStream) {
 int ref_sample_ngram_ban(const RadArgs* a, RadStream) {
     LogitsCtx C;
     RAD_REF_TRY(logits_ctx(a, 4, true, true, &C));
-    const auto [lg, n_vocab, M, hmax, voff, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
+    const RadTensor* const lg = C.lg;
+    const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
+    const RadSampleParams* const rp = C.p;
     const RadTensor *hist = &a->t[2], *ng = &a->t[3];
     const RadTensor* wl = a->n_t > 4 && a->t[4].data ? &a->t[4] : nullptr;
     /* One {n, window} pair a row. At least M pairs, so a plane shared by sparser row sets is not
@@ -431,7 +440,10 @@ enum Narrow { NR_TOPP, NR_MINP, NR_TYPICAL, NR_XTC };
 static int narrow(const RadArgs* a, Narrow which) {
     CandCtx C;
     RAD_REF_TRY(cand_ctx(a, 3, 0, 1, 2, nullptr, &C));
-    const auto [ci, cv, n_cand, M, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
+    const RadTensor *const ci = C.ci, *const cv = C.cv;
+    const int64_t n_cand = C.n_cand, M = C.M;
+    const RadSampleParams* const rp = C.p;
 
     REF_PAR_FOR(M * n_cand * 4)
     for (int64_t m = 0; m < M; ++m) {
@@ -589,7 +601,10 @@ int ref_sample_mask(const RadArgs* a, RadStream) {
 int ref_sample_pick(const RadArgs* a, RadStream) {
     CandCtx C;
     RAD_REF_TRY(cand_ctx(a, 4, 0, 1, 2, &a->t[3], &C));
-    const auto [ci, cv, n_cand, M, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
+    const RadTensor *const ci = C.ci, *const cv = C.cv;
+    const int64_t n_cand = C.n_cand, M = C.M;
+    const RadSampleParams* const rp = C.p;
     const RadTensor* tok = &a->t[3];
 
     REF_PAR_FOR(M * n_cand * 4)
@@ -707,7 +722,10 @@ int ref_sample_logprobs(const RadArgs* a, RadStream) {
 int ref_sample_merge_topk(const RadArgs* a, RadStream) {
     CandCtx C;
     RAD_REF_TRY(cand_ctx(a, 4, 2, 3, 1, nullptr, &C));
-    const auto [ci, cv, n_cand, M, rp] = C;
+    /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
+    const RadTensor *const ci = C.ci, *const cv = C.cv;
+    const int64_t n_cand = C.n_cand, M = C.M;
+    const RadSampleParams* const rp = C.p;
     const RadTensor* gt = &a->t[0];
     /* Each entry packs a u32 id and an f32 logit in a u32 buffer, so the logit is read by bit
      * pattern (`ldt` would convert 0x40800000 to 1.08e9, not 4.0). */

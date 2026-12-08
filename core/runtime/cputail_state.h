@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -39,6 +40,9 @@ struct CtState {
     std::vector<std::thread> thr;
     bool     started = false;          /* workers spawned (at the first bound layer) */
     std::atomic<bool>        stop{ false };
+    /* Set only by thread 0 right before bumping `go` on exit so helpers never deadlock at a
+     * barrier during an in-flight layer and never sleep for the 1 s futex timeout on shutdown. */
+    std::atomic<bool>        go_stop{ false };
     alignas(64) std::atomic<uint32_t> go{ 0 };
     /* Idle blocking: thread 0 polls the mailbox only while steps are being issued (Ctx::ct_kick);
      * past `idle_ns` without a step it sleeps on the `kick` futex, and the helpers past `idle_ns`
@@ -54,13 +58,19 @@ struct CtState {
     std::atomic<int>      sleepers{ 0 };
     std::atomic<uint64_t> last_go_ns{ 0 };
     uint64_t idle_ns = 50000000ull;
-    /* RADIANCE_CPU_TAIL_TEST_STALL: one 2.5 s stall of rank 0's workers on this layer. */
+    /* RADIANCE_CPU_TAIL_TEST_STALL: one stall of rank 0's workers on this layer (default 2500 ms). */
     int      stall_layer = -1;
     uint64_t stall_after = 20000;
+    int      stall_ms = 2500;
     bool     stalled = false;
     bool     dead_told = false;
-    /* The merge's watchdog (wall-clock ticks, 100 MHz) and the events before the tail switches off;
-     * the events the host has reported. */
+    /* Shared per-engine dead flag across TP ranks of the same engine (keyed by Registry*), so one
+     * engine's timeout switch-off disables its sibling ranks without poisoning unrelated engines. */
+    const void* group_key = nullptr;
+    std::shared_ptr<std::atomic<int>> group_dead;
+    /* The merge's watchdog (wall-clock ticks) and device wall-clock rate in kHz (ticks per ms);
+     * the events before the tail switches off and the events the host has reported. */
+    unsigned long long wall_khz = 100000ull;
     unsigned long long limit = 200000000ull;
     int      max_timeouts = 3;
     unsigned long long told_timeouts = 0;
@@ -80,13 +90,15 @@ struct CtState {
     int32_t  ti_tok[kCtMaxSlots], ti_row[kCtMaxSlots], ti_job[kCtMaxSlots];
     int      n_tail = 0;
 
-    /* Scratch: the pass's activation rows prepared for VNNI, the gate_up output, the down input. */
-    std::vector<uint8_t>  a_abs;       /* [kCtMaxRows][kCtMaxEmbd] */
-    std::vector<uint64_t> a_neg;       /* [kCtMaxRows][kCtMaxEmbd / 64] */
+    /* Scratch: the pass's activation rows prepared for VNNI (signed codes + per-lane 128*sum(a)
+     * bias so unsigned-biased weights (w ^ 0x80) never overflow int8_t(-128)), the gate_up output,
+     * and the down input. */
+    std::vector<int8_t>   a_q;         /* [kCtMaxRows][kCtMaxEmbd] */
+    std::vector<int32_t>  a_bias;      /* [kCtMaxRows][kCtMaxEmbd / 8] (16 lanes per 128-block) */
     std::vector<float>    a_sc;        /* [kCtMaxRows][kCtMaxEmbd / 128] */
     std::vector<float>    gbuf;        /* [kCtMaxSlots][2 * kCtMaxFf] */
-    std::vector<uint8_t>  q_abs;       /* [kCtMaxSlots][kCtMaxFf] */
-    std::vector<uint64_t> q_neg;       /* [kCtMaxSlots][kCtMaxFf / 64] */
+    std::vector<int8_t>   q_q;         /* [kCtMaxSlots][kCtMaxFf] */
+    std::vector<int32_t>  q_bias;      /* [kCtMaxSlots][kCtMaxFf / 8] */
     std::vector<float>    q_sc;        /* [kCtMaxSlots][kCtMaxFf / 128] */
 
     /* Counters, thread 0's. */
@@ -97,7 +109,25 @@ struct CtState {
 
 /* One worker of the pool (cputail.cpp): `id` 0 waits for the mailbox and lays out the layer, all
  * of them compute it; returns once `stop` is set. Ctx::ct_post starts them; tests drive the pool
- * on a state of their own. Needs AVX-512 VNNI. */
+ * on a state of their own. Needs AVX-512 VNNI for non-empty layers (rows > 0 or n_jobs > 0). */
 void ct_worker(CtState& x, int id);
+
+/* Stops and joins all workers in `x`, waking sleeping threads without waiting for idle timeouts. */
+void ct_stop_workers(CtState& x);
+
+/* CPU core to pin worker `id` of `rank` (`nthr` workers per rank) to, or -1 to leave unpinned.
+ * `base >= 0` reflects RADIANCE_CPU_TAIL_CPU0; `ncpus > 0` is the host's online CPU count. */
+int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus);
+
+/* Converts watchdog milliseconds (clamped to [1, 5000]) and device wall-clock kHz (fallback 100000
+ * when <= 0) into device wall-clock ticks, returning the effective kHz via `*eff_khz` if non-null. */
+unsigned long long ct_watchdog_ticks(int watchdog_ms, int wall_khz,
+                                     unsigned long long* eff_khz = nullptr);
+
+/* Per-engine shared dead flag lifecycle and poll reconciliation (isolated per `key`, or private
+ * when `key == nullptr`). `ct_poll_dead` returns true once when a sibling rank switched off first. */
+std::shared_ptr<std::atomic<int>> ct_group_dead_acquire(const void* key);
+void ct_group_dead_release(const void* key, std::shared_ptr<std::atomic<int>>& sp);
+bool ct_poll_dead(CtState& x);
 
 }  /* namespace rad */

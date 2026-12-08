@@ -28,6 +28,7 @@
 #include "v20_args.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -309,7 +310,7 @@ __device__ __forceinline__ int ru_tree_parent(const int32_t* par, int bos, int t
 }
 
 template <int CV, int NORM, int TREE = 0>
-struct RuSmem {
+struct alignas(16) RuSmem {
     static constexpr int kTmax = (TREE == 8) ? 8 : kRuTmax;
     static constexpr int kCvt  = (TREE == 8) ? 8 : (TREE ? kRuTmax : kCuMaxT);
     float    sq[kGdnK];
@@ -321,13 +322,13 @@ struct RuSmem {
     float    wmax[kRuWaves];
     uint32_t pair;
     int      cvlast;
-    uint16_t srot[(NORM == 3 && !TREE) ? kRotB : 1][(NORM == 3 && !TREE) ? kGdnV : 1];
-    uint16_t cvq[CV ? kCvt * kGdnK : 1];
-    uint16_t cvk[CV ? kCvt * kGdnK : 1];
-    uint16_t cvv[CV ? kCvt * kGdnV : 1];
-    uint16_t cvh[CV ? (kGdnConvS - 1 + kCvt) * 256 : 1];
-    float    sab[CV ? 2 * kCvt : 1];
-    uint16_t szg[CV ? kCvt * kGdnV : 1];
+    alignas(16) uint16_t srot[(NORM == 3 && !TREE) ? kRotB : 1][(NORM == 3 && !TREE) ? kGdnV : 1];
+    alignas(16) uint16_t cvq[CV ? kCvt * kGdnK : 1];
+    alignas(16) uint16_t cvk[CV ? kCvt * kGdnK : 1];
+    alignas(16) uint16_t cvv[CV ? kCvt * kGdnV : 1];
+    alignas(16) uint16_t cvh[CV ? (kGdnConvS - 1 + kCvt) * 256 : 1];
+    alignas(16) float    sab[CV ? 2 * kCvt : 1];
+    alignas(16) uint16_t szg[CV ? kCvt * kGdnV : 1];
     /* Tree-verify low-rank Gram & ancestor workspace (1 element when TREE == 0). */
     int32_t  spar[TREE ? kTmax : 1];
     float    sgkk[TREE ? kTmax * kTmax : 1];
@@ -343,6 +344,13 @@ struct RuSmem {
     float    swq[TREE ? kTmax * kRuWaves : 1];
     float    swm[TREE ? kTmax * kRuWaves : 1];
 };
+
+using RuSmemT8  = RuSmem<1, 1, 8>;
+using RuSmemT16 = RuSmem<1, 1, 16>;
+static_assert(offsetof(RuSmemT8,  cvq) % 16 == 0, "RuSmem<TREE=8>::cvq must be 16B aligned");
+static_assert(offsetof(RuSmemT8,  cvk) % 16 == 0, "RuSmem<TREE=8>::cvk must be 16B aligned");
+static_assert(offsetof(RuSmemT16, cvq) % 16 == 0, "RuSmem<TREE=16>::cvq must be 16B aligned");
+static_assert(offsetof(RuSmemT16, cvk) % 16 == 0, "RuSmem<TREE=16>::cvk must be 16B aligned");
 
 template <int ABF16, int NORM, int ANC, int SDT, int CV, int TREE = 0>
 __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
@@ -394,6 +402,9 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
     }
 
     const int nacc = naccept ? ldg_i32(naccept + n) : 1;
+    if constexpr (ANC) {
+        if ((!empty && T > kRuTmax) || nacc < 0 || nacc > kRuTmax) return;
+    }
 
     int sa0 = 0, sa1 = 0, sa2 = 0, sf0 = 0, sf = 0, sf2 = 0;
     int si  = 0;
@@ -509,7 +520,7 @@ __global__ __launch_bounds__(kRuThr) void gdn_recurrent_update_kernel(
     if constexpr (CV != 0) {
         using CWT = typename std::conditional<CV == 2, float, uint16_t>::type;
         const CWT* const cw = (const CWT*)cv.w;
-        const int off = naccept ? (nacc - 1) : 0;
+        const int off = (naccept && nacc > 0) ? (nacc - 1) : 0;
         const uint16_t* const xr = cv.x + (size_t)bos * (size_t)cv.xpitch;
 
         if (tid < 384) {
@@ -1342,7 +1353,7 @@ __global__ __launch_bounds__(kRuThr) V20_WAVES(2) void gdn_conv_recurrent_fast_f
     if (!empty) {
         using CWT = typename std::conditional<CV == 2, float, uint16_t>::type;
         const CWT* const cw = (const CWT*)cv.w;
-        const int off = naccept ? (nacc - 1) : 0;
+        const int off = (naccept && nacc > 0) ? (nacc - 1) : 0;
         const uint16_t* const xr = cv.x + (size_t)bos * (size_t)cv.xpitch;
 
         if (tid < 384) {

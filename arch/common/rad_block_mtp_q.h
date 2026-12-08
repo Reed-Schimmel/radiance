@@ -169,6 +169,7 @@ struct MtpBlockQ {
     rad_weight w_tok = 0, w_lm = 0, w_fc = 0, w_norm = 0, w_pre_h = 0, w_pre_e = 0;
     DraftHeadQ2 dhead{};               /* 2-bit lm_head + topk */
     ActQ       a_c{};
+    QuantAct   q_fc{};
     LinearQ    lin_fc{};
     bool       fc_use_linq = false;
     bool       q2 = false;             /* is the draft round reading it? */
@@ -294,6 +295,8 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
             RAD_ARCH_TRY(a_c.declare_qs(b, nm, g, "mtp_fc", 2 * g.n_embd, rows,
                                         fc_i8_act, fc_fp8_act, fc_g8));
         }
+        if (fc_fp8_act)
+            RAD_ARCH_TRY(q_fc.declare(b, g, a_c, 2 * g.n_embd));
         lin_fc.mapped = true;
         RAD_ARCH_TRY(lin_fc.declare(b, nm, g, nm.f("mtp.fc"), g.n_embd, 2 * g.n_embd,
                                     RAD_SHARD_NONE, grp_layer(l), { src.fc }, a_c, w.x));
@@ -444,8 +447,12 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE(c, op_pre_h, brows(w.hout, T), RAD_W(w_pre_h), bcol(w.c, off_h, g.n_embd, T));
     RAD_ISSUE(c, op_pre_e, brows(w.e, T),    RAD_W(w_pre_e), bcol(w.c, off_e, g.n_embd, T));
 
-    if (fc_use_linq) lin_fc.step(c, a_c, w.x, T);
-    else             RAD_ISSUE(c, op_fc, brows(w.c, T), RAD_W(w_fc), brows(w.x, T));
+    if (fc_use_linq) {
+        q_fc.step(c, T);
+        lin_fc.step(c, a_c, w.x, T);
+    } else {
+        RAD_ISSUE(c, op_fc, brows(w.c, T), RAD_W(w_fc), brows(w.x, T));
+    }
 
     /* The ordinary history fast path only stores K/V. A selected MTP calibration layer instead
      * runs every prompt row through the block so the U2 draft head gets a real, full-rank Gram. */

@@ -839,6 +839,8 @@ int head_body(const RadArgs* a, RadStream stream) {
 // collapses `h` into an 8 KiB LDS row instead of round-tripping through DRAM, runs RMS norm in the
 // exact THR == 256 partition (`gen_wave_sum32` + 8-wave `lds`), writes optional `out_bf16`, applies
 // FWHT128, and emits int8 codes + scales (SUB = 2 for IQ8R group 256, SUB = 1 for group 128).
+// Note: operand `x` is used only as scratch for `emit_partials` f32 projection partials and is not
+// populated with the collapsed `x` row.
 template <uint32_t SUB, bool WF32, class In, class CH = GenUnchained>
 __global__ __launch_bounds__(256) void mhc_pre_glm_nq_kernel(
     const uint16_t* __restrict__ h, const float* __restrict__ scale,
@@ -967,6 +969,8 @@ int pre_nq_body(const RadArgs* a, RadStream stream) {
         g.shape[0] != n || g.stride[0] != 1)
         return RAD_E_SHAPE;
     if (y && !matrix(*y, RAD_BF16, rows, n)) return RAD_E_SHAPE;
+    if (x.data == h.data) return RAD_E_SHAPE;
+    if (((uintptr_t)q.data & 3u) != 0u || (q.stride[0] & 3) != 0) return RAD_E_STRIDE;
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows);
     const int chunks = hc * n / kChunkCols;
     const InX in{ (uint16_t*)x.data, (long)x.stride[0], chunks };

@@ -45,8 +45,12 @@ endif()
 set(R3D_UNITS
   # RDNA3-specific rmsnorm_quant_fp8 (wave32 e4m3x2_pack).
   "r3d_model_bf16|"
+  # qk_norm_rope on a per-head grid: one block a (token, head), libgeneric's neox body.
+  "r3d_qk_norm_rope|"
   # A weight's leading bytes read into the on-die cache beside a collective; writes nothing.
   "r3d_prefetch|"
+  # The rotated int4 / int6 KV caches' store (kv-cache-dtype i4r, i6r; abi/rad_kv_i4r.h).
+  "r3d_kv_store_i4r|"
   # The sampler's pre-filters: penalties, DRY, the n-gram ban, the bitmask, and the logprobs
   # summary, which reads the logits plane once (the reference reads it three times).
   # The gated MLP band: GEMM, gate and output quantiser in one launch, so the [M,N] intermediate
@@ -138,6 +142,10 @@ set(R3D_UNITS
   "r3dh_ar_twoshot_Nrank_ti8|"
   "r3dh_fused_quant_fp8|"
   "r3dh_rmsnorm_quant_i8|"
+  "r3dh_hc_bf16|"
+  "r3dh_hc_read|"
+  "r3dh_mtp_enter|"
+  "r3dh_qsa_score_bf16|"
   "r3dh_logits_gemm_bf16|"
   "r3dh_moe|"
   "r3d_gdn_conv_recurrent_update_had|"
@@ -206,16 +214,15 @@ list(APPEND R3D_SRC
 
 # The host sources are declaration only: the row table and the operand descriptions. They are pure
 # host C++ that includes neither r3d.h nor hip_runtime.h, so the tables compile and can be inspected
-# without ROCm. On gfx1100 the dense and routed IQR rows add their reversible host weight layouts.
-set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp r3dh_moe_w4_layout.cpp r3dh_i8_layout.cpp r3dh_w2a8_layout.cpp)
-if("gfx1100" IN_LIST R3D_GPU_TARGETS)
-  list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
-  list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_iqr.hip")
-  list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_gemm_iqr.hip")
-  list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_gemm_iqr.hip")
-  list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp)
-  list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
-endif()
+# without ROCm. On every gfx11 target the dense and routed IQR rows add their reversible host weight
+# layouts.
+set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp r3dh_hc_layout.cpp r3dh_moe_w4_layout.cpp r3dh_i8_layout.cpp r3dh_w2a8_layout.cpp)
+list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
+list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_iqr.hip")
+list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_gemm_iqr.hip")
+list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_gemm_iqr.hip")
+list(APPEND R3D_DECLARATION r3d_iqr_layout.cpp r3dh_moe_iqr_layout.cpp r3dh_iqr_layout.cpp)
+list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_logits_vocab.hip")
 
 rad_add_plugin(libr3d kernels
   SOURCES     ${R3D_DECLARATION}
@@ -229,9 +236,7 @@ target_include_directories(libr3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelc
 # (core/plugin/loader.cpp, target_covers). A library built for two archs says two.
 string(REPLACE ";" " " R3D_BUILD_TARGET "${R3D_GPU_TARGETS}")
 target_compile_definitions(libr3d PRIVATE R3D_BUILD_TARGET="${R3D_BUILD_TARGET}")
-if("gfx1100" IN_LIST R3D_GPU_TARGETS)
-  target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR)
-endif()
+target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR)
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol

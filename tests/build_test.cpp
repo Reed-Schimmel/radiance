@@ -2751,6 +2751,8 @@ TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
     col.shape[1] = 2048;
     CHECK_EQ(bad.weight_alias(bw, "bad_col", &col, 0), 0u);
     CHECK_EQ(bad.weight_alias(bw, "bad_oob", &ad, 3000), 0u);
+    /* A row offset whose sum with the row count wraps int64 is still outside the base. */
+    CHECK_EQ(bad.weight_alias(bw, "bad_wrap", &ad, INT64_MAX - 512), 0u);
     RadWeightDecl parts = wd;
     parts.shard = RAD_SHARD_ROW;
     parts.n_row_parts = 2;
@@ -2762,6 +2764,40 @@ TEST(weight_alias_shares_whole_bf16_and_validates_constraints) {
     REQUIRE(ok_al != 0);
     ad.shape[0] = 512;
     CHECK_EQ(bad.weight_alias(ok_al, "bad_chain", &ad, 0), 0u);
+
+    /* Fresh builder: signed overflow in row_off + shape[0] must be refused cleanly on its own. */
+    {
+        Builder ov(reg, make_meta(), make_ctx());
+        const rad_weight ow = ov.decl_weight("ow", &wd);
+        REQUIRE(ow != 0);
+        CHECK_EQ(ov.weight_alias(ow, "bad_overflow", &ad, INT64_MAX), 0u);
+        CHECK_EQ(ov.status(), (int)RAD_E_SHAPE);
+        CHECK(!ov.errors().empty());
+        CHECK(has(ov.errors().back(), "outside base"));
+    }
+
+    /* Fresh builder: aliasing a row-reordered identity base must be refused in finish_layouts(). */
+    {
+        Builder ro(reg, make_meta(), make_ctx());
+        RadWeightDecl small = wd;
+        small.shape[0] = 4;
+        small.shape[1] = 16;
+        const rad_weight rw = ro.decl_weight("rw", &small);
+        REQUIRE(rw != 0);
+        const int32_t perm[4] = { 3, 2, 1, 0 };
+        REQUIRE_OK(ro.weight_row_order(rw, perm, 4));
+        RadWeightDecl asmall = small;
+        asmall.shard = RAD_SHARD_ROW;
+        asmall.shape[0] = 2;
+        REQUIRE(ro.weight_alias(rw, "rw.alias", &asmall, 0) != 0);
+        CHECK_EQ(ro.finish(), (int)RAD_E_SHAPE);
+        CHECK(!ro.errors().empty());
+        CHECK(has(ro.errors().back(), "non-contiguous base"));
+    }
+}
+
+TEST(rad_kv_group_row_elems_handles_null) {
+    CHECK_EQ(rad_kv_group_row_elems(nullptr), 0LL);
 }
 
 RAD_TEST_MAIN()

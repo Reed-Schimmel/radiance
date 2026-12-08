@@ -245,6 +245,11 @@ struct IPrefixCache {
      * whose blocks are shorter than the entry (PrefixCache::blocks_per_entry). Returns the number
      * of entries freed. */
     virtual int64_t trim(int64_t n_entries) = 0;
+    /* Like trim(), sparing entries on the first `n_tokens` of `r` (prompt ++ output) so a
+     * post-publish reserve trim cannot evict unshared head blocks of the chain just published. */
+    virtual int64_t trim_sparing(const Request& /*r*/, int64_t /*n_tokens*/, int64_t n_entries) {
+        return trim(n_entries);
+    }
 
     /* Drop every entry in every tier. Implementations with idle tiers must override this: there,
      * evict() keeps an entry whose host copy has landed. Returns the number of entries dropped. */
@@ -578,14 +583,19 @@ struct PCBinding final : IPrefixCache {
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
         media_keys(r, &mm_, salt_id);
+        /* Without an output block table this is a read-only gate check (Scheduler::recompute_room);
+         * do not pin checkpoints in handed_, mutate stats/LRU, or take over another session's
+         * snapshots for a request that may not be admitted. */
+        if (!out) return m->probe_hit(r.prompt, mm_, cap);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
     }
 
     CacheHit probe(const Request& r, int64_t* off_device) const override {
         media_keys(r, &mm_, salt_id);
-        /* Session 0: a probe takes no conversation's snapshots over. */
-        const CacheHit h = m->lookup(r.prompt, mm_, nullptr, nullptr, 0);
+        /* Read-only: waiting-queue scoring must not pin checkpoints in handed_, mutate stats,
+         * or advance LRU/resumed clocks. */
+        const CacheHit h = m->probe_hit(r.prompt, mm_);
         *off_device = restore_fn
             ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
         return h;
@@ -674,6 +684,21 @@ struct PCBinding final : IPrefixCache {
         return k;
     }
     int64_t trim(int64_t n) override { return m->trim(n); }
+    int64_t trim_sparing(const Request& r, int64_t n_tokens, int64_t n) override {
+        if (n <= 0 || n_tokens <= 0) return m->trim(n);
+        const size_t total = r.prompt.size() + r.output.size();
+        const size_t want = (size_t)std::min<int64_t>(n_tokens, (int64_t)total);
+        std::vector<int32_t> toks;
+        toks.reserve(want);
+        const size_t from_prompt = std::min(want, r.prompt.size());
+        toks.insert(toks.end(), r.prompt.begin(), r.prompt.begin() + (ptrdiff_t)from_prompt);
+        if (want > from_prompt) {
+            const size_t from_out = want - from_prompt;
+            toks.insert(toks.end(), r.output.begin(), r.output.begin() + (ptrdiff_t)from_out);
+        }
+        media_keys(r, &mm_, salt_id);
+        return m->trim_sparing(toks, mm_, (int64_t)want, n);
+    }
     int64_t reset() override {
         const int64_t n = m->size();
         m->clear();

@@ -340,11 +340,23 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
     std::unordered_set<BlockHash, BlockHashHash> keep;
     int64_t held = 0;
     auto victim = host_lru_.begin();
+    auto next_unpinned = [&]() {
+        while (victim != host_lru_.end()) {
+            auto ri = recs_.find(victim->second);
+            if (ri != recs_.end() && arena_.is_pinned(ri->second.host_slot)) {
+                ++victim;
+                continue;
+            }
+            break;
+        }
+    };
+    next_unpinned();
     for (const auto& kv : by_value) {
         if (victim != host_lru_.end() && less(victim->first, kv.first)) {
             room_.push_back(kv.first);
             keep.insert(kv.second);
             ++victim;
+            next_unpinned();
         } else {
             ++held;
         }
@@ -426,11 +438,14 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
      * the tier, since a queued drop frees its slot only when the engine reports it. */
     const int64_t want = std::min<int64_t>((int64_t)room_.size(), budget);
     const LruOrder less;
-    for (int64_t k = 0; k < want && !host_lru_.empty();) {
-        if (!less(host_lru_.begin()->first, room_[(size_t)k])) break;
-        auto ri = recs_.find(host_lru_.begin()->second);
-        if (ri == recs_.end()) { host_lru_.erase(host_lru_.begin()); continue; }
+    auto it = host_lru_.begin();
+    for (int64_t k = 0; k < want && it != host_lru_.end();) {
+        if (!less(it->first, room_[(size_t)k])) break;
+        auto ri = recs_.find(it->second);
+        if (ri == recs_.end()) { it = host_lru_.erase(it); continue; }
         Rec& r = ri->second;
+        if (arena_.is_pinned(r.host_slot)) { ++it; continue; }
+        ++it;
         TierJob j;
         j.kind = TierJob::Kind::DropHost;
         j.key = ri->first;

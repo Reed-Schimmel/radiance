@@ -157,8 +157,14 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
         }
         const double norm = std::sqrt(mx * mn);
         c->resize((size_t)K);
-        for (int64_t j = 0; j < K; ++j)
-            (*c)[(size_t)j] = round_to(cdt, (float)(norm / s[(size_t)j]));
+        for (int64_t j = 0; j < K; ++j) {
+            float v = (float)(norm / s[(size_t)j]);
+            if (cdt == RAD_F16 && !(v <= 65504.0f)) v = 65504.0f;
+            else if (cdt == RAD_BF16 && !(v <= 0x1.fep127f)) v = 0x1.fep127f;
+            else if (cdt == RAD_F8E4M3 && !(v <= 448.0f)) v = 448.0f;
+            else if (!std::isfinite(v)) v = 0x1.fffffep127f;
+            (*c)[(size_t)j] = round_nz(cdt, v);
+        }
     };
 
     /* Search the exponent. */

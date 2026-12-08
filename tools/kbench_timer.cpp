@@ -1,6 +1,7 @@
 /* kbench_timer.cpp -- rad-kbench's timing pass (kbench_timer.h). */
 #include "kbench_timer.h"
 #include "device/device.h"
+#include "device/aql.h"
 
 #include <algorithm>
 #include <cctype>
@@ -173,7 +174,11 @@ struct DeviceTimer::Rep {
     std::string why;
 };
 
-DeviceTimer::DeviceTimer(const TimerOpts& o, RadStream s, Phases* ph) : o_(o), s_(s), ph_(ph) {}
+DeviceTimer::DeviceTimer(const TimerOpts& o, RadStream s, Phases* ph) : o_(o), s_(s), ph_(ph) {
+    /* Every device time here is two event timestamps, which the queues stamp only with CP
+     * profiling enabled (off by default). */
+    aql::set_profiling_enabled(true);
+}
 
 DeviceTimer::~DeviceTimer() {
     if (s_) (void)rad_stream_sync(s_);

@@ -256,8 +256,12 @@ static int rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
     if (gen_numel(s) != M * (grp ? n / kGroupI8g : 1) || !gen_contig(s)) return GEN_NO(RAD_E_SHAPE);
     if (y && gen_numel(y) != M * n) return GEN_NO(RAD_E_SHAPE);
     if (rs && gen_numel(rs) != M * n) return GEN_NO(RAD_E_SHAPE);
-    const long long xp = gen_row_pitch(x), rp = rs ? gen_row_pitch(rs) : n, yp = y ? gen_row_pitch(y) : n;
+    long long Mx = 0, Mr = M, My = M;
+    const long long xp = gen_rows_pitch(x, n, &Mx);
+    const long long rp = rs ? gen_rows_pitch(rs, n, &Mr) : n;
+    const long long yp = y ? gen_rows_pitch(y, n, &My) : n;
     if (xp < 0 || rp < 0 || yp < 0) return GEN_NO(RAD_E_STRIDE);
+    if (Mx < M || Mr < M || My < M) return GEN_NO(RAD_E_SHAPE);
     const size_t lds = (size_t)n * sizeof(uint16_t);
     if (lds > 60 * 1024) return GEN_NO(RAD_E_SHAPE);
 

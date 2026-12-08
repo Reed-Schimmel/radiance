@@ -46,6 +46,9 @@ struct Cls {
     const void* const* s;
     uint64_t w_s0, s_s0;
     uint32_t n, k, w_ld, s_ld;
+    /* bytes between a row's consecutive 64 B kb chunks: 64 for the row-major plane, N*64 for the
+     * kb-major one (R3DH_DT_MOEW4K) */
+    uint32_t kbs;
 };
 /* The w4nl magnitudes as f16: high bytes in v[0..1], low bytes in v[2..3], a nibble's low three
  * bits the index and its bit 3 the sign. */
@@ -65,6 +68,7 @@ __device__ __forceinline__ Cls pick(const Cls& c0, const Cls& c1, uint32_t ex) {
     c.n = o ? c1.n : c0.n;
     c.k = o ? c1.k : c0.k;
     c.w_ld = o ? c1.w_ld : c0.w_ld;
+    c.kbs = o ? c1.kbs : c0.kbs;
     c.s_ld = o ? c1.s_ld : c0.s_ld;
     return c;
 }
@@ -158,7 +162,7 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
     const uint32_t nkb = K / 128u;
     auto fetch = [&](uint32_t kb, uint32_t (&d)[16]) {
 #pragma unroll
-        for (uint32_t q = 0; q < 16; ++q) d[q] = *(const uint32_t*)(wl + (size_t)q * c.w_ld + kb * 64u);
+        for (uint32_t q = 0; q < 16; ++q) d[q] = *(const uint32_t*)(wl + (size_t)q * c.w_ld + (size_t)kb * c.kbs);
     };
     /* the scales' E4M3 times kW4G64Scale * kMoeF16Fix (2^-13 * 2^16), as the WMMA form folds */
     auto scale = [&](uint32_t kb, float& w0, float& w1) {
@@ -303,11 +307,13 @@ int r3dh_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain) {
     for (int q = 0; q < 2; ++q) {
         const long long cnt = (n_expert + 1 - q) / 2;
         long long wld = 0, sld = 0;
-        if (tab_of(Wc[q], (uint32_t)R3DH_DT_MOEW4, 4, cnt, Nc[q], Kc[q], &cl[q].w, &cl[q].w_s0, &wld) != RAD_OK ||
+        const bool kt = Wc[q] && Wc[q]->dtype == (uint32_t)R3DH_DT_MOEW4K;
+        if (tab_of(Wc[q], kt ? (uint32_t)R3DH_DT_MOEW4K : (uint32_t)R3DH_DT_MOEW4, 4, cnt, Nc[q], Kc[q], &cl[q].w, &cl[q].w_s0, &wld) != RAD_OK ||
             tab_of(Wsc[q], RAD_F8E4M3, 8, cnt, Nc[q], Kc[q] / 64, &cl[q].s, &cl[q].s_s0, &sld) != RAD_OK ||
             wld % 2)
             return RAD_E_UNSUPPORTED;
-        cl[q].w_ld = (uint32_t)(wld / 2);
+        cl[q].w_ld = kt ? 64u : (uint32_t)(wld / 2);
+        cl[q].kbs = kt ? (uint32_t)(Nc[q] * 64) : 64u;
         cl[q].s_ld = (uint32_t)(Kc[q] / 64);
         cl[q].n = (uint32_t)Nc[q];
         cl[q].k = (uint32_t)Kc[q];

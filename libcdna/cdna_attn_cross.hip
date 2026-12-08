@@ -3,7 +3,7 @@
  * cu_k) and a fast path for `attn_dense` (keys = the entry's own rows).
  *
  * Serves:
- *   - head_dim = 64, 128, 192, 256; any gqa; causal 0 or 1 (counted from each run's start)
+ *   - head_dim = 64, 128, 192, 256, 384, 512 (a VAE's one-head mid-block attention); any gqa; causal 0 or 1 (counted from each run's start)
  *   - bf16 q, k, v and out; i32 cu_seqlens (and cu_k); rows pitched (column slices of a fused
  *     projection) or packed; f32 softmax
  *   - attn_dense only without window / window_right / block / cu_div != 1; anything else goes to
@@ -29,6 +29,7 @@
 #include <hip/hip_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include <cstring>
 
 #include "cdna_plugin.h"
 #include "cdna_common.h"
@@ -51,6 +52,11 @@ __device__ __forceinline__ uint4 xload8(const uint16_t* p, bool vec)
     r.w = (uint32_t)p[6] | ((uint32_t)p[7] << 16);
     return r;
 }
+
+/* The softmax's exp2: v_exp_f32 alone. The library exp2f wraps it in a rescale for denormal
+ * results, which cost ~7% of the kernel; a denormal p rounds to 0 in f16 for the PV product
+ * anyway and is lost beside the row sum (>= 1 from the row max), so the output bits match. */
+__device__ __forceinline__ float xexp2(float x) { return __builtin_amdgcn_exp2f(x); }
 
 __device__ __forceinline__ _Float16 bf_lo(uint32_t w) { return (_Float16)bf16_to_f32((uint16_t)(w & 0xffffu)); }
 __device__ __forceinline__ _Float16 bf_hi(uint32_t w) { return (_Float16)bf16_to_f32((uint16_t)(w >> 16)); }
@@ -89,7 +95,9 @@ __device__ __forceinline__ int xfind_entry(const int32_t* __restrict__ cu, int n
 }
 
 template <int HD, int RW, int KT>
-__global__ void __launch_bounds__(kXThreads) CDNA_WAVES(HD <= 128 ? 2 : 1)
+/* Waves a SIMD (the hint caps it): four at head_dim 64 (63 VGPRs; SDXL's 2 x 4096 rows x 10 heads
+ * 1.66 -> 1.40 ms against two), three at 128 (84 VGPRs; MOSS's 2 x 4107 x 24 heads 6.5 -> 6.0 ms). */
+__global__ void __launch_bounds__(kXThreads) CDNA_WAVES(HD == 64 ? 4 : HD == 128 ? 3 : 1)
 attn_xmfma_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                   const uint16_t* __restrict__ v, const int32_t* __restrict__ cu,
                   const int32_t* __restrict__ cuk, uint16_t* __restrict__ out,
@@ -291,13 +299,13 @@ attn_xmfma_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k
             tmax = fmaxf(tmax, __shfl_xor(tmax, 32, kWave));
             const float m_new = fmaxf(m_i[w], tmax);
             const bool  dead  = m_new == -INFINITY;
-            const float alpha = dead ? 1.0f : exp2f(m_i[w] - m_new);
+            const float alpha = dead ? 1.0f : xexp2(m_i[w] - m_new);
             float psum = 0.0f;
 #pragma unroll
             for (int t = 0; t < NT; ++t)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float p = dead ? 0.0f : exp2f(sc[w][t][e] - m_new);
+                    const float p = dead ? 0.0f : xexp2(sc[w][t][e] - m_new);
                     psum += p;
                     pf[w][t][e] = (_Float16)p;
                 }
@@ -343,6 +351,317 @@ attn_xmfma_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k
     }
 }
 
+
+/* ---- attn_prefix_self: keys from two sources, the sequence's prefix (`seqused[s]` positions of the
+ * paged cache [n_blocks, kv_heads, block_size, 2 * head_dim], through the block table) and then
+ * the step's own rows (k and v beside q). Causal masks only the own rows (row i sees its own
+ * rows j <= i and every prefix key). attn_xmfma_kernel's tiling and transposed products.
+ *
+ * I8 (qk "i8", libref's int8 Q.K): the query is quantised per (row, head) in registers -- amax
+ * over the head across its four lanes, scale amax / 127 (1 for a zero row), codes
+ * rint(clamp(x / scale, +-127)) -- the own keys come as codes with a scale per (row, head), and
+ * the prefix keys are staged into LDS as raw bf16 and quantised there, per key, the same way. The
+ * codes are integers, so the f16 MFMA's products and f32 sums are exact and a score is
+ * dot * sq * sk * scale as libref's. P.V stays bf16 -> f16. */
+template <int HD, int KT, bool I8>
+__global__ void __launch_bounds__(kXThreads) CDNA_WAVES(2)
+attn_ps_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
+               const uint16_t* __restrict__ v, const uint16_t* __restrict__ kv,
+               const int32_t* __restrict__ bt, const int32_t* __restrict__ su,
+               const int32_t* __restrict__ cu, const int8_t* __restrict__ k8,
+               const float* __restrict__ ks, uint16_t* __restrict__ out, int n_seq, int gqa,
+               long long q_ld, long long k_ld, long long v_ld, long long o_ld, long long k8_ld,
+               long long ks_ld, long long sb, long long sh, long long so, long long bt_rs,
+               long long bt_cs, int bs, float scale, int causal, int vec)
+{
+    constexpr int RW   = 1;
+    constexpr int ROWS = 16 * RW * kXWaves;
+    constexpr int KP   = HD + 8;
+    constexpr int VP   = KT + 4;
+    constexpr int NJ   = HD / 32;
+    constexpr int NCH  = HD / 16;
+    constexpr int NT   = KT / 16;
+    constexpr int UPR  = HD / 8;
+    constexpr int NU   = KT * UPR / kXThreads;
+    constexpr int TPK  = kXThreads / KT;              /* I8: threads quantising one prefix key */
+    static_assert(KT * UPR % kXThreads == 0 && kXThreads % KT == 0 && TPK <= kWave, "tile shape");
+    __shared__ __align__(16) _Float16 sK[KT * KP];
+    __shared__ __align__(16) _Float16 sVt[HD * VP];
+    __shared__ float sKs[I8 ? KT : 1];
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & (kWave - 1);
+    const int wid  = tid / kWave;
+    const int r    = lane & 15, g = lane >> 4;
+    const int h_q  = (int)blockIdx.y;
+    const int h_kv = h_q / gqa;
+    const bool vecq = vec & 1, veck = vec & 2, vecv = vec & 4, veco = vec & 8;
+    const float l2e = 1.44269504088896340736f;
+
+    int tis = 0;
+    const int seq = xfind_entry(cu, n_seq, ROWS, (int)blockIdx.x, &tis);
+    if (seq < 0) return;
+    const int q0 = cu[seq], qlen = cu[seq + 1] - q0;
+    const int P = su ? su[seq] : 0;
+    const int tb = tis * ROWS;
+    const int tl = (qlen - tb < ROWS) ? (qlen - tb) : ROWS;
+    const int kend = P + ((causal && tb + tl < qlen) ? tb + tl : qlen);
+    const int kfull = causal ? P + tb + 1 : kend;     /* keys every row of the tile sees */
+
+    v4half qf[NJ][2];
+    const int qi = tb + wid * 16 + r;
+    const bool rok = qi < qlen;
+    float sq = 1.0f;
+    {
+        float x[NJ][8];
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) {
+            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+            if (rok) raw = xload8(q + (long long)(q0 + qi) * q_ld + (long long)h_q * HD + 32 * j + 8 * g, vecq);
+            const uint32_t w4[4] = { raw.x, raw.y, raw.z, raw.w };
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                x[j][2 * e]     = bf16_to_f32((uint16_t)(w4[e] & 0xffffu));
+                x[j][2 * e + 1] = bf16_to_f32((uint16_t)(w4[e] >> 16));
+            }
+        }
+        float mul = scale * l2e;
+        if (I8) {
+            float am = 0.0f;
+#pragma unroll
+            for (int j = 0; j < NJ; ++j)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) am = fmaxf(am, fabsf(x[j][e]));
+            am = fmaxf(am, __shfl_xor(am, 16, kWave));
+            am = fmaxf(am, __shfl_xor(am, 32, kWave));
+            sq = am > 0.0f ? __fmul_rn(am, 1.0f / 127.0f) : 1.0f;
+            const float inv = __fdiv_rn(1.0f, sq);
+#pragma unroll
+            for (int j = 0; j < NJ; ++j)
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    x[j][e] = rintf(fminf(fmaxf(__fmul_rn(x[j][e], inv), -127.0f), 127.0f));
+            mul = 1.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < NJ; ++j)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) qf[j][h][e] = (_Float16)(x[j][4 * h + e] * mul);
+    }
+    /* I8: a score is dot * sq * sk * scale, in log2 units for exp2. */
+    const float qmul = sq * scale * l2e;
+
+    float m_i = -INFINITY, l_i = 0.0f;
+    v4float o[NCH];
+#pragma unroll
+    for (int c = 0; c < NCH; ++c) o[c] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    /* The cache row of prefix key j (block-table lookup), or null for an unmapped block. */
+    auto prow = [&](int j) -> const uint16_t* {
+        const int blk = bt[(long long)seq * bt_rs + (long long)(j / bs) * bt_cs];
+        if (blk < 0) return nullptr;
+        return kv + (long long)blk * sb + (long long)h_kv * sh + (long long)(j % bs) * so;
+    };
+    uint4 pk[NU], pv[NU];
+    auto vunit = [&](int u, int& t, int& d0) {
+        const int idx = tid + u * kXThreads;
+        t  = idx % KT;
+        d0 = (idx / KT) * 8;
+    };
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    auto fetch = [&](int kt0) {
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + u * kXThreads;
+            {
+                const int j = kt0 + idx / UPR, d0 = (idx % UPR) * 8;
+                pk[u] = z4;
+                if (j < kend) {
+                    if (j < P) {
+                        const uint16_t* pr = prow(j);
+                        if (pr) pk[u] = *(const uint4*)(pr + d0);
+                    } else if (I8) {
+                        const uint2 c = *(const uint2*)(k8 + (long long)(q0 + j - P) * k8_ld +
+                                                        (long long)h_kv * HD + d0);
+                        pk[u] = make_uint4(c.x, c.y, 0u, 0u);
+                    } else {
+                        pk[u] = xload8(k + (long long)(q0 + j - P) * k_ld + (long long)h_kv * HD + d0, veck);
+                    }
+                }
+            }
+            {
+                int t, d0;
+                vunit(u, t, d0);
+                const int j = kt0 + t;
+                pv[u] = z4;
+                if (j < kend) {
+                    if (j < P) {
+                        const uint16_t* pr = prow(j);
+                        if (pr) pv[u] = *(const uint4*)(pr + HD + d0);
+                    } else {
+                        pv[u] = xload8(v + (long long)(q0 + j - P) * v_ld + (long long)h_kv * HD + d0, vecv);
+                    }
+                }
+            }
+        }
+    };
+
+    if (kend > 0) fetch(0);
+    for (int kt0 = 0; kt0 < kend; kt0 += KT) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < NU; ++u) {
+            const int idx = tid + u * kXThreads;
+            {
+                const int t = idx / UPR, d0 = (idx % UPR) * 8;
+                const bool self8 = I8 && kt0 + t >= P;
+                if (self8) {                          /* int8 codes -> f16 */
+                    const uint32_t c2[2] = { pk[u].x, pk[u].y };
+                    v4half a, b;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        a[e] = (_Float16)(float)(int8_t)(c2[0] >> (8 * e));
+                        b[e] = (_Float16)(float)(int8_t)(c2[1] >> (8 * e));
+                    }
+                    *(v4half*)(sK + t * KP + d0)     = a;
+                    *(v4half*)(sK + t * KP + d0 + 4) = b;
+                } else if (I8) {                      /* raw bf16, quantised below */
+                    *(uint4*)(sK + t * KP + d0) = pk[u];
+                } else {
+                    const uint32_t w4[4] = { pk[u].x, pk[u].y, pk[u].z, pk[u].w };
+                    v4half a, b;
+                    a[0] = bf_lo(w4[0]); a[1] = bf_hi(w4[0]); a[2] = bf_lo(w4[1]); a[3] = bf_hi(w4[1]);
+                    b[0] = bf_lo(w4[2]); b[1] = bf_hi(w4[2]); b[2] = bf_lo(w4[3]); b[3] = bf_hi(w4[3]);
+                    *(v4half*)(sK + t * KP + d0)     = a;
+                    *(v4half*)(sK + t * KP + d0 + 4) = b;
+                }
+            }
+            {
+                int t, d0;
+                vunit(u, t, d0);
+                const uint32_t w4[4] = { pv[u].x, pv[u].y, pv[u].z, pv[u].w };
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    sVt[(d0 + 2 * e) * VP + t]     = bf_lo(w4[e]);
+                    sVt[(d0 + 2 * e + 1) * VP + t] = bf_hi(w4[e]);
+                }
+            }
+        }
+        __syncthreads();
+        if (I8) {
+            /* Each key's scale; a prefix key's codes from its raw bf16 row (TPK threads a key). */
+            const int t = tid / TPK, part = tid % TPK, j = kt0 + t;
+            constexpr int DPT = HD / TPK;
+            if (j >= P) {
+                if (part == 0)
+                    sKs[t] = j < kend ? ks[(long long)(q0 + j - P) * ks_ld + h_kv] : 0.0f;
+            } else {
+                uint16_t* row = (uint16_t*)(sK + t * KP) + part * DPT;
+                float am = 0.0f;
+#pragma unroll
+                for (int d = 0; d < DPT; ++d) am = fmaxf(am, fabsf(bf16_to_f32(row[d])));
+#pragma unroll
+                for (int off = 1; off < TPK; off <<= 1) am = fmaxf(am, __shfl_xor(am, off, kWave));
+                const float sk = am > 0.0f ? __fmul_rn(am, 1.0f / 127.0f) : 1.0f;
+                const float inv = __fdiv_rn(1.0f, sk);
+#pragma unroll
+                for (int d = 0; d < DPT; ++d) {
+                    const float c = rintf(fminf(fmaxf(__fmul_rn(bf16_to_f32(row[d]), inv), -127.0f), 127.0f));
+                    ((_Float16*)row)[d] = (_Float16)c;
+                }
+                if (part == 0) sKs[t] = sk;
+            }
+            __syncthreads();
+        }
+        if (kt0 + KT < kend) fetch(kt0 + KT);
+
+        v4float sc[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) sc[t] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                const _Float16* kp = sK + (16 * t + r) * KP + 32 * j + 8 * g;
+                const v4half ka = *(const v4half*)kp, kb = *(const v4half*)(kp + 4);
+                sc[t] = mfma_f16(ka, qf[j][0], sc[t]);
+                sc[t] = mfma_f16(kb, qf[j][1], sc[t]);
+            }
+        if (I8) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) sc[t][e] *= sKs[16 * t + 4 * g + e] * qmul;
+        }
+
+        const bool need_mask = kt0 + KT > kfull;
+        v4half pf[NT];
+        if (need_mask) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int kj = kt0 + 16 * t + 4 * g + e;
+                    const bool ok = kj < kend && (!causal || kj < P || kj - P <= qi);
+                    sc[t][e] = ok ? sc[t][e] : -INFINITY;
+                }
+        }
+        float tmax = -INFINITY;
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) tmax = fmaxf(tmax, sc[t][e]);
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 16, kWave));
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 32, kWave));
+        const float m_new = fmaxf(m_i, tmax);
+        const bool dead = m_new == -INFINITY;
+        const float alpha = dead ? 1.0f : xexp2(m_i - m_new);
+        float psum = 0.0f;
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float pe = dead ? 0.0f : xexp2(sc[t][e] - m_new);
+                psum += pe;
+                pf[t][e] = (_Float16)pe;
+            }
+        l_i = l_i * alpha + psum;
+        m_i = m_new;
+        if (__ballot(alpha != 1.0f)) {
+#pragma unroll
+            for (int c = 0; c < NCH; ++c) o[c] *= alpha;
+        }
+#pragma unroll
+        for (int c = 0; c < NCH; ++c)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const v4half va = *(const v4half*)(sVt + (16 * c + r) * VP + 16 * t + 4 * g);
+                o[c] = mfma_f16(va, pf[t], o[c]);
+            }
+    }
+
+    float l = l_i;
+    l += __shfl_xor(l, 16, kWave);
+    l += __shfl_xor(l, 32, kWave);
+    if (!rok) return;
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    uint16_t* dst = out + (long long)(q0 + qi) * o_ld + (long long)h_q * HD;
+#pragma unroll
+    for (int c = 0; c < NCH; ++c) {
+        const int d = 16 * c + 4 * g;
+        const uint16_t b0 = f32_to_bf16(o[c][0] * inv_l), b1 = f32_to_bf16(o[c][1] * inv_l);
+        const uint16_t b2 = f32_to_bf16(o[c][2] * inv_l), b3 = f32_to_bf16(o[c][3] * inv_l);
+        if (veco) {
+            *(uint2*)(dst + d) = make_uint2((uint32_t)b0 | ((uint32_t)b1 << 16),
+                                            (uint32_t)b2 | ((uint32_t)b3 << 16));
+        } else {
+            dst[d] = b0; dst[d + 1] = b1; dst[d + 2] = b2; dst[d + 3] = b3;
+        }
+    }
+}
+
 struct XAttn {
     const RadTensor *q, *k, *v, *cu, *cuk, *o;
     long long hd, gqa, causal, total, nh, hk, q_ld, k_ld, v_ld, o_ld;
@@ -380,6 +699,9 @@ static int xattn_launch(const XAttn& x, RadStream stream)
     case 128: XLAUNCH(128, 1, 32); break;
     case 192: XLAUNCH(192, 1, 32); break;
     case 256: XLAUNCH(256, 1, 32); break;
+    case 384: XLAUNCH(384, 1, 32); break;              /* 52 KiB of LDS: one block a CU */
+    /* 16 keys a tile: K and V of 32 keys at 512 dims would need 70 KB of LDS. */
+    case 512: XLAUNCH(512, 1, 16); break;
     default:  return RAD_E_UNSUPPORTED;
     }
 #undef XLAUNCH
@@ -413,7 +735,8 @@ extern "C" int cdna_rad_attn_cross(const RadArgs* a, RadStream stream)
     x.gqa    = cdna_geti_or(a, "gqa", 1);
     x.causal = cdna_geti_or(a, "causal", 0);
     if (x.hd <= 0 || x.gqa <= 0 || x.causal < 0 || x.causal > 1) return CDNA_NO(RAD_E_SHAPE);
-    if (x.hd != 64 && x.hd != 128 && x.hd != 192 && x.hd != 256) return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (x.hd != 64 && x.hd != 128 && x.hd != 192 && x.hd != 256 && x.hd != 384 && x.hd != 512)
+        return CDNA_NO(RAD_E_UNSUPPORTED);
     if (!xattn_heads(x)) return CDNA_NO(RAD_E_STRIDE);
     if (x.hv != x.hk || x.ho != x.nh || x.hk * x.gqa != x.nh || x.to < x.total || x.total <= 0)
         return CDNA_NO(RAD_E_SHAPE);
@@ -434,7 +757,8 @@ extern "C" int cdna_rad_attn_dense_mfma(const RadArgs* a, RadStream stream)
     x.causal = cdna_geti_or(a, "causal", 0);
     const bool plain = cdna_geti_or(a, "window", 0) == 0 && cdna_geti_or(a, "window_right", 0) == 0 &&
                        cdna_geti_or(a, "block", 0) == 0 && cdna_geti_or(a, "cu_div", 1) == 1;
-    const bool hd_ok = x.hd == 64 || x.hd == 128 || x.hd == 192 || x.hd == 256;
+    const bool hd_ok = x.hd == 64 || x.hd == 128 || x.hd == 192 || x.hd == 256 || x.hd == 384 ||
+                       x.hd == 512;
     if (!plain || !hd_ok || x.gqa <= 0 || x.causal < 0 || x.causal > 1 ||
         x.q->dtype != RAD_BF16 || x.k->dtype != RAD_BF16 || x.v->dtype != RAD_BF16 ||
         x.o->dtype != RAD_BF16 || x.cu->dtype != RAD_I32 || !cdna_contig(x.cu) ||
@@ -445,4 +769,86 @@ extern "C" int cdna_rad_attn_dense_mfma(const RadArgs* a, RadStream stream)
         return cdna_rad_attn_dense(a, stream);
     x.scale = (float)cdna_getf_or(a, "scale", 1.0 / sqrt((double)x.hd));
     return xattn_launch(x, stream);
+}
+
+/* attn_prefix_self: q, k, v, kv_cache?, block_table?, seqused?, cu_seqlens, k_descale?,
+ * v_descale?, k_i8?, k_scale?, out, v_scale?. head_dim 64 or 128; bf16 q/k/v/cache/out; qk bf16
+ * or i8; no descales and no fp8 P.V. */
+extern "C" int cdna_rad_attn_prefix_self(const RadArgs* a, RadStream stream)
+{
+    if (a->n_t < 12) return CDNA_NO(RAD_E_INVAL);
+    const RadTensor *Q = cdna_opt(a, 0), *K = cdna_opt(a, 1), *V = cdna_opt(a, 2);
+    const RadTensor *KV = cdna_opt(a, 3), *BT = cdna_opt(a, 4), *SU = cdna_opt(a, 5);
+    const RadTensor *CU = cdna_opt(a, 6), *KD = cdna_opt(a, 7), *VD = cdna_opt(a, 8);
+    const RadTensor *K8 = cdna_opt(a, 9), *KS = cdna_opt(a, 10), *O = cdna_opt(a, 11);
+    const RadTensor *VS = a->n_t > 12 ? cdna_opt(a, 12) : nullptr;
+    if (!Q || !K || !V || !CU || !O) return CDNA_NO(RAD_E_INVAL);
+    if ((KV == nullptr) != (BT == nullptr) || (KV == nullptr) != (SU == nullptr))
+        return CDNA_NO(RAD_E_INVAL);
+    const char* qk = cdna_gets(a, "qk");
+    const bool i8 = qk && !std::strcmp(qk, "i8");
+    if (qk && !i8 && std::strcmp(qk, "bf16")) return CDNA_NO(RAD_E_INVAL);
+    if (i8 != (K8 != nullptr) || i8 != (KS != nullptr)) return CDNA_NO(RAD_E_INVAL);
+    const char* pvs = cdna_gets(a, "pv");
+    if (KD || VD || VS || (pvs && std::strcmp(pvs, "bf16"))) return CDNA_NO(RAD_E_UNSUPPORTED);
+    const long long hd = cdna_geti_or(a, "head_dim", 0), gqa = cdna_geti_or(a, "gqa", 1);
+    const long long causal = cdna_geti_or(a, "causal", 0);
+    if ((hd != 64 && hd != 128) || gqa <= 0 || causal < 0 || causal > 1)
+        return CDNA_NO(RAD_E_UNSUPPORTED);
+    if (Q->dtype != RAD_BF16 || K->dtype != RAD_BF16 || V->dtype != RAD_BF16 ||
+        O->dtype != RAD_BF16 || CU->dtype != RAD_I32 || (KV && KV->dtype != RAD_BF16) ||
+        (BT && BT->dtype != RAD_I32) || (SU && SU->dtype != RAD_I32) ||
+        (K8 && K8->dtype != RAD_I8) || (KS && KS->dtype != RAD_F32))
+        return CDNA_NO(RAD_E_DTYPE);
+    if (!cdna_contig(CU) || CU->rank != 1 || CU->shape[0] < 2 || (SU && !cdna_contig(SU)))
+        return CDNA_NO(RAD_E_SHAPE);
+    const int n_seq = (int)(CU->shape[0] - 1);
+    XAttn x{};
+    x.q = Q; x.k = K; x.v = V; x.o = O; x.hd = hd;
+    if (!cdna_head_rows(Q, hd, &x.total, &x.nh, &x.q_ld) ||
+        !cdna_head_rows(K, hd, &x.tk, &x.hk, &x.k_ld) ||
+        !cdna_head_rows(V, hd, &x.tv, &x.hv, &x.v_ld) ||
+        !cdna_head_rows(O, hd, &x.to, &x.ho, &x.o_ld))
+        return CDNA_NO(RAD_E_STRIDE);
+    long long kvh = x.hk, sb = 0, sh = 0, so = 0, bs = 1, bt_rs = 0, bt_cs = 1;
+    if (KV) {
+        if (KV->rank != 4 || KV->shape[3] != 2 * hd || KV->stride[3] != 1) return CDNA_NO(RAD_E_SHAPE);
+        kvh = KV->shape[1]; bs = KV->shape[2];
+        sb = KV->stride[0]; sh = KV->stride[1]; so = KV->stride[2];
+        if (cdna_numel(SU) < n_seq || bs <= 0 || ((sb | sh | so) & 7) || !cdna_aligned(cdna_p(KV), 16))
+            return CDNA_NO(RAD_E_SHAPE);
+        if (BT->rank >= 2) { bt_rs = BT->stride[0]; bt_cs = BT->stride[1]; }
+        else               { bt_rs = cdna_numel(BT) / n_seq; bt_cs = 1; }
+    }
+    if (x.hv != x.hk || x.hk != kvh || x.ho != x.nh || kvh * gqa != x.nh) return CDNA_NO(RAD_E_SHAPE);
+    long long k8_ld = 0, ks_ld = 0, t8 = 0, h8 = 0;
+    if (i8) {
+        if (!cdna_head_rows(K8, hd, &t8, &h8, &k8_ld) || h8 != kvh || (k8_ld & 7) ||
+            !cdna_aligned(cdna_p(K8), 8))
+            return CDNA_NO(RAD_E_STRIDE);
+        long long tks = 0;
+        ks_ld = cdna_rows_pitch(KS, kvh, &tks);
+        if (ks_ld < 0) return CDNA_NO(RAD_E_STRIDE);
+    }
+    auto al = [](const RadTensor* t, long long ld) { return cdna_aligned(cdna_p(t), 16) && (ld % 8) == 0; };
+    const int vec = (al(Q, x.q_ld) ? 1 : 0) | (al(K, x.k_ld) ? 2 : 0) | (al(V, x.v_ld) ? 4 : 0) |
+                    ((cdna_aligned(cdna_p(O), 8) && x.o_ld % 4 == 0) ? 8 : 0);
+    if (!(vec & 4)) return CDNA_NO(RAD_E_ALIGN);
+    const float scale = (float)cdna_getf_or(a, "scale", 1.0 / sqrt((double)hd));
+    hipStream_t s = (hipStream_t)(uintptr_t)stream;
+    /* The rows are cu's span (it need not start at 0); a block per 64 rows plus one an entry. */
+    const dim3 grid((unsigned)((x.total + 63) / 64 + n_seq), (unsigned)x.nh);
+#define PSLAUNCH(HDV, I8V)                                                                         \
+    CDNA_KLAUNCH(CDNA_KNAME((attn_ps_kernel<HDV, 32, I8V>)), grid, dim3(kXThreads), s,             \
+                 (const uint16_t*)cdna_p(Q), (const uint16_t*)cdna_p(K), (const uint16_t*)cdna_p(V), \
+                 KV ? (const uint16_t*)cdna_p(KV) : nullptr,                                       \
+                 BT ? (const int32_t*)cdna_p(BT) : nullptr, SU ? (const int32_t*)cdna_p(SU) : nullptr, \
+                 (const int32_t*)cdna_p(CU), K8 ? (const int8_t*)cdna_p(K8) : nullptr,             \
+                 KS ? (const float*)cdna_p(KS) : nullptr, (uint16_t*)cdna_p(O), n_seq, (int)gqa,  \
+                 x.q_ld, x.k_ld, x.v_ld, x.o_ld, k8_ld, ks_ld, sb, sh, so, bt_rs, bt_cs, (int)bs, \
+                 scale, (int)causal, vec)
+    if (hd == 64) { if (i8) PSLAUNCH(64, true); else PSLAUNCH(64, false); }
+    else          { if (i8) PSLAUNCH(128, true); else PSLAUNCH(128, false); }
+#undef PSLAUNCH
+    return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }

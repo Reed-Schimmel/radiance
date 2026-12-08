@@ -530,7 +530,7 @@ inline int NormQuant::declare(RadBuilder* b, const Geom& g, rad_weight gain, rad
                                        RAD_F64("eps", g.eps), RAD_INT("world_size", g.world),
                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", g.wadd)),
                             RAD_WEIGHTS(w)),
-                        {src, res}, {src, res});
+                        {src, res}, {src, res, a.x});
             if (!op_arn) return RAD_E_INVAL;
         }
         return RAD_OK;
@@ -631,7 +631,7 @@ inline void NormQuant::step_plain(RadCtx* c, int64_t T, int64_t r0, int64_t rows
 inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
     if (rows <= 0) rows = T - r0;
     if (plain) {
-        if (op_arn && ar_wire_is_exact(gm, rows)) {
+        if (op_arn && ar_wire_is_exact(gm, T)) {
             RAD_ISSUE_N(c, op_arn, rows, brow_slice(src, r0, rows, n),
                         brow_slice(res, r0, rows, n), RAD_W(w), brow_slice(a.x, r0, rows, n));
             return;
@@ -644,7 +644,7 @@ inline void NormQuant::step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) cons
         return;
     }
 
-    RAD_ISSUE_N(c, pick(rows), rows, brow_slice(src, r0, rows, n),
+    RAD_ISSUE_N(c, takes_ar(T) ? pick(rows) : op, rows, brow_slice(src, r0, rows, n),
                 res ? brow_slice(res, r0, rows, n) : RAD_NONE, RAD_W(w),
                 brow_slice(hi8 ? a.q8 : a.q, r0, rows, n),
                 brow_slice(hi8 ? a.s8 : a.s, r0, rows, n / (hi8 ? a.g8 : (int64_t)RAD_SCALE_GROUP)),
@@ -1152,7 +1152,7 @@ struct LinearQ {
     /* Rows [r0, r0 + rows) of the input into the same rows of `y`, or from row `y0` of `y` when
      * that is set: a rank's run of a step's rows written to a buffer sized for the run. */
     void step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_t r0 = 0,
-              int64_t rows = 0, int64_t y0 = -1) const;
+              int64_t rows = 0, int64_t y0 = -1, bool codes_ready = false) const;
     /* A span per stacked row part (rad_weight_shard_span_parts), in weight rows; the scale plane
      * gets the same spans in its rows. Call after declare(). With a 1/128 plane every span and
      * total must be whole scale blocks. */
@@ -2037,7 +2037,7 @@ inline int LinearQ::declare_alias(RadBuilder* b, Names& nm, const Geom& g, const
  * asymmetric integer and mxfp4 grids) are passed as RAD_NONE when unused, since the runtime checks
  * the operand count against the schema (core/runtime/issue.cpp). */
 inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_t r0,
-                            int64_t rows, int64_t y0) const {
+                            int64_t rows, int64_t y0, bool codes_ready) const {
     if (rows <= 0) rows = T - r0;
     const int64_t yr = y0 < 0 ? r0 : y0;
     auto in_slice = [&](rad_buf h, int64_t div) {
@@ -2057,7 +2057,7 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
         return;
     }
     if (i8) {
-        if (op_q)
+        if (op_q && !codes_ready)
             RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, K),
                         brow_slice(a.s8, r0, rows, K / a.g8));
         RAD_ISSUE_N(c, op, rows, in_slice(a.q8, 1), in_slice(a.s8, a.g8),

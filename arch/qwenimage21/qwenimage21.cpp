@@ -774,6 +774,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.slot_rows = 4;
         d.max_tokens = m.max_image_tokens;
         d.max_refs = m.max_refs;
+        d.cond_opts = RAD_GEN_COND_INPAINT;
         d.ref_area = kRefArea;
         const int64_t side = (int64_t)(std::sqrt(std::min<int64_t>(m.max_image_tokens, 16384)) / 2) * 32;
         d.default_width = side;

@@ -96,6 +96,16 @@ struct Engine::Rank {
     StepSlot* step_slots = nullptr;
     int32_t*  eog = nullptr;
     int32_t   n_eog = 0;
+
+    /* `ctx` is destroyed before `mover`, and when sharing the compute stream the mover issues on
+     * the context's stream: detach it while that stream still exists. Engine teardown has already
+     * done this before ctx.shutdown(); a rank dropped elsewhere (a rebuild, a failed bring-up)
+     * has not. */
+    ~Rank() {
+        if (mover.detach_compute() < 0)
+            fatal("rank %d: refusing to free memory after the mover's copies did not drain: %s",
+                  index, rad_dev_last_error());
+    }
 };
 
 /* The tiers' work in flight (Engine::tier_tick): one copy batch per rank's transfer stream at a
@@ -121,5 +131,31 @@ struct ShardDecision {
 ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, int mode,
                                   int64_t bytes, int64_t ar_bytes, int32_t ar_hops,
                                   int64_t mem_bw, const char* bw_src, bool peer, int n_spec);
+
+/* Multi-engine TP>=2 step serialization (engine.cpp): two TP>=2 engines sharing GPUs can deadlock
+ * in an AB-BA CU-occupancy cycle when both enter cross-GPU spin-wait all-reduce kernels on opposite
+ * cards simultaneously. Active only while two or more unparked TP>=2 engines share a card. */
+void tp_gate_add(const std::vector<int>& cards);
+void tp_gate_remove(const std::vector<int>& cards);
+bool tp_gate_contended(const std::vector<int>& cards);
+struct TpGateActive {
+    std::vector<int> cards;
+    explicit TpGateActive(std::vector<int> c) : cards(std::move(c)) { tp_gate_add(cards); }
+    ~TpGateActive() { tp_gate_remove(cards); }
+};
+struct TpStepLock {
+    std::vector<std::unique_lock<std::mutex>> locks;
+    TpStepLock(const std::vector<int>& cards, bool acquire);
+};
+/* Pause active TP>=2 steps on `cards` around KFD page-table remaps (park/unpark vmem_swap,
+ * vmem_decommit, dev_settle_maps) so KFD never sends UNMAP_QUEUES to MES while a cross-GPU
+ * spin-wait all-reduce kernel is executing on those cards. No-op when no TP>=2 engine is active
+ * on `cards`. */
+struct TpCardPause {
+    std::vector<int> cards;
+    std::vector<std::unique_lock<std::mutex>> locks;
+    explicit TpCardPause(const std::vector<int>& c);
+    ~TpCardPause();
+};
 
 }  /* namespace rad */

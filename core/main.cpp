@@ -51,6 +51,9 @@ int main(int argc, char** argv) {
         RAD_ERR("%s: this build does not act on %s yet; remove them", path.c_str(), u.c_str());
         return 2;
     }
+    /* plugin-options are checked against what the plugins declare before anything is served or
+     * loaded, so a misspelt key stops the process here, as it does at --check. */
+    if (rad::fleet::check_plugin_options(fleet, check) != RAD_OK) return 2;
     if (check) {
         for (const rad::fleet::ModelEntry& m : fleet.models)
             RAD_INFO("%s: model %s = %s, tp %d", path.c_str(), m.name.c_str(), m.cfg.model.c_str(),

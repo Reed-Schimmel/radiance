@@ -103,6 +103,15 @@ def dequantize_nvfp4(raw: np.ndarray, shape_nk, global_scale: float) -> np.ndarr
 
 # ------------------------------------------------------------------ GGUF v3 reader (minimal)
 
+MAX_GGUF_STR_LEN = 1 << 20
+MAX_GGUF_ARRAY_LEN = 1 << 20
+MAX_GGUF_KV = 1 << 16
+MAX_GGUF_TENSORS = 1 << 16
+MAX_GGUF_DIMS = 4
+MAX_GGUF_ALIGN = 1 << 20
+MAX_GGUF_DEPTH = 8
+
+
 def _read_exact(f, n: int) -> bytes:
     buf = f.read(n)
     if len(buf) != n:
@@ -112,10 +121,14 @@ def _read_exact(f, n: int) -> bytes:
 
 def _read_str_f(f) -> str:
     length = struct.unpack("<Q", _read_exact(f, 8))[0]
+    if length > MAX_GGUF_STR_LEN:
+        raise ValueError(f"GGUF string length {length} exceeds limit {MAX_GGUF_STR_LEN}")
     return _read_exact(f, length).decode("utf-8")
 
 
-def _read_gguf_val_f(f, vtype: int):
+def _read_gguf_val_f(f, vtype: int, depth: int = 0):
+    if depth > MAX_GGUF_DEPTH:
+        raise ValueError(f"GGUF nested array depth exceeds limit {MAX_GGUF_DEPTH}")
     fmt_map = {
         0: ("<B", 1), 1: ("<b", 1), 2: ("<H", 2), 3: ("<h", 2),
         4: ("<I", 4), 5: ("<i", 4), 6: ("<f", 4), 7: ("<?", 1),
@@ -128,7 +141,9 @@ def _read_gguf_val_f(f, vtype: int):
         return _read_str_f(f)
     if vtype == 9:
         et, cnt = struct.unpack("<IQ", _read_exact(f, 12))
-        return [_read_gguf_val_f(f, et) for _ in range(cnt)]
+        if cnt > MAX_GGUF_ARRAY_LEN:
+            raise ValueError(f"GGUF array length {cnt} exceeds limit {MAX_GGUF_ARRAY_LEN}")
+        return [_read_gguf_val_f(f, et, depth + 1) for _ in range(cnt)]
     raise ValueError(f"unsupported GGUF value type {vtype}")
 
 
@@ -138,6 +153,10 @@ def read_odp_gguf_header(path: str):
         magic, ver, n_tensors, n_kv = struct.unpack("<4sIQQ", _read_exact(f, 24))
         if magic != b"GGUF" or ver not in (2, 3):
             raise ValueError(f"{path}: not a GGUF v2/v3 file (magic={magic!r}, ver={ver})")
+        if n_kv > MAX_GGUF_KV:
+            raise ValueError(f"{path}: GGUF kv count {n_kv} exceeds limit {MAX_GGUF_KV}")
+        if n_tensors > MAX_GGUF_TENSORS:
+            raise ValueError(f"{path}: GGUF tensor count {n_tensors} exceeds limit {MAX_GGUF_TENSORS}")
         kv = {}
         for _ in range(n_kv):
             k = _read_str_f(f)
@@ -147,11 +166,18 @@ def read_odp_gguf_header(path: str):
         for _ in range(n_tensors):
             name = _read_str_f(f)
             nd = struct.unpack("<I", _read_exact(f, 4))[0]
+            if nd > MAX_GGUF_DIMS:
+                raise ValueError(f"{path}: tensor '{name}' rank {nd} exceeds limit {MAX_GGUF_DIMS}")
             dims = struct.unpack(f"<{nd}Q", _read_exact(f, 8 * nd))  # GGML order: (ne0=K, ne1=N)
             ttype, toff = struct.unpack("<IQ", _read_exact(f, 12))
             tensors.append({"name": name, "dims": dims, "type": ttype, "offset": toff})
         off = f.tell()
-    align = int(kv.get("general.alignment", 32))
+    raw_align = kv.get("general.alignment", 32)
+    if isinstance(raw_align, bool) or not isinstance(raw_align, int):
+        raise ValueError(f"{path}: invalid general.alignment {raw_align!r}")
+    align = raw_align
+    if align < 1 or align > MAX_GGUF_ALIGN or (align & (align - 1)) != 0:
+        raise ValueError(f"{path}: general.alignment {align} must be a power of 2 in [1, {MAX_GGUF_ALIGN}]")
     data_base = (off + align - 1) // align * align
     return kv, tensors, data_base
 
@@ -345,10 +371,17 @@ def convert(base_dir: str, odp_dir: str, dst_dir: str, variant: str, n_shards: i
                             f"layer {l}, got {t['type']}"
                         )
                     # GGML dims are (ne0=K, ne1=N); HF safetensors shape is (N, K).
+                    if len(t["dims"]) != 2:
+                        raise ValueError(f"{path}: expected 2-D tensor for {tname}, got dims={t['dims']}")
                     k_dim, n_dim = int(t["dims"][0]), int(t["dims"][1])
+                    if k_dim <= 0 or n_dim <= 0 or k_dim % QK_NVFP4 != 0:
+                        raise ValueError(
+                            f"{path}: invalid NVFP4 shape {(n_dim, k_dim)} for {tname} "
+                            f"(K must be a positive multiple of {QK_NVFP4})"
+                        )
                     nbytes = (n_dim * (k_dim // QK_NVFP4)) * BLOCK_NVFP4_BYTES
                     f.seek(data_base + int(t["offset"]))
-                    raw = np.frombuffer(f.read(nbytes), dtype=np.uint8)
+                    raw = np.frombuffer(_read_exact(f, nbytes), dtype=np.uint8)
                     gscale = float(kv.get(f"odp.scale.{proj}", 1.0))
                     w_f32 = dequantize_nvfp4(raw, (n_dim, k_dim), gscale)
                     if kind == 0:
@@ -514,6 +547,49 @@ def self_test():
         assert out_idx["weight_map"][f"{prefix}.0.linear_attn.in_proj_a.weight"] == "model-00001-of-00001.safetensors"
         assert out_idx["weight_map"][f"{prefix}.0.linear_attn.in_proj_qkv.weight"] == "odp-prefill-00001-of-00001.safetensors"
         assert out_idx["weight_map"][f"{prefix}.1.self_attn.q_proj.weight"] == "odp-prefill-00001-of-00001.safetensors"
+
+    # 4. Malformed GGUF header bounds rejection
+    with tempfile.TemporaryDirectory() as td:
+        def _expect_bad(name, payload):
+            p = os.path.join(td, name)
+            with open(p, "wb") as f:
+                f.write(payload)
+            try:
+                read_odp_gguf_header(p)
+            except ValueError:
+                return
+            raise AssertionError(f"{name}: expected ValueError")
+
+        # Oversized KV / tensor counts
+        _expect_bad("huge_kv.gguf", struct.pack("<4sIQQ", b"GGUF", 3, 0, MAX_GGUF_KV + 1))
+        _expect_bad("huge_tensors.gguf", struct.pack("<4sIQQ", b"GGUF", 3, MAX_GGUF_TENSORS + 1, 0))
+        # Oversized string length
+        _expect_bad("huge_str.gguf", struct.pack("<4sIQQQ", b"GGUF", 3, 0, 1, MAX_GGUF_STR_LEN + 1))
+        # Oversized array length
+        k_arr = b"a"
+        _expect_bad(
+            "huge_arr.gguf",
+            struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+            + struct.pack("<Q", len(k_arr)) + k_arr
+            + struct.pack("<IIQ", 9, 4, MAX_GGUF_ARRAY_LEN + 1),
+        )
+        # Invalid rank (nd > MAX_GGUF_DIMS)
+        tname = b"x"
+        _expect_bad(
+            "bad_nd.gguf",
+            struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
+            + struct.pack("<Q", len(tname)) + tname
+            + struct.pack("<I", MAX_GGUF_DIMS + 1),
+        )
+        # Zero / non-power-of-two general.alignment
+        k_al = b"general.alignment"
+        for tag, aval in (("zero_align.gguf", 0), ("nonpow2_align.gguf", 48)):
+            _expect_bad(
+                tag,
+                struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+                + struct.pack("<Q", len(k_al)) + k_al
+                + struct.pack("<II", 4, aval),
+            )
 
     print("odp_prefiller: self-test passed")
 

@@ -288,6 +288,7 @@ bool ParcelLayout::can_slice_to(const ParcelLayout& dec) const {
         const SnapGroup& pg = snap_groups[i];
         const SnapGroup& dg = dec.snap_groups[i];
         if (pg.kind != dg.kind || pg.n_layers != dg.n_layers ||
+            pg.ck_dtype != dg.ck_dtype ||
             pg.drafter != dg.drafter || pg.window_blocks != dg.window_blocks)
             return false;
         if ((int32_t)pg.rank_off.size() != tp || (int32_t)pg.rank_layer_bytes.size() != tp ||

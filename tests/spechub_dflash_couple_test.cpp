@@ -472,4 +472,27 @@ TEST(a_refused_draw_takes_the_walks_argmax) {
     }
 }
 
+/* rad_dflash_couple_walk must zero blk and pad_ in every output RadMtpCoupleState regardless of
+ * prior buffer garbage, so couple_verify never misroutes a row into block_verify. */
+TEST(dflash_couple_walk_zeroes_blk_and_pad_in_all_modes) {
+    static const Codebooks cb;
+    Lattice lat;
+    draft_lattice({0, 4}, &lat);
+    for (int mode : { 0, 1 }) {
+        for (bool card_ok : { false, true }) {
+            RadMtpCoupleDraw d{5, 9, 1, 3, (uint32_t)mode};
+            int32_t tok[kSteps] = {1, 2, 3};
+            RadMtpCoupleState st[kSteps];
+            std::memset(st, 0x5A, sizeof st);
+            rad_dflash_couple_walk(lat.cand, lat.unary, kK, kK, lat.hp, kR, 4, cb.pred, cb.succ,
+                                   kK, kR, kV, kSteps, 1.0f, d, card_ok, tok,
+                                   reinterpret_cast<uint32_t*>(st), RAD_MTP_COUPLE_STATE_WORDS);
+            for (int k = 0; k < kSteps; ++k) {
+                CHECK_EQ(st[k].blk, 0);
+                CHECK_EQ(st[k].pad_, 0);
+            }
+        }
+    }
+}
+
 RAD_TEST_MAIN()

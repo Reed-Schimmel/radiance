@@ -519,13 +519,19 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
 
     /* Each row's expert (the binary search over the offsets) and activation row, or -1 for a row
      * that is all zeros: a dropped slot, or a token past `a`. Zeros are written, never stale
-     * arena bytes, and so are each part's columns past a narrower class's width. */
+     * arena bytes, and so are each part's columns past a narrower class's width. Rows below
+     * `off[0]` belong to an earlier split call (e.g. non-protected experts before a protected
+     * bf16 slice) and are left untouched; rows at or past `off[n_expert]` are outside this call's
+     * live range and zeroed, matching the device MoE kernels. */
+    const int64_t row_lo = ld_int(off->dtype, off->data, offlin(off, 0));
+    const int64_t row_hi = ld_int(off->dtype, off->data, offlin(off, n_expert));
     std::vector<int64_t> ex((size_t)T, -1), tk((size_t)T, 0);
     REF_PAR_FOR(T * N)
     for (int64_t i = 0; i < T; ++i) {
+        if (i < row_lo) continue;
         const int64_t flat = ld_int(sorted->dtype, sorted->data, offlin(sorted, i));
         int64_t e = -1;
-        if (flat >= 0) {
+        if (flat >= 0 && i < row_hi) {
             int64_t lo = 0, hi = n_expert;
             while (lo + 1 < hi) {
                 const int64_t mid = (lo + hi) / 2;

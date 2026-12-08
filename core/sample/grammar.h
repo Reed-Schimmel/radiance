@@ -19,6 +19,8 @@
 
 namespace rad {
 
+struct GbnfProgram;
+
 enum class GrammarKind {
     Gbnf       = 0,   /* the text is GBNF */
     JsonSchema = 1    /* the text is a JSON Schema, compiled to GBNF at create time */
@@ -42,6 +44,11 @@ struct GrammarSpec {
      * would force the model to emit it again. Empty for a caller-supplied grammar, which
      * describes only the reply. */
     std::string              prefix;
+
+    /* Optional immutable compiled GBNF program from admission-time compilation. When non-null and
+     * matching the active vocabulary fingerprint, grammar_create binds a fresh per-request walker
+     * directly onto this program without re-entering the program cache. */
+    std::shared_ptr<const GbnfProgram> program;
 };
 
 class GrammarBackend {

@@ -489,10 +489,12 @@ extern "C" int RAD_SHAPES_FN(shape_hc_write)(const RadParam* p, int n_p, int ope
  * per-row switch. The switch is an index domain: 0 or 1. */
 extern "C" int RAD_SHAPES_FN(shape_hc_project)(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), hc = pi(p, n_p, "hc");
+    const int64_t vsep = pi(p, n_p, "vsep", 0);
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc l[] = {
         opd(D, M, hc * n),                                  /* h, in place */
-        opd((uint32_t) RAD_F32, n),                         /* v */
+        vsep != 0 ? opd((uint32_t) RAD_F32, hc, n)
+                  : opd((uint32_t) RAD_F32, n),             /* v */
         opd_idx(M, 1, 1, 0),                                /* on: 0 or 1 */
     };
     RAD_SHAPE_PICK(l);

@@ -3,6 +3,7 @@
  * suffice. Anything else is an error naming the byte offset.
  */
 #include "safetensors.h"
+#include "util/json.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -51,9 +52,23 @@ struct Scan {
                 case 'r':  out->push_back('\r'); break;
                 case 't':  out->push_back('\t'); break;
                 case 'u': {
+                    auto parse_hex4 = [](const char* s, unsigned* out_cp) {
+                        unsigned v = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const unsigned char ch = (unsigned char)s[i];
+                            unsigned d;
+                            if (ch >= '0' && ch <= '9') d = (unsigned)(ch - '0');
+                            else if (ch >= 'a' && ch <= 'f') d = (unsigned)(ch - 'a' + 10);
+                            else if (ch >= 'A' && ch <= 'F') d = (unsigned)(ch - 'A' + 10);
+                            else return false;
+                            v = (v << 4) | d;
+                        }
+                        *out_cp = v;
+                        return true;
+                    };
                     if (end - p < 4) return fail("truncated \\u escape", base);
-                    char hex[5] = { p[0], p[1], p[2], p[3], 0 };
-                    unsigned cp = (unsigned)std::strtoul(hex, nullptr, 16);
+                    unsigned cp = 0;
+                    if (!parse_hex4(p, &cp)) return fail("invalid \\u escape", base);
                     p += 4;
                     /* Join a surrogate pair (\uD800-\uDBFF \uDC00-\uDFFF) into one codepoint;
                      * encoding the halves separately is CESU-8, which compares unequal to the same
@@ -61,8 +76,8 @@ struct Scan {
                      * being rejected: names are matched, not validated. */
                     if (cp >= 0xD800 && cp < 0xDC00 && end - p >= 6 && p[0] == '\\' &&
                         p[1] == 'u') {
-                        char lo_hex[5] = { p[2], p[3], p[4], p[5], 0 };
-                        const unsigned lo = (unsigned)std::strtoul(lo_hex, nullptr, 16);
+                        unsigned lo = 0;
+                        if (!parse_hex4(p + 2, &lo)) return fail("invalid \\u escape", base);
                         if (lo >= 0xDC00 && lo < 0xE000) {
                             cp = 0x10000u + ((cp - 0xD800u) << 10) + (lo - 0xDC00u);
                             p += 6;
@@ -418,30 +433,40 @@ int st_load_index(const std::string& path, std::unordered_map<std::string, std::
     char chunk[65536];
     size_t n;
     while ((n = ::fread(chunk, 1, sizeof chunk, f)) > 0) buf.append(chunk, n);
+    const bool io_err = ::ferror(f) != 0;
     ::fclose(f);
+    if (io_err) {
+        RAD_ERR("%s: read error", path.c_str());
+        return RAD_E_IO;
+    }
 
-    /* One key matters: "weight_map". Find it, then read the flat string->string object. */
-    size_t at = buf.find("\"weight_map\"");
-    if (at == std::string::npos) {
+    /* One key matters: "weight_map" (a top-level object of string->string entries). */
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(buf, &over, &deep);
+    if (over || deep || j.is_discarded()) {
+        RAD_ERR("%s: %s", path.c_str(),
+                (over || deep) ? Json::bound_why(over, deep) : "malformed index JSON");
+        return RAD_E_FORMAT;
+    }
+    if (!j.is_object()) {
+        RAD_ERR("%s: index root is not an object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    const auto wm = j.find("weight_map");
+    if (wm == j.end()) {
         RAD_ERR("%s: no \"weight_map\" object", path.c_str());
         return RAD_E_FORMAT;
     }
-    at = buf.find('{', at);
-    if (at == std::string::npos) { RAD_ERR("%s: weight_map is not an object", path.c_str());
-                                   return RAD_E_FORMAT; }
-
-    const char* base = buf.data();
-    Scan sc{ buf.data() + at, buf.data() + buf.size(), {} };
-    if (!sc.eat('{')) return RAD_E_FORMAT;
-    while (!sc.peek('}')) {
-        std::string k, v;
-        if (!sc.str(&k, base) || !sc.eat(':') || !sc.str(&v, base)) {
-            RAD_ERR("%s: %s", path.c_str(), sc.err.empty() ? "malformed weight_map"
-                                                           : sc.err.c_str());
+    if (!wm->is_object()) {
+        RAD_ERR("%s: weight_map is not an object", path.c_str());
+        return RAD_E_FORMAT;
+    }
+    for (const auto& [k, v] : wm->items()) {
+        if (!v.is_string()) {
+            RAD_ERR("%s: weight_map entry '%s' is not a string", path.c_str(), k.c_str());
             return RAD_E_FORMAT;
         }
-        out->emplace(std::move(k), std::move(v));
-        if (!sc.eat(',')) break;
+        out->emplace(k, v.get_ref<const std::string&>());
     }
     RAD_DEBUG("%s: %zu tensor(s) across the shards", path.c_str(), out->size());
     return RAD_OK;

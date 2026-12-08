@@ -52,6 +52,42 @@ int ref_dsa_query(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+int ref_dsa_query_i8(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const auto &x = a->t[0], &q = a->t[1], &s = a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    if (n < 1 || n > 256 || (n & (n - 1)) || x.rank != 2 || q.rank != 2 || s.rank != 2 ||
+        x.shape[0] < 1 || q.shape[0] != x.shape[0] || x.shape[1] != n || q.shape[1] != n ||
+        s.shape[0] != x.shape[0] || s.shape[1] != 1)
+        return RAD_E_SHAPE;
+    if (x.dtype != RAD_BF16 || q.dtype != RAD_I8 || s.dtype != RAD_F32) return RAD_E_DTYPE;
+    if (!x.data || !q.data || !s.data) return RAD_E_INVAL;
+#pragma omp parallel for schedule(static)
+    for (int64_t r = 0; r < x.shape[0]; ++r) {
+        float v[256];
+        for (int64_t d = 0; d < n; ++d) v[d] = ldt(&x, r * x.stride[0] + d * x.stride[1]);
+        for (int64_t h = 1; h < n; h *= 2)
+            for (int64_t i = 0; i < n; i += 2 * h)
+                for (int64_t j = 0; j < h; ++j) {
+                    const float lo = v[i + j], hi = v[i + j + h];
+                    v[i + j] = lo + hi;
+                    v[i + j + h] = lo - hi;
+                }
+        float am = 1e-4f;
+        const float norm = 1.0f / std::sqrt((float)n);
+        for (int64_t d = 0; d < n; ++d) {
+            v[d] = v[d] * norm;
+            am = std::max(am, std::fabs(v[d]));
+        }
+        const float sc = am * (1.0f / 127.0f), inv = 1.0f / sc;
+        stt(&s, r * s.stride[0], sc);
+        for (int64_t d = 0; d < n; ++d)
+            stt(&q, r * q.stride[0] + d * q.stride[1],
+                std::nearbyint(std::clamp(v[d] * inv, -127.0f, 127.0f)));
+    }
+    return RAD_OK;
+}
+
 int ref_dsa_score(const RadArgs* a, RadStream) {
     if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
     RadTensor q = a->t[0], qs = a->t[1];

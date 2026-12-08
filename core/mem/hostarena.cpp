@@ -20,6 +20,8 @@ int HostArena::open(int64_t slot_bytes, int64_t cap_bytes) {
     cap_slots_ = n;
     cursor_ = 0;
     bits_.assign((size_t)((n + 63) / 64), 0ull);
+    pin_cnt_.assign((size_t)n, 0u);
+    deferred_free_.assign(bits_.size(), 0ull);
     return RAD_OK;
 }
 
@@ -31,6 +33,8 @@ void HostArena::close() {
     cap_slots_ = 0;
     cursor_ = 0;
     bits_.clear();
+    pin_cnt_.clear();
+    deferred_free_.clear();
 }
 
 /* First free run at or after the cursor, wrapping once. A fully used word is skipped in one
@@ -67,8 +71,32 @@ void HostArena::free(int32_t slot) {
     /* A double free is ignored so the used count, which `full` and the sessions view read, stays
      * correct. */
     if (!is_used(slot)) return;
+    if (!pin_cnt_.empty() && pin_cnt_[(size_t)slot] > 0) {
+        deferred_free_[(size_t)(slot >> 6)] |= 1ull << (slot & 63);
+        return;
+    }
     bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
     --used_;
+}
+
+bool HostArena::pin(int32_t slot) {
+    if (!base_ || slot < 0 || slot >= cap_slots_ || !is_used(slot) || is_deferred(slot))
+        return false;
+    if (pin_cnt_[(size_t)slot] == UINT32_MAX) return false;
+    ++pin_cnt_[(size_t)slot];
+    return true;
+}
+
+bool HostArena::unpin(int32_t slot) {
+    if (!base_ || slot < 0 || slot >= cap_slots_ || pin_cnt_.empty() || pin_cnt_[(size_t)slot] == 0)
+        return false;
+    if (--pin_cnt_[(size_t)slot] != 0) return false;
+    if (!is_deferred(slot)) return false;
+    deferred_free_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
+    if (!is_used(slot)) return false;
+    bits_[(size_t)(slot >> 6)] &= ~(1ull << (slot & 63));
+    --used_;
+    return true;
 }
 
 void* HostArena::at(int32_t slot) const {

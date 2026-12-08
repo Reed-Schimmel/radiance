@@ -4321,7 +4321,8 @@ TEST(undersized_guidance_is_rejected_without_blocking_the_image_server) {
  * the int8 rule llama_i8head.rad was converted with must give exactly that container's numbers: the same quantiser
  * over the same values writes the same planes, and the loader reads them from the sidecar into the same stored form.
  * Refused: a rule over a quantised entry (rad-sidecar), a sidecar written from another container, an entry the
- * container does not hold, one of another shape. */
+ * container does not hold, one of another shape. A sidecar stating sidecar.added_entries (rad-sidecar --add)
+ * serves an entry the container lacks as an addition, and replacing nothing is bound to no container size. */
 TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     World& w = world();
     REQUIRE(w.ok);
@@ -4370,11 +4371,13 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     REQUIRE_EQ(f.open(w.llama_rad.c_str()), 0);
     const RadFileEntry* head = f.find("output.weight");
     REQUIRE(head != nullptr);
-    auto handmade = [&](const std::string& path, const std::string& name, int64_t rows, int64_t of_bytes = -1) {
+    auto handmade = [&](const std::string& path, const std::string& name, int64_t rows, int64_t of_bytes = -1,
+                        int64_t adds = 0) {
         rad::RadWriter wr;
         if (wr.begin(path.c_str()) != 0) return false;
         wr.set_arch(f.str(f.header().arch_id));
         wr.meta_i("sidecar.container_bytes", of_bytes >= 0 ? of_bytes : f.size());
+        if (adds) wr.meta_i("sidecar.added_entries", adds);
         rad::RadWriter::Weight ww;
         ww.name = name;
         ww.enc = rad_enc_plain(RAD_BF16);
@@ -4401,6 +4404,11 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     Ran s4 = radiance(w.llama_rad, with_side(d / "reshape.rad"));
     CHECK(s4.status != 0);
     CHECK(has(s4.log, "it does not reshape it"));
+    REQUIRE(handmade(d / "added.rad", "no.such.weight", head->shape[0], f.size() + 4096, 1));
+    a[1] = d / "s5";
+    Ran s5 = radiance(w.llama_rad, with_side(d / "added.rad"));
+    REQUIRE_RAN(s5);
+    CHECK(has(s5.log, "1 entries the container lacks"));
 }
 
 RAD_TEST_MAIN()

@@ -108,11 +108,21 @@ zero operands (the clock is then real), against 8.36 SIMD clocks a WMMA at six w
 
 ## The profiler
 
-`rocprofv3 --pmc` does not work on this platform. With any counter set and any kernel filter, on
-this tree or on `isarate` alone, it collects, then hangs in `queue.cpp:939 Timeout while waiting
-for queue sync: 1 kernels still active` and aborts on SIGABRT. There are no hardware counters, so
-the dynamic instruction count is not directly observable; `loop.sh` plus knowing which blocks are
-predicated is how to get it.
+`rocprofv3 --pmc` works on the engine (checked on gfx1201 with rocprofiler-sdk 1.5.0, tp 1 and
+tp 2, generated text unchanged). Counter collection hands the application a queue that already
+holds one packet, so the engine's streams start at the queue's write index (`a_stream_create`,
+core/device/aql.cpp); before that, every counter run hung at the first stream drain. With an SDK
+older than rocm-systems 369f81458c the profiler's signal pool also takes every KFD signal event,
+and host waits on the signals left without one poll (`host_wait`).
+
+Per-block counters (`SQ_INSTS_*`, `TCP_*`, `GL2C_*`, `SQC_*`) need
+`power_dpm_force_performance_level` at `profile_standard` (or another `profile_*` level); under
+`manual` they read 0 on gfx1201, and rocprofv3 warns about it at start. Global counters
+(`GRBM_GUI_ACTIVE`, `SQ_WAVES`, `SQ_BUSY_CYCLES`) count under `manual` too.
+
+This file used to record a hang in `queue.cpp:939 Timeout while waiting for queue sync: 1 kernels
+still active` with any counter set, `isarate` alone included; with 1.5.0 a small HIP program
+collects counters.
 
 `--kernel-trace` works without masking any device. The abort that names an unsupported agent
 

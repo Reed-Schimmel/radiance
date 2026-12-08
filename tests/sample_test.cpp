@@ -1184,6 +1184,10 @@ TEST(admission_refuses_a_sampling_parameter_outside_its_range) {
     sp = plain_params(); sp.min_p = 2.0f;                    check_admit_inval(s, sp, "min_p");
     sp = plain_params(); sp.typical_p = -1.0f;               check_admit_inval(s, sp, "typical_p");
     sp = plain_params(); sp.temp = -0.5f;                    check_admit_inval(s, sp, "temperature");
+    sp = plain_params(); sp.thinking_min_tokens = -1;        check_admit_inval(s, sp, "thinking_min_tokens");
+    sp = plain_params(); sp.thinking_budget = -2;            check_admit_inval(s, sp, "thinking_budget");
+    sp = plain_params(); sp.thinking_min_tokens = 2;
+    sp.thinking_budget = 1;                                  check_admit_inval(s, sp, "thinking_min_tokens");
 }
 
 /* The candidate width bounds every stage after top-k, so a request asking for more candidates
@@ -2183,6 +2187,65 @@ TEST(admission_resolves_grammar_triggers_and_refuses_a_regular_expression) {
     CHECK(why.find("regular expression") != std::string::npos);
     sp.grammar_triggers = { { 3, "^(<call>)[\\s\\S]*" } };
     CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_UNSUPPORTED);
+}
+
+/* A minimum keeps the close token out until enough body tokens have been emitted. At an equal
+ * maximum the same next position is forced closed. */
+TEST(thinking_bounds_hold_the_block_open_then_close_it_at_the_maximum) {
+    HostChain ch(8, 1, 0);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = 5;
+    sp.reasoning.starts_open = true;
+    sp.thinking_min_tokens = 2;
+    sp.thinking_budget = 2;
+    std::vector<float> lg(8, 0.0f);
+    lg[5] = 9.0f;                         /* the model wants to close immediately */
+    lg[1] = 5.0f;
+    std::vector<int32_t> tok;
+    Request r = make_req(1, { 3 }, sp);
+
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 1);                  /* zero body tokens: close suppressed */
+    r.output.push_back(1);
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 1);                  /* one body token: still suppressed */
+    r.output.push_back(1);
+    lg[1] = 10.0f;                        /* at two, the maximum wins */
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 5);
+}
+
+TEST(a_thinking_minimum_follows_each_speculative_tree_path) {
+    HostChain ch(8, 1, 3);
+    NEED_CHAIN(ch)
+    SamplingParams sp = greedy_params();
+    sp.reasoning.close = 5;
+    sp.reasoning.starts_open = true;
+    sp.thinking_min_tokens = 2;
+    std::vector<float> lg(4 * 8, 0.0f);
+    for (int row = 0; row < 4; ++row) {
+        lg[row * 8 + 5] = 9.0f;
+        lg[row * 8 + 1] = 5.0f;
+    }
+    Request r = make_req(1, { 3 }, sp);
+    const int32_t draft[3] = { 1, 1, 1 };
+    const int32_t parent[3] = { 0, 1, 1 };  /* two depth-two siblings */
+    r.n_draft = 3;
+    r.draft = draft;
+    r.draft_parent = parent;
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+
+    int64_t n = 0;
+    const DeviceSampleParams* p = ch.s.staged_params(&n);
+    CHECK_EQ(n, 4);
+    CHECK((p[0].flags & RAD_SP_MASK) != 0);  /* depth zero: close suppressed */
+    CHECK((p[1].flags & RAD_SP_MASK) != 0);  /* depth one: close suppressed */
+    CHECK_EQ(p[2].flags & RAD_SP_MASK, 0);   /* first depth-two branch may close */
+    CHECK_EQ(p[3].flags & RAD_SP_MASK, 0);   /* so may its sibling */
+    CHECK_EQ((ch.s.staged_mask(0)[0] >> 5) & 1u, 0u);
+    CHECK_EQ((ch.s.staged_mask(1)[0] >> 5) & 1u, 0u);
 }
 
 /* A thinking budget closes the reasoning block where the body reaches it, walked over the

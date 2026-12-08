@@ -581,9 +581,15 @@ struct FakePC : IPrefixCache {
     }
     /* What the reserve asked for, call by call. */
     std::vector<int64_t> trims;
+    struct TrimSpare { uint64_t id; int64_t n_tokens; int64_t n_entries; };
+    std::vector<TrimSpare> spared_trims;
     int64_t trim(int64_t n) override {
         trims.push_back(n);
         return 0;
+    }
+    int64_t trim_sparing(const Request& r, int64_t n_tokens, int64_t n) override {
+        spared_trims.push_back({ r.id, n_tokens, n });
+        return trim(n);
     }
     /* Cumulative, like the real cache's: the scheduler publishes it as a counter and the server
      * takes deltas, so a per-call value would read as a cache that never evicts. */

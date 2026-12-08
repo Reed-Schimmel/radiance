@@ -616,4 +616,25 @@ TEST(an_int8_trunk_quantises_nothing_to_e4m3_that_no_op_reads) {
     }
 }
 
+TEST(nemotronh_probe_guards_enc_merge_overflow) {
+    const RadModelMeta empty{};
+    MetaKV ok(empty);
+    ok.set("vision_config.model_type", "radio")
+      .set("vision_config.num_hidden_layers", "2")
+      .set("downsample_ratio", "0.5");
+    RadArchProbe p{};
+    REQUIRE_EQ(nemotronh::probe(ok.meta(), &p), RAD_OK);
+    CHECK_EQ(p.enc_merge, 4);
+
+    for (const char* bad : { "0", "-0.5", "1e-12", "1e-300" }) {
+        MetaKV ov(empty);
+        ov.set("vision_config.model_type", "radio")
+          .set("vision_config.num_hidden_layers", "2")
+          .set("downsample_ratio", bad);
+        RadArchProbe q{};
+        REQUIRE_EQ(nemotronh::probe(ov.meta(), &q), RAD_OK);
+        CHECK_EQ(q.enc_merge, 0);
+    }
+}
+
 RAD_TEST_MAIN()

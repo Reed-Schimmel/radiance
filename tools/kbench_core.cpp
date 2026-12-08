@@ -136,6 +136,8 @@ struct OpdTol { const char* op; const char* operand; double rel_l2; };
 const OpdTol g_opd_tol[] = {
     { "hc_read", "q",  3e-2 },
     { "hc_read", "rq", 3e-2 },
+    { "hc_write_read", "q",  3e-2 },
+    { "hc_write_read", "rq", 3e-2 },
 };
 
 }  /* namespace */

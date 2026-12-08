@@ -104,7 +104,7 @@ quant_act_group_kernel(const uint16_t* __restrict__ x, uint8_t* __restrict__ q,
 
 /* ============================================================================= gated_quant_fp8 */
 
-template <int GROUP, int ACT, bool HAS_OUT>
+template <int GROUP, int ACT, bool HAS_OUT, bool I8 = false>
 __global__ void __launch_bounds__(kBlock)
 gated_quant_fp8_kernel(const uint16_t* __restrict__ gu, uint8_t* __restrict__ q,
                        float* __restrict__ s, uint16_t* __restrict__ out_bf16,
@@ -150,20 +150,25 @@ gated_quant_fp8_kernel(const uint16_t* __restrict__ gu, uint8_t* __restrict__ q,
     }
 
     amax = cdna_xor_max<kLanes>(amax);
-    const float sc  = (amax > 0.0f) ? (amax * (1.0f / 448.0f)) : 1.0f;
+    constexpr float kTop = I8 ? 127.0f : 448.0f;
+    const float sc  = (amax > 0.0f) ? (amax * (1.0f / kTop)) : 1.0f;
     const float inv = (amax > 0.0f) ? (1.0f / sc) : 0.0f;
     const int g = g0 + (kPer > 1 ? lane / kLanes : 0);
     if ((lane & (kLanes - 1)) == 0 && g < ng)
         s[(long long)row * s_ld + g] = sc;
+    auto code = [&](float v) -> uint8_t {
+        if constexpr (I8) return (uint8_t)f32_to_i8_rne(fminf(fmaxf(v, -127.0f), 127.0f));
+        else return f32_to_e4m3(v);
+    };
 
 #pragma unroll
     for (int sg = 0; sg < kSub; ++sg) {
         const int c0 = g0 * GROUP + sg * kWaveCols + lane * kColsPerLane;
         if (c0 < n) {
-            const uint8_t b0 = f32_to_e4m3(vals[sg][0] * inv);
-            const uint8_t b1 = (c0 + 1 < n) ? f32_to_e4m3(vals[sg][1] * inv) : 0;
-            const uint8_t b2 = (c0 + 2 < n) ? f32_to_e4m3(vals[sg][2] * inv) : 0;
-            const uint8_t b3 = (c0 + 3 < n) ? f32_to_e4m3(vals[sg][3] * inv) : 0;
+            const uint8_t b0 = code(vals[sg][0] * inv);
+            const uint8_t b1 = (c0 + 1 < n) ? code(vals[sg][1] * inv) : 0;
+            const uint8_t b2 = (c0 + 2 < n) ? code(vals[sg][2] * inv) : 0;
+            const uint8_t b3 = (c0 + 3 < n) ? code(vals[sg][3] * inv) : 0;
             *(uint32_t*)(qr + c0) = (uint32_t)b0 | ((uint32_t)b1 << 8) |
                                     ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
         }
@@ -414,16 +419,17 @@ extern "C" int cdna_rad_gated_quant_fp8(const RadArgs* a, RadStream stream)
     const RadTensor* S   = cdna_opt(a, 2);
     const RadTensor* Out = cdna_opt(a, 3);
     if (!GU || !Q || !S) return CDNA_NO(RAD_E_INVAL);
-    if (GU->dtype != RAD_BF16 || Q->dtype != RAD_F8E4M3 || S->dtype != RAD_F32)
+    if (GU->dtype != RAD_BF16 || (Q->dtype != RAD_F8E4M3 && Q->dtype != RAD_I8) || S->dtype != RAD_F32)
         return CDNA_NO(RAD_E_DTYPE);
     if (Out && Out->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);
+    const bool qi8 = Q->dtype == RAD_I8;
 
     const char* act_s = cdna_gets(a, "act");
     int act = 0;
     if (act_s && *act_s) {
         if      (!std::strcmp(act_s, "silu"))    act = 0;
         else if (!std::strcmp(act_s, "sigmoid")) act = 1;
-        else return CDNA_NO(RAD_E_INVAL);
+        else return CDNA_NO(RAD_E_UNSUPPORTED);
     }
 
     const long long n     = cdna_geti_or(a, "n", cdna_dim(Q, (int)Q->rank - 1));
@@ -445,13 +451,16 @@ extern "C" int cdna_rad_gated_quant_fp8(const RadArgs* a, RadStream stream)
     const dim3 grid((unsigned)((ng + gpb - 1) / gpb), (unsigned)M), block(kBlock);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
-    if (act == 0) {
-        if (Out) CDNA_KLAUNCH(CDNA_KNAME((gated_quant_fp8_kernel<128, 0, true>)),  grid, block, s, (const uint16_t*)cdna_p(GU), (uint8_t*)cdna_p(Q), (float*)cdna_p(S), (uint16_t*)cdna_p(Out), (int)M, (int)n, (int)ng, gu_ld, q_ld, s_ld, o_ld);
-        else     CDNA_KLAUNCH(CDNA_KNAME((gated_quant_fp8_kernel<128, 0, false>)), grid, block, s, (const uint16_t*)cdna_p(GU), (uint8_t*)cdna_p(Q), (float*)cdna_p(S), nullptr,                (int)M, (int)n, (int)ng, gu_ld, q_ld, s_ld, o_ld);
-    } else {
-        if (Out) CDNA_KLAUNCH(CDNA_KNAME((gated_quant_fp8_kernel<128, 1, true>)),  grid, block, s, (const uint16_t*)cdna_p(GU), (uint8_t*)cdna_p(Q), (float*)cdna_p(S), (uint16_t*)cdna_p(Out), (int)M, (int)n, (int)ng, gu_ld, q_ld, s_ld, o_ld);
-        else     CDNA_KLAUNCH(CDNA_KNAME((gated_quant_fp8_kernel<128, 1, false>)), grid, block, s, (const uint16_t*)cdna_p(GU), (uint8_t*)cdna_p(Q), (float*)cdna_p(S), nullptr,                (int)M, (int)n, (int)ng, gu_ld, q_ld, s_ld, o_ld);
-    }
+#define GQ_LAUNCH(ACTV, OUTV, I8V)                                                                \
+    CDNA_KLAUNCH(CDNA_KNAME((gated_quant_fp8_kernel<128, ACTV, OUTV, I8V>)), grid, block, s,       \
+                 (const uint16_t*)cdna_p(GU), (uint8_t*)cdna_p(Q), (float*)cdna_p(S),               \
+                 OUTV ? (uint16_t*)cdna_p(Out) : nullptr, (int)M, (int)n, (int)ng, gu_ld, q_ld,    \
+                 s_ld, o_ld)
+#define GQ_I8(ACTV, OUTV) do { if (qi8) GQ_LAUNCH(ACTV, OUTV, true); else GQ_LAUNCH(ACTV, OUTV, false); } while (0)
+    if (act == 0) { if (Out) GQ_I8(0, true); else GQ_I8(0, false); }
+    else          { if (Out) GQ_I8(1, true); else GQ_I8(1, false); }
+#undef GQ_I8
+#undef GQ_LAUNCH
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }
 
@@ -502,12 +511,15 @@ extern "C" int cdna_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream)
         return CDNA_NO(RAD_E_DTYPE);
     if (Out && Out->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);
 
+    if (cdna_getf_or(a, "gate_cap", 0.0) != 0.0 || cdna_getf_or(a, "up_cap", 0.0) != 0.0)
+        return CDNA_NO(RAD_E_UNSUPPORTED);
+
     const char* act_s = cdna_gets(a, "act");
     int act = 0;
     if (act_s && *act_s) {
         if      (!std::strcmp(act_s, "silu"))    act = 0;
         else if (!std::strcmp(act_s, "sigmoid")) act = 1;
-        else return CDNA_NO(RAD_E_INVAL);
+        else return CDNA_NO(RAD_E_UNSUPPORTED);
     }
 
     const long long n     = cdna_geti_or(a, "n", cdna_dim(Q, (int)Q->rank - 1));

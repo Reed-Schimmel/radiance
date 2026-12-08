@@ -783,6 +783,41 @@ TEST(open_disk_handles_stale_own_pid_file_without_eexist) {
     live_store.close();
 }
 
+/* Freeing a slot between begin_save() and commit_save()/abort_save() must defer bitmap recycling
+ * until commit_save() drains or abort_save() runs, preventing slot reuse mid-build. */
+TEST(free_during_save_building_defers_recycling_until_abort_or_commit) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int64_t kSlotBytes = 4096;
+    CheckpointStore store;
+    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 1, /*staging_slots=*/2), RAD_OK);
+
+    /* Case 1: begin_save -> free -> alloc must fail -> abort_save reaps the doomed slot. */
+    const int32_t s0 = store.alloc();
+    REQUIRE_EQ(s0, 0);
+    CheckpointStore::SaveHandle sh;
+    REQUIRE_EQ(store.begin_save(s0, &sh), RAD_OK);
+    store.free(s0);
+    CHECK_EQ(store.used_slots(), 1ll);
+    CHECK_EQ(store.alloc(), -1);
+    store.abort_save(sh);
+    CHECK_EQ(store.used_slots(), 0ll);
+
+    /* Case 2: begin_save -> free -> alloc must fail -> commit_save skips I/O and reaps on drain. */
+    const int32_t s1 = store.alloc();
+    REQUIRE_EQ(s1, 0);
+    REQUIRE_EQ(store.begin_save(s1, &sh), RAD_OK);
+    store.free(s1);
+    CHECK_EQ(store.alloc(), -1);
+    store.commit_save(sh);
+    store.drain();
+    CHECK_EQ(store.used_slots(), 0ll);
+    CHECK_EQ(store.disk_writes(), 0ull);
+
+    store.close();
+}
+
 }  /* namespace */
 
 RAD_TEST_MAIN()

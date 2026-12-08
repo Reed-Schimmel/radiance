@@ -271,8 +271,8 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
     /* Function tools, and the function tools a namespace groups (Codex sends every MCP server's
      * tools that way), flattened to "<namespace>__<name>": the chat path has one flat list, and
      * the reply's function_call items report the two apart again (OaiRequest::tool_namespace).
-     * Built-in tools (web search, file search, computer use) and freeform custom tools have no
-     * chat-completions counterpart and are left out. */
+     * Unsupported tool types (such as tool_search, web_search, or freeform custom tools) are
+     * refused with 400 instead of dropped silently, matching the Messages API. */
     json echo_tools = json::array();
     auto tit = b.find("tools");
     if (tit != b.end() && tit->is_array()) {
@@ -311,11 +311,13 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                     return RAD_E_INVAL;
                 }
                 for (const json& f : *inner) {
-                    if (str_or(f, "type") != "function") {
-                        RAD_DEBUG("responses: tool of type \"%s\" in namespace \"%s\" left out: "
-                                  "no chat equivalent", str_or(f, "type", "?").c_str(),
-                                  space.c_str());
-                        continue;
+                    const std::string ftype = str_or(f, "type");
+                    if (ftype != "function") {
+                        *err = err_unsupported("tools[].tools", "tool of type \"" +
+                                               (ftype.empty() ? std::string("?") : ftype) +
+                                               "\" in namespace \"" + space +
+                                               "\" is not served; send function tools");
+                        return RAD_E_UNSUPPORTED;
                     }
                     RAD_TRY(add(f, space));
                 }
@@ -323,9 +325,10 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 continue;
             }
             if (type != "function") {
-                RAD_DEBUG("responses: tool of type \"%s\" left out: no chat equivalent",
-                          str_or(t, "type", "?").c_str());
-                continue;
+                *err = err_unsupported("tools", "tool of type \"" +
+                                       (type.empty() ? std::string("?") : type) +
+                                       "\" is not served; send function tools");
+                return RAD_E_UNSUPPORTED;
             }
             RAD_TRY(add(t, ""));
             echo_tools.push_back(t);

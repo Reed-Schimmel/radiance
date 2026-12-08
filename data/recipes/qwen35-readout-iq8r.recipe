@@ -1,0 +1,18 @@
+# qwen35-readout-iq8r.recipe -- a 255-code decision readout model (GLiDE, PKU-KCL-Meteor, Adjudex,
+# pplx-decider; arch/readout_w8a8) over a Qwen3.5 / 3.8 trunk in IQ8R, by round to nearest.
+#
+#   rad-convert <release directory> -o model-iq8r.rad --arch readout --set decision.type=readout \
+#       --recipe data/recipes/qwen35-readout-iq8r.recipe \
+#       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128
+#
+# The trunk's formats are q38-27b-iq8r.recipe's: every linear int8 codes in the 128-wide Hadamard
+# domain with a u8 scale per [1 x 256] under a bf16 scale per row. There is no lm_head; the readout
+# (255 x hidden), the embedding, the norms and the short convolution stay bf16.
+blk.*.attn_qg.weight                 rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_gate_up.weight             rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down.weight                rtn   codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search

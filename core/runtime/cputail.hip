@@ -43,20 +43,22 @@ __device__ bool ct_in_pool(uint64_t p, const rad::CtPools& pl) {
 __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
     rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
-    int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, rad::CtCtl* ctl,
-    int layer, int wq0, int wq1, int wmax) {
+    int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
+    rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax) {
     __shared__ int s_sorted[rad::kCtMaxSlots];
     __shared__ int s_w[33];
-    __shared__ int s_ok, s_dead;
+    __shared__ int s_ok, s_skip;
     const int tid = threadIdx.x;
-    /* A merge timed out earlier: the tail is off, every expert stays on the card. */
+    /* Skip offloading if the tail is dead or a prior timed-out mailbox is still in flight on the
+     * CPU workers; never overwrite `box` until `*done == ctl->ctr` is observed with acquire. */
     if (tid == 0) {
-        s_dead = __hip_atomic_load(&ctl->dead, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0;
         ctl->layer = layer;
-        if (s_dead) ctl->n_list = 0;
+        const int skip = !rad::ct_ctl_try_claim_box(ctl, done);
+        s_skip = skip;
+        if (skip) ctl->n_list = 0;
     }
     __syncthreads();
-    if (s_dead) return;
+    if (s_skip) return;
     for (int i = tid; i < T; i += blockDim.x) s_sorted[i] = sorted[i];
     if (tid == 0) s_ok = map != nullptr && eoff[ne] == T;
     int c0 = 0, cnt = 0, host = 0;
@@ -122,10 +124,10 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
     __threadfence_system();
     __syncthreads();
     if (tid == 0 && nj > 0) {
-        const uint32_t s = ctl->ctr + 1;
+        const uint32_t s = rad::ct_ctl_next_seq(ctl->ctr);
         ctl->ctr = s;
-        __threadfence_system();
-        __hip_atomic_store((uint32_t*)&box->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(&ctl->in_flight, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&box->seq, s, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -271,18 +273,22 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
                 if (t1 - t0 > limit) { ok = 0; break; }
                 __builtin_amdgcn_s_sleep(8);
             }
-            if (!ok) {
+            if (ok) {
+                __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                /* Leave `ctl->in_flight = 1` so subsequent `ct_post_k` calls skip offloading until
+                 * late CPU workers finish this mailbox and publish `*done == want`. */
                 const unsigned long long t = ++ctl->st.timeouts;
                 __hip_atomic_store(&host_st->err_layer, ctl->layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 __hip_atomic_store(&host_st->fallback_jobs, (uint32_t)box->n_jobs, __ATOMIC_RELAXED,
                                    __HIP_MEMORY_SCOPE_SYSTEM);
                 __hip_atomic_store(&host_st->wait_ticks, (unsigned long long)(t1 - t0), __ATOMIC_RELAXED,
                                    __HIP_MEMORY_SCOPE_SYSTEM);
-                if (t >= (unsigned long long)max_timeouts) {
-                    ctl->dead = 1;
-                    __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                }
                 __hip_atomic_store(&host_st->timeouts, t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                if (t >= (unsigned long long)max_timeouts) {
+                    __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
             }
             __hip_atomic_store(&ctl->verdict_ok, (uint32_t)ok, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __hip_atomic_store(&ctl->verdict_seq, want, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -359,17 +365,25 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
 
 }  // namespace
 
+extern "C" int rad_ct_wall_clock_khz(int device) {
+    int khz = 0;
+    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device) == hipSuccess &&
+        khz > 0)
+        return khz;
+    return 100000;
+}
+
 extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne, void* const* map,
                                   rad::CtPools pools, const int8_t* aq, const float* as, int rows,
                                   int n_embd, int n_as, int top_k, int cap, int check,
-                                  rad::CtBox* box, rad::CtCtl* ctl, int layer, int wq0, int wq1,
-                                  int wmax, void* stream) {
+                                  rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
+                                  int wq0, int wq1, int wmax, void* stream) {
     if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
     hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
-                       ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, ctl, layer,
-                       wq0, wq1, wmax);
+                       ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
+                       layer, wq0, wq1, wmax);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

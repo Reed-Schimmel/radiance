@@ -9,6 +9,8 @@
 #include "rad_plugin.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__GNUC__)
@@ -19,7 +21,7 @@
 
 static inline int cdna_no(int code, const char* fn, int line)
 {
-    (void)fn; (void)line;
+    if (getenv("CDNA_NO_TRACE")) fprintf(stderr, "cdna_no %d at %s:%d\n", code, fn, line);
     return code;
 }
 #define CDNA_NO(code) cdna_no((code), __func__, __LINE__)

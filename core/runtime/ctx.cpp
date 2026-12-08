@@ -83,6 +83,7 @@ void Ctx::shutdown() {
      * destination of unwaited copies (spec §5.5) and the arena holds every kernel's operands. */
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
+    kvstage_shutdown(this);
 
     for (PassTape& t : tapes_) tape_drop(t);
     tapes_.clear();
@@ -1030,11 +1031,11 @@ int Ctx::lane_join(int from, int to) {
  * field added to RadBatch changes its size: decide whether the key must read it, then update the
  * size here. The ABI-35 host mirrors are used by issue-time split selection; unsupported dynamic
  * geometries fail closed via the pass-key contract, while Qwen keys its full-group maximum in the
- * architecture callback. `agen_b`, `vgen_b` and `sgen_b` are set only on generator passes, which are
- * never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
+ * architecture callback. `agen_b`, `vgen_b`, `sgen_b` and `filt_b` are set only on generator
+ * passes, which are never recorded (below). `ckpt_cut` and `ckpt_cu`: a pass carrying them is never recorded.
  * `vl_mask`: an image span is never recorded.
  */
-static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 544,
+static_assert(sizeof(void*) != 8 || sizeof(RadBatch) == 552,
               "RadBatch changed: check that Ctx::pass_key reads every new field a pass depends on");
 static_assert(sizeof(void*) != 8 || sizeof(RadKVGroupBatch) == 88,
               "RadKVGroupBatch changed: check that Ctx::pass_key reads every new field");
@@ -1632,10 +1633,11 @@ int Ctx::run_step(const RadBatch* b) {
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
 
-    /* Join lane 1 back into lane 0 before the step ends only when lane 1 has unjoined work:
-     * skips 2 cross-queue barriers on every single-lane pass (e.g. prefill). */
+    /* Join lane 1 back into lane 0 before the step ends when lane 1 has unjoined work or when the
+     * pass errored mid-way (e.g. a recorded play_pass() failing before setting lane1_used_), so
+     * lane 1 never outlives staged weights or step teardown. */
     lane_ = 0;
-    if (lane1_pending_ || lane1_used_) {
+    if (lane1_pending_ || lane1_used_ || (lane1_ && step_status_ < 0)) {
         const int lj = lane_join(1, 0);   /* no-op when lane 1 is unbuilt */
         if (lj < 0 && step_status_ >= 0) step_status_ = lj;
     }

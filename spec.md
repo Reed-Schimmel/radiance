@@ -98,7 +98,8 @@ weight it touches, and the order. The rest of this document relies on that.
 
 Three kinds, loaded from `$RADIANCE_HOME`: kernels (§2.1), architectures (§2.4) and quantisers
 (§4.5). All are C ABI only: C++ across an `.so` boundary invites mismatches that surface as
-corruption far from their cause, and this boundary is where users substitute their own builds.
+corruption far from their cause, and this boundary is where users substitute their own builds. Any
+kind may declare options an operator sets in `radiance.yaml` (§2.5).
 
 Every plugin exports version, layout-fingerprint and metadata symbols and is refused on mismatch:
 
@@ -385,6 +386,44 @@ divided, §9); the deployment's bounds `max_tok`, `max_seqs`, `max_ctx`, `max_sp
 tensor-parallel wire choice `tp_wire_lossy` and its `tp_wire_min_bytes` cutover (§9); `kv_dtype`
 (`RAD_BF16`, `RAD_I8`, `RAD_F8E4M3`, `RAD_I4R`, `RAD_I6R`); `shape_probe` (§3.1); and
 `is_draft` / `scope`, which say whether this builder scope is the model, a drafter or an encoder.
+
+### 2.5 Plugin options
+
+A plugin of any kind may declare the settings an operator can give it. A setting is not a flag and
+not an environment variable: it is `plugin-options:` in `radiance.yaml`, at the top level
+(server-wide) and inside a `models:` entry, keyed by `RadPluginInfo::name`. Options that change what
+a model computes belong here for the reason `kv_dtype` is a field of `RadBuildCtx` and not a
+variable: a model has one visible answer, in the file.
+
+```c
+const RadOptionSpec* rad_plugin_option_at(int i);    /* both optional; a plugin exports both or neither */
+int                  rad_plugin_option_count(void);
+```
+
+`RadOptionSpec` is `{ key, type, deflt, values, n_values, help }`: `type` is `RAD_OPT_BOOL`, `_INT`,
+`_FLOAT`, `_ENUM` (with `values`) or `_STRING`, and `deflt` is the value as the file would write it.
+The loader copies the table and refuses the plugin by name if it is unusable (a key that is not
+lower-case letters, digits and `-`, a repeated key, an enum with no values, a default that is not a
+value of its own option). A plugin without the exports declares none, and a file that configures it
+is refused. The exports are optional and so no change of shape in themselves; the ABI version moved
+(49) with the structs they use (`RadOptionSpec`, `RadModelMeta::options`).
+
+The core resolves every declared option to the model's value, else the server-wide one, else
+`deflt`, and checks the file against the declarations at `--check`, before the server starts, on
+reload and when an engine starts (an unknown plugin, key or bad value is an error naming the file
+and line). It delivers the result per model, since one process holds one copy of each plugin and
+may serve models configured differently:
+
+- an architecture plugin reads its options from `RadModelMeta::options` (typed `RadParam`s with
+  plain keys) in every hook that takes the meta;
+- a kernel plugin's `init` receives them beside the frozen geometry as `option.<key>` parameters
+  (`RAD_OPTION_PARAM_PREFIX`), once per resolved instance; and
+- a tool that serves no model delivers every plugin its defaults.
+- a quantiser plugin may declare options (listed and validated), but none is delivered to it yet.
+
+Every declared option is delivered, so a plugin does not repeat its defaults in code. A plugin that
+wants an automatic default declares an enum with `auto` and decides what it means at declare or
+init. The options of any one plugin are not visible to another.
 
 ---
 

@@ -14,6 +14,7 @@ namespace rad {
 namespace {
 /* The layer staged most recently on this rank thread; reset at every pass. */
 thread_local int g_last_layer = -1;
+thread_local uint64_t g_pass_id = 0;
 /* What the pass staged, reported at the next pass's start. */
 struct PassStage {
     uint64_t layers = 0, bytes = 0;
@@ -51,10 +52,12 @@ static void kvstage_begin_pass() {
     report_pass();
     g_last_layer = -1;
     g_pass = PassStage();
+    ++g_pass_id;
 }
 
 void kvstream_enter(Ctx* c, const RadBatch* b) {
     kvstage_begin_pass();
+    if (c) stage_pipe_drain(c);
     if (!c || !b) return;
     g_pass.tokens = b->n_tok;
     g_pass.ctx    = b->max_ctx_len;
@@ -244,9 +247,28 @@ struct StagePipe {
     int      group = -1;
     void*    mark = nullptr;
     int64_t  bytes = 0;        /* what that list was told to move, for the pass's counter */
+    Ctx*     ctx = nullptr;
+    uint64_t pass_id = 0;
+
+    void clear() {
+        inflight = -1;
+        group    = -1;
+        bytes    = 0;
+        ctx      = nullptr;
+        pass_id  = 0;
+        mark     = nullptr;
+    }
+
     ~StagePipe() {
-        if (mark) rad_ride_release(mark, nullptr, 0);
-        if (done) rad_event_destroy(done);
+        if (mark) {
+            rad_ride_release(mark, nullptr, 0);
+            mark = nullptr;
+        }
+        if (done) {
+            rad_event_destroy(done);
+            done = nullptr;
+        }
+        clear();
     }
 };
 thread_local StagePipe g_pipe;
@@ -260,12 +282,9 @@ thread_local bool g_warned_ride = false;
  * refill the map reset causes, and `res` would call another layer's bytes resident. */
 static void stage_pipe_drain(Ctx* c) {
     if (g_pipe.inflight < 0) return;
-    (void)rad_event_wait(c->stream(), g_pipe.done);
-    g_pipe.inflight = -1;
-    g_pipe.group    = -1;
-    g_pipe.bytes    = 0;
-    rad_ride_release(g_pipe.mark, nullptr, 0);
-    g_pipe.mark = nullptr;
+    if (c && c->stream() && g_pipe.done) (void)rad_event_wait(c->stream(), g_pipe.done);
+    if (g_pipe.mark) rad_ride_release(g_pipe.mark, nullptr, 0);
+    g_pipe.clear();
 }
 
 /* Arm the completion word in stream order and hand the list over. The arm (a 1 written by the
@@ -278,16 +297,22 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
     arm.n = 1;
     arm.dst[0] = (void**)(void*)word;
     arm.val[0] = (void*)(uintptr_t)1;
-    if (wtab_patch(arm, c->stream()) < 0) return false;
+    /* The word reads pending from rad_event_dma on: a list that will not write its 0 leaves it
+     * completed in stream order instead, or it would stay out of the signal pool for good. */
+    auto abandon = [&] { (void)rad_event_dma_complete(g_pipe.done, c->stream()); return false; };
+    if (wtab_patch(arm, c->stream()) < 0) return abandon();
     /* No yield: the compute stream waits on this copy, so yielding the link to a hold whose release
      * is behind that wait would deadlock (docs/KV-STREAMING.md §6.1). */
     if (rad_xp_list(c->device(), mark, (int)s.len.size(), s.src.data(), s.dst.data(), s.len.data(),
                     word, 0, RAD_XP_NO_YIELD) != RAD_OK)
-        return false;
+        fatal("kv streaming: the DMA queue failed a list part way (%s); exiting for restart",
+              rad_dev_last_error());
     g_pipe.inflight = layer;
-    g_pipe.group = group;
-    g_pipe.mark = mark;
-    g_pipe.bytes = s.bytes;
+    g_pipe.group    = group;
+    g_pipe.mark     = mark;
+    g_pipe.bytes    = s.bytes;
+    g_pipe.ctx      = c;
+    g_pipe.pass_id  = g_pass_id;
     if (trace_stage())
         RAD_INFO("kv streaming: handed over layer %d (%lld bytes), behind %lld", layer,
                  (long long)s.bytes, (long long)rad_xp_behind(c->device()));
@@ -361,27 +386,26 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
     if (!after) {
         /* Make `layer`'s row whole. A pipelined list was handed over at the layer before; its
          * wait is a barrier on the compute stream. */
-        if (g_pipe.inflight >= 0 && (g_pipe.inflight != layer || g_pipe.group != group)) {
+        if (g_pipe.inflight >= 0 &&
+            (g_pipe.inflight != layer || g_pipe.group != group ||
+             g_pipe.ctx != c || g_pipe.pass_id != g_pass_id)) {
             /* A list for a layer this pass does not read (one an earlier pass started): it must
              * land before anything rewrites the buffer. */
-            (void)rad_event_wait(c->stream(), g_pipe.done);
-            g_pipe.inflight = -1;
-            g_pipe.bytes = 0;
-            rad_ride_release(g_pipe.mark, nullptr, 0);
-            g_pipe.mark = nullptr;
+            stage_pipe_drain(c);
         }
-        if (g_pipe.inflight == layer && g_pipe.group == group) {
+        if (g_pipe.inflight == layer && g_pipe.group == group &&
+            g_pipe.ctx == c && g_pipe.pass_id == g_pass_id) {
             if (rad_event_wait(c->stream(), g_pipe.done) < 0) {
+                if (g_pipe.mark) rad_ride_release(g_pipe.mark, nullptr, 0);
+                g_pipe.clear();
                 rad_step_fail(c, "kv streaming: the compute stream could not wait for the stage copy "
                                  "the DMA engine is filling; the layer's attention would read the "
                                  "previous layer's bytes");
                 return 1;
             }
             const int64_t moved = g_pipe.bytes;
-            g_pipe.inflight = -1;
-            g_pipe.bytes = 0;
-            rad_ride_release(g_pipe.mark, nullptr, 0);
-            g_pipe.mark = nullptr;
+            if (g_pipe.mark) rad_ride_release(g_pipe.mark, nullptr, 0);
+            g_pipe.clear();
             count_stage(c, layer, moved);
             return 1;
         }
@@ -398,12 +422,16 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
             if (g_pipe.done && rad_ride(c->stream(), &mark) == RAD_OK) {
                 if (arm_and_submit(c, group, layer, s, mark)) {
                     const bool ok = rad_event_wait(c->stream(), g_pipe.done) >= 0;
-                    g_pipe.inflight = -1;
-                    rad_ride_release(mark, nullptr, 0);
+                    if (g_pipe.mark) rad_ride_release(g_pipe.mark, nullptr, 0);
+                    g_pipe.clear();
                     if (ok) {
                         count_stage(c, layer, s.bytes);
                         return 1;
                     }
+                    rad_step_fail(c, "kv streaming: the compute stream could not wait for the stage copy "
+                                     "the DMA engine is filling; the layer's attention would read the "
+                                     "previous layer's bytes");
+                    return 1;
                 } else {
                     rad_ride_release(mark, nullptr, 0);
                 }
@@ -443,6 +471,16 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         return 0;
     }
     return 0;
+}
+
+void kvstage_shutdown(Ctx* c) {
+    if (!c) return;
+    if (g_pipe.inflight >= 0 && (!g_pipe.ctx || g_pipe.ctx == c))
+        stage_pipe_drain(c);
+    if (g_pipe.done && (!g_pipe.ctx || g_pipe.ctx == c)) {
+        rad_event_destroy(g_pipe.done);
+        g_pipe.done = nullptr;
+    }
 }
 
 }  /* namespace rad */

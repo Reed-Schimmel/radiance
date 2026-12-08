@@ -4,6 +4,10 @@
 // number of other instantiations in the module differs.
 #include <hip/hip_runtime.h>
 
+#ifndef NK
+#define NK 2
+#endif
+
 template <int I>
 __global__ void k(float* p) { if (threadIdx.x == 0) p[blockIdx.x] = (float)I; }
 

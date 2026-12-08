@@ -5,7 +5,7 @@
  * any container regardless of what is installed.
  *
  * `--plugins` instead loads the plugins from $RADIANCE_HOME as the engine does and prints each as
- * it registered, with the file it came from.
+ * it registered, with the file it came from and the options it declares.
  */
 #include "iface.h"
 #include "format/encoding.h"
@@ -42,7 +42,8 @@ void usage() {
         "      --planes GLOB  print the planes of every weight whose name the glob matches, one\n"
         "                     `offset bytes name` a line, and stop\n"
         "      --plugins      print every plugin the $RADIANCE_HOME search path offers, as the\n"
-        "                     engine loads it, and stop\n"
+        "                     engine loads it, with the options radiance.yaml may set on it\n"
+        "                     (plugin-options:) and their defaults, and stop\n"
         "      --home DIRS    the search path for --plugins (default $RADIANCE_HOME)\n"
         "  -h, --help\n");
 }
@@ -411,6 +412,11 @@ int print_plugins(const std::string& home) {
         }
         std::printf("  %2d %-16s %-8s %s\n     %s\n", p.order, p.name.c_str(), p.version.c_str(),
                     what.c_str(), p.path.c_str());
+        /* What radiance.yaml may set on it: `plugin-options: { <plugin>: { <key>: <value> } }`. */
+        for (const OptionSpec& o : p.options)
+            std::printf("     option %-18s %-6s %-24s default %-8s %s\n", o.key.c_str(),
+                        option_type_name(o.type), option_domain(o).c_str(), o.deflt.c_str(),
+                        o.help.c_str());
     }
     return 0;
 }

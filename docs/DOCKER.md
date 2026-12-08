@@ -142,8 +142,9 @@ image's `GPU_TARGETS` are what its bundled kernel libraries (`libr4d`, `libhalo`
 
 ## Compose
 
-`deploy/compose/` has three compose files — `tp1.yaml` for one card (`RADIANCE_GPU` names it),
-`tp2.yaml` for two, and `tp4.yaml` for four — each paired with a `.radiance.yaml` file beside it
+`deploy/compose/` has four compose files — `tp1.yaml` for one card (`RADIANCE_GPU` names it),
+`tp2.yaml` for two, `tp4.yaml` for four, and `unified-128.yaml` for 128 GiB unified-memory Strix
+Halo systems — each paired with a `.radiance.yaml` file beside it
 (and a tailored `seccomp-radiance.json` profile). Each runs one container behind one port and
 brings a model onto the cards when a request names it, parking or unloading others to make room
 ([`docs/MULTIMODEL.md`](MULTIMODEL.md));

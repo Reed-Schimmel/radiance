@@ -81,6 +81,7 @@ struct AttnQ {
     rad_op     op_rope = 0, op_qlift = 0, op_attn = 0, op_kv_store = 0;
     rad_op     op_ar = 0, op_add = 0;
     bool       ar_out = false;
+    int        ar_out_take = kArOutNorm;
     bool       split_qkv = false;
     bool       head_norms = false;
     rad_weight w_q_norm = 0, w_k_norm = 0;
@@ -100,6 +101,7 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
                             bool fold, bool add_out, int ar_in, bool ar_out_) {
     g = geom; w = wire; layer = l;
     ar_out = ar_out_; kv = group; n_rot = rotary_dim;
+    if (!w.h.cq() && !w.h.cs() && ar_out && ar_out_take == kArOutNorm) ar_out_take = kArOutExact;
 
     const int64_t q_dim  = g.q_dim();
     const int64_t kv_dim = g.kv_dim();
@@ -377,7 +379,7 @@ inline void AttnQ::step(RadCtx* c, const RadBatch* batch) const {
     o.step(c, w.attn, w.h.x, T);
     if (op_o_bias)
         RAD_ISSUE_N(c, op_o_bias, T, brows(w.h.x, T), RAD_W(w_o_bias), brows(w.h.x, T));
-    if (op_ar && !(ar_out && ar_fused_ok(g, T)))
+    if (op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
 }

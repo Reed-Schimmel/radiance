@@ -93,3 +93,20 @@ endforeach()
 # An architecture that declares a norm, a projection and an add from a synthetic container, so
 # tests/kbench_mutant_test.cpp can record a fixture on the host with libref alone.
 rad_add_plugin(radtest_kbarch testarch/kbench SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/kbarch.cc)
+
+# Plugins that declare options (rad_abi.h, "plugin options"), for tests/plugin_options_test.cpp. Their
+# own directories keep testkernels/ and testarch/ as plugin_test counts them. optplugin.cc is one
+# source: OPT_KERNEL declares an option of every type and records what its init is handed,
+# OPT_NOOPEN is the same library refusing to open (a scan reads it, a load refuses it), OPT_ARCH
+# records the RadModelMeta::options its probe is handed, and OPT_BAD=n are the declarations the
+# loader refuses, loaded by path.
+rad_add_plugin(radtest_opts testkernels/opts SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/optplugin.cc)
+target_compile_definitions(radtest_opts PRIVATE OPT_KERNEL=1)
+rad_add_plugin(radtest_opts_noopen testkernels/opts-noopen SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/optplugin.cc)
+target_compile_definitions(radtest_opts_noopen PRIVATE OPT_NOOPEN=1)
+rad_add_plugin(radtest_opts_arch testarch/opts SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/optplugin.cc)
+target_compile_definitions(radtest_opts_arch PRIVATE OPT_ARCH=1)
+foreach(n 1 2 3 4)
+  rad_add_plugin(radtest_badopt_${n} testkernels/bad-opts SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/optplugin.cc)
+  target_compile_definitions(radtest_badopt_${n} PRIVATE OPT_BAD=${n})
+endforeach()

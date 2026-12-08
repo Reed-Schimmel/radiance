@@ -142,6 +142,7 @@ public:
     int         declare_audio_generator(const RadAudioGenDecl* d);
     int         declare_video_generator(const RadVideoGenDecl* d);
     int         declare_shape_generator(const RadShapeGenDecl* d);
+    int         declare_image_filter(const RadImageFilterDecl* d);
     void        note_v       (const char* f, va_list ap);
 
     /* An op's buffer operands (rad_op_reads/rad_op_writes in rad_builder.h), which give the

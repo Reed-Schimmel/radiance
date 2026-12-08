@@ -123,6 +123,11 @@ struct Server::VideoJob {
 
 namespace {
 
+/* The frames a clip of `chunks` chunks holds: the length check and the card count the same way. */
+int64_t frame_count(const VideoGenInfo& info, int64_t chunks) {
+    return chunks * info.frames_per_chunk + info.frames_tail;
+}
+
 /* The largest picture `input_reference` may decode to, which bounds the memory a request can make
  * the server allocate before the resize. */
 constexpr int64_t kMaxRefPixels = (int64_t)1 << 26;
@@ -258,10 +263,18 @@ int validate_refs(std::vector<gen::VideoRefMedia>& refs, const VideoGenInfo& inf
 }  /* namespace */
 
 /* A video model's capabilities on /v1/models and /server_info: the counts validate_refs applies,
- * whether it takes a song guide, the samplers and the model's shifts. */
+ * its frame limits and cadence, image and keyframe inputs, whether it takes a song guide, the
+ * samplers and the shifts. */
 void Server::video_caps(json& caps, const IVideoGen* gen) {
     const VideoGenInfo& info = gen->info();
+    caps["video_min_frames"]     = frame_count(info, info.min_chunks);
+    caps["video_max_frames"]     = frame_count(info, info.max_chunks);
+    caps["video_frame_step"]     = info.frames_per_chunk;
+    caps["video_fps_num"]        = info.fps_num;
+    caps["video_fps_den"]        = info.fps_den;
     caps["video_max_text"]       = info.max_text;
+    caps["video_image_cond"]     = info.image_cond;
+    caps["video_keyframes"]      = info.max_enc_side > 0;
     caps["video_max_ref_images"] = std::min(kMaxRefImages, (int32_t)info.max_ref_images);
     caps["video_max_ref_videos"] = std::min(kMaxRefVideos, (int32_t)info.max_ref_videos);
     caps["video_max_ref_audios"] = std::min(kMaxRefAudios, (int32_t)info.max_ref_audios);
@@ -557,8 +570,8 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
 
     /* ---- the length, in whole chunks */
     const double fps = (double)info.fps_num / (double)info.fps_den;
-    const double min_s = (double)(info.frames_per_chunk * info.min_chunks + info.frames_tail) / fps;
-    const double max_s = (double)(info.frames_per_chunk * info.max_chunks + info.frames_tail) / fps;
+    const double min_s = (double)frame_count(info, info.min_chunks) / fps;
+    const double max_s = (double)frame_count(info, info.max_chunks) / fps;
     int64_t chunks = info.default_chunks;
     const bool has_sec = has(body, "seconds"), has_dur = has(target, "duration_seconds");
     if (has_sec && has_dur)
@@ -585,7 +598,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
     }
     /* The length the job reports until the model has chosen one. */
     const int64_t frames =
-        info.frames_per_chunk * (chunks > 0 ? chunks : info.default_chunks) + info.frames_tail;
+        frame_count(info, chunks > 0 ? chunks : info.default_chunks);
     /* The song guide's first frame, a negative one counted from the end, as ComfyUI's frame_idx. */
     if (!guides.empty() && has(body, "guide_frame")) {
         double v = 0;
