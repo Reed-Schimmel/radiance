@@ -840,6 +840,7 @@ void attn_reduce(const Args A, long long nrows)
     const long long total = nrows * A.n_head;
     if (idx >= total) return;
     const long long row = idx / A.n_head, h = idx - row * A.n_head;
+    if (A.cu && row >= ld_ix(A.cu, (size_t)A.n_seq)) return;
     const int s = seq_of_row(A, (int)row);            /* row / q_len with a null descriptor */
     const long long ctx = ld_ix(A.su, (size_t)s);
     const int jend_all = (int)(ctx < A.jcap ? ctx : A.jcap);

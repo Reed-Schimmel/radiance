@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h128_gqa1.hip by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. */
 /* halo_attn_paged_h128_gqa1.hip -- head_dim 128 with ONE query head per KV head: plain MHA.
  *
  * Everything else in this library pages attention through a grouped ratio (2, 4, 6, 8 or 12

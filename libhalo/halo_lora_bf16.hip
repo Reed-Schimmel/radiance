@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_lora_bf16.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 /* halo_lora_bf16.hip -- runtime LoRA's two halves, lora_shrink and lora_expand, per-row slot.
  *
  *     lora_shrink   t[m, j]  = sum_k x(m, k) * A[s, j, k]                    s = slot[m]

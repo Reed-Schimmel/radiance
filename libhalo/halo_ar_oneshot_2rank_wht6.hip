@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_ar_oneshot_2rank_wht6.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_ar_oneshot_2rank_wht6.hip: translation unit for halo_ar_oneshot_2rank_wht6, the all-reduce whose wire
 // payload is Walsh-Hadamard rotated and quantised to 6 bits. Device code and launcher live in
 // halo_ar_oneshot_2rank_wht6.h so they also compile standalone without r4d; this file exports them

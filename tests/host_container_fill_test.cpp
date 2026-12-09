@@ -12,7 +12,7 @@ int copy_async(void* dst,const void* src,int64_t bytes,RadStream stream) { ++cop
 #define rad_dev_alloc device_alloc
 #define rad_memcpy_async copy_async
 #define RAD_LOADER_INTERNALS_TEST 1
-#include "../core/engine_bringup.cpp"
+#include "../core/engine_load.cpp"
 #undef RAD_LOADER_INTERNALS_TEST
 #undef rad_stream_create
 #undef rad_dev_alloc

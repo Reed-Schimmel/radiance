@@ -14,10 +14,10 @@ build/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 3 \
 
 The [IQR-V4 recipe](../data/recipes/qwen4-35b-a3b-iqr-v4.recipe) uses four-bit trellis codes for routed gate/up projections and the W4NL codebook for their down projections. The MTP layer is block 40. The HC up projection uses 64-column groups, and the PLE table uses the scalar from Qwen’s [35B FP8 release](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/7e689cc8aa1658cac9c3186dacd502852f312385).
 
-Collect BF16-domain Grams from the same checkpoint. The [calibration script](../scripts/qwen4_35b_calibrate.py) uses the eager Transformers model, observes both expert projections and replays the checkpoint’s MTP block with the next token supplied by the corpus. It checks the number of captured routed rows in each layer. It accepts a chat Parquet file with a `messages` column, such as [HuggingFaceH4/no_robots](https://huggingface.co/datasets/HuggingFaceH4/no_robots/tree/e6f9a4ac5c37faeb744ba9ecf0473184d7f8105b). Run it with PyTorch, transformers 5.26.0, safetensors and pyarrow. Choose a fresh result directory.
+Collect BF16-domain Grams from the same checkpoint. The [calibration script](../scripts/experiments/qwen4_35b_calibrate.py) uses the eager Transformers model, observes both expert projections and replays the checkpoint’s MTP block with the next token supplied by the corpus. It checks the number of captured routed rows in each layer. It accepts a chat Parquet file with a `messages` column, such as [HuggingFaceH4/no_robots](https://huggingface.co/datasets/HuggingFaceH4/no_robots/tree/e6f9a4ac5c37faeb744ba9ecf0473184d7f8105b). Run it with PyTorch, transformers 5.26.0, safetensors and pyarrow. Choose a fresh result directory.
 
 ```sh
-python scripts/qwen4_35b_calibrate.py "$CHECKPOINT" "$CHAT_PARQUET" "$RESULTS" \
+python scripts/experiments/qwen4_35b_calibrate.py "$CHECKPOINT" "$CHAT_PARQUET" "$RESULTS" \
     --sequences 32 --length 256 --batch-size 2 --threads 16
 ```
 

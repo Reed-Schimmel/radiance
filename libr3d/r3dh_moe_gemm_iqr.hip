@@ -1,11 +1,3 @@
-/* Ported from libhalo/halo_moe_iqr.hip (lines 1-791, the whole file), verbatim but for the halo_ -> r3dh_ rename and the dropped halo.h include. */
-/* Derived from libr4d/r4d_moe_iqr.hip by the libhalo rename transform (2026-11-17), then ported
- * to gfx1151; see libhalo/README.md. The run walk, the dot path (no matrix instruction) and the
- * launcher are libr4d's; the tile path's unit goes through gfx11's fragments (r3dh_wmma.h): each
- * decoded 128-K unit is written row by row into the wave's LDS tile and read back as eight A
- * fragments, a lane's sixteen consecutive k of row lane & 15; a token's B fragment is its sixteen
- * consecutive activation bytes; accumulator slot t is weight row 2t + (lane >> 4) of token
- * lane & 15. */
 // moe_gemm_q over routed experts stored as IQR weights (r4d_iqr.h): every expert's codes in VRAM at
 // their own width, decoded where they are read.
 //

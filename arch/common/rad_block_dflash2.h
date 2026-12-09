@@ -202,7 +202,7 @@ struct Dflash2 {
         /* K and V are separate buffers because of the per-head k norm: `rmsnorm` takes one row
          * pitch, and K heads inside a fused [K|V] row are head_dim apart within a token but
          * 2*kv_dim apart between tokens. libr4d refuses such an operand (libr4d/r4d_model.cpp,
-         * rows_pitch). Same reason as in rad_block_attn_gated.h. */
+         * rows_pitch). Same reason as in rad_block_attn_gated_q.h. */
         rad_buf ck   = 0;   /* [max_tok, kv_dim]           ONE layer's K, reused across layers */
         rad_buf cv   = 0;   /* [max_tok, kv_dim]           ONE layer's V, reused across layers */
         /* the query pass */
@@ -1536,6 +1536,7 @@ struct Dflash2MetaOpts {
     rad_weight  head_w       = 0;        /* non-zero enables logit_rerank probe on output.weight */
     bool        rerank_bf16  = false;    /* also allow RAD_BF16 output.weight for logit_rerank */
     bool        kv_repl_ok   = false;
+    bool        repl_layers  = false;    /* replicate drafter layers + KV across TP ranks */
     bool        check_embd   = false;    /* verify draft.hidden_size == target.n_embd */
     bool        speculators  = false;    /* vLLM speculators key layout (draft.* before draft.dflash_config.*) */
     bool        short_block  = false;
@@ -1561,7 +1562,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
                                      rad_kvgroup* kv_out) {
     if (!b || !meta || !ctx || !df || !dw_out || !kv_out) return RAD_E_INVAL;
     Geom dg{};
-    RAD_ARCH_TRY(drafter_geom(dg, target, meta, o.tag, o.kv_repl_ok));
+    RAD_ARCH_TRY(drafter_geom(dg, target, meta, o.tag, o.kv_repl_ok, o.repl_layers));
 
     const char* lp = o.speculators ? drafter_layer_prefix(meta) : "draft.";
     char key[160];
@@ -1591,8 +1592,9 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
 
     Dflash2::Config dc{};
+    dc.repl_layers = o.repl_layers;
     dc.short_block = o.short_block ? 1 : 0;
-    dc.prefetch    = o.prefetch;
+    dc.prefetch    = ctx->weight_prefetch_off ? 0 : o.prefetch;
     dc.n_taps      = o.n_taps;
     dc.block       = ctx->max_spec + 1;
     const long long trained = o.trained_blk > 0
@@ -1667,6 +1669,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     }
 
     RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, o.base_layer, kv_out));
+    if (dc.repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, *kv_out));
 
     const int64_t qd  = dg.n_head * dg.head_dim;
     const int64_t kvd = dg.n_head_kv * dg.head_dim;

@@ -38,7 +38,7 @@ __global__ __launch_bounds__(32) void gate_up(Call call) {
     const int total = call.geometry.tokens * call.geometry.top_k;
     const int limit = first + 16 < total ? first + 16 : total;
     const int column = blockIdx.x * 16 + (lane & 15u);
-    for (int begin = first; begin < limit;) {
+    for (int begin = first < call.offsets[0] ? call.offsets[0] : first; begin < limit;) {
         int lower = 0, upper = call.geometry.experts + 1;
         while (lower < upper) {
             const int middle = (lower + upper) / 2;

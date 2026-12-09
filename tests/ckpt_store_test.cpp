@@ -27,19 +27,8 @@ namespace {
 
 using namespace rad;
 
-struct TempDir {
-    std::string path;
-    TempDir() {
-        const char* base = std::getenv("TMPDIR");
-        std::string tmpl = (base && *base) ? std::string(base) : std::string("/tmp");
-        if (!tmpl.empty() && tmpl.back() != '/') tmpl.push_back('/');
-        tmpl += "rad-ckpt-store-test-XXXXXX";
-        char* p = ::mkdtemp(tmpl.data());
-        if (p) path = p;
-    }
-    ~TempDir() {
-        if (!path.empty()) std::filesystem::remove_all(path);
-    }
+struct TempDir : radtest::TempDir {
+    TempDir() : radtest::TempDir("ckpt_store", false, true) {}
 };
 
 void fill_pattern(void* dst, size_t bytes, uint8_t seed) {

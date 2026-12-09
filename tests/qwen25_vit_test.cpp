@@ -1,7 +1,7 @@
 /* qwen25_vit_test.cpp -- declare, liveness/CHECK_LINT, windowing, and RAD_MAP_PAD tests
  * for VisionTowerQwen25 (arch/common/rad_block_vit_qwen25.h). */
 #include "arch_fakes.h"
-#include "../arch/common/rad_block_vit_qwen25.h"
+#include "../arch/qwenimageeditplus/rad_block_vit_qwen25.h"
 
 #include <algorithm>
 #include <cstdint>

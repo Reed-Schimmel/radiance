@@ -42,6 +42,7 @@
  * object, and so its stream, holds a lease), so a server is never destroyed under a stream.
  */
 #pragma once
+#include "lora/config.h"
 #include "server/http.h"
 
 #include <array>
@@ -52,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -106,7 +108,9 @@ public:
      * (0: not configured, and the card says nothing until the model opens). */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
              bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
-             int64_t max_model_len = 0, bool balance = false);
+             int64_t max_model_len = 0, bool balance = false,
+             const std::string& declared_caps = {}, const LoraConfig& lora = {},
+             const std::string& metadata = {});
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -114,10 +118,12 @@ public:
     std::vector<std::string> virtual_members(const std::string& name) const;
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
-    void remove(const std::string& name);
+    void remove(const std::string& name, bool abort_waiters = false);
     /* The model's aliases, wait, health requirement, slots and context change (hot reload). */
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, bool cvec_names = false, int64_t max_model_len = 0);
+                bool required, bool cvec_names = false, int64_t max_model_len = 0,
+                const std::string& declared_caps = {}, bool reconfigured = false,
+                const LoraConfig& lora = {}, const std::string& metadata = {});
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -126,9 +132,18 @@ public:
      * text; both from the fleet. */
     void set_describe(std::function<std::string(const std::string&)> f) { describe_ = std::move(f); }
     void set_metrics(std::function<std::string()> f) { fleet_metrics_ = std::move(f); }
+    /* Told each time a model opens with what it does, after the Front's lock is released; the
+     * fleet keeps it so a restart can describe the model before it loads again. */
+    void set_caps_learnt(std::function<void(const std::string&, const std::string&)> f) {
+        caps_learnt_ = std::move(f);
+    }
+    /* What the model did when it last opened in an earlier process with the same configuration
+     * and file; below the fleet file's declaration and the live answer. Empty forgets it. */
+    void seed_caps(const std::string& name, const std::string& caps);
 
     /* What the model does (Server::capabilities_json), from when it last opened: it stays known
-     * while the model is parked, when its server cannot be asked. Empty before its first load. */
+     * after unload. Before the first load, return any capabilities declared in the fleet file,
+     * else those remembered from an earlier process (seed_caps). */
     std::string capabilities(const std::string& name) const;
 
     /* The fleet is loading it. */
@@ -169,7 +184,8 @@ public:
      * server that made the job, so from here on `answer` serves every request naming that id, and
      * a client polling for its result is no reason to bring the model back. Kept until `expires_at`
      * (unix seconds) and among the newest `max_kept`; a DELETE is answered and forgets it. */
-    void keep_job(const std::string& id, int64_t expires_at, int64_t max_kept, Handler answer);
+    void keep_job(const std::string& id, int64_t expires_at, int64_t max_kept, Handler answer,
+                  std::string prefix = {});
     /* What answers the kept job a request's path names; empty when there is none. */
     Handler kept_job(const HttpRequest& q);
 
@@ -185,7 +201,8 @@ public:
     /* One model's call of another (disaggregated prefill: a decode end's prompt on its prefill
      * end, Server::handoff_prefill): `model`'s server, open for as long as `*held` lives, waited
      * for as a request for it would be. Null when there is no such model or it did not open. */
-    Server* partner(const std::string& model, std::shared_ptr<void>* held);
+    Server* partner(const std::string& model, std::shared_ptr<void>* held,
+                    const std::function<bool()>& cancel = {});
     struct PartnerCandidate {
         std::string           name;
         Server*               server = nullptr;
@@ -196,7 +213,8 @@ public:
      * defined as a virtual id with `pool: [pre0, pre1, ...]`). When `model` is a virtual pool and
      * one or more members are Open, returns a quiet lease on every Open member with its current
      * busy lease count; otherwise falls back to partner() to wake a single model or member. */
-    void partner_candidates(const std::string& model, std::vector<PartnerCandidate>* out);
+    void partner_candidates(const std::string& model, std::vector<PartnerCandidate>* out,
+                            const std::function<bool()>& cancel = {});
     /* Record a real handoff use on a partner chosen from `partner_candidates`, updating `uses`
      * and `last_used_ns` so active DP prefill replicas do not appear idle to LRU/park logic. */
     void note_partner_use(const std::string& name);
@@ -204,6 +222,8 @@ public:
     /* Blocks serving until stop(). */
     int  run();
     int  port() const { return transport_.port(); }
+    /* Signal waiters in lease() to unblock without stopping the HTTP listener yet. */
+    void begin_stop();
     void stop();
     bool stopping() const { return stopping_.load(std::memory_order_acquire); }
 
@@ -215,6 +235,9 @@ public:
     /* A read the dashboard polls. It reports on a model and is no reason to bring one back, so it
      * is refused while that model is not open, where a request for work would wait for it. */
     static bool dashboard_read(const HttpRequest& q);
+    /* GET /v1/loras for a generator that is not open, from its adapter files; none when the
+     * model is open, takes no adapters, or is not yet known to be a generator. */
+    std::optional<HttpResponse> cold_loras(const std::string& model);
     /* The per-model routes whose handlers answer the local operator keyless (the lora admin,
      * /diagnostics, /reset_prefix_cache, DELETE /sessions, /admin/control-vector). A refused
      * request that woke its model first churned the fleet for nothing -- wake, HF fetch,
@@ -247,10 +270,18 @@ private:
         bool                     balance = false;   /* virtual: open members share by load */
         std::string              why;               /* State::Failed: the reason */
         std::string              caps;              /* what it does, from when it last opened */
+        std::string              declared_caps;     /* capabilities configured before first load */
+        std::string              cached_caps;       /* remembered from an earlier process */
+        const std::string& card_caps() const {
+            return !caps.empty() ? caps : !declared_caps.empty() ? declared_caps : cached_caps;
+        }
+        LoraConfig               lora;              /* --lora, --lora-dir: listed while not open */
+        std::string              metadata;          /* add's metadata */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
         int64_t                  wait_ms = 0;
         bool                     required = false;
         bool                     removed = false;
+        bool                     abort_waiters = false;
         bool                     cvec_names = false;
         int64_t                  max_model_len = 0; /* --max-model-len, shown while no engine is open */
         int64_t                  leases = 0;
@@ -271,6 +302,7 @@ private:
         std::string id;
         int64_t     expires_at = 0;
         Handler     answer;
+        std::string prefix;
     };
     enum class Got { Leased, Refused, Waiting };
 
@@ -322,6 +354,7 @@ private:
     HttpTransport         transport_;
     std::atomic<bool>     stopping_{false};
     std::function<void(const std::string&)>        demand_;
+    std::function<void(const std::string&, const std::string&)> caps_learnt_;
     std::function<bool(const HttpRequest&)>        operator_rule_;
     std::function<std::string(const std::string&)> describe_;
     std::function<std::string()>                   fleet_metrics_;

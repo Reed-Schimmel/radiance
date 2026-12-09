@@ -22,6 +22,7 @@
  * as videos.
  */
 #include "front.h"
+#include "media_req.h"
 #include "server.h"
 #include "oai.h"
 
@@ -40,7 +41,7 @@ namespace server {
 namespace {
 
 /* The largest picture decoded, as the image endpoints bound theirs. */
-constexpr int64_t kMaxSourcePixels = (int64_t)1 << 26;
+/* Source image pixel cap is shared in media_req.h (kMaxSourcePixels). */
 
 /* A request as the routes read it, and its file's format. */
 struct ShapeAsk {
@@ -242,7 +243,7 @@ void Server::shape_work(std::shared_ptr<ShapeJob> j) {
         deps_.front->keep_job(j->uid, j->done_at + opt_.video_ttl_s, opt_.max_videos,
                               [j](const HttpRequest&) -> HttpResponse {
             return HttpResponse::json_body(200, json_dump(shape_status(*j)));
-        });
+        }, "/status/");
 }
 
 json Server::shape_status(const ShapeJob& j) {
@@ -343,6 +344,13 @@ HttpResponse Server::handle_shape_send(const HttpRequest& req) {
     json o;
     o["uid"] = j->uid;
     return HttpResponse::json_body(200, json_dump(o));
+}
+
+bool Server::holds_shape(const std::string& uid) {
+    std::lock_guard<std::mutex> lk(shapes_m_);
+    for (const auto& j : shapes_)
+        if (j->uid == uid) return true;
+    return false;
 }
 
 HttpResponse Server::handle_shape_status(const HttpRequest& req) {

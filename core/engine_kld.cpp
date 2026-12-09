@@ -35,18 +35,33 @@ int Engine::run_docs(std::vector<std::unique_ptr<Request>>& reqs,
     std::vector<int64_t> len(n);
     for (size_t d = 0; d < n; ++d) len[d] = (int64_t)reqs[d]->prompt.size() + kSlack;
     std::vector<char> live(n, 0);
+    auto drain_live = [&] {
+        for (size_t d = 0; d < n; ++d)
+            if (live[d] && sinks[d] && !sinks[d]->done()) sched_.cancel(sinks[d]->id);
+        for (size_t d = 0; d < n; ++d) {
+            if (!live[d] || !sinks[d]) continue;
+            while (!sinks[d]->done() && loop_status_.load(std::memory_order_acquire) >= 0)
+                sinks[d]->wait(200);
+            sched_.reap(sinks[d]->id);
+            sinks[d].reset();
+            live[d] = 0;
+        }
+    };
     size_t next = 0, n_live = 0, finished = 0;
     int64_t held = 0;
     if (!fit_pool) {
         std::vector<int> rc(n, RAD_OK);
         sched_.add_all(reqs.data(), n, rc.data());
+        int err = RAD_OK;
         for (size_t d = 0; d < n; ++d) {
-            if (rc[d] >= 0) continue;
-            RAD_ERR("%s: the scheduler refused document %zu (%zu tokens): %s", tag, d,
-                    (size_t)(len[d] - kSlack), rad_strerror(rc[d]));
-            return rc[d];
+            if (rc[d] >= 0) { live[d] = 1; continue; }
+            if (err == RAD_OK) {
+                RAD_ERR("%s: the scheduler refused document %zu (%zu tokens): %s", tag, d,
+                        (size_t)(len[d] - kSlack), rad_strerror(rc[d]));
+                err = rc[d];
+            }
         }
-        std::fill(live.begin(), live.end(), 1);
+        if (err < 0) { drain_live(); return err; }
         next = n_live = n;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -58,6 +73,7 @@ int Engine::run_docs(std::vector<std::unique_ptr<Request>>& reqs,
             if (rc < 0) {
                 RAD_ERR("%s: the scheduler refused document %zu (%zu tokens): %s", tag, next,
                         (size_t)(len[next] - kSlack), rad_strerror(rc));
+                drain_live();
                 return rc;
             }
             live[next] = 1;
@@ -66,7 +82,7 @@ int Engine::run_docs(std::vector<std::unique_ptr<Request>>& reqs,
             ++next;
         }
         const int ls = loop_status_.load(std::memory_order_acquire);
-        if (ls < 0) return ls;
+        if (ls < 0) { drain_live(); return ls; }
         size_t oldest = 0;
         while (oldest < next && !live[oldest]) ++oldest;
         sinks[oldest]->wait(200);
@@ -102,6 +118,7 @@ int Engine::run_kld() {
     const int64_t nv = meta_.n_vocab;
     kld_vocab0_.clear();
     kld_width_.clear();
+    kld_pitch_.clear();
     for (const auto& rk : ranks_) {
         const Program& p = rk->program;
         if (p.logits_buf == RAD_NULL_HANDLE || (size_t)p.logits_buf >= p.buffers.size()) {
@@ -123,10 +140,12 @@ int Engine::run_kld() {
             if (!kld_width_.empty()) continue;
             kld_vocab0_.push_back(0);
             kld_width_.push_back(nv);
+            kld_pitch_.push_back(w);
             continue;
         }
         kld_vocab0_.push_back(rk->sampler.config().vocab_off);
         kld_width_.push_back(w);
+        kld_pitch_.push_back(w);
     }
     int64_t cover = 0;
     for (int64_t w : kld_width_) cover += w;
@@ -320,19 +339,35 @@ int Engine::score_rows(const RadBatch* b, const StepOut& so) {
                 (long long)row);
         return RAD_E_STATE;
     }
+    size_t queued = 0;
+    int copy_rc = RAD_OK;
     for (size_t r = 0; r < kld_width_.size(); ++r) {
         Rank& rk = *ranks_[r];
-        RAD_TRY(rad_dev_set(rk.device));
+        if (const int rc = rad_dev_set(rk.device); rc < 0) { copy_rc = rc; break; }
         const auto* src = static_cast<const float*>(rk.ctx.buf_ptr(rk.program.logits_buf));
-        if (!src) return RAD_E_STATE;
-        RAD_TRY(rad_memcpy_async(kld_host_[r], src + (int64_t)so.n_rows * kld_width_[r],
-                                 n * kld_width_[r] * (int64_t)sizeof(float), rk.ctx.stream()));
+        if (!src) { copy_rc = RAD_E_STATE; break; }
+        const float* row_src = src + (int64_t)so.n_rows * kld_pitch_[r];
+        const int64_t row_bytes = kld_width_[r] * (int64_t)sizeof(float);
+        const int rc = kld_pitch_[r] == kld_width_[r]
+            ? rad_memcpy_async(kld_host_[r], row_src, n * row_bytes, rk.ctx.stream())
+            : rad_memcpy_2d_async(kld_host_[r], row_bytes, row_src,
+                                  kld_pitch_[r] * (int64_t)sizeof(float), row_bytes, n,
+                                  rk.ctx.stream());
+        if (rc < 0) { copy_rc = rc; break; }
+        queued = r + 1;
     }
-    for (size_t r = 0; r < kld_width_.size(); ++r) {
-        RAD_TRY(rad_dev_set(ranks_[r]->device));
-        RAD_TRY(rad_stream_sync(ranks_[r]->ctx.stream()));
+    int sync_rc = RAD_OK;
+    for (size_t r = 0; r < queued; ++r) {
+        if (const int rc = rad_dev_set(ranks_[r]->device); rc < 0 && sync_rc == RAD_OK) sync_rc = rc;
+        if (const int rc = rad_stream_sync(ranks_[r]->ctx.stream()); rc < 0 && sync_rc == RAD_OK)
+            sync_rc = rc;
     }
-    RAD_TRY(rad_dev_set(ranks_[0]->device));
+    if (sync_rc < 0)
+        fatal("kld: logits readback stream did not drain (%s); refusing to leave kld_host_ DMA in "
+              "flight", rad_strerror(sync_rc));
+    const int bind_rc = rad_dev_set(ranks_[0]->device);
+    if (copy_rc < 0) return copy_rc;
+    if (bind_rc < 0) return bind_rc;
     std::vector<KldShard> shards(kld_width_.size());
     for (size_t r = 0; r < shards.size(); ++r)
         shards[r] = { kld_host_[r], kld_vocab0_[r], kld_width_[r] };

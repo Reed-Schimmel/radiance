@@ -79,7 +79,7 @@ void gen_dequant_w4_bf16(long wq, long ws, long out, int N, int K, int group, in
 
 // ============================================================== the plugin ABI entry points
 //
-// The operand reader and the split law are in gen_gemm_args.h; see libr4d/gen_args.h.
+// The operand reader and the split law are in gen_gemm_args.h; see libr4d/r4d_args.h.
 /* ------------------------------------------------------------------ dequant */
 
 enum { D_WQ = 0, D_WS, D_Y };

@@ -3,8 +3,7 @@
  * The driver thread pushes finished items and calls finish() once; the caller waits with next()
  * until every item has been taken and done_ is set. `cancel` is set by the caller and read by the
  * driver at its next pass. */
-#ifndef RAD_CORE_GEN_TICKET_H
-#define RAD_CORE_GEN_TICKET_H
+#pragma once
 
 #include "rad_abi.h"
 
@@ -86,5 +85,3 @@ private:
 
 }  // namespace gen
 }  // namespace rad
-
-#endif

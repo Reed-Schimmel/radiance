@@ -2,7 +2,7 @@
  * --draft-coupling on: the draft side (children sampled without replacement from Q) and the
  * verify side (the walk over a node's children against the target's P), as plain code the host
  * oracle, the device kernels and the tests share, so they cannot drift. Traversal verification
- * (abi/rad_mtp_traversal.h) walks nodes that drafted several children; the serial head of this
+ * (plugin/spechub/rad_mtp_traversal.h) walks nodes that drafted several children; the serial head of this
  * engine drafts one (nkids <= 1, the chain), so nothing in the engine draws siblings yet: the
  * header is the verify side's definition and its tests (tests/mtp_rrs_test.cpp). The short proof:
  *

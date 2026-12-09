@@ -80,10 +80,12 @@ void Ctx::shutdown() {
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
     /* Teardown sync, before freeing memory the streams may still use: the routing staging is the
-     * destination of unwaited copies (spec §5.5) and the arena holds every kernel's operands. */
+     * destination of unwaited copies (spec §5.5) and the arena holds every kernel's operands.
+     * Drain any in-flight KV stage DMA list before the final stream sync and before the host
+     * mirror or pool memory is freed. */
+    kvstage_shutdown(this);
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
-    kvstage_shutdown(this);
 
     for (PassTape& t : tapes_) tape_drop(t);
     tapes_.clear();
@@ -1559,13 +1561,14 @@ int Ctx::run_pass(const RadBatch* b) {
         if (!record_pass(b, key, &fresh)) return RAD_OK;
         std::string why;
         if (!tapes_agree(*t, fresh, &why)) {
+            const int64_t plays = t->plays;
             tape_drop(*t);
             *t = std::move(fresh);
             t->used = ++tape_clock_;
             step_fail_ = fmt("rank %d: draft pass %d at %lld tokens issued differently from its "
                              "recording after %lld plays, so the pass depends on something the "
                              "recording's key does not carry: %s", rank_, b->draft_pass,
-                             (long long)b->n_tok, (long long)t->plays, why.c_str());
+                             (long long)b->n_tok, (long long)plays, why.c_str());
             RAD_ERR("%s", step_fail_.c_str());
             step_status_ = RAD_E_STATE;
             return RAD_E_STATE;
@@ -1648,6 +1651,9 @@ int Ctx::run_step(const RadBatch* b) {
         if (se < 0 && step_status_ >= 0) step_status_ = se;
         staging_ = false;
     }
+    /* Drain any trailing pipelined KV stage list onto the compute stream (including on step
+     * error), so no SDMA copy outlives the step or races teardown. */
+    kvstage_drain(this);
     {
         const int rf = route_flush();
         if (rf < 0 && step_status_ >= 0) step_status_ = rf;

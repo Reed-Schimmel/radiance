@@ -452,7 +452,7 @@ extern "C" int gen_rad_gdn_conv_prep(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
 
     const long long xpitch = gen_row_pitch(x);
-    if (xpitch < 0) return GEN_NO(RAD_E_STRIDE);
+    if (xpitch < 0 || ((uintptr_t)x->data & 7) || (xpitch & 3)) return GEN_NO(RAD_E_STRIDE);
     const long long ab_stride = gen_row_pitch(ta);
     if (ab_stride < 0) return GEN_NO(RAD_E_STRIDE);
     if (gen_row_pitch(tb) != ab_stride) return GEN_NO(RAD_E_STRIDE);
@@ -482,6 +482,8 @@ extern "C" int gen_rad_gdn_conv_prep(const RadArgs* a, RadStream s) {
 
     GEN_DT(x, RAD_BF16); GEN_DT(cst, RAD_BF16);
     GEN_DT(q, RAD_BF16); GEN_DT(k, RAD_BF16); GEN_DT(v, RAD_BF16);
+    if (b && b->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
+    if (b && !gen_contig(b)) return GEN_NO(RAD_E_STRIDE);
     GEN_DT(alog, RAD_F32); GEN_DT(dtb, RAD_F32); GEN_DT(g, RAD_F32); GEN_DT(beta, RAD_F32);
     if (w->dtype != RAD_BF16 && w->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
     const auto prep = w->dtype == RAD_F32 ? cp_prep_launch<float> : cp_prep_launch<unsigned short>;
@@ -518,7 +520,7 @@ extern "C" int gen_rad_gdn_conv_update(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
 
     const long long xpitch = gen_row_pitch(x);
-    if (xpitch < 0) return GEN_NO(RAD_E_STRIDE);
+    if (xpitch < 0 || ((uintptr_t)x->data & 7) || (xpitch & 3)) return GEN_NO(RAD_E_STRIDE);
     if (!gen_contig(q) || !gen_contig(k) || !gen_contig(v) || !gen_contig(w))
         return GEN_NO(RAD_E_STRIDE);
 
@@ -528,10 +530,13 @@ extern "C" int gen_rad_gdn_conv_update(const RadArgs* a, RadStream s) {
     const long long H  = v->shape[1];
     const long long V  = v->shape[2];
     if (H == 0 || Hg == 0 || H % Hg) return GEN_NO(RAD_E_SHAPE);
-    if (v->shape[0] != T || k->shape[0] != T) return GEN_NO(RAD_E_SHAPE);
+    if (v->shape[0] != T || k->shape[0] != T || k->shape[1] != Hg || k->shape[2] != K)
+        return GEN_NO(RAD_E_SHAPE);
 
     GEN_DT(x, RAD_BF16); GEN_DT(cst, RAD_BF16);
     GEN_DT(q, RAD_BF16); GEN_DT(k, RAD_BF16); GEN_DT(v, RAD_BF16);
+    if (b && b->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
+    if (b && !gen_contig(b)) return GEN_NO(RAD_E_STRIDE);
     if (w->dtype != RAD_BF16 && w->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
     const auto update = w->dtype == RAD_F32 ? cu_update_launch<float> : cu_update_launch<unsigned short>;
 

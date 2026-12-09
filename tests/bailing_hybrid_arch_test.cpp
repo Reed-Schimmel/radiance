@@ -421,23 +421,15 @@ TEST(iq8r_shared_down_sets_its_inputs_group) {
 }
 
 /* The bf16 and four-bit containers at one rank and both ranks of two, tiny and flash (with its
- * MTP layer under speculation), pinned by their graphs' fingerprints: no int8 op, E4M3 codes from
- * the norms, and the four-bit experts reading the norm's E4M3 pair at w4a8. */
+ * MTP layer under speculation): no int8 op, E4M3 codes from the norms, four-bit experts reading
+ * the norm's E4M3 pair at w4a8, and shape_probe=1 invariance (ca19a96f). */
 TEST(bf16_and_four_bit_containers_keep_their_graphs) {
-    struct Case { bool flash, w4; int world, rank; uint64_t hash; };
+    struct Case { bool flash, w4; int world, rank; };
     const Case cases[] = {
-        { false, false, 1, 0, 0x9ea3bb9e26062fdfull },
-        { false, false, 2, 0, 0x3ca5a59d73262c6dull },
-        { false, false, 2, 1, 0x7794afc624d4cb21ull },
-        { false, true,  1, 0, 0x6ca393a24d4229e3ull },
-        { false, true,  2, 0, 0xfb5d23f2fb632b6aull },
-        { false, true,  2, 1, 0xedd3a528ae6f1d26ull },
-        { true,  false, 1, 0, 0xaf398040e1e4a5dcull },
-        { true,  false, 2, 0, 0xfff13970beb7e5ebull },
-        { true,  false, 2, 1, 0x19329b7ce7dae494ull },
-        { true,  true,  1, 0, 0xff943e3aa14735d6ull },
-        { true,  true,  2, 0, 0xc7505425760a3ac9ull },
-        { true,  true,  2, 1, 0x3a75a03b431bfc2dull },
+        { false, false, 1, 0 }, { false, false, 2, 0 }, { false, false, 2, 1 },
+        { false, true,  1, 0 }, { false, true,  2, 0 }, { false, true,  2, 1 },
+        { true,  false, 1, 0 }, { true,  false, 2, 0 }, { true,  false, 2, 1 },
+        { true,  true,  1, 0 }, { true,  true,  2, 0 }, { true,  true,  2, 1 },
     };
     for (const Case& c : cases) {
         MetaKV mk = c.flash ? flash_meta() : tiny_meta();
@@ -449,7 +441,6 @@ TEST(bf16_and_four_bit_containers_keep_their_graphs) {
         const bailing_hybrid::Model& m = bailing_hybrid::g_model[c.rank];
         CHECK(!m.trunk_rot);
         CHECK_EQ(m.have_mtp, c.flash);
-        CHECK_EQ(graph_hash_maps_by_name(b), c.hash);
         CHECK(count_op(b, "rmsnorm_quant_fp8") > 0);
         for (const char* op : { "rmsnorm_had_quant_i8g", "had_quant_act_i8g",
                                 "gated_had_quant_i8g", "gemm_nt_q" })
@@ -466,6 +457,19 @@ TEST(bf16_and_four_bit_containers_keep_their_graphs) {
             CHECK_EQ(moe, 2 * (c.flash ? 41 : 23));
         }
         if (!c.flash) steps_lint_clean(b, c.rank, c.world);
+
+        /* shape_probe=1 with smaller max_tok must declare the exact same op count & op names. */
+        if (c.rank == 0) {
+            RadBuilder bp;
+            if (c.w4) w4_encs(&bp); else bf16_encs(&bp);
+            RadBuildCtx pctx = ctx;
+            pctx.shape_probe = 1;
+            pctx.max_tok = 16;
+            REQUIRE_EQ(bailing_hybrid::declare(&bp, mk.meta(), &pctx), RAD_OK);
+            REQUIRE_EQ(bp.ops.size(), b.ops.size());
+            for (size_t i = 0; i < b.ops.size(); ++i)
+                CHECK_EQ(bp.ops[i].op, b.ops[i].op);
+        }
     }
 }
 

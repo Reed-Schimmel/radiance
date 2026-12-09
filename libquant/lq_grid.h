@@ -249,15 +249,15 @@ struct Scales {
     std::vector<BlockScale> b;
     int64_t nr = 0, nc = 0;            /* first-level blocks */
     int64_t br = 1, bc = 1;            /* their extents, resolved against the call */
-    /* A window (a card's row chunk of a larger call): b's row 0 is the call's row r0, and
-     * s2's first block row is the call's block r2_0. Full calls leave both 0. */
-    int64_t r0 = 0, r2_0 = 0;
+    /* A window (a card's row chunk of a larger call): b's row 0 is the call's block row b0
+     * (starting at logical row r0), and s2's first block row is the call's block r2_0. Full calls
+     * leave all 0. */
+    int64_t r0 = 0, b0 = 0, r2_0 = 0;
     std::vector<float> s2;             /* the second level as stored */
     int64_t nr2 = 0, nc2 = 0;
     std::vector<float> colf;           /* tcq_colf: each 128-column block's factor, all rows' */
     const BlockScale& at(int64_t r, int64_t c) const {
-        const int64_t rr = r - r0;
-        return b[(size_t)((rr / br) * nc + c / bc)];
+        return b[(size_t)((r / br - b0) * nc + c / bc)];
     }
 };
 

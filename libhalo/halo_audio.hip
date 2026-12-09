@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_audio.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo -- the audio generator's ops (docs/OPS.md, "Audio generation"): a vocoder's 1-D
 // convolutions and snake activation, the guided top-k sampler a frame's codes are drawn with, a
 // frame's residual-code embedding and conditioning row, and the window ops of a denoiser that
@@ -108,7 +106,9 @@ __global__ __launch_bounds__(kT) void conv1d_direct_kernel(
     if (t >= total) return;
     const int co = (int)(t % cout);
     const int row = r_beg + (int)(t / cout);
-    const int sq = seq_of(cu, n_seq, row * stride * cdiv);
+    const int key = row * stride * cdiv;
+    if (key < cu[0] || key >= cu[n_seq]) return;
+    const int sq = seq_of(cu, n_seq, key);
     const int s0 = cu[sq] / cdiv, s1 = cu[sq + 1] / cdiv;
     float acc = 0.0f;
     for (int kk = 0; kk < k; ++kk) {
@@ -161,9 +161,11 @@ __global__ __launch_bounds__(256) void conv1d_wmma_kernel(
     for (int i = 0; i < AL; ++i) {
         const int c = tid + 256 * i, r = c / CPR, e = (c % CPR) * 8;
         const int m = m0 + r, mc = m < rows ? m : rows - 1;
-        const int sq = seq_of(cu, n_seq, mc * stride * cdiv);
+        const int key = mc * stride * cdiv;
+        const bool in_batch = m < rows && key >= cu[0] && key < cu[n_seq];
+        const int sq = in_batch ? seq_of(cu, n_seq, key) : 0;
         as0[i] = cu[sq] / cdiv;
-        as1[i] = m < rows ? cu[sq + 1] / cdiv : as0[i];   // a row past the end reads zeros
+        as1[i] = in_batch ? cu[sq + 1] / cdiv : as0[i];   // a row outside the batch reads zeros
         abase[i] = mc * stride - pad;
         ae[i] = e;
         adst[i] = sA + r * C1_PITCH + e;
@@ -251,7 +253,8 @@ __global__ __launch_bounds__(256) void conv1d_wmma_kernel(
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int m = mb + accRow(lane, e);
-                if (m >= rows) continue;
+                const int key = m * stride * cdiv;
+                if (m >= rows || key < cu[0] || key >= cu[n_seq]) continue;
                 float v = acc[i][j][e] + bv;
                 if (res) v += bf2f(res[(size_t)m * res_ld + n]);
                 y[(size_t)m * y_ld + n] = f32_to_bf16(conv_act(v, act));

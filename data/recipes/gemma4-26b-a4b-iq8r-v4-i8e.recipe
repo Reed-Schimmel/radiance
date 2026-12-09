@@ -1,9 +1,9 @@
-# gemma4-26b-a4b-df-iq8r-v4-i8e.recipe -- Gemma 4 26B-A4B with the DFlash drafter: the trunk and
+# gemma4-26b-a4b-iq8r-v4-i8e.recipe -- Gemma 4 26B-A4B with the DFlash drafter: the trunk and
 # the routed experts' gate_up and the drafter at eight bits, and nothing in E4M3. Requires a
 # checkpoint with the trunk padded to 2176.
 #
 #   rad-convert <gemma-4-26B-A4B-it-pad2176> --draft-model <gemma-4-26B-A4B-it-DFlash> \
-#       --recipe data/recipes/gemma4-26b-a4b-df-iq8r-v4-i8e.recipe -o gemma4-26b-a4b-dflash-iq8r-i8e.rad
+#       --recipe data/recipes/gemma4-26b-a4b-iq8r-v4-i8e.recipe -o gemma4-26b-a4b-dflash-iq8r-i8e.rad
 #
 #   - The trunk's attention and dense arms as rotated int8, codes in -127..127 with a bf16 scale
 #     per (row, 128 of K), each 128 of K rotated by the unnormalized Hadamard (`transform=fwht128`),

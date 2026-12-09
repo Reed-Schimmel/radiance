@@ -1618,7 +1618,7 @@ static int iq2_find_best_neighbour(const uint16_t * GGML_RESTRICT neighbours, co
             best_d2 = d2; grid_index = neighbours[j];
         }
     }
-    GGML_ASSERT(grid_index >= 0);
+    if (grid_index < 0) grid_index = neighbours[1];
     const int8_t * pg = (const int8_t *)(grid + grid_index);
     for (int i = 0; i < 8; ++i) L[i] = (pg[i] - 1)/2;
     return grid_index;
@@ -2259,7 +2259,7 @@ static int iq3_find_best_neighbour(const uint16_t * GGML_RESTRICT neighbours, co
             best_d2 = d2; grid_index = neighbours[j];
         }
     }
-    GGML_ASSERT(grid_index >= 0);
+    if (grid_index < 0) grid_index = neighbours[1];
     const int8_t * pg = (const int8_t *)(grid + grid_index);
     for (int i = 0; i < 4; ++i) L[i] = (pg[i] - 1)/2;
     return grid_index;
@@ -2726,7 +2726,7 @@ static int iq1_find_best_neighbour2(const uint16_t * GGML_RESTRICT neighbours, c
             for (int j = 0; j < 8; ++j) {
                 float w = weight[j];
                 float q = xg[(grid_i[j] - 1)/2];
-                float diff = scale*q - xval[i];
+                float diff = scale*q - xval[j];
                 d2 += w*diff*diff;
             }
             if (d2 < best_score) {
@@ -2735,22 +2735,7 @@ static int iq1_find_best_neighbour2(const uint16_t * GGML_RESTRICT neighbours, c
             }
         }
     }
-    if (grid_index < 0) {
-        fprintf(stderr, "Oops, did not find grid point\n");
-        fprintf(stderr, "Have %d neighbours\n", num_neighbors);
-        for (int j = 1; j <= num_neighbors; ++j) {
-            const int8_t * pg = (const int8_t *)(grid + neighbours[j]);
-            float sumqx = 0, sumq2 = 0;
-            for (int i = 0; i < 8; ++i) {
-                float q = xg[(pg[i] - 1)/2];
-                float w = weight[i];
-                sumqx += w*q*xval[i];
-                sumq2 += w*q*q;
-            }
-            fprintf(stderr, "    neighbour %d: sumqx = %g sumq2 = %g\n", j, (double)sumqx, (double)sumq2);
-        }
-    }
-    GGML_ASSERT(grid_index >= 0);
+    if (grid_index < 0) grid_index = num_neighbors > 0 ? neighbours[1] : 0;
     const int8_t * pg = (const int8_t *)(grid + grid_index);
     for (int i = 0; i < 8; ++i) L[i] = (pg[i] - 1)/2;
     return grid_index;

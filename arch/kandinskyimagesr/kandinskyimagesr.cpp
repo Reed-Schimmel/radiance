@@ -149,7 +149,7 @@ static rad_op gated_add(RadBuilder* b, const Model& m, rad_buf y, rad_buf x) {
               { y, x, m.b_cu_tok }, { x });
 }
 
-static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m, bool is_dec) {
     Names& nm = m.nm;
     std::vector<double> ch = meta_list(meta, "vae.block_out_channels");
     if (ch.empty()) ch = { 128, 256, 512, 512 };
@@ -164,7 +164,7 @@ static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         return RAD_E_UNSUPPORTED;
     }
     /* ---- the encoder: 1024^2 pixels in, its 32 channels (mean, log-variance) at 128^2 */
-    {
+    if (!is_dec) {
         Vae& v = m.enc;
         v.nm = &nm;
         v.b = b;
@@ -194,7 +194,7 @@ static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         for (const VOp& o : v.ops) if (!o.op) return RAD_E_INVAL;
     }
     /* ---- the decoder: 128^2 latents in, 1024^2 RGB in [-1, 1] out */
-    {
+    if (is_dec) {
         Vae& v = m.dec;
         v.nm = &nm;
         v.b = b;
@@ -412,7 +412,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        RAD_STR("dtype", "f32"), RAD_INT("round", 0)),
                             RAD_NOWEIGHTS), {}, { m.b_vin });
     if (!m.op_cu_lat || !m.op_cu_tok || !m.op_vin) return RAD_E_INVAL;
-    RAD_ARCH_TRY(declare_vae(b, meta, m));
+    RAD_ARCH_TRY(declare_vae(b, meta, m, /*is_dec=*/false));
     /* The mode: the encoder's first 16 channels, dense. */
     m.op_mean = rw(b, RAD_OP(b, "cast",
                              RAD_PARAMS(RAD_RANGE("M", 1, kLatPx), RAD_INT("n", kC),
@@ -461,6 +461,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        RAD_NOWEIGHTS), { m.b_mean, m.b_predl }, { m.b_dec_in });
         if (!m.op_correct[i]) return RAD_E_INVAL;
     }
+    RAD_ARCH_TRY(declare_vae(b, meta, m, /*is_dec=*/true));
     /* [-1, 1] to [0, 1]; the core clamps each tile before it blends. */
     m.op_rgb = rw(b, RAD_OP(b, "chan_affine",
                             RAD_PARAMS(RAD_RANGE("M", 1, kPx), RAD_INT("n", 3),

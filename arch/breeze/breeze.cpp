@@ -242,33 +242,11 @@ static Model g_model[MAX_SLOTS];
 /* ================================================================== declare helpers */
 static rad_op norm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w, rad_buf x,
                       rad_buf y, double wadd = 0.0) {
-    return rw(b, RAD_OP(b, "rmsnorm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
-                                   RAD_STR("dtype", "bf16"), RAD_F64("wadd", wadd)),
-                        RAD_WEIGHTS(w)),
-              { x }, { y });
+    return rmsnorm_op(b, rows, n, eps, w, x, y, wadd);
 }
 
 static rad_op cu_op(RadBuilder* b, int64_t mult, rad_buf len, rad_buf y) {
-    return rw(b, RAD_OP(b, "cu_repeat",
-                        RAD_PARAMS(RAD_RANGE("M", 1, 2), RAD_INT("mult", mult)),
-                        RAD_NOWEIGHTS),
-              { len }, { y });
-}
-
-/* A plain weight copied from the checkpoint, declared at `dtype`. */
-static rad_weight wcopy(RadBuilder* b, Names& nm, const char* dn, const char* src, uint32_t dtype,
-                        std::initializer_list<int64_t> shape, int group) {
-    (void)nm;
-    if (map_copy(b, dn, src) < 0) return 0;
-    return decl_w(b, dn, dtype, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(group));
-}
-
-/* Two or three checkpoint tensors stacked along dim 0 into one declared weight. */
-static rad_weight wcat(RadBuilder* b, const char* dn, std::initializer_list<const char*> src,
-                       std::initializer_list<int64_t> shape, int group) {
-    if (map_concat(b, dn, src) < 0) return 0;
-    return decl_w(b, dn, RAD_BF16, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(group));
+    return cu_repeat_op(b, mult, y, { len });
 }
 
 /* ================================================================== the text encoder */

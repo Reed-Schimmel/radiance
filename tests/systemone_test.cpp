@@ -1,4 +1,4 @@
-/* systemone_test.cpp -- /v1/systemone's adapter (core/server/systemone.h) and its handler.
+/* systemone_test.cpp -- /v1/systemone's adapter (core/server/adapters/systemone.h) and its handler.
  *
  * d1 reads exact text: a reworded instruction or a different option code is a different question
  * to a model trained on its own prompts. So rendering is checked as text against strings copied
@@ -9,7 +9,7 @@
 
 #include "server/server.h"
 #include "server/sink.h"
-#include "server/systemone.h"
+#include "server/adapters/systemone.h"
 
 #include "util/json.h"
 

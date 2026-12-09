@@ -135,7 +135,7 @@ void halo_gemm_bf16_nt_m16_kernel(
 // Measured on the 8060S against the kernel above, each at the row's split law: M = 2, N 12288
 // K 2048 447 -> 221 us (228 GB/s), N 1024 K 8192 219 -> 85 us, N 2048 K 2048 102 -> 45 us; M = 16,
 // N 16384 K 1024 280 -> 161 us; M = 32, N 16384 K 1024, 462 us on the WMMA row -> 275 us.
-template <int MT, int CPW, int KT>
+template <int MT, int CPW, int KT, class CH = HaloUnchained>
 __device__ __forceinline__ void halo_gemv_bf16_body(
         const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
         __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G) {
@@ -160,6 +160,9 @@ __device__ __forceinline__ void halo_gemv_bf16_body(
                 ? __builtin_nontemporal_load((const int4v*)(W + (size_t)jc * K + kb + kk))
                 : int4v{ 0, 0, 0, 0 };
         }
+    /* The weight rows are read-only, so their loads are issued before the chain wait; A is the
+     * predecessor's and is read after it. */
+    if (CH::on) halo_chain_wait();
 #pragma unroll
     for (int t = 0; t < KT; ++t) {
         const int kk = t * WAVE * VEC + lane * VEC;
@@ -219,8 +222,7 @@ template <int MT, int CPW, int KT, int NT, class CH = HaloUnchained>
 __global__ __launch_bounds__(NT)
 void halo_gemv_bf16_kernel(const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
                            __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int G) {
-    if (CH::on) halo_chain_wait();
-    halo_gemv_bf16_body<MT, CPW, KT>(A, W, C, M, K, N, SK, G);
+    halo_gemv_bf16_body<MT, CPW, KT, CH>(A, W, C, M, K, N, SK, G);
     if (CH::on) halo_chain_done();
 }
 

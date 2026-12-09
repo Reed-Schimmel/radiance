@@ -18,8 +18,8 @@
 #   ./build.sh --debug      CMAKE_BUILD_TYPE=Debug
 #   ./build.sh -b DIR       build in DIR instead of build/ (or build-asan/, build-tsan/)
 #
-# The other tiers (docs/GUIDE.md §1.3): ctest --test-dir build -LE 'gpu|oot' for everything that
-# runs without a card, plain ctest --test-dir build for everything.
+# The other tiers (CMakePresets.json): ctest --test-dir build -LE 'gpu|oot|parity' for everything
+# that runs without a card, plain ctest --test-dir build for everything.
 set -e
 
 BUILD=

@@ -3753,4 +3753,56 @@ TEST(accept_tree_invalid_args_and_accept_cut_at_eog_boundaries) {
     CHECK_EQ(accept_cut_at_eog(en, 3, is_eog), 3);
 }
 
+TEST(sampler_refuses_nonfinite_penalties_and_argmax_skips_leading_nan) {
+    HostChain ch(8, 1, 0);
+    NEED_CHAIN(ch)
+    std::string why;
+    SamplingParams sp;
+    sp.temp = 0.7f;
+    sp.rep_penalty = std::numeric_limits<float>::infinity();
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+    sp.rep_penalty = 1e-40f;
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+    sp.rep_penalty = 1.0f;
+    sp.dry_multiplier = std::numeric_limits<float>::infinity();
+    CHECK_EQ(ch.s.check_request(sp, &why), RAD_E_INVAL);
+
+    /* Greedy argmax must skip NaN at token 0 and select the largest finite logit. */
+    std::vector<float> lg = { std::numeric_limits<float>::quiet_NaN(), 1.0f, 3.5f, 2.0f,
+                              0.0f, 0.0f, 0.0f, 0.0f };
+    Request r = make_req(9001, { 1 }, greedy_params());
+    std::vector<int32_t> tok;
+    CHECK_OK(ch.step({ &r }, lg, &tok));
+    CHECK_EQ(tok[0], 2);
+}
+
+TEST(host_ref_handles_nan_logits_without_ub) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> lg = { nan, 1.0f, nan, 3.0f, -INFINITY, 2.0f };
+    CandidateSet s;
+    s.from_logits(lg.data(), (int32_t)lg.size());
+    s.sort_desc();
+    CHECK_EQ(s.c[0].id, 3);
+    CHECK_EQ(s.c[1].id, 5);
+    CHECK_EQ(s.c[2].id, 1);
+    CHECK(std::isnan(s.c[4].logit) && std::isnan(s.c[5].logit));
+
+    CandidateSet s2;
+    s2.from_logits(lg.data(), (int32_t)lg.size());
+    host_softmax(s2, false);
+    CHECK(s2.c[0].p == 0.0f && s2.c[2].p == 0.0f);
+    CHECK(std::isfinite(s2.c[3].p) && s2.c[3].p > 0.5f);
+
+    CandidateSet s3;
+    s3.from_logits(lg.data(), (int32_t)lg.size());
+    const int32_t pick = host_pick(s3, 42, 7);
+    CHECK(pick == 1 || pick == 3 || pick == 5);
+    CHECK(s3.c[0].p == 0.0f && s3.c[2].p == 0.0f);
+
+    CandidateSet s4;
+    s4.from_logits(lg.data(), (int32_t)lg.size());
+    host_temp(s4, 0.0f);
+    CHECK_EQ(host_pick(s4, 1, 0), 3);
+}
+
 RAD_TEST_MAIN()

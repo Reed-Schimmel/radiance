@@ -91,6 +91,8 @@ struct Vision {
         head_dim = heads > 0 ? width / heads : 0;
         patch_dim = chans * patch * patch;
         const int64_t mm = merge * merge;
+        /* The longest segment attention sees: fixed across shape_probe arena levels. */
+        const int64_t max_seg = ctx->max_enc_patches;
         P = ctx->max_enc_patches;
         if (ctx->shape_probe) {
             const int64_t r = std::min<int64_t>(P, ctx->max_tok);
@@ -220,8 +222,6 @@ struct Vision {
                                      RAD_STR("dtype", "bf16")),
                           RAD_WEIGHTS(w, bias));
         };
-        /* The longest segment attention sees: a picture is one segment of one pass. */
-        const int64_t max_seg = P;
         op_patch = rw(b, gemm(P, width, patch_dim, "none", w_patch, b_patch), {}, { b_x });
         op_pos = rw(b, RAD_OP(b, "grid_embed_sf",
                               RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", width),

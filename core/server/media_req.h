@@ -13,6 +13,9 @@
 namespace rad {
 namespace server {
 
+/* Maximum decoded source image pixels before model-specific caps (images.cpp, shapes.cpp). */
+inline constexpr int64_t kMaxSourcePixels = (int64_t)1 << 26;
+
 /* True when object `o` has a non-null field `k`. */
 inline bool has_nonnull(const json& o, const char* k) {
     return o.contains(k) && !o[k].is_null();

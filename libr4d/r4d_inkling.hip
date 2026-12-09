@@ -30,23 +30,8 @@ constexpr long long kLoopCtlMaxM    = 16;
 constexpr long long kLoopCtlMaxN    = 8192;
 constexpr long long kLoopCtlMaxRank = 256;
 
-__device__ __forceinline__ uint4 ink_ld_u4(const void* p) {
-#ifdef __HIP__
-    return *(const uint4*)p;
-#else
-    uint4 v;
-    __builtin_memcpy(&v, p, sizeof v);
-    return v;
-#endif
-}
-
-__device__ __forceinline__ void ink_st_u4(void* p, uint4 v) {
-#ifdef __HIP__
-    *(uint4*)p = v;
-#else
-    __builtin_memcpy(p, &v, sizeof v);
-#endif
-}
+__device__ __forceinline__ uint4 ink_ld_u4(const void* p) { return *(const uint4*)p; }
+__device__ __forceinline__ void ink_st_u4(void* p, uint4 v) { *(uint4*)p = v; }
 
 /* ---- loop_ctl: Kernel 1 (RMS norms into LDS + down projection to f32 scratch) ---------------- */
 

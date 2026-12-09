@@ -16,7 +16,7 @@
 #include "../qwen35_fp8/qwen35_fp8.cpp"
 #undef RAD_ARCH_NO_EXPORTS
 
-#include <arch/rad_block_clef.h>
+#include "rad_block_clef.h"
 
 #include <cstdio>
 #include <cstring>
@@ -97,7 +97,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     qwen35_bf16::step(c, batch);
-    if (batch->enc) return;
+    if (batch->enc || batch->draft_pass != 0) return;
     qwen35_bf16::Model& m = qwen35_bf16::g_model[slot];
     h.step_tokens(c, batch, m.a_h.x);
     if (batch->n_out > 0) h.step_heads(c, batch, m.b_logits, m.w_lm_head);

@@ -276,7 +276,7 @@ int r3d_rad_moe_router_topk_bf16(const RadArgs* a, RadStream s)
     else
         R3D_KLAUNCH(r3d_router_topk_kernel<16>, grid, blk, (hipStream_t)s, lg, ip, wp,
                     (uint32_t)M, (uint32_t)ne, (uint32_t)tk, lg_ld, norm);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 

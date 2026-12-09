@@ -32,6 +32,7 @@ static inline int r4d_raw_status(int rc, const char* file, int line) {
  * keeps an off-by-one N from reaching kernels that index cu[N] unconditionally. */
 static inline int seqs_of(const RadTensor* cu, int* out) {
     if (!cu || cu->rank != 1 || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
+    if (cu->dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
     if (!r4d_contig(cu)) return R4D_NO(RAD_E_STRIDE);
     *out = (int)(cu->shape[0] - 1);
     return RAD_OK;

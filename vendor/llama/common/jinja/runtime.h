@@ -52,6 +52,7 @@ struct context {
     std::time_t current_time; // for functions that need current time
 
     bool is_get_stats = false; // whether to collect stats
+    int call_depth = 0;        // macro call nesting depth
 
     // src is optional, used for error reporting
     context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
@@ -72,8 +73,21 @@ struct context {
         env->copy_entries_from(*parent.env);
         current_time = parent.current_time;
         is_get_stats = parent.is_get_stats;
+        call_depth = parent.call_depth;
         src = parent.src;
     }
+
+    context(const context & caller, const value_object & base_env) : context() {
+        if (base_env) {
+            env->copy_entries_from(*base_env);
+        }
+        current_time = caller.current_time;
+        is_get_stats = caller.is_get_stats;
+        call_depth = caller.call_depth + 1;
+        src = caller.src;
+    }
+
+    value_object shared_env() const { return env; }
 
     value get_val(const std::string & name) {
         if (value * v = env->find_string_key(name)) {

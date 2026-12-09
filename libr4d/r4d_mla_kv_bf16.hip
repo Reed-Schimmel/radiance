@@ -484,7 +484,10 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
                                          const KvQuantMeta& m) {
     constexpr int S = 4, K = kLatent / S, KS = K / 16, KC = kvp_chunk<false, MB, 1>(), NCH = KS / KC;
     static_assert(KS % (2 * KC) == 0, "chunks in pairs");
-    if ((int)blockIdx.y >= m.heads) return;  // a head the cliff pad launched (r4d_cliff_rows)
+    if ((int)blockIdx.y >= m.heads) {
+        if constexpr (CH::on) r4d_chain_wait_vec();
+        return;  // a head the cliff pad launched (r4d_cliff_rows)
+    }
     __shared__ float part[S][kQTiles][32][8];
     __shared__ uint16_t ag[16][kQG];
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;

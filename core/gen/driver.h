@@ -14,8 +14,8 @@
  *      at its own step.
  *
  * A request is admitted once it can get lanes for every image and KV for every conditioning
- * sequence. Admission is in order: a request that does not fit blocks those behind it, so a large
- * request is not starved by a stream of small ones.
+ * sequence. Admission is in order, higher `priority` first and then by arrival: a request that does
+ * not fit blocks those behind it, so a large request is not starved by a stream of small ones.
  *
  * Staging is one device region per rank plus one pinned host region with the same layout. Every
  * pass is synchronised before the next is built (Engine::gen_loop), so one host region suffices:

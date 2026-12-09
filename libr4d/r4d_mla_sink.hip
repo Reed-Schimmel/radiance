@@ -647,16 +647,10 @@ __device__ __forceinline__ void mla_sink_rows_body(
         if (s_last) {
             if (tid == 0) {
                 const int cidx = r * (int)gridDim.y + (int)blockIdx.y;
-#if defined(__HIP__)
                 __hip_atomic_store(&ctr[cidx], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-#else
-                __atomic_store_n(&ctr[cidx], 0u, __ATOMIC_RELEASE);
-#endif
             }
-#if defined(__HIP__)
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
             asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
-#endif
             const int t = tid & 127;
             for (int hh = 0; hh < 16; ++hh) {
                 const int h = (int)blockIdx.y * 16 * HG + group * 16 + hh;

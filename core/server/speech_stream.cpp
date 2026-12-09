@@ -26,6 +26,7 @@
  * happen.
  */
 #include "server.h"
+#include "ws_pump.h"
 #include "server_priv.h"
 #include "oai.h"
 #include "text_split.h"
@@ -51,7 +52,7 @@ namespace {
 using ojson = Json;
 
 /* The client messages a session may have queued and not yet taken in. */
-constexpr size_t kMaxQueuedBytes = 16u << 20;
+/* Frame queue caps are shared in ws_pump.h (kWsMaxQueuedMessages, kWsMaxQueuedBytes). */
 /* An utterance's text not yet spoken: a client that never ends a sentence is refused past it. */
 constexpr size_t kMaxPendingBytes = 128u << 10;
 /* Complete sentences waiting for synthesis: bounded so a fast producer cannot grow RAM without
@@ -142,42 +143,11 @@ void Server::handle_speech_stream(const HttpRequest& req, WsConn& ws) {
      * holds one. */
     if (admit(1, req.peer))
         return refuse("the admission queue is full; try again later", 1013, "rate limited");
-    struct Place {
-        Server& srv;
-        ~Place() { srv.release(1); }
-    } place{ *this };
-
     SpeechSession s;
     s.id = random_id("speech_");
     s.peer = req.peer;
-    std::thread worker([this, &s, &ws] { speech_stream_run(s, ws); });
-    /* The session's thread ends once the peer is gone, however this one leaves. */
-    struct Join {
-        SpeechSession& s;
-        std::thread& t;
-        ~Join() {
-            {
-                std::lock_guard<std::mutex> lk(s.m);
-                s.peer_gone = true;
-            }
-            s.cv.notify_one();
-            if (t.joinable()) t.join();
-        }
-    } join{ s, worker };
-
-    std::string msg;
-    bool binary = false;
-    while (ws.read(&msg, &binary)) {
-        std::lock_guard<std::mutex> lk(s.m);
-        if (s.inbox_bytes + msg.size() > kMaxQueuedBytes) {
-            s.overflow = true;
-            s.cv.notify_one();
-            break;
-        }
-        s.inbox_bytes += msg.size();
-        s.inbox.emplace_back(std::move(msg), binary);
-        s.cv.notify_one();
-    }
+    ws_pump_session(s, ws, [this] { release(1); },
+                    [this](SpeechSession& sess, WsConn& conn) { speech_stream_run(sess, conn); });
 }
 
 /* ------------------------------------------------------------------ the session's thread */
@@ -437,7 +407,7 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
         }
         if (overflow) {
             error(fmt("the session fell more than %zu MiB of messages behind",
-                      kMaxQueuedBytes >> 20));
+                      kWsMaxQueuedBytes >> 20));
             ws.close(1008, "buffer overflow");
             return true;
         }

@@ -26,6 +26,7 @@
 #pragma once
 #include "mm/media.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -381,6 +382,11 @@ struct Item {
     bool encoded = false;
     /* Handed to the engine's encoder queue and not yet encoded. Scheduler thread only. */
     bool queued = false;
+    /* Set when the owning request closes/cancels so in-flight or queued encoder passes drop it
+     * instead of burning GPU passes and head-of-line blocking live requests. */
+    std::atomic<bool> cancelled{false};
+    /* Segments already encoded across prior passes of Engine::run_encodes. Engine thread only. */
+    int32_t seg_done = 0;
 
     /* The (row, col, rows, cols) of each patch in its segment, for the encoder: component-major,
      * four planes of `count` entries, patches [first, first + count). */

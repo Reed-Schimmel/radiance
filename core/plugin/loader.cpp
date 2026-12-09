@@ -1052,6 +1052,12 @@ void Registry::close() {
     by_op_filtered_.clear();
     has_own_tune_ = false;
     own_tune_ = TuneCache{};
+    tp_group_ = -1;
+    ar_windowed_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        options_.reset();
+    }
     /* Another registry still selects from the set: leave it loaded and take an empty one. Engines
      * are created and destroyed by one thread (the fleet), so the count cannot race a share(). */
     if (shared()) {
@@ -1074,6 +1080,8 @@ void Registry::close() {
     set_->schemas.clear();
     set_->load_errors.clear();
     set_->code_probe = nullptr;
+    set_->tune = TuneCache{};
+    set_->no_device_code = false;
 }
 
 Registry::~Registry() { close(); }

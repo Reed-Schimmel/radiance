@@ -3,7 +3,7 @@
  *
  * Laya (arch/laya) reads one sequence a question, `[CLS] <type> question: <instructions> [SEP]
  * [MASK] opt0 [MASK] opt1 ... [SEP] <state> [SEP]`, and scores each option at its [MASK]. The
- * server builds the sequence (core/server/laya.cpp) and hands the plugin what the tokens do not
+ * server builds the sequence (core/server/adapters/laya.cpp) and hands the plugin what the tokens do not
  * say: the question's type, which picks the head's type embedding, and where the markers are. The
  * plugin answers in the sequence's pooled row: one logit an option, in marker order.
  *

@@ -127,7 +127,7 @@
 #include "r3d_common.h"
 #include "r3d_codecs.h"
 #include "r3d_fp8_dequant.h"   /* the E4M3 -> f16 LDS table */
-#include "r3d_tiling.h"          /* LDS tile addressing: srow, srow_pair */
+#include "rad_tiling.h"          /* LDS tile addressing: srow, srow_pair */
 #include "r3d_args.h"
 #include "r3d_launch.h"
 

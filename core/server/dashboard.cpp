@@ -13,6 +13,7 @@
 #include "server.h"
 #include "oai.h"
 #include "dashboard_page.h"
+#include "text/tokenizer.h"
 
 #include "rad_internal.h"
 
@@ -45,13 +46,27 @@ HttpResponse Server::run_job(const HttpRequest& q, HttpResponse (Server::*fn)(co
         jobs_.total_ms.fetch_add(ms, std::memory_order_relaxed);
         jobs_.last_ms.store(ms, std::memory_order_relaxed);
     };
+    struct Guard {
+        std::function<void(bool)> fn;
+        bool armed = true;
+        ~Guard() { if (armed && fn) fn(false); }
+    } guard{ finish, true };
     HttpResponse r = (this->*fn)(q);
     if (!r.streaming()) {
+        guard.armed = false;
         finish(r.status < 400);
         return r;
     }
+    guard.armed = false;
     std::function<void(bool)> prev = std::move(r.on_close);
-    r.on_close = [prev, finish](bool ok) { if (prev) prev(ok); finish(ok); };
+    r.on_close = [prev, finish](bool ok) {
+        struct Done {
+            std::function<void(bool)> f;
+            bool ok;
+            ~Done() { f(ok); }
+        } done{ finish, ok };
+        if (prev) prev(ok);
+    };
     return r;
 }
 
@@ -144,7 +159,7 @@ bool tune_from_query(const HttpRequest& req, CvecTune* out, std::string* why) {
     }
     if (const auto it = req.query.find("mode"); it != req.query.end()) {
         CvecMode m = CvecMode::Project;
-        if (!control_vector_mode_parse(it->second, &m)) {
+        if (!control_vector_mode_parse(it->second, &m) || m == CvecMode::Cast) {
             *why = "mode must be 'project' or 'add'";
             return false;
         }
@@ -184,7 +199,8 @@ bool tune_from_json(const json& body, CvecTune* out, std::string* why) {
     }
     if (const auto it = body.find("mode"); it != body.end() && !it->is_null()) {
         CvecMode m = CvecMode::Project;
-        if (!it->is_string() || !control_vector_mode_parse(it->get<std::string>(), &m)) {
+        if (!it->is_string() || !control_vector_mode_parse(it->get<std::string>(), &m) ||
+            m == CvecMode::Cast) {
             *why = "mode must be 'project' or 'add'";
             return false;
         }
@@ -250,7 +266,7 @@ HttpResponse Server::handle_control_vectors(const HttpRequest& req) {
         std::string type = req.header("Content-Type");
         type = type.substr(0, type.find(';'));
         while (!type.empty() && type.back() == ' ') type.pop_back();
-        for (char& c : type) c = (char)std::tolower((unsigned char)c);
+        type = ascii_lower(std::move(type));
         CvecTune tune;
         if (upload && type == "application/octet-stream") {
             const auto q = req.query.find("name");
@@ -437,6 +453,10 @@ HttpResponse Server::handle_session_release(const HttpRequest& req) {
     if (label.empty() && id == 0)
         return error_response(err_bad("label", "name the session: DELETE /sessions/<label>, "
                                                "?label=<label> or ?id=<engine id>"), req.peer);
+    if (!label.empty() && id != 0)
+        return error_response(err_bad("id", "specify either label or id, not both"), req.peer);
+    if (utf8_valid_prefix(label) != label.size())
+        return error_response(err_bad("label", "expected valid UTF-8"), req.peer);
     int64_t keep_tokens = 0;
     const std::string keep_s = req.param("keep_tokens");
     if (!keep_s.empty()) {

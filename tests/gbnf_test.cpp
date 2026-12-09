@@ -20,7 +20,7 @@
  * tokens. rad-gbnf-check runs the same comparison against a real tokenizer.json.
  *
  * Grammars: hand-written edge cases, JSON-schema conversions, the tool-call grammars of the three
- * chat templates under data/gbnf and of Gemma 4's declared format, and random grammars. Other
+ * chat templates under data/chat and of Gemma 4's declared format, and random grammars. Other
  * cases pin the plan's size guarantees and refusals, and the masks' work per call against a
  * per-mask vocabulary walk.
  *
@@ -569,9 +569,9 @@ const char* kTools = R"([
 
 struct TemplateCase { const char* file; const char* bos; const char* eos; };
 const TemplateCase kTemplates[] = {
-    { "qwen3.8.jinja", "", "<|im_end|>" },
-    { "qwen3.6.jinja", "", "<|im_end|>" },
-    { "minicpm5.jinja", "<s>", "</s>" },
+    { "qwen3.8/chat_template.jinja", "", "<|im_end|>" },
+    { "qwen3.6/chat_template.jinja", "", "<|im_end|>" },
+    { "minicpm5/chat_template.jinja", "<s>", "</s>" },
 };
 
 /* The tool-call grammar a template generates for kTools, parallel calls off and on, with
@@ -1020,7 +1020,7 @@ TEST(gbnf_a_not_of_every_json_type_is_never_too) {
  * grammar it writes must compile, as admission requires. */
 TEST(gbnf_oh_my_pi_tools_build_and_compile_under_every_template) {
     auto bv = bpe_like(31, 3000);
-    const ojson tools = ojson::parse(read_file(fixture("../chat/oh-my-pi-18.6.0-tools.json")));
+    const ojson tools = ojson::parse(read_file(fixture("oh-my-pi-18.6.0-tools.json")));
     REQUIRE(tools.is_array() && tools.size() == 11);
     const ojson messages = ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } });
     int built = 0;
@@ -1474,7 +1474,7 @@ TEST(gbnf_bounds_over_one_operand_share_their_links) {
 TEST(gbnf_rule_copies_share_one_plan) {
     auto bv = bpe_like(41, 1500);
     ChatTemplate ct;
-    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8/chat_template.jinja")), "", "<|im_end|>") >= 0);
     std::vector<size_t> dense;
     for (int n_tools : { 3, 30 }) {
         ojson tools = ojson::array();
@@ -1572,7 +1572,7 @@ TEST(gbnf_a_held_program_is_found_whatever_was_compiled_since) {
 TEST(gbnf_a_mask_does_a_fraction_of_a_vocabulary_pass) {
     auto bv = bpe_like(53, 48000);
     ChatTemplate ct;
-    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8/chat_template.jinja")), "", "<|im_end|>") >= 0);
     ChatPrompt cp;
     REQUIRE(ct.apply(ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } }),
                      ojson::parse(kTools), ChatOptions(), &cp) >= 0);
@@ -1633,7 +1633,7 @@ TEST(gbnf_a_mask_does_a_fraction_of_a_vocabulary_pass) {
 TEST(perf_gbnf_mask_latency_stays_within_budget) {
     auto bv = bpe_like(53, 48000);
     ChatTemplate ct;
-    REQUIRE(ct.load(read_file(fixture("qwen3.8.jinja")), "", "<|im_end|>") >= 0);
+    REQUIRE(ct.load(read_file(fixture("qwen3.8/chat_template.jinja")), "", "<|im_end|>") >= 0);
     ChatPrompt cp;
     REQUIRE(ct.apply(ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } } }),
                      ojson::parse(kTools), ChatOptions(), &cp) >= 0);
@@ -2617,6 +2617,80 @@ TEST(gbnf_lru_cache_trims_runtime_memo_growth_on_hit) {
     CHECK_EQ(after_hit.misses, miss_before);
     CHECK(after_hit.evictions >= ev_before + 1);
     CHECK_EQ(after_hit.pinned_entries, (size_t)1);
+}
+
+TEST(json_schema_adversarial_allof_cycle_many_opt_props_not_strings_and_int_bounds) {
+    auto bv = bpe_like(79, 800);
+    std::string gbnf, err;
+
+    /* Cyclic $ref inside allOf must fail cleanly instead of overflowing the stack. */
+    CHECK(grammar_from_json_schema(
+              R"({"$defs":{"a":{"$ref":"#/$defs/a"}},"type":"object","allOf":[{"$ref":"#/$defs/a"}]})",
+              "root", &gbnf, &err) < 0);
+
+    /* 500 optional properties compile in linear time without O(N^3) blowup or stack overflow. */
+    {
+        std::string props = R"({"type":"object","properties":{)";
+        for (int i = 0; i < 500; ++i) {
+            if (i) props += ",";
+            props += "\"p" + std::to_string(i) + "\":{\"type\":\"string\"}";
+        }
+        props += "}}";
+        gbnf.clear(); err.clear();
+        CHECK_OK(grammar_from_json_schema(props, "root", &gbnf, &err));
+        CHECK(!gbnf.empty());
+    }
+
+    /* _not_strings handles UTF-8 keys, GBNF metacharacter keys, and 20KB keys without crashing. */
+    {
+        std::string long_key(20000, 'a');
+        gbnf.clear(); err.clear();
+        CHECK_OK(grammar_from_json_schema(
+            "{\"type\":\"object\",\"properties\":{\"" + long_key +
+                "\":{\"type\":\"string\"}},\"additionalProperties\":true}",
+            "root", &gbnf, &err));
+        gbnf.clear(); err.clear();
+        CHECK_OK(grammar_from_json_schema(
+            R"({"type":"object","properties":{"café":{"type":"string"},"a]b-c\\d":{"type":"string"}},"additionalProperties":true})",
+            "root", &gbnf, &err));
+        std::unique_ptr<GbnfGrammar> g;
+        CHECK_OK(GbnfGrammar::create(gbnf, "root", &bv->v, false, {}, {}, &g, &err));
+    }
+
+    /* Integer bound edge cases: overflow, minimum > maximum, and >= 17-digit minimum. */
+    CHECK(grammar_from_json_schema(
+              R"({"type":"integer","exclusiveMinimum":9223372036854775807})", "root", &gbnf, &err) < 0);
+    CHECK(grammar_from_json_schema(
+              R"({"type":"integer","minimum":200,"maximum":100})", "root", &gbnf, &err) < 0);
+    {
+        gbnf.clear(); err.clear();
+        CHECK_OK(grammar_from_json_schema(
+            R"({"type":"integer","minimum":999999999999999999})", "root", &gbnf, &err));
+        std::unique_ptr<GbnfGrammar> g;
+        CHECK_OK(GbnfGrammar::create(gbnf, "root", &bv->v, false, {}, {}, &g, &err));
+    }
+
+    /* Duplicate nested type-array DoS (2^30 before dedup) must finish linearly without blowup,
+     * and deeply nested anyOf/type-array schemas exceeding budget must fail cleanly. */
+    {
+        std::string s = R"({"type":["string","null"]})";
+        for (int i = 0; i < 30; ++i)
+            s = R"({"type":["object","object","null"],"properties":{"v":)" + s + R"(},"required":["v"]})";
+        gbnf.clear(); err.clear();
+        CHECK_OK(grammar_from_json_schema(s, "root", &gbnf, &err));
+        std::string deep = R"({"type":"string"})";
+        for (int i = 0; i < 300; ++i)
+            deep = R"({"type":["object","null"],"properties":{"v":)" + deep + R"(}})";
+        gbnf.clear(); err.clear();
+        CHECK(grammar_from_json_schema(deep, "root", &gbnf, &err) < 0);
+    }
+
+    /* Empty character classes [] and [^] must be rejected cleanly by the GBNF parser. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        CHECK(GbnfGrammar::create("root ::= []\n", "root", &bv->v, false, {}, {}, &g, &err) < 0);
+        CHECK(GbnfGrammar::create("root ::= [^]\n", "root", &bv->v, false, {}, {}, &g, &err) < 0);
+    }
 }
 
 RAD_TEST_MAIN()

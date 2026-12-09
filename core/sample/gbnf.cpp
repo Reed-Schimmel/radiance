@@ -4,6 +4,7 @@
  */
 #include "gbnf.h"
 #include "gbnf_internal.h"
+#include "rad_internal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -44,8 +45,8 @@ void OpWork::over() const {
 }
 
 uint64_t stack_hash(const GbnfStack& s) {
-    uint64_t h = 1469598103934665603ull;
-    for (const GbnfElement* e : s) { h ^= (uint64_t)(uintptr_t)e; h *= 1099511628211ull; }
+    uint64_t h = kFnv1a64Basis;
+    for (const GbnfElement* e : s) { h ^= (uint64_t)(uintptr_t)e; h *= kFnv1a64Prime; }
     return h ^ s.size();
 }
 
@@ -121,7 +122,8 @@ std::pair<std::vector<uint32_t>, PartialUtf8> decode_utf8(const std::string& src
 
 PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
                         std::vector<uint32_t>* out) {
-    const char* pos = src.c_str();
+    const char* pos = src.data();
+    const char* const end = pos + src.size();
     std::vector<uint32_t>& cps = *out;
     cps.clear();
     cps.reserve(src.size() + 1);
@@ -134,7 +136,7 @@ PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
         return PartialUtf8{ 0, -1 };
     }
 
-    while (*pos != 0 && n_remain > 0) {
+    while (pos < end && n_remain > 0) {
         const uint8_t next_byte = (uint8_t)*pos;
         if ((next_byte >> 6) != 2) {
             cps.push_back(0);
@@ -150,8 +152,15 @@ PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
     }
     if (partial_start.n_remain > 0 && n_remain == 0) cps.push_back(value);
 
-    while (*pos != 0) {
+    while (pos < end) {
         const uint8_t first_byte = (uint8_t)*pos;
+        /* NUL cannot be represented in the 0-terminated codepoint buffer or matched by GBNF;
+         * reject any embedded or leading NUL rather than silently truncating the piece. */
+        if (first_byte == 0) {
+            cps.clear();
+            cps.push_back(0);
+            return PartialUtf8{ 0, -1 };
+        }
         if (first_byte < 0x80) {
             n_remain = 0;
             value    = first_byte;
@@ -170,7 +179,7 @@ PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
             return PartialUtf8{ 0, -1 };
         }
         ++pos;
-        while (*pos != 0 && n_remain > 0) {
+        while (pos < end && n_remain > 0) {
             const uint8_t next_byte = (uint8_t)*pos;
             if ((next_byte >> 6) != 2) {
                 cps.clear();
@@ -205,31 +214,21 @@ struct GbnfProgram;
 
 namespace {
 
-inline uint64_t mix64(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    return x ^ (x >> 31);
-}
+inline uint64_t mix64(uint64_t x) { return rad::splitmix64(x); }
 
 inline uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t n) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < n; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
-    }
-    return h;
+    return rad::fnv1a64(data, n, h);
 }
 
 uint64_t compute_vocab_fingerprint(const VocabView& v) {
     const int32_t n = v.n_tokens();
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = kFnv1a64Basis;
     h = mix64(h ^ (uint64_t)(uint32_t)n);
     for (int32_t id = 0; id < n; ++id) {
         const std::string& piece = v.token_piece(id);
         const uint8_t eog = v.is_eog(id) ? 1u : 0u;
         h ^= (uint64_t)piece.size() ^ ((uint64_t)eog << 56);
-        h *= 1099511628211ull;
+        h *= kFnv1a64Prime;
         if (!piece.empty()) h = fnv1a_bytes(h, piece.data(), piece.size());
     }
     h = mix64(h);
@@ -675,6 +674,8 @@ const char* GbnfParser::parse_sequence(const char* src, const std::string& rule_
                     rule.push_back({ GRE_CHAR_RNG_UPPER, hi.first });
                 }
             }
+            if (last_sym_start == rule.size())
+                throw std::runtime_error("empty character class");
             pos = parse_space(pos + 1, is_nested);
         } else if (*pos == '<' || *pos == '!') {             /* token terminal */
             GreType type = GRE_TOKEN;
@@ -1031,8 +1032,8 @@ struct GbnfStateHash {
     template <class Stacks, class Deref>
     static size_t hash(const Stacks& stacks, Deref deref, PartialUtf8 partial, bool allow_eog,
                        int64_t words) {
-        size_t h = 1469598103934665603ull;
-        auto mix = [&h](size_t v) { h ^= v; h *= 1099511628211ull; };
+        size_t h = kFnv1a64Basis;
+        auto mix = [&h](size_t v) { h ^= v; h *= kFnv1a64Prime; };
         for (const auto& x : stacks) {
             const GbnfStack& s = deref(x);
             mix(s.size());

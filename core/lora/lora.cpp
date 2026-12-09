@@ -1,5 +1,6 @@
 /* lora.cpp -- see lora.h. Pure host code: nothing here reaches a device. */
 #include "lora.h"
+#include "lora_internal.h"
 
 #include "../format/safetensors.h"
 #include "../format/share.h"
@@ -29,11 +30,6 @@ namespace lora {
 namespace {
 
 using ojson = Json;
-
-int fail(std::string* err, int code, const std::string& m) {
-    if (err) *err = m;
-    return code;
-}
 
 std::vector<std::string> split_dots(const std::string& s) {
     std::vector<std::string> v;
@@ -203,28 +199,6 @@ rad_weight b_weight(const OpInfo& op) {
     return op.weights.empty() ? 0 : op.weights[0];
 }
 
-bool read_file(const std::string& path, std::string* out) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    std::ostringstream ss;
-    ss << f.rdbuf();
-    *out = ss.str();
-    return true;
-}
-
-std::string shape_str(const std::vector<int64_t>& s) {
-    std::string r = "[";
-    for (size_t i = 0; i < s.size(); ++i) r += (i ? ", " : "") + std::to_string(s[i]);
-    return r + "]";
-}
-
-float elem_f32(const StTensor& t, int64_t i) {
-    switch (t.dtype) {
-        case RAD_BF16: { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_bf16_to_f32(v); }
-        case RAD_F16:  { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return rad_f16_to_f32(v); }
-        default:       { float v; std::memcpy(&v, t.data + 4 * i, 4); return v; }
-    }
-}
 /* bf16 RNE of one element; a bf16 source is copied as is. */
 uint16_t elem_bf16(const StTensor& t, int64_t i) {
     if (t.dtype == RAD_BF16) { uint16_t v; std::memcpy(&v, t.data + 2 * i, 2); return v; }
@@ -932,12 +906,48 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
         if (!cfg.contains(which) || cfg[which].is_null()) continue;
         if (!cfg[which].is_object())
             return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " is not an object");
+        if (cfg[which].size() > 1024)
+            return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " has more than 1024 entries");
         for (auto it = cfg[which].begin(); it != cfg[which].end(); ++it) {
             if (!it.value().is_number())
                 return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + "[" + it.key() +
                                                    "] is not a number");
             Pat p;
             p.key = it.key();
+            if (p.key.size() > 256)
+                return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " key exceeds 256 bytes");
+            /* Reject catastrophic backtracking constructs (backreferences or nested quantifiers)
+             * before handing untrusted adapter_config.json patterns to std::regex. */
+            bool unsafe_re = false;
+            int paren_quant = 0;
+            std::vector<bool> grp_has_quant;
+            for (size_t k = 0; k < p.key.size() && !unsafe_re; ++k) {
+                const char ch = p.key[k];
+                if (ch == '\\') {
+                    if (k + 1 < p.key.size() && p.key[k + 1] >= '1' && p.key[k + 1] <= '9')
+                        unsafe_re = true;
+                    ++k;
+                    continue;
+                }
+                if (ch == '(') {
+                    grp_has_quant.push_back(false);
+                    if (grp_has_quant.size() > 16) unsafe_re = true;
+                } else if (ch == ')') {
+                    const bool had = !grp_has_quant.empty() && grp_has_quant.back();
+                    if (!grp_has_quant.empty()) grp_has_quant.pop_back();
+                    if (had && k + 1 < p.key.size() &&
+                        (p.key[k + 1] == '*' || p.key[k + 1] == '+' || p.key[k + 1] == '{'))
+                        unsafe_re = true;
+                    if (had && !grp_has_quant.empty()) grp_has_quant.back() = true;
+                } else if (ch == '*' || ch == '+' || ch == '{') {
+                    ++paren_quant;
+                    if (paren_quant > 16) unsafe_re = true;
+                    if (!grp_has_quant.empty()) grp_has_quant.back() = true;
+                }
+            }
+            if (unsafe_re)
+                return fail(err, RAD_E_FORMAT, cfg_path + ": " + which + " key '" + p.key +
+                                                   "' contains nested quantifiers or backreferences");
             try {
                 p.re = std::regex("(.*\\.)?(" + p.key + ")$", std::regex::ECMAScript);
             } catch (const std::regex_error& e) {
@@ -1198,6 +1208,11 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                 if (unknown == 0 && known != T[0])
                     return fail(perr, RAD_E_SHAPE, fmt("weight '%s': its sources' lora_B rows sum to "
                                                       "%lld and the weight has %lld rows",
+                                                      s.weight.c_str(), (long long)known,
+                                                      (long long)T[0]));
+                if (unknown > 0 && known >= T[0])
+                    return fail(perr, RAD_E_SHAPE, fmt("weight '%s': its present sources' lora_B rows sum to "
+                                                      "%lld, which does not leave room inside %lld rows",
                                                       s.weight.c_str(), (long long)known,
                                                       (long long)T[0]));
                 if (unknown == 1)

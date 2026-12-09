@@ -1,5 +1,6 @@
 /* text_split.cpp -- sentence and clause units of text that arrives in pieces (text_split.h). */
 #include "text_split.h"
+#include "rad_internal.h"
 
 #include <cctype>
 #include <cstdint>
@@ -90,8 +91,7 @@ bool no_stop(std::string word) {
     while (!word.empty() && (word[0] == '(' || word[0] == '"' || word[0] == '\'' ||
                              word[0] == '['))
         word.erase(0, 1);
-    std::string low;
-    for (char ch : word) low += (char)std::tolower((unsigned char)ch);
+    const std::string low = ascii_lower(word);
     static const char* const kAbbrev[] = {
         "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.", "mt.", "vs.", "etc.", "e.g.",
         "i.e.", "inc.", "ltd.", "co.", "no.", "fig.", "approx.", "dept.", "est.",

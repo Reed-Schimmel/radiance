@@ -176,9 +176,10 @@ struct Reader {
         if ((uint64_t)(e - p) < n) { ok = false; return; }
         m->t = MP::Str; m->s = reinterpret_cast<const char*>(p); m->n = n; p += n;
     }
-    void items(MP* m, uint32_t n, int depth) {
-        m->a.resize(n);
-        for (uint32_t k = 0; k < n && ok; ++k) read(&m->a[k], depth + 1);
+    void items(MP* m, uint64_t n, int depth) {
+        if (!ok || n > (uint64_t)(e - p)) { ok = false; return; }
+        m->a.resize((size_t)n);
+        for (uint64_t k = 0; k < n && ok; ++k) read(&m->a[(size_t)k], depth + 1);
     }
     void read(MP* m, int depth) {
         if (!ok || p >= e || depth > 64) { ok = false; return; }
@@ -209,10 +210,10 @@ struct Reader {
                 const uint32_t n = (uint32_t)be(c == 0xc4 ? 1 : c == 0xc5 ? 2 : 4);
                 str(m, n); m->t = MP::Other; return;
             }
-            case 0xdc: m->t = MP::Arr; items(m, (uint32_t)be(2), depth); return;
-            case 0xdd: m->t = MP::Arr; items(m, (uint32_t)be(4), depth); return;
-            case 0xde: m->t = MP::Map; items(m, 2u * (uint32_t)be(2), depth); return;
-            case 0xdf: m->t = MP::Map; items(m, 2u * (uint32_t)be(4), depth); return;
+            case 0xdc: m->t = MP::Arr; items(m, be(2), depth); return;
+            case 0xdd: m->t = MP::Arr; items(m, be(4), depth); return;
+            case 0xde: m->t = MP::Map; items(m, 2ull * be(2), depth); return;
+            case 0xdf: m->t = MP::Map; items(m, 2ull * be(4), depth); return;
             default: ok = false; return;   /* ext types: never in code object metadata */
         }
     }
@@ -258,7 +259,7 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
     std::memcpy(&phoff, b + 32, 8);
     std::memcpy(&phentsize, b + 54, 2);
     std::memcpy(&phnum, b + 56, 2);
-    if (phentsize < 56 || phoff + (uint64_t)phentsize * phnum > size) {
+    if (phentsize < 56 || phoff > size || (uint64_t)phentsize * phnum > size - phoff) {
         *why = "code object program headers run past its end";
         return false;
     }
@@ -269,7 +270,7 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
         std::memcpy(&type, ph, 4);
         std::memcpy(&off, ph + 8, 8);
         std::memcpy(&fsz, ph + 32, 8);
-        if (type != 4 /* PT_NOTE */ || off + fsz > size) continue;
+        if (type != 4 /* PT_NOTE */ || off > size || fsz > size - off) continue;
         const unsigned char* q = b + off;
         const unsigned char* qe = q + fsz;
         while (qe - q >= 12) {
@@ -278,9 +279,12 @@ bool code_object_kernels(const void* elf, size_t size, std::vector<KernelMeta>* 
             std::memcpy(&descsz, q + 4, 4);
             std::memcpy(&ntype, q + 8, 4);
             const unsigned char* name = q + 12;
-            const unsigned char* desc = name + ((namesz + 3u) & ~3u);
-            const unsigned char* next = desc + ((descsz + 3u) & ~3u);
-            if (next > qe) break;
+            const uint64_t rem = (uint64_t)(qe - name);
+            const uint64_t n_al = ((uint64_t)namesz + 3ull) & ~3ull;
+            const uint64_t d_al = ((uint64_t)descsz + 3ull) & ~3ull;
+            if (n_al > rem || d_al > rem - n_al) break;
+            const unsigned char* desc = name + n_al;
+            const unsigned char* next = desc + d_al;
             q = next;
             if (ntype != 32 /* NT_AMDGPU_METADATA */ || namesz != 7 ||
                 std::memcmp(name, "AMDGPU", 6) != 0)

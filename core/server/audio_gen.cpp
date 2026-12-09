@@ -535,7 +535,16 @@ HttpResponse Server::stream_speech(std::shared_ptr<gen::AudioTicket> ticket,
             chunk += sse_named_event("speech.audio.delta", ev);
             return true;
         }
-        if (to) return !stopping_.load();
+        if (to) {
+            if (!stopping_.load()) return true;
+            ticket->cancel.store(true);
+            st->finished = true;
+            if (!st->released) { st->released = true; release(1); }
+            if (!sse) return !chunk.empty();
+            chunk += sse_error_event("speech.audio.error", RAD_E_STATE,
+                                     "the server is shutting down", "the audio generator failed");
+            return true;
+        }
         st->finished = true;
         if (!st->released) { st->released = true; release(1); }
         if (!sse) return !chunk.empty();

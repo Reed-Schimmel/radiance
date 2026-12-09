@@ -168,7 +168,7 @@ int r3d_rad_quant_cols_fp8(const RadArgs* a, RadStream s)
     R3D_KLAUNCH(quant_cols_code_kernel, grid, blk, (hipStream_t)s, (const uint16_t*)r3d_p(x),
                 (int)M, (int)n, (int)x_ld, part, (uint8_t*)r3d_wp(y), (int)y_ld,
                 (float*)r3d_wp(sc));
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

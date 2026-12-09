@@ -9,6 +9,7 @@ using namespace sched_fake;
 
 #include "gen/audio_driver.h"
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -356,6 +357,38 @@ TEST(a_second_paged_group_is_refused) {
     }
     f.kv.setup(f.prog.kv_groups, 1 << 20, 256, 4);
     CHECK(f.start() < 0);
+}
+
+/* Audit 53 (2cd21c5b): AudioDriver::submit() must refuse +Inf, -Inf, NaN, and < 1.0f cfg values. */
+TEST(submit_rejects_nonfinite_and_out_of_range_cfg) {
+    AudioFixture f;
+    f.prog.audio_gen = decl_chunked();
+    f.prog.agen_str.name = "cfg_check";
+    f.prog.ctx.max_tok = 64;
+    f.prog.ctx.max_seqs = 8;
+    f.prog.kv_groups.emplace_back();
+    {
+        KVGroupInfo g;
+        g.name = "full";
+        g.decl.kind = RAD_KV_FULL;
+        g.block_size = 16;
+        f.prog.kv_groups.push_back(g);
+    }
+    f.kv.setup(f.prog.kv_groups, 1 << 20, 256, 4);
+    REQUIRE_OK(f.start());
+
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (float bad_cfg : { pinf, -pinf, qnan, -1.0f, 0.5f, 0.999f }) {
+        std::string why;
+        CHECK(f.drv.submit(f.req(bad_cfg), &why) != RAD_OK);
+    }
+    /* cfg == 0.0 (model default) and cfg >= 1.0 are valid and accepted. */
+    {
+        std::string why;
+        CHECK_OK(f.drv.submit(f.req(0.0f), &why));
+        CHECK_OK(f.drv.submit(f.req(1.0f), &why));
+    }
 }
 
 RAD_TEST_MAIN()

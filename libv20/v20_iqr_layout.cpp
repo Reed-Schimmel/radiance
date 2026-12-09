@@ -411,6 +411,7 @@ int scalar_value(const Form& f, const Planes& v, int64_t entries, long long r, l
 
 int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes& v, uint8_t* d,
                     int64_t bytes) {
+    if (!d) return RAD_E_INVAL;
     if (bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
     const int64_t cb = codes_bytes(f, g.N, g.K);
     std::memset(d + cb, 0, (size_t)(bytes - cb));
@@ -701,6 +702,7 @@ int weight_relayout(const Form& f, const Geom& g, int64_t entries, const Planes&
 
 int weight_unrelayout(const Form& f, const Geom& g, int64_t entries, const Planes& v,
                       const uint8_t* s, int64_t bytes) {
+    if (!s) return RAD_E_INVAL;
     if (bytes != weight_bytes(f, g.N, g.K) || !v.codes->data) return RAD_E_SHAPE;
     const int B        = (int)f.bits;
     const long long rb = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
@@ -888,7 +890,10 @@ int scale_view(const RadParam* p, int n_p, const RadEncoding* enc, const int* se
 }
 
 int scale_relayout(const Form& f, const Geom& g, const Planes& v, uint8_t* d, int64_t bytes) {
-    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data) return RAD_E_SHAPE;
+    if (!d) return RAD_E_INVAL;
+    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data ||
+        (v.colf && !v.colf->data) || (v.scale2 && !v.scale2->data))
+        return RAD_E_SHAPE;
     std::memset(d, 0, (size_t)bytes);
     if (f.scale == kRowF32) {
         float* rs = (float*)d;
@@ -931,7 +936,10 @@ int scale_relayout(const Form& f, const Geom& g, const Planes& v, uint8_t* d, in
 
 int scale_unrelayout(const Form& f, const Geom& g, const Planes& v, const uint8_t* s,
                      int64_t bytes) {
-    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data) return RAD_E_SHAPE;
+    if (!s) return RAD_E_INVAL;
+    if (bytes != scale_bytes(f, g.N, g.K) || !v.scale->data ||
+        (v.colf && !v.colf->data) || (v.scale2 && !v.scale2->data))
+        return RAD_E_SHAPE;
     if (f.scale == kRowF32) {
         const float* rs = (const float*)s;
         const float* cf = (const float*)(s + cf_off(f, g.N, g.K));
@@ -1047,6 +1055,7 @@ extern "C" int v20_rad_layout_iqr(const RadParam* p, int n_p, int operand, const
 extern "C" int v20_rad_relayout_iqr(const RadParam* p, int n_p, int operand,
                                     const RadEncoding* enc, const int* sel, const RadTensor* pl,
                                     int n, void* dst, int64_t dst_bytes) {
+    if (!dst) return RAD_E_INVAL;
     Geom g;
     Form f;
     Planes v;
@@ -1060,7 +1069,7 @@ extern "C" int v20_rad_relayout_iqr(const RadParam* p, int n_p, int operand,
     if (operand == IL_BSCALE) {
         const int rc = scale_view(p, n_p, enc, sel, pl, n, &g, &f, &v);
         if (rc != RAD_OK) return rc;
-        if (v.scale2 && !v.scale2->data) return RAD_E_SHAPE;
+        if ((v.scale2 && !v.scale2->data) || (v.colf && !v.colf->data)) return RAD_E_SHAPE;
         return scale_relayout(f, g, v, (uint8_t*)dst, dst_bytes);
     }
     return RAD_E_UNSUPPORTED;
@@ -1069,6 +1078,7 @@ extern "C" int v20_rad_relayout_iqr(const RadParam* p, int n_p, int operand,
 extern "C" int v20_rad_unrelayout_iqr(const RadParam* p, int n_p, int operand,
                                       const RadEncoding* enc, const int* sel, const void* src,
                                       int64_t src_bytes, const RadTensor* pl, int n) {
+    if (!src) return RAD_E_INVAL;
     Geom g;
     Form f;
     Planes v;
@@ -1082,7 +1092,7 @@ extern "C" int v20_rad_unrelayout_iqr(const RadParam* p, int n_p, int operand,
     if (operand == IL_BSCALE) {
         const int rc = scale_view(p, n_p, enc, sel, pl, n, &g, &f, &v);
         if (rc != RAD_OK) return rc;
-        if (v.scale2 && !v.scale2->data) return RAD_E_SHAPE;
+        if ((v.scale2 && !v.scale2->data) || (v.colf && !v.colf->data)) return RAD_E_SHAPE;
         return scale_unrelayout(f, g, v, (const uint8_t*)src, src_bytes);
     }
     return RAD_E_UNSUPPORTED;

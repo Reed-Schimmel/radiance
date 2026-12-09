@@ -41,6 +41,7 @@
  * whatever it is given (tiling with these is what every runner does).
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_sr_conv.h>
 
 #include <algorithm>
 #include <cmath>
@@ -60,11 +61,7 @@ struct Lin {
     rad_op     op = 0;
 };
 
-struct Conv {
-    rad_weight w = 0, b = 0;
-    rad_op     col = 0, gemm = 0;
-    int64_t    cin = 0, cout = 0, k = 3, side = 0;
-};
+using Conv = SrConv;
 
 struct Norm {
     rad_weight w = 0, b = 0;
@@ -136,34 +133,7 @@ static int lin(RadBuilder* b, Model& m, Lin& l, const char* src, int64_t rows, i
 /* A k x k convolution over a side x side image: im2col into `col`, then the GEMM. */
 static int conv(RadBuilder* b, Model& m, Conv& c, const char* src, int64_t cin, int64_t cout,
                 int64_t k, int64_t side, const char* act, rad_buf x, rad_buf y, rad_buf res = 0) {
-    Names& nm = m.nm;
-    const int64_t P = side * side;
-    c.cin = cin;
-    c.cout = cout;
-    c.k = k;
-    c.side = side;
-    c.w = wt(b, m, nm.f("%s.weight", src), RAD_BF16, { cout, cin * k * k });
-    c.b = wt(b, m, nm.f("%s.bias", src), RAD_BF16, { cout });
-    if (!c.w || !c.b) return RAD_E_INVAL;
-    if (k > 1) {
-        c.col = RAD_OP(b, "im2col_nhwc",
-                       RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("cin", cin), RAD_INT("k", k),
-                                  RAD_INT("stride", 1), RAD_STR("pad", "same"), RAD_INT("up", 1),
-                                  RAD_STR("dtype", "bf16")),
-                       RAD_NOWEIGHTS);
-        if (!c.col) return RAD_E_INVAL;
-        if (x) rw(b, c.col, { x }, { m.b_col });
-        else   rw(b, c.col, {}, { m.b_col });
-    }
-    c.gemm = RAD_OP(b, "gemm_nt_bias",
-                    RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("N", cout), RAD_INT("K", cin * k * k),
-                               RAD_STR("dtype", "bf16"), RAD_STR("act", act)),
-                    RAD_WEIGHTS(c.w, c.b));
-    if (!c.gemm) return RAD_E_INVAL;
-    const rad_buf in = k > 1 ? m.b_col : x;
-    if (res) rw(b, c.gemm, { in, res }, { y });
-    else     rw(b, c.gemm, { in }, { y });
-    return RAD_OK;
+    return sr_decl_conv(b, m.nm, c, src, cin, cout, k, side, 1, x, m.b_col, act, y, res);
 }
 
 static int norm(RadBuilder* b, Model& m, Norm& n, const char* src, int64_t width, rad_buf x,
@@ -312,6 +282,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.direct = std::strcmp(rad_meta_gets(meta, "dat.upsampler", "pixelshuffle"),
                            "pixelshuffledirect") == 0;
     const int64_t layers = rad_meta_geti(meta, "dat.layers", 0);
+    if (layers < 1 || layers > 64) {
+        fprintf(stderr, "radiance: dat: unsupported dat.layers=%lld (expected 1..64)\n",
+                (long long)layers);
+        return RAD_E_UNSUPPORTED;
+    }
     for (int64_t i = 0; i < layers; ++i)
         m.depth.push_back(rad_meta_geti(meta, m.nm.f("dat.depth.%lld", (long long)i), 0));
     m.hd = m.heads > 0 ? m.C / m.heads : 0;

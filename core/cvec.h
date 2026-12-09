@@ -52,8 +52,6 @@ namespace rad {
 inline constexpr int64_t kCvecUploadMaxBytes = 8ll << 20;
 inline constexpr float   kCvecMaxStrength    = 16.0f;
 inline constexpr int     kCvecMaxSlots       = 64;
-/* Maximum number of control-vector slots stacked on a single request. */
-inline constexpr int     kCvecMaxStack       = 2;
 /* The slot a request that says `true`, the runtime default and --control-vector-variant use. */
 inline constexpr const char* kCvecDefaultSlot = "default";
 /* How long a request waits for the slot it names to finish being written. */
@@ -235,21 +233,10 @@ struct ControlVector {
     }
     const CastThinkExitConfig& think_exit_for_effort(const std::string& effort) const {
         if (!effort.empty() && !cast_think_exit_by_effort.empty()) {
-            std::string lo = effort;
-            for (char& c : lo) c = (char) std::tolower((unsigned char) c);
-            const auto it = cast_think_exit_by_effort.find(lo);
+            const auto it = cast_think_exit_by_effort.find(ascii_lower(effort));
             if (it != cast_think_exit_by_effort.end()) return it->second;
         }
         return cast_think_exit;
-    }
-    bool covers_token_gates(int64_t l) const {
-        if (!has_token_gates()) return false;
-        if (!tgate_gate_first.empty() && tgate_gate_first.size() == tgate_gate_last.size()) {
-            for (size_t g = 0; g < tgate_gate_first.size(); ++g)
-                if (l >= tgate_gate_first[g] && l <= tgate_gate_last[g]) return true;
-            return false;
-        }
-        return l >= tgate_first && l <= tgate_last;
     }
     /* Whether layer `l` is steered, i.e. a kernel has something to project. Mirror of the loader's
      * range check, used by the architecture plugin at declare. */

@@ -1,8 +1,7 @@
 /* lora_ops_test.cpp -- lora_shrink and lora_expand in libref and libavx, over one case matrix.
  *
- * The matrix and the checks are tests/r4d_emu/lora_cases.h's, the same ones the r4d emulator test
- * holds libr4d's kernels to: M in {1, 3, 17, 64, 130}, R in {16, 32, 48}, S = 4, K and N in
- * {64, 256, 1000}, `a` bf16 or E4M3 with a 128-column scale stream (and f16, f32, E5M2, i8 once),
+ * The matrix and the checks are tests/lora_cases.h's: M in {1, 3, 17, 64, 130}, R in {16, 32, 48},
+ * S = 4, K and N in {64, 256, 1000}, `a` bf16 or E4M3 with a 128-column scale stream (and f16, f32,
  * `y` bf16, f32 (and f16), `a`/`y` as column slices, slots mixing -1, -5, 0..3 and S. Each library
  * is held separately to the same double-precision sums -- so libref and libavx agree with each
  * other to twice the bound -- and to the base-row contract by bytes: shrink leaves a sentinel NaN
@@ -16,7 +15,7 @@
 #include "rad_test.h"
 #include "rad_abi.h"
 #include "plugin_loader.h"
-#include "r4d_emu/lora_cases.h"
+#include "lora_cases.h"
 
 #include <cstdlib>
 #include <string>

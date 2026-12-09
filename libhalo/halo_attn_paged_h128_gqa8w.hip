@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h128_gqa8w.hip by the libhalo rename transform (2026-12-04),
- * then ported to gfx1151 after halo_attn_paged_h128_gqa2w.hip; see libhalo/README.md. */
 // Halo attention dispatch for a DFlash2 drafter with eight queries per KV head at head_dim 128 and
 // a sliding window: RadixArk/Qwen4-35B-A3B-Dflash2 (16 query heads over 2, window 2048). The same
 // instantiation of the h128 prefill and split-KV decode templates with WIN = 1 as

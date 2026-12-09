@@ -1309,11 +1309,21 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
         strs = reinterpret_cast<const char*>(base + fh->str_off);
         str_bytes = fh->str_bytes;
     }
+    /* Guard against offset-aliasing OOM bombs where millions of entries share one large string. */
+    const size_t max_decoded = std::max<size_t>((size_t)str_bytes * 4, 256ull << 20);
+    size_t decoded_bytes = 0;
+    bool decoded_over = false;
     auto S = [&](rad_stroff o) -> std::string {
         if (o >= str_bytes) return {};
         const char* p = strs + o;
         const size_t max = (size_t)(str_bytes - o);
-        return std::string(p, strnlen(p, max));
+        const size_t len = strnlen(p, max);
+        if (len > max_decoded - decoded_bytes) {
+            decoded_over = true;
+            return {};
+        }
+        decoded_bytes += len;
+        return std::string(p, len);
     };
     auto in_file = [&](uint64_t o, uint64_t n) { return o <= file_bytes && n <= file_bytes - o; };
 
@@ -1331,7 +1341,10 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
         return RAD_E_FORMAT;
     const rad_stroff* toff = reinterpret_cast<const rad_stroff*>(base + h->tok_text_off);
     out.tokens.resize(h->n_tokens);
-    for (uint32_t i = 0; i < h->n_tokens; ++i) out.tokens[i] = S(toff[i]);
+    for (uint32_t i = 0; i < h->n_tokens; ++i) {
+        out.tokens[i] = S(toff[i]);
+        if (decoded_over) return RAD_E_FORMAT;
+    }
 
     if (h->tok_score_off) {
         if (!in_file(h->tok_score_off, (uint64_t)h->n_tokens * sizeof(float))) return RAD_E_FORMAT;
@@ -1360,6 +1373,7 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
             out.steps[i].flags = p[i].flags;
             out.steps[i].arg0  = S(p[i].arg0);
             out.steps[i].arg1  = S(p[i].arg1);
+            if (decoded_over) return RAD_E_FORMAT;
             out.steps[i].iarg  = p[i].iarg;
         }
     }

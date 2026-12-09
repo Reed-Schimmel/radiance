@@ -259,17 +259,18 @@ extern "C" int RAD_FUSE_FN(fuse_gated_quant_fp8)(const RadParam* p, int n_p, uin
     /* The shim (r4d_fused_quant.hip) defaults this row's `mode` to 0 (silu). */
     if (!act_is(p, n_p, "silu", "silu")) return RAD_E_UNSUPPORTED;
 
+    const int16_t mid = RAD_FUSE_HAS(present, 3) ? (int16_t)3 : RAD_FUSE_TMP(0);
     switch (step) {
     case 0: {
         /* silu(gate) * up over the packed [M, 2n] plane, into the bf16 the codes are taken over. */
         Step s(out, "silu_mul");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
-        return s.wire({ 0, 3 });                    /* gate_up, y */
+        return s.wire({ 0, mid });                  /* gate_up, y */
     }
     case 1: {
         Step s(out, "quant_act_fp8");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
-        return s.wire({ 3, 1, 2 });                 /* x, q, scale */
+        return s.wire({ mid, 1, 2 });               /* x, q, scale */
     }
     default:
         return RAD_E_NOTFOUND;
@@ -464,6 +465,7 @@ extern "C" int RAD_FUSE_FN(fuse_gate_quant_fp8)(const RadParam* p, int n_p, uint
     if (!act_is(p, n_p, "sigmoid", "sigmoid")) return RAD_E_UNSUPPORTED;
 #endif
 
+    const int16_t out_mid = RAD_FUSE_HAS(present, 4) ? (int16_t)4 : RAD_FUSE_TMP(1);
     switch (step) {
     case 0: {
         /* sigmoid(gate) rounded to bf16: the buffer the unfused pair had between them. */
@@ -474,12 +476,12 @@ extern "C" int RAD_FUSE_FN(fuse_gate_quant_fp8)(const RadParam* p, int n_p, uint
     case 1: {
         Step s(out, "mul");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "dtype");
-        return s.wire({ RAD_FUSE_TMP(0), 1, 4 });   /* a, b, y */
+        return s.wire({ RAD_FUSE_TMP(0), 1, out_mid }); /* a, b, y */
     }
     case 2: {
         Step s(out, "quant_act_fp8");
         s.mirror(p, n_p, "M").mirror(p, n_p, "n").mirror(p, n_p, "group").mirror(p, n_p, "dtype");
-        return s.wire({ 4, 2, 3 });                 /* x, q, scale */
+        return s.wire({ out_mid, 2, 3 });           /* x, q, scale */
     }
     default:
         return RAD_E_NOTFOUND;

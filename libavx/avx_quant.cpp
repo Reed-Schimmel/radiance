@@ -344,10 +344,15 @@ AVX_KERNEL(dequant_w4) {
     const int64_t group = p_int(a, "group", 128);
     const int64_t twos  = p_int(a, "twos", 1);
     if (N <= 0 || K <= 0 || N % 16 || K % 64 || group < 1 || K % group) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(wq) || !rad_tensor_is_contiguous(ws)) return RAD_E_STRIDE;
+    const int64_t nkb = K / 64, ng = K / group;
+    if (rad_dtype_bytes(wq->dtype, numel(wq)) < (N * K / 8) * 4 ||
+        rad_dtype_bytes(ws->dtype, numel(ws)) < N * ng * 4)
+        return RAD_E_SHAPE;
     static const int kOff[8] = { 0, 8, 1, 9, 2, 10, 3, 11 };
     const uint32_t* Wq = (const uint32_t*)wq->data;
     const uint32_t* Ws = (const uint32_t*)ws->data;
-    const int64_t nkb = K / 64, ng = K / group;
+    const int64_t y_s0 = y->stride[0], y_s1 = y->stride[1];
 
     AVX_PARALLEL_FOR_IF(N * K >= AVX_PAR_MIN)
     for (int64_t idx = 0; idx < N * K / 8; ++idx) {
@@ -361,7 +366,7 @@ AVX_KERNEL(dequant_w4) {
         for (int i = 0; i < 8; ++i) {
             const int n = (int)((w >> (4 * i)) & 0xF);
             const float q = twos ? (float)((n ^ 8) - 8) : (float)n;
-            stt(y, row * K + kbase + kOff[i], (q - (twos ? 0.f : zero)) * sc);
+            stt(y, row * y_s0 + (kbase + kOff[i]) * y_s1, (q - (twos ? 0.f : zero)) * sc);
         }
     }
     return RAD_OK;

@@ -1,7 +1,7 @@
 /* rad_block_attn_gated_q.h -- gated GQA attention over LinearQ projections.
  *
  * The architecture (interleaved q|gate projection, partial M-RoPE, separate k and v, sigmoid
- * gate) is documented in rad_block_attn_gated.h. What differs here:
+ * gate) is documented in rad_block_attn_gated_q.h. What differs here:
  *
  *   - q|gate, k, v and o are LinearQ: an E4M3 weight with a bf16 [N/128][K/128] scale plane,
  *     through `gemm_nt_q` at dtype fp8a8.
@@ -110,7 +110,7 @@ struct AttnGatedQ {
     int64_t qsa_gq_rows() const { return g.max_tok > qsa_rows() ? g.max_tok : qsa_rows(); }
     /* The rotation's pairing. Halves (NeoX, HF's rotate_half over the partial rotary width) and
      * adjacent pairs (GPT-J) are both self-consistent and pass every per-op check, so it must be
-     * stated. "mrope" over one position component per token is NeoX (rad_block_attn_gated.h).
+     * stated. "mrope" over one position component per token is NeoX (rad_block_attn_gated_q.h).
      *
      * The q|gate order is fixed as well: q is the first half of each head's pair, the gate the
      * second (as vLLM chunks q_gate). The unfused q norm reads column 0 of each head, the gate
@@ -557,7 +557,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                    {w.k}, {w.k});
 
     /* Declared before kv_store, which reads back the resolved `block_size`
-     * (rad_block_attn_gated.h). */
+     * (rad_block_attn_gated_q.h). */
     op_attn = rad_decl_op(b, "attn_paged",
                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                 RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
@@ -1127,6 +1127,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         if (ring_bound) {
             rad_step_fail(c, "kv streaming: a pass on the streamed group's ring has no selection "
                              "to resolve, so its block ids are not pool addresses");
+            return;
         } else if (kvb && kvb->stream) {
             (void)kv_stage_layer(c, kv, kvb, layer);
         }

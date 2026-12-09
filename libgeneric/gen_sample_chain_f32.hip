@@ -346,7 +346,7 @@ extern "C" int gen_sample_chain_f32(long logits, long query, long u, long out,
 
 // ============================================================== the plugin ABI entry points
 //
-// The shared operand reader is gen_quant_args.h. See libr4d/gen_args.h on why there is no adapter
+// The shared operand reader is gen_quant_args.h. See libr4d/r4d_args.h on why there is no adapter
 // layer.
 /* ================================================================== the device sampler */
 

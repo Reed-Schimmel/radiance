@@ -17,8 +17,6 @@ const std::vector<int32_t> KVManager::kNoBlocks;
 
 /* ------------------------------------------------------------------ group sizing */
 
-static int64_t ceil_div(int64_t a, int64_t b) { return b > 0 ? (a + b - 1) / b : 0; }
-
 BundleComparison compare_bundling(const std::vector<int64_t>& bundles) {
     BundleComparison c;
     c.bundles = bundles;
@@ -571,6 +569,7 @@ int KVManager::carve_into(Pool& kv_pool) {
     /* The pool size is the resolver's; this only splits it between the groups. The streamed
      * groups' maps were reserved from it before the carve and paged_split() charges them, so they
      * are added back here rather than charged twice. */
+    const int64_t pre_used     = kv_pool.used();
     const int64_t budget_bytes = kv_pool.avail() +
                                  kvstream_maps_charged(plans_, stream_, max_ctx_, max_seqs_);
     const int64_t fixed        = fixed_;
@@ -733,6 +732,10 @@ int KVManager::carve_into(Pool& kv_pool) {
         flex_floor_loan_ = carved > live_tokens ? carved - live_tokens : 0;
         apply_loan(flex_floor_loan_);
         if (pool_ && pool_->elastic()) {
+            if (pre_used > 0) {
+                const int rc = pool_->commit(0, pre_used);
+                if (rc < 0) return rc;
+            }
             for (const auto& p : plans_) {
                 if (p.zero || !p.base) continue;
                 const int rc = lendable(p.index) ? 0 : pool_->commit(p.pool_offset, p.pool_bytes);
@@ -991,7 +994,7 @@ int KVManager::grow_for(int32_t g, int64_t blocks, bool* waiting_for_fleet) {
             return rc;
         }
     }
-    RAD_TRY(set_loan(keep));
+    if (keep < loan_) RAD_TRY(set_loan(keep));
     return free_usable_[(size_t)g] >= blocks ? RAD_OK : RAD_E_FULL;
 }
 
@@ -1660,10 +1663,9 @@ int KVManager::adopt(uint64_t id, int32_t g, const std::vector<int32_t>& blocks,
     if (!s->blocks[(size_t)g].empty()) return RAD_E_STATE;
     if (s->n_tokens != 0 && s->n_tokens != n_tokens) return RAD_E_INVAL;
 
-    for (int32_t b : blocks) {
+    for (int32_t b : blocks)
         if (b < 0 || b >= p->n_blocks) return RAD_E_INVAL;
-        add_ref((size_t)g, b);
-    }
+    for (int32_t b : blocks) add_ref((size_t)g, b);
     s->blocks[(size_t)g] = blocks;
     s->dirty_from[(size_t)g] = 0;
     s->n_tokens = n_tokens;
@@ -1889,6 +1891,11 @@ int KVManager::checkpoint_save_to_p2p_sliced(const int32_t* state_slots, int n_s
                     }
                 } else {
                     for (int64_t l = 0; l < nl; ++l) {
+                        /* Zero the channel span first when dec_cb > pre_cb so reused P2P snapshot
+                         * slots cannot retain stale conv lookahead tails from a wider-spec worker. */
+                        if (dec_cb > pre_cb)
+                            RAD_TRY(rad_memset_async(dst + l * db + sp.dec_off * dec_cb, 0,
+                                                     sp.len * dec_cb, s));
                         if (narrow) {
                             RAD_TRY(rad_memcpy_2d_cvt_async(
                                 dst + l * db + sp.dec_off * dec_cb, dec_cb, (int)p.ck_dtype,

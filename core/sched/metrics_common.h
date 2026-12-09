@@ -2,7 +2,7 @@
  * and rad::server::SchedMetrics (core/server/iface.h).
  *
  * Pure POD with no engine or scheduler dependencies, so core/server/iface.h can inherit it without
- * pulling core/sched/ into the HTTP layer. bridge_metrics() (core/server/adapters.h) copies this
+ * pulling core/sched/ into the HTTP layer. bridge_metrics() (core/server/bridges.h) copies this
  * base in one assignment.
  */
 #pragma once

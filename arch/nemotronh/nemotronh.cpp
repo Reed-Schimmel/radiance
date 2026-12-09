@@ -58,6 +58,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <tuple>
 #include <utility>
 
 namespace nemotronh {
@@ -384,8 +385,13 @@ struct Model {
     Mamba::Wire mw{};
     AttnQ::Wire aw{};
     LatentMoe::Wire ew{};
-    /* The routed arm's planes by (experts, width): layers of one class share them. */
-    std::map<std::pair<int64_t, int64_t>, MoeQ::Wire> classes;
+    /* The routed arm's planes by full workspace shape + quant format: matching layers share them. */
+    using MoeClassKey = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
+    static MoeClassKey moe_class_key(const MoeQ::Config& c, int64_t T) {
+        const int64_t custom_rows = (c.rows > 0 && c.rows != T) ? c.rows : 0;
+        return { c.n_expert_all, c.n_expert, c.n_ff_exp, c.top_k, custom_rows, c.expert_rot != 0 };
+    }
+    std::map<MoeClassKey, MoeQ::Wire> classes;
     rad_weight token = 0, head = 0, final_gain = 0;
     /* The llama.cpp block type the head is stored as (rad_ggml.h); null for a plain weight. */
     const char* head_type = nullptr;
@@ -591,24 +597,33 @@ static int moe_buffers(RadBuilder* b, Model& m, const std::vector<MoeQ::Src>& ms
     for (int64_t l = 0; l < s.n_layer; ++l) {
         if (s.kind[(size_t)l] != kMoe) continue;
         const MoeQ::Config& c = msrc[(size_t)l].cfg;
-        const auto key = std::make_pair(c.n_expert_all, c.n_ff_exp);
+        const auto key = Model::moe_class_key(c, T);
         if (m.classes.count(key)) continue;
         const int64_t F = c.n_ff_exp, k = c.top_k, rows = c.rows > 0 ? c.rows : T;
-        char tag[64];
-        std::snprintf(tag, sizeof tag, "e%lldf%lld", (long long)c.n_expert_all, (long long)F);
+        const int64_t custom_rows = (c.rows > 0 && c.rows != T) ? c.rows : 0;
+        const bool i8arm = c.expert_rot != 0;
+        /* Keep buffer names invariant across shape_probe max_tok levels (plan_level checks
+         * fb.name == pb.name); only include r<rows> when a layer overrides T. */
+        char tag[96];
+        if (custom_rows > 0)
+            std::snprintf(tag, sizeof tag, "e%lldl%lldf%lldk%lldr%lld%s", (long long)c.n_expert_all,
+                          (long long)c.n_expert, (long long)F, (long long)k, (long long)custom_rows,
+                          i8arm ? "i8" : "");
+        else
+            std::snprintf(tag, sizeof tag, "e%lldl%lldf%lldk%lld%s", (long long)c.n_expert_all,
+                          (long long)c.n_expert, (long long)F, (long long)k, i8arm ? "i8" : "");
         MoeQ::Wire w{};
         w.logits = decl_b(b, nm.f("%s.router_logits", tag), RAD_F32, { T, c.n_expert_all });
         w.ids = decl_b(b, nm.f("%s.expert_ids", tag), RAD_I32, { T, k });
         w.ew = decl_b(b, nm.f("%s.expert_weights", tag), RAD_F32, { T, k });
         w.eoff = decl_b(b, nm.f("%s.expert_offsets", tag), RAD_I32, { c.n_expert + 1 });
-        w.ecnt = decl_b(b, nm.f("%s.expert_counts", tag), RAD_I32, { c.n_expert });
+        w.ecnt = decl_b(b, nm.f("%s.expert_counts", tag), RAD_I32, { c.n_expert }, RAD_BUF_PERSIST);
         w.sorted = decl_b(b, nm.f("%s.expert_sorted", tag), RAD_I32, { rows * k });
         w.egu = bf(nm.f("%s.expert_up", tag), { rows * k, F });
         w.eff.x = bf(nm.f("%s.expert_ff", tag), { rows * k, F });
         /* Rotated experts (w4nl64a8i8h and its kin) read rotated int8 codes, a scale per 128: the
          * block input's rotated copy `hr` and the relu^2 product, each written by
          * had_quant_act_i8g. This build has no rotated E4M3 quantiser. */
-        const bool i8arm = c.expert_rot != 0;
         RAD_ARCH_TRY(w.eff.declare_qs(b, nm, gl, nm.f("%s.expert_ff", tag), F, rows * k, i8arm,
                                       !i8arm, RAD_SCALE_GROUP));
         w.eff.q8_fed = w.eff.q8_rot = i8arm;
@@ -1060,7 +1075,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         } else {
             LatentMoe::Wire ew = m.ew;
             const MoeQ::Config& c = msrc[(size_t)l].cfg;
-            ew.moe = m.classes[std::make_pair(c.n_expert_all, c.n_ff_exp)];
+            ew.moe = m.classes[Model::moe_class_key(c, g.max_tok)];
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, s, l, ew, mx, msrc[(size_t)l], sh_lo, sh_hi,
                                          sh_w));
         }

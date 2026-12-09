@@ -231,7 +231,20 @@ int launch_all(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g, i
 int capture_outputs(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g,
                     const RadOpSchema* schema, const std::vector<OpdShape>& sh,
                     std::vector<uint8_t>* out) {
+    /* Restore every INOUT/OUT buffer from r.host so each candidate sees identical inputs rather
+     * than the previous candidate's mutated INOUT bytes. */
+    for (Rank& r : rs) {
+        if (rad_dev_set(r.rank) < 0) return RAD_E_DEVICE;
+        for (size_t k = 0; k < sh.size() && k < (size_t)schema->n_operands && k < r.buf.size(); ++k) {
+            const int role = schema->operands[k].role;
+            if (role != RAD_OPD_INOUT && role != RAD_OPD_OUT) continue;
+            if (!r.buf[k].p || k >= r.host.size() || r.host[k].empty()) continue;
+            if (rad_memcpy_async(r.buf[k].p, r.host[k].data(), (int64_t)r.host[k].size(), r.stream) < 0)
+                return RAD_E_STATE;
+        }
+    }
     if (const int z = zero_scratch(rs)) return z;
+    if (const int s = sync_all(rs)) return s;
     const int w = launch_all(row, rs, g, 1);
     if (w < 0) return w;
     if (const int s = sync_all(rs)) return s;
@@ -274,6 +287,7 @@ double max_rel_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b
     for (size_t k = 0; k < sh.size() && k < (size_t)schema->n_operands; ++k) {
         const int role = schema->operands[k].role;
         if (role != RAD_OPD_OUT && role != RAD_OPD_INOUT) continue;
+        if (sh[k].absent) continue;
         const int64_t n = rad_numel(sh[k].shape);
         const int64_t bytes = rad_dtype_bytes(sh[k].dtype, n);
         if (bytes <= 0 || at + (size_t)bytes > a.size()) break;
@@ -404,7 +418,7 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "rad-tune: --tp-wire: '%s' is not one of exact, wht6\n",
                                 v); return 2; }
         }
-        else if (a == "--tp-wire-min-kb") wire_min_kb = num("--tp-wire-min-kb", 0, INT64_MAX);
+        else if (a == "--tp-wire-min-kb") wire_min_kb = num("--tp-wire-min-kb", 0, INT64_MAX / 1024);
         else if (a == "--num-speculative-tokens") {
             /* `auto` is the container's own depth, as the engine's flag of this name reads it. */
             const char* v = next("--num-speculative-tokens");
@@ -678,6 +692,7 @@ int main(int argc, char** argv) {
             if (rad_stream_create(&s, 0) < 0) {
                 std::fprintf(stderr, "rad-tune: could not create a stream for rank %d: %s\n", ri,
                              rad_dev_last_error());
+                (void)sync_all(rs);
                 return 1;
             }
             streams.s.push_back(s);
@@ -743,7 +758,10 @@ int main(int argc, char** argv) {
                 r.scratch_bytes = need;
             }
         }
-        if (!ok) continue;                    /* the reason is already counted */
+        if (!ok) {
+            (void)sync_all(rs);
+            continue;                    /* the reason is already counted */
+        }
         if (world > 1) rad_dev_set(0);
 
         /* One geometry per candidate, built up front. As at issue, the chosen values are appended

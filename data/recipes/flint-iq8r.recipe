@@ -4,7 +4,7 @@
 #
 #   rad-convert <flint checkpoint> --add data/flint-zero-bias.safetensors \
 #       --recipe data/recipes/flint-iq8r.recipe \
-#       --chat-template data/flint-chat-template.jinja \
+#       --chat-template deploy/chat-templates/flint-chat-template.jinja \
 #       -o flint-iq8r.rad
 #
 #   - IQ8R: every trunk linear (attention q, k, v and output; the two dense layers' gate/up and

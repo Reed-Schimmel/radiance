@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_bf16_nt_tiled.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_bf16_nt_tiled.hip - halo_gemm_bf16_nt_tiled: the bf16 GEMM at prefill row counts, gfx1151.
 //
 // C[M,N] = A[M,K] @ W[N,K]^T, bf16 in and out, fp32 accumulate: gemm_bf16_nt_m64's arithmetic in a

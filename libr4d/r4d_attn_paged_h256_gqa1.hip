@@ -63,10 +63,6 @@ extern "C" int r4d_attn_prefill_h256_gqa1_combine(const R4DArgs* a, hipStream_t 
     if (r.num_seqs <= 0) return -2;
     if (!r.seqused_k) {
         if (r.num_seqs != 1) return -2;
-#ifdef R4D_EMU_HOST
-        static const int one[1] = { 1 };
-        r.seqused_k = one;
-#else
         static int* pin = nullptr;
         static std::once_flag done;
         std::call_once(done, [] {
@@ -78,7 +74,6 @@ extern "C" int r4d_attn_prefill_h256_gqa1_combine(const R4DArgs* a, hipStream_t 
         });
         if (!pin) return -4;
         r.seqused_k = pin;
-#endif
     }
     return r4d_prefill_combine<256, G8_D_JPB, G8_D_VECMIN>(&r, 1, G8_P_TILE, s);
 }

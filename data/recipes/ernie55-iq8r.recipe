@@ -22,7 +22,7 @@
 # 3. Build a hybrid BF16-trunk + MXFP4-expert source directory (so GPTQ quantises from Baidu's BF16
 #    master trunk weights while preserving the shipped MXFP4 experts byte-for-byte) and convert:
 #
-#      python3 scripts/ernie55_iq8r_hybrid.py <ERNIE-5.5-Flash-Preview> <ERNIE-5.5-Flash-Preview-BF16> /tmp/ernie55-hybrid
+#      python3 scripts/experiments/ernie55_iq8r_hybrid.py <ERNIE-5.5-Flash-Preview> <ERNIE-5.5-Flash-Preview-BF16> /tmp/ernie55-hybrid
 #      CALIB=/tmp/ernie55-gram rad-convert /tmp/ernie55-hybrid \
 #          --recipe data/recipes/ernie55-iq8r.recipe -o ernie55-iq8r.rad
 #

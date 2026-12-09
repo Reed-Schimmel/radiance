@@ -1,6 +1,3 @@
-/* Ported from libhalo/halo.h:37-105 and libhalo/halo_attn_args.h, verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads
- * on its own. libhalo's paged decode is libr4d's ported to the gfx11 wave matrix and checked
- * against libref on gfx1151 (rad-kbench); it compiles for gfx11-generic unchanged. */
 #pragma once
 #include <hip/hip_runtime.h>
 #include <cstdint>
@@ -73,10 +70,6 @@ __host__ __device__ __forceinline__ int r3dh_q_total(const HaloArgs& a) {
     return a.cu_q ? a.total_q : a.num_seqs * a.q_len;
 }
 
-/* Derived from libr4d/r4d_attn_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* r3dh_attn_args.h -- the paged-attention operand reader shared by every paged kernel geometry.
  *
  * The paged kernels (h256/gqa6, h128/gqa4, the gqa8/gqa12 instantiations; prefill and decode) take

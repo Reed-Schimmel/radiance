@@ -1,10 +1,3 @@
-/* Ported from libhalo/halo_chain.h, verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads
- * on its own. libhalo's paged decode is libr4d's ported to the gfx11 wave matrix and checked
- * against libref on gfx1151 (rad-kbench); it compiles for gfx11-generic unchanged. */
-/* Derived from libr4d/r4d_chain.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 // r3dh_chain.h -- a chained launch's wait and completion (RadKernelChainFn, abi/rad_abi.h).
 //
 // Between two dependent kernels on one queue the packet processor waits for the first to finish
@@ -52,20 +45,13 @@ inline bool r3dh_chain_small(const RadArgs* a, long long rows_max = 64) {
     if (!a || !rad_args_geti(a, "chain", &on) || !on || a->n_t < 1 || !a->t) return false;
     return a->t[0].rank >= 1 && a->t[0].shape[0] <= rows_max;
 }
-struct HaloChainScope {
+struct R3dhChainScope {
     bool prev;
-    explicit HaloChainScope(bool on) : prev(r3dh_chain_flag()) { r3dh_chain_flag() = on; }
-    ~HaloChainScope() { r3dh_chain_flag() = prev; }
-    HaloChainScope(const HaloChainScope&) = delete;
-    HaloChainScope& operator=(const HaloChainScope&) = delete;
+    explicit R3dhChainScope(bool on) : prev(r3dh_chain_flag()) { r3dh_chain_flag() = on; }
+    ~R3dhChainScope() { r3dh_chain_flag() = prev; }
+    R3dhChainScope(const R3dhChainScope&) = delete;
+    R3dhChainScope& operator=(const R3dhChainScope&) = delete;
 };
-
-#if !defined(__HIP__)
-/* The host SIMT emulator (tests/r3dh_emu) compiles some of these sources as C++: no engine record
- * ever reaches a launch there, so a chained form is its plain form. */
-__device__ __forceinline__ void r3dh_chain_wait() {}
-__device__ __forceinline__ void r3dh_chain_done() {}
-#else
 
 struct HaloChainRec {
     unsigned long long  magic, target;
@@ -104,7 +90,13 @@ __device__ __forceinline__ const HaloChainRec* r3dh_chain_rec() {
 // runs on.
 __device__ __forceinline__ void r3dh_chain_acquire() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-    asm volatile("s_dcache_inv" ::: "memory");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+    asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+    asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void r3dh_chain_wait() {
@@ -136,4 +128,3 @@ __device__ __forceinline__ void r3dh_chain_done() {
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
-#endif  /* __HIP__ */

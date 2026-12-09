@@ -2,6 +2,7 @@
 #include "llama/src/unicode.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace rad {
 
@@ -34,19 +35,26 @@ static const DecompRow* decomp_row(uint32_t cpt) {
     return nullptr;
 }
 
-/* Canonical ordering: a stable sort of each run of non-starters by combining class. Insertion
- * sort rather than std::stable_sort, because runs are almost always of length 0 or 1. */
+/* Canonical ordering: a stable sort of each contiguous run of non-starters by combining class.
+ * Fast-paths length <= 1 runs; for longer runs, caches ccc once per codepoint and runs
+ * O(L log L) std::stable_sort so adversarial long combining-mark runs cannot trigger O(N^2). */
 static void canonical_order(std::vector<uint32_t>& v) {
-    for (size_t i = 1; i < v.size(); ++i) {
-        const uint32_t ccc_i = unorm_ccc(v[i]);
-        if (ccc_i == 0) continue;
-        size_t j = i;
-        while (j > 0) {
-            const uint32_t ccc_p = unorm_ccc(v[j - 1]);
-            if (ccc_p == 0 || ccc_p <= ccc_i) break;
-            std::swap(v[j], v[j - 1]);
-            --j;
+    const size_t n = v.size();
+    std::vector<std::pair<uint32_t, uint32_t>> run;
+    for (size_t i = 0; i < n;) {
+        const uint32_t c0 = unorm_ccc(v[i]);
+        if (c0 == 0) { ++i; continue; }
+        size_t j = i + 1;
+        while (j < n && unorm_ccc(v[j]) != 0) ++j;
+        if (j - i > 1) {
+            run.clear();
+            run.reserve(j - i);
+            for (size_t k = i; k < j; ++k) run.push_back({ unorm_ccc(v[k]), v[k] });
+            std::stable_sort(run.begin(), run.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (size_t k = 0; k < run.size(); ++k) v[i + k] = run[k].second;
         }
+        i = j;
     }
 }
 

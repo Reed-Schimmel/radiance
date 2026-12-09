@@ -58,10 +58,7 @@ double ms_between(RadEvent a, RadEvent b) {
     return rad_event_elapsed_ms(a, b, &ms) >= 0 ? (double)ms : -1.0;
 }
 
-double median_of(std::vector<double> v) {
-    if (v.empty()) return -1;
-    return time_stats(std::move(v)).median;
-}
+using rad::kb::median_of;
 
 /* The OpenMP threads a host library runs on, from the OpenMP runtime the libraries loaded; 0 when
  * none is loaded. */

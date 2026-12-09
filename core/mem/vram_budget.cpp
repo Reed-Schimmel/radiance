@@ -8,7 +8,7 @@
 namespace rad {
 
 namespace {
-constexpr int64_t kMiB = 1024 * 1024;
+/* kMiB is shared in core/rad_internal.h. */
 
 /* Rounds down: the pools multiply MiB back up, and rounding up would ask the card for more than
  * the arithmetic found, failing at allocation with the driver's message instead of ours. */

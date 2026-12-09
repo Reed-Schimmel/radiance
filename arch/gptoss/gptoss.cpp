@@ -377,25 +377,11 @@ static const RadChatFormat kGptOssChatFormat = [] {
     c.args_form           = RAD_CHAT_ARGS_HARMONY;
     return c;
 }();
-extern "C" const RadChatFormat* rad_arch_chat_format(const RadModelMeta*) {
-    return &kGptOssChatFormat;
+namespace gptoss {
+inline const RadChatFormat* chat_format(const RadModelMeta*) { return &kGptOssChatFormat; }
 }
-extern "C" const char* rad_arch_id(void) { return "gptoss"; }
+RAD_ARCH_CHAT_FORMAT(gptoss)
 RAD_ARCH_MULTI_INSTANCE()
-extern "C" const char* rad_arch_quant(void) { return ""; }
-extern "C" int rad_arch_declare(RadBuilder* b, const RadModelMeta* m, const RadBuildCtx* c) {
-    return gptoss::declare(b, m, c);
-}
-extern "C" void rad_arch_step(struct RadCtx* c, const struct RadBatch* batch) {
-    gptoss::step(c, batch);
-}
-extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
-RAD_PLUGIN_ABI_LAYOUT_EXPORT
-extern "C" const RadPluginInfo* rad_plugin_info(void) {
-    static const RadPluginInfo info = {
-        RAD_PLUGIN_ARCH, "gptoss", "0.1.0",
-        "OpenAI GPT-OSS (20B/120B): 64/8 sink attention, sliding 128, top-4 MoE", ""
-    };
-    return &info;
-}
+RAD_ARCH_PLUGIN(gptoss, "gptoss", "", "0.1.0",
+                "OpenAI GPT-OSS (20B/120B): 64/8 sink attention, sliding 128, top-4 MoE")
 #endif

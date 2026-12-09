@@ -101,17 +101,33 @@ int parse_loras(const Json& body, std::string* prompt,
             at = close + 1;
         }
         if (p.size() != prompt->size()) {
-            /* Tidy the gaps the tags leave: runs of spaces, and commas with nothing between. */
+            /* Tidy the gaps the tags leave in a single O(N) pass: collapse runs of spaces and
+             * empty comma separations (", ,", ",,"), then trim leading/trailing spaces/commas. */
             std::string t;
+            t.reserve(p.size());
             for (char c : p) {
-                if (c == ' ' && (t.empty() || t.back() == ' ')) continue;
-                t += c;
+                if (c == ' ') {
+                    if (t.empty() || t.back() == ' ') continue;
+                    t.push_back(' ');
+                } else if (c == ',') {
+                    if (t.size() >= 2 && t[t.size() - 2] == ',' && t.back() == ' ') {
+                        t.pop_back();
+                    } else if (!t.empty() && t.back() == ',') {
+                        continue;
+                    } else {
+                        t.push_back(',');
+                    }
+                } else {
+                    t.push_back(c);
+                }
             }
-            for (size_t k; (k = t.find(", ,")) != std::string::npos;) t.erase(k, 2);
-            for (size_t k; (k = t.find(",,")) != std::string::npos;) t.erase(k, 1);
-            while (!t.empty() && (t[0] == ' ' || t[0] == ',')) t.erase(0, 1);
-            while (!t.empty() && (t.back() == ' ' || t.back() == ',')) t.pop_back();
-            *prompt = t.empty() ? std::string(" ") : t;
+            const size_t lo = t.find_first_not_of(" ,");
+            if (lo == std::string::npos) {
+                *prompt = " ";
+            } else {
+                const size_t hi = t.find_last_not_of(" ,");
+                *prompt = t.substr(lo, hi - lo + 1);
+            }
         }
     }
     return RAD_OK;

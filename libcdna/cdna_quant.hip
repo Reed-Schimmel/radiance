@@ -43,8 +43,8 @@ quant_act_group_kernel(const uint16_t* __restrict__ x, uint8_t* __restrict__ q,
 
     const int lane = (int)threadIdx.x & (kWave - 1);
     const int wid  = (int)threadIdx.x / kWave;
-    const int row  = (int)blockIdx.y;
-    const int g0   = ((int)blockIdx.x * kWaves + wid) * kPer;
+    const int row  = (int)blockIdx.x;
+    const int g0   = ((int)blockIdx.y * kWaves + wid) * kPer;
     if (row >= M || g0 >= ng) return;
 
     const uint16_t* xr = x + (long long)row * x_ld;
@@ -117,8 +117,8 @@ gated_quant_fp8_kernel(const uint16_t* __restrict__ gu, uint8_t* __restrict__ q,
 
     const int lane = (int)threadIdx.x & (kWave - 1);
     const int wid  = (int)threadIdx.x / kWave;
-    const int row  = (int)blockIdx.y;
-    const int g0   = ((int)blockIdx.x * kWaves + wid) * kPer;
+    const int row  = (int)blockIdx.x;
+    const int g0   = ((int)blockIdx.y * kWaves + wid) * kPer;
     if (row >= M || g0 >= ng) return;
 
     const uint16_t* gur = gu + (long long)row * gu_ld;
@@ -223,8 +223,8 @@ had_quant_act_i8g_kernel(const uint16_t* __restrict__ x, int8_t* __restrict__ q,
 
     const int lane = (int)threadIdx.x & (kWave - 1);
     const int wid  = (int)threadIdx.x / kWave;
-    const int row  = (int)blockIdx.y;
-    const int g    = (int)blockIdx.x * kWaves + wid;
+    const int row  = (int)blockIdx.x;
+    const int g    = (int)blockIdx.y * kWaves + wid;
     if (row >= M || g >= ng) return;
 
     const uint16_t* xr = x + (long long)row * x_ld + g * GROUP;
@@ -269,8 +269,8 @@ gated_had_quant_i8g_kernel(const uint16_t* __restrict__ gu, int8_t* __restrict__
 
     const int lane = (int)threadIdx.x & (kWave - 1);
     const int wid  = (int)threadIdx.x / kWave;
-    const int row  = (int)blockIdx.y;
-    const int g    = (int)blockIdx.x * kWaves + wid;
+    const int row  = (int)blockIdx.x;
+    const int g    = (int)blockIdx.y * kWaves + wid;
     if (row >= M || g >= ng) return;
 
     const uint16_t* gur = gu + (long long)row * gu_ld;
@@ -381,7 +381,7 @@ static int launch_quant_group(const RadArgs* a, RadStream stream, bool is_i8)
     do {                                                                                \
         constexpr int kPer = (G) < kWaveCols ? kWaveCols / (G) : 1;                     \
         const int gpb = kWaves * kPer;                                                  \
-        const dim3 grid((unsigned)((ng + gpb - 1) / gpb), (unsigned)M), block(kBlock);  \
+        const dim3 grid((unsigned)M, (unsigned)((ng + gpb - 1) / gpb)), block(kBlock);  \
         CDNA_KLAUNCH(CDNA_KNAME((quant_act_group_kernel<G, I8V>)), grid, block, s,      \
                      (const uint16_t*)cdna_p(X), (uint8_t*)cdna_p(Q), (float*)cdna_p(S),\
                      (int)M, (int)K, (int)ng, x_ld, q_ld, s_ld);                        \
@@ -448,7 +448,7 @@ extern "C" int cdna_rad_gated_quant_fp8(const RadArgs* a, RadStream stream)
 
     constexpr int kPer = kWaveCols / 128; /* 2 */
     const int gpb = kWaves * kPer;
-    const dim3 grid((unsigned)((ng + gpb - 1) / gpb), (unsigned)M), block(kBlock);
+    const dim3 grid((unsigned)M, (unsigned)((ng + gpb - 1) / gpb)), block(kBlock);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
 #define GQ_LAUNCH(ACTV, OUTV, I8V)                                                                \
@@ -486,7 +486,7 @@ extern "C" int cdna_rad_had_quant_act_i8g(const RadArgs* a, RadStream stream)
     if (x_ld < 0 || q_ld < 0 || s_ld < 0 || M <= 0 || mq != M || ms != M)
         return CDNA_NO(RAD_E_SHAPE);
 
-    const dim3 grid((unsigned)((ng + kWaves - 1) / kWaves), (unsigned)M), block(kBlock);
+    const dim3 grid((unsigned)M, (unsigned)((ng + kWaves - 1) / kWaves)), block(kBlock);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
     if (group == 128)
@@ -536,7 +536,7 @@ extern "C" int cdna_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream)
     if (gu_ld < 0 || q_ld < 0 || s_ld < 0 || o_ld < 0 || M <= 0 || mq != M || ms != M || (Out && mo != M))
         return CDNA_NO(RAD_E_SHAPE);
 
-    const dim3 grid((unsigned)((ng + kWaves - 1) / kWaves), (unsigned)M), block(kBlock);
+    const dim3 grid((unsigned)M, (unsigned)((ng + kWaves - 1) / kWaves)), block(kBlock);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
 #define LAUNCH_GHQ(G, ACTV, HO) \

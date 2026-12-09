@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_mxfp4a8_tiled.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_mxfp4a8_tiled.hip - halo_gemm_mxfp4a8_tiled: the OCP-MXFP4 x fp8 GEMM for prefill row
 // counts, gfx1151. C[M,N] = A[M,K] @ dequant(Wq)[N,K]^T with the operands, weight layout and fold
 // of halo_gemm_mxfp4a8_nt_m64 and halo_gemm_mxfp4a8_decode, for the band above theirs.
@@ -218,7 +216,7 @@ __device__ __forceinline__ void halo_gemm_mxfp4a8_tiled_body(
   for (int i = 0; i < TM; ++i) {
     int mt = (m0 >> 4) + wm * TM + i;
     mt = mt < Mt - 1 ? mt : Mt - 1;
-    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt * ksteps * 256);
+    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt) * (size_t)ksteps * 256;
   }
   const unsigned int aoff = (unsigned int)col * 16;
 

@@ -268,13 +268,8 @@ __device__ __forceinline__ void qsa_work_pool_tail_body(QSA_FRONT_PARAMS) {
             }
             __syncthreads();
             if (s_last) {
-                if (c == 0) {
-#if defined(__HIP__)
+                if (c == 0)
                     __hip_atomic_store(done_ctr, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-#else
-                    __atomic_store_n(done_ctr, 0u, __ATOMIC_RELEASE);
-#endif
-                }
                 for (int s = 0; s < seqs && s < kMaxSeq; ++s) {
                     const int t0 = cu[s], t1 = cu[s + 1];
                     if (t1 - t0 <= ring - ratio + 1) continue;

@@ -40,14 +40,14 @@ typedef struct RadMtpCoupleState {
     /* The node drafted `nkids` children, sampled without replacement from q, and ids[0 .. nkids)
      * are them in draft order (x == ids[0]; ids[nkids .. count) the rest of the support).
      * nkids <= 1 is the linear chain's single draw, whose ids keep the shortlist's order, and what
-     * the serial MTP head writes (abi/rad_mtp_rrs.h states the siblings' law; the traversal walk of
-     * abi/rad_mtp_traversal.h reads it). Zero from every writer that is not a sibling draw. */
+     * the serial MTP head writes (abi/rad_spechub.h (and plugin/spechub/rad_mtp_rrs.h) states the siblings' law; the traversal walk of
+     * abi/rad_spechub.h (and plugin/spechub/rad_mtp_traversal.h) reads it). Zero from every writer that is not a sibling draw. */
     int32_t  nkids;
     /* The sibling scheme of those children: 0 = Gumbel-top-k without replacement (the only one a
      * writer in this engine produces), m + 1 = RheoSampling's m deterministic top-q children plus
-     * one sampled from the tail law (abi/rad_mtp_rrs.h). Zero from every other writer. */
+     * one sampled from the tail law (abi/rad_spechub.h (and plugin/spechub/rad_mtp_rrs.h)). Zero from every other writer. */
     int32_t  scheme;
-    /* --draft-verify block (abi/rad_mtp_block.h): the length g of the block this row's chain is
+    /* --draft-verify block (abi/rad_spechub.h (and plugin/spechub/rad_mtp_block.h)): the length g of the block this row's chain is
      * verified as one (the rows 0 .. g-1 bound to rounds 1 .. g, staged on every row of it); 0 for
      * token-by-token verification. Written by the sampler's staging only; zero from the device. */
     int32_t  blk;

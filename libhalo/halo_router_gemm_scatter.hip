@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_moe.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_router_gemm_scatter.hip -- the router's GEMM, its exact top_k and the slot sort in ONE
 // launch, plus, where the layer has a shared expert, that expert's one-column gate.
 //

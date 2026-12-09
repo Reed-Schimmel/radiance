@@ -71,8 +71,7 @@ static void dump_row(int step, const char* phase, const char* name, uint32_t dty
     }
     /* FNV-1a over the raw bytes, to tell whether two runs match exactly; the mean cannot (one logit
      * moving by 1e-3 shifts a vocabulary's mean by 1e-8). */
-    uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < raw.size(); ++i) { h ^= raw[i]; h *= 1099511628211ull; }
+    const uint64_t h = fnv1a64(raw.data(), raw.size());
     const int64_t good = cnt - bad;
     if (const char* dir = std::getenv("RADIANCE_DUMP_DIR"); dir && *dir) {
         const std::string path = fmt("%s/%d-%s-%s.bin", dir, step, phase, name);

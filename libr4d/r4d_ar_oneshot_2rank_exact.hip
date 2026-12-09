@@ -954,6 +954,7 @@ int r4d_p2p_copy2d_kernel(long dst, long src, long dpitch, long spitch, long wid
   if (bx > 64) bx = 64;
   if (by <= 0) by = (int)height;
   if (by > (int)height) by = (int)height;
+  if (by > 65535) by = 65535;
   hipLaunchKernelGGL(r4d_p2p_copy2d_k, dim3(bx, by), dim3(threads), 0, (hipStream_t)stream,
                      (const r4d_u4v*)src, (r4d_u4v*)dst, spitch / 16, dpitch / 16, wpr,
                      (int)height);

@@ -29,11 +29,11 @@
  * Declaration order is liveness, and the issue order is the recorded pass, so both are kept as they
  * read here. This plugin uses only the public ABI and the installed common headers. */
 #include <arch/rad_block_glm_mhc.h>
-#include <arch/rad_block_ernie_hca.h>
-#include <arch/rad_block_ernie_dsa.h>
-#include <arch/rad_block_ernie_moe.h>
-#include <arch/rad_block_ernie_dspark.h>
-#include <arch/rad_calib_ernie_exp.h>
+#include "rad_block_ernie_hca.h"
+#include "rad_block_ernie_dsa.h"
+#include "rad_block_ernie_moe.h"
+#include "rad_block_ernie_dspark.h"
+#include "rad_calib_ernie_exp.h"
 #include <arch/rad_calib_full.h>
 #include <arch/rad_expert_split.h>
 #include "chat.h"

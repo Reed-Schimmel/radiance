@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_fused_quant_fp8.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_fused_quant_fp8.hip - producers that already hold an activation row in registers, fused with
 // halo_quant_act_fp8's per-(row, 128) E4M3 quantisation.
 //

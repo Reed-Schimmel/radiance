@@ -844,9 +844,13 @@ int ref_attn_na3d(const RadArgs* a, RadStream) {
     const int64_t heads = q->shape[1] / head_dim;
     const int64_t T = cu_at(G, 0), H = cu_at(G, 1), W = cu_at(G, 2);
     if (heads <= 0 || q->shape[1] % head_dim || T <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
-    const int64_t N = std::min(q->shape[0], T * H * W);
-    if (N <= 0 || numel(k) < N * heads * head_dim || numel(v) < N * heads * head_dim ||
-        numel(o) < N * heads * head_dim)
+    if (H > INT64_MAX / W) return RAD_E_SHAPE;
+    const int64_t hw = H * W;
+    if (T > INT64_MAX / hw) return RAD_E_SHAPE;
+    const int64_t N = T * hw;
+    if (N <= 0 || N > q->shape[0] || N > INT64_MAX / (heads * head_dim)) return RAD_E_SHAPE;
+    const int64_t need = N * heads * head_dim;
+    if (numel(k) < need || numel(v) < need || numel(o) < need)
         return RAD_E_SHAPE;
     const int64_t nt = std::min(kt, T), nh = std::min(kh, H), nw = std::min(kw, W);
     const HeadStrides qs = head_strides(q, heads, head_dim);

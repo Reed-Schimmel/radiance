@@ -19,10 +19,23 @@
 #include <vector>
 
 #ifndef SCHED_FAKES_KV_ONLY
-/* Set by the fake rad_dev_alloc: a binary that reads it false runs on the real backend. */
+/* Set by the fake rad_dev_alloc: a binary that reads it false runs on the real backend.
+ * When grouped into rad_suite_sched, test TUs define SCHED_FAKES_EXTERN and sched_fakes.cpp
+ * defines SCHED_FAKES_IMPL so the weak device stubs and shared state are emitted once. */
+#if defined(SCHED_FAKES_EXTERN) && !defined(SCHED_FAKES_IMPL)
+extern bool g_fake_device;
+extern const void* g_fake_copy_fail_dst;
+extern int g_fake_stream_syncs;
+#else
+#ifdef SCHED_FAKES_IMPL
+bool g_fake_device = false;
+const void* g_fake_copy_fail_dst = nullptr;
+int g_fake_stream_syncs = 0;
+#else
 static bool g_fake_device = false;
 static const void* g_fake_copy_fail_dst = nullptr;
 static int g_fake_stream_syncs = 0;
+#endif
 
 /* ================================================================== the device fakes */
 /* Weak, so a linked-in real host backend replaces them. Device memory is host memory here, so the
@@ -39,7 +52,10 @@ __attribute__((weak)) void rad_dev_free(void* p, int) { std::free(p); }
  * the linker would pull in dispatch.cpp.o, whose strong rad_dev_alloc/rad_memcpy_async would
  * replace every weak fake above and run this test on the real HIP backend with a null stream. */
 __attribute__((weak)) int rad_dev_set(int) { return RAD_OK; }
-__attribute__((weak)) int rad_stream_sync(RadStream) { ++g_fake_stream_syncs; return RAD_OK; }
+static int g_fake_stream;
+__attribute__((weak)) int  rad_stream_create(RadStream* s, int) { *s = &g_fake_stream; return RAD_OK; }
+__attribute__((weak)) void rad_stream_destroy(RadStream) {}
+__attribute__((weak)) int  rad_stream_sync(RadStream) { ++g_fake_stream_syncs; return RAD_OK; }
 
 __attribute__((weak)) int rad_memcpy_async(void* d, const void* s, int64_t n, RadStream) {
     if (g_fake_copy_fail_dst && d == g_fake_copy_fail_dst) return RAD_E_DEVICE;
@@ -81,6 +97,7 @@ namespace rad {
  * and must not pull dispatch.cpp.o into sched_test. */
 __attribute__((weak)) int dev_current() { return 0; }
 }
+#endif  /* SCHED_FAKES_EXTERN */
 #endif  /* SCHED_FAKES_KV_ONLY */
 
 /* ================================================================== fake core/mem */

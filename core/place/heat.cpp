@@ -56,6 +56,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     for (const MoveUnit& mu : plan.units) n_layer_ = std::max(n_layer_, mu.layer + 1);
     res_count_.assign((size_t)n_layer_, 0);
     cls_layer_res_.assign((size_t)n_cls_ * (size_t)n_layer_, 0);
+    cls_layer_busy_res_.assign((size_t)n_cls_ * (size_t)n_layer_, 0);
     cls_total_res_.assign((size_t)n_cls_, 0);
     cls_active_layers_.assign((size_t)n_cls_, 0);
     std::vector<uint8_t> cls_has_layer((size_t)n_cls_ * (size_t)n_layer_, 0u);
@@ -287,7 +288,9 @@ void HeatEngine::set_tier(int32_t unit, Tier t) {
         const int32_t c = cls_[(size_t)unit];
         if (c >= 0 && was != t && (was == Tier::VRAM || t == Tier::VRAM)) {
             const int32_t delta = t == Tier::VRAM ? 1 : -1;
-            cls_layer_res_[(size_t)c * (size_t)n_layer_ + (size_t)l] += delta;
+            const size_t idx = (size_t)c * (size_t)n_layer_ + (size_t)l;
+            cls_layer_res_[idx] += delta;
+            if (busy_[(size_t)unit]) cls_layer_busy_res_[idx] += delta;
             cls_total_res_[(size_t)c] += delta;
             /* Changing a class's total shifts the per-layer floor across all layers. */
             if (params_.layer_floor_frac > 0.0f && cls_active_layers_[(size_t)c] >= 2)
@@ -311,7 +314,14 @@ void HeatEngine::set_tier(int32_t unit, Tier t) {
 
 void HeatEngine::set_busy(int32_t unit, bool busy) {
     if (unit < 0 || (size_t)unit >= busy_.size()) return;
-    busy_[(size_t)unit] = busy ? 1u : 0u;
+    const uint8_t next = busy ? 1u : 0u;
+    if (busy_[(size_t)unit] != next) {
+        busy_[(size_t)unit] = next;
+        const int32_t l = layer_of_[(size_t)unit];
+        const int32_t c = cls_[(size_t)unit];
+        if (l >= 0 && c >= 0 && tier_[(size_t)unit] == Tier::VRAM)
+            cls_layer_busy_res_[(size_t)c * (size_t)n_layer_ + (size_t)l] += next ? 1 : -1;
+    }
     set_place(unit);
     end_invalidate(unit);
 }
@@ -576,31 +586,78 @@ int HeatEngine::step(std::vector<Swap>* out) {
         }
     }
 
-    /* Each class's m-th hottest against its m-th coldest while that passes the guard (the first
-     * failure ends the class), at most `k` per class, taken across classes hottest first: the
-     * order repeated pick() calls would return. */
+    /* Each class's m-th hottest against its coldest demotable unit while that passes the guard
+     * (the first failure ends the class), at most `k` per class, taken across classes hottest
+     * first: the order repeated pick() calls would return. When layer_floor_frac skips units in a
+     * class's top-k cold list and exhausts it, fall back to scanning remaining non-busy VRAM units
+     * of that class so step() stays identical to repeated pick(). */
+    auto find_next_cold = [&](int c, Ranked* out_r) -> bool {
+        bool found = false;
+        Ranked best{};
+        for (int32_t sl = 0; sl <= n_layer_; ++sl) {
+            if (sl < n_layer_ && !layer_can_demote(c, sl)) continue;
+            const int32_t lo = slot_lo_[(size_t)sl], hi = slot_lo_[(size_t)sl + 1];
+            for (int32_t pos = lo; pos < hi; ++pos) {
+                if (ra[pos] != 2) continue;
+                const int32_t u = unit_at_[(size_t)pos];
+                if (cls_[(size_t)u] != c) continue;
+                const int32_t l = layer_of_[(size_t)u];
+                if (!layer_can_demote(c, l)) continue;
+                const Ranked cand{ hp[pos], l >= 0 ? res_count_[(size_t)l] : 0, u };
+                if (!found || colder(cand, best)) { best = cand; found = true; }
+            }
+        }
+        if (found) *out_r = best;
+        return found;
+    };
     int32_t* m_of = m_of_.data();
     for (int c = 0; c < nc; ++c) m_of[c] = 0;
+    std::vector<int32_t> mc_of((size_t)nc, 0);
     int made = 0;
     bool short_of_budget = false;
     for (;;) {
         int best = -1;
+        Ranked best_cold{};
         for (int c = 0; c < nc; ++c) {
-            const int32_t m = m_of[c];
-            if (m >= k) continue;
-            if (m >= n_hot[c] || m >= n_cold[c]) { short_of_budget = true; continue; }
-            const Ranked& h = hot[c * k + m];
-            if (h.h < cold[c * k + m].h * params_.hysteresis + params_.min_gain) {
+            const int32_t mh = m_of[c];
+            if (mh >= k || mh >= n_hot[c]) {
+                if (mh < k) short_of_budget = true;
+                continue;
+            }
+            /* Skip cold candidates whose layer has already hit its floor from earlier picks
+             * in this step or in-flight demotions. */
+            while (mc_of[(size_t)c] < n_cold[c]) {
+                const int32_t cu = cold[c * k + mc_of[(size_t)c]].unit;
+                if (!busy_[(size_t)cu] && layer_can_demote(c, layer_of_[(size_t)cu])) break;
+                ++mc_of[(size_t)c];
+            }
+            Ranked cur_cold{};
+            bool have_cold = false;
+            if (mc_of[(size_t)c] < n_cold[c]) {
+                cur_cold = cold[c * k + mc_of[(size_t)c]];
+                have_cold = true;
+            } else if (n_cold[c] == k && params_.layer_floor_frac > 0.0f) {
+                have_cold = find_next_cold(c, &cur_cold);
+            }
+            if (!have_cold) { short_of_budget = true; continue; }
+            const Ranked& h = hot[c * k + mh];
+            if (h.h < cur_cold.h * params_.hysteresis + params_.min_gain) {
                 short_of_budget = true;
                 continue;
             }
-            if (best < 0 || hotter(h, hot[best * k + m_of[best]])) best = c;
+            if (best < 0 || hotter(h, hot[best * k + m_of[best]])) {
+                best = c;
+                best_cold = cur_cold;
+            }
         }
         if (best < 0) break;
         Swap s;
         s.promote = hot[best * k + m_of[best]].unit;
-        s.demote = cold[best * k + m_of[best]].unit;
+        s.demote = best_cold.unit;
         ++m_of[best];
+        if (mc_of[(size_t)best] < n_cold[best] &&
+            cold[best * k + mc_of[(size_t)best]].unit == best_cold.unit)
+            ++mc_of[(size_t)best];
         /* The caller owns the pair until it publishes or abandons it. */
         set_busy(s.promote, true);
         set_busy(s.demote, true);

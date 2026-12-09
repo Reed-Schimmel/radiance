@@ -216,12 +216,11 @@ static void* dlsym_plugin(void* h, const char* n) {
     return nullptr;
 }
 
+static bool g_halo = false;
+
 static bool arch_matches_selftest(const char* arch) {
-#ifdef RAD_SELFTEST_HALO
-    return std::strncmp(arch, "gfx115", 6) == 0;
-#else
+    if (g_halo) return std::strncmp(arch, "gfx115", 6) == 0;
     return std::strncmp(arch, "gfx1201", 7) == 0 || std::strncmp(arch, "gfx1200", 7) == 0;
-#endif
 }
 
 template <typename T>
@@ -229,10 +228,7 @@ static bool sym(void* h, const char* n, T* out) {
     dlerror();
     void* p = dlsym_plugin(h, n);
     if (!p) {
-#ifdef RAD_SELFTEST_HALO
-        /* Some optional libr4d-only test hooks may be absent in libhalo. */
-        if (std::strncmp(n, "r4d_", 4) == 0) { *out = nullptr; return true; }
-#endif
+        if (g_halo && std::strncmp(n, "r4d_", 4) == 0) { *out = nullptr; return true; }
         const char* e = dlerror();
         std::printf("  FAIL  dlsym(%s): %s\n", n, e ? e : "null"); ++g_fail; return false;
     }
@@ -562,10 +558,9 @@ static void cross_check(const Plugin& pl) {
         ok("the MXFP4 rows rank gemv / gemv_wide over decode, decode_shortk over gemv_wide, decode over tiled",
            gv > 0 && gw > 0 && dc > 0 && sk > 0 && tl > 0 && gv > dc && gw > dc && sk > gw && dc > tl);
     }
-#ifndef RAD_SELFTEST_HALO
-    /* rad_plugin_freed must ignore null, empty and negative ranges before pointer arithmetic, and
-     * skip device calls when no keyed block matches. */
-    {
+    if (!g_halo) {
+        /* rad_plugin_freed must ignore null, empty and negative ranges before pointer arithmetic, and
+         * skip device calls when no keyed block matches. */
         RadPluginFreedFn freed = nullptr;
         if (sym(pl.h, "rad_plugin_freed", &freed)) {
             char buf[64];
@@ -577,7 +572,6 @@ static void cross_check(const Plugin& pl) {
             ok("rad_plugin_freed tolerates null, empty, negative and unmatched ranges", true);
         }
     }
-#endif
     std::printf("\n");
 }
 
@@ -7551,7 +7545,7 @@ static void wpa_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iter
         for (int i = 0; i < 2; ++i) r->launch(&a, nullptr);
         st_stream_sync(nullptr);
         dget_into(d_y, hy);
-        uint64_t hash = 1469598103934665603ull;
+        uint64_t hash = 14695981039346656037ull;
         for (uint16_t x : hy) { hash ^= x; hash *= 1099511628211ull; }
         std::vector<double> us;
         for (int round = 0; round < 10; ++round)
@@ -8898,7 +8892,7 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
                 const double us = tv[2];
                 /* the last launch's output (routing (iters - 1) % rot), hashed */
                 auto hy = dget<uint8_t>(d_y, (size_t)(Tr * N) * 2);
-                uint64_t hsh = 1469598103934665603ull;
+                uint64_t hsh = 14695981039346656037ull;
                 for (uint8_t b8 : hy) { hsh ^= b8; hsh *= 1099511628211ull; }
                 if (pi == 0) h0 = hsh;
                 std::printf("  moe_gemm_iqr %-24s B=%d tiles %d %8.1f us a launch (%.1f..%.1f)  %6.1f TFLOP/s  "
@@ -19031,7 +19025,7 @@ static void moe_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E = 512,
                 first = got;
                 /* A hash of the first form's bytes, to compare builds; the inputs are a fixed
                  * function of the arguments. */
-                uint64_t hsh = 1469598103934665603ull;
+                uint64_t hsh = 14695981039346656037ull;
                 for (uint16_t v : got) { hsh ^= v; hsh *= 1099511628211ull; }
                 same += "  fnv " + std::to_string(hsh);
             } else {
@@ -40267,7 +40261,7 @@ static std::vector<std::string> child_cards() {
  * after the parallel pass, the way a lone run does: one child at a time, printing straight to
  * stdout. Only that second run counts, so a row that lost a race for VRAM or a queue to its
  * neighbours reports what it reports alone. `jobs` 0 is the lone run for every row. */
-static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, int jobs) {
+static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, int jobs, int batch_size) {
     const std::vector<std::string> cards = child_cards();
     /* Each card's device list for its children: every card, that one first. */
     std::vector<std::string> lists(cards.size());
@@ -40282,47 +40276,63 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
     for (int k = 0; k < n_rows; ++k) names[(size_t)k] = pl.kernel_at(k)->name;
     std::vector<double> secs((size_t)n_rows, 0.0);
 
-    auto spawn = [&](int k, const std::string* card, int out_fd, pid_t* pid) {
-        return st_spawn_case(exe, plugin, names[(size_t)k].c_str(), card, out_fd, pid);
+    if (batch_size < 1) batch_size = 1;
+    std::vector<std::vector<int>> batches;
+    for (int k = 0; k < n_rows; k += batch_size) {
+        std::vector<int> b;
+        for (int j = k; j < n_rows && j < k + batch_size; ++j) b.push_back(j);
+        batches.push_back(std::move(b));
+    }
+
+    auto spawn_spec = [&](const std::string& spec, const std::string* card, int out_fd, pid_t* pid) {
+        return st_spawn_case(exe, plugin, spec.c_str(), card, out_fd, pid);
     };
 
     std::vector<int> again;
-    if (jobs > 0 && !cards.empty()) {
-        const int slots = jobs * (int)cards.size();
-        std::printf("\ndevice smoke tests (one child process per row, %d at a time on %zu card(s))\n",
-                    slots, cards.size());
+    if ((jobs > 0 && !cards.empty()) || batch_size > 1) {
+        const int n_batches = (int)batches.size();
+        const int n_cards = std::max(1, (int)cards.size());
+        const int slots = std::max(1, (jobs > 0 ? jobs : 1) * n_cards);
+        std::printf("\ndevice smoke tests (%d batch(es) of up to %d row(s), %d slot(s) on %zu card(s))\n",
+                    n_batches, batch_size, slots, cards.size());
         std::fflush(stdout);
-        struct Run { pid_t pid; int k; int fd; clk::time_point t0; };
+        struct Run { pid_t pid; int bi; int fd; clk::time_point t0; };
         std::vector<Run> running;
-        std::vector<int> card_load(cards.size(), 0), card_of((size_t)n_rows, -1);
-        std::vector<std::string> out((size_t)n_rows);
-        std::vector<char> done((size_t)n_rows, 0);
+        std::vector<int> card_load((size_t)n_cards, 0), card_of((size_t)n_batches, -1);
+        std::vector<std::string> out((size_t)n_batches);
+        std::vector<char> done((size_t)n_batches, 0);
         int next = 0, flushed = 0;
         auto flush_ready = [&]() {
-            while (flushed < n_rows && done[(size_t)flushed]) {
+            while (flushed < n_batches && done[(size_t)flushed]) {
                 std::fwrite(out[(size_t)flushed].data(), 1, out[(size_t)flushed].size(), stdout);
                 std::string().swap(out[(size_t)flushed]);
                 ++flushed;
             }
             std::fflush(stdout);
         };
-        while (next < n_rows || !running.empty()) {
-            while (next < n_rows && (int)running.size() < slots) {
-                const int k = next++;
+        while (next < n_batches || !running.empty()) {
+            while (next < n_batches && (int)running.size() < slots) {
+                const int bi = next++;
                 int c = 0;
-                for (size_t i = 1; i < cards.size(); ++i)
-                    if (card_load[i] < card_load[(size_t)c]) c = (int)i;
-                const int fd = memfd_create("r4d_selftest_row", MFD_CLOEXEC);
+                for (int i = 1; i < n_cards; ++i)
+                    if (card_load[(size_t)i] < card_load[(size_t)c]) c = i;
+                std::string spec;
+                for (size_t j = 0; j < batches[(size_t)bi].size(); ++j) {
+                    if (j) spec.push_back(',');
+                    spec += names[(size_t)batches[(size_t)bi][j]];
+                }
+                const int fd = memfd_create("r4d_selftest_batch", MFD_CLOEXEC);
                 pid_t pid = 0;
-                if (fd < 0 || !spawn(k, &lists[(size_t)c], fd, &pid)) {
+                const std::string* clist = cards.empty() ? nullptr : &lists[(size_t)c];
+                if (fd < 0 || !spawn_spec(spec, clist, fd, &pid)) {
                     if (fd >= 0) close(fd);
-                    again.push_back(k);
-                    done[(size_t)k] = 1;
+                    for (int k : batches[(size_t)bi]) again.push_back(k);
+                    done[(size_t)bi] = 1;
                     continue;
                 }
                 ++card_load[(size_t)c];
-                card_of[(size_t)k] = c;
-                running.push_back({ pid, k, fd, clk::now() });
+                card_of[(size_t)bi] = c;
+                running.push_back({ pid, bi, fd, clk::now() });
             }
             flush_ready();
             if (running.empty()) continue;
@@ -40330,8 +40340,11 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
             const pid_t pid = waitpid(-1, &st, 0);
             if (pid < 0) {
                 if (errno == EINTR) continue;
-                /* No child left to wait for: whatever is still listed goes to the lone run. */
-                for (const Run& r : running) { close(r.fd); again.push_back(r.k); done[(size_t)r.k] = 1; }
+                for (const Run& r : running) {
+                    close(r.fd);
+                    for (int k : batches[(size_t)r.bi]) again.push_back(k);
+                    done[(size_t)r.bi] = 1;
+                }
                 running.clear();
                 continue;
             }
@@ -40339,26 +40352,28 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
             if (it == running.end()) continue;
             const Run r = *it;
             running.erase(it);
-            --card_load[(size_t)card_of[(size_t)r.k]];
-            secs[(size_t)r.k] = std::chrono::duration<double>(clk::now() - r.t0).count();
+            --card_load[(size_t)card_of[(size_t)r.bi]];
+            const double dt = std::chrono::duration<double>(clk::now() - r.t0).count();
+            const auto& b = batches[(size_t)r.bi];
+            for (int k : b) secs[(size_t)k] = dt / (double)std::max<size_t>(1, b.size());
             if (WIFEXITED(st) && (WEXITSTATUS(st) == CH_OK || WEXITSTATUS(st) == CH_SKIP)) {
                 if (WEXITSTATUS(st) == CH_SKIP) ++g_skip;
-                std::string& o = out[(size_t)r.k];
+                std::string& o = out[(size_t)r.bi];
                 const off_t len = lseek(r.fd, 0, SEEK_END);
                 if (len > 0) {
                     o.resize((size_t)len);
                     if (pread(r.fd, o.data(), (size_t)len, 0) != len) o.clear();
                 }
             } else {
-                again.push_back(r.k);
+                for (int k : b) again.push_back(k);
             }
             close(r.fd);
-            done[(size_t)r.k] = 1;
+            done[(size_t)r.bi] = 1;
         }
         flush_ready();
         std::sort(again.begin(), again.end());
         if (!again.empty())
-            std::printf("\n%zu row(s) did not pass beside the others; each again alone\n", again.size());
+            std::printf("\n%zu row(s) did not pass in batch; each again alone\n", again.size());
     } else {
         std::printf("\ndevice smoke tests (one child process per row)\n");
         for (int k = 0; k < n_rows; ++k) again.push_back(k);
@@ -40368,7 +40383,7 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
     for (const int k : again) {
         const auto t0 = clk::now();
         pid_t pid = 0;
-        if (!spawn(k, nullptr, -1, &pid)) { ok(names[(size_t)k].c_str(), false, "posix_spawn failed"); continue; }
+        if (!spawn_spec(names[(size_t)k], nullptr, -1, &pid)) { ok(names[(size_t)k].c_str(), false, "posix_spawn failed"); continue; }
         int st = 0;
         pid_t w;
         while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
@@ -40391,7 +40406,7 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
 
 #else   /* !RAD_HAVE_HIP */
 static void device_phase(const Plugin&) { skip("device phase", "built without HIP"); }
-static void run_isolated(const Plugin&, const char*, const char*, int) {
+static void run_isolated(const Plugin&, const char*, const char*, int, int) {
     skip("device phase", "built without HIP");
 }
 #endif
@@ -40633,6 +40648,7 @@ int main(int argc, char** argv) {
     /* Six children a card: at eight, the cards' 16 SDMA queues run out (the driver logs "No more
      * SDMA queue to allocate") and a run is barely shorter. */
     int jobs = 6;
+    int batch_size = 16;
     const char* x12_file = nullptr;
     long long x12_woff = 0, x12_n = 0, x12_k = 0, x12_m = 0;
     int x12_it = 100;
@@ -40906,6 +40922,12 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { usage(); return 2; }
             jobs = std::atoi(argv[++i]);
             if (jobs < 0) { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--batch")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            batch_size = std::atoi(argv[++i]);
+            if (batch_size < 1) { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--halo")) {
+            g_halo = true;
         } else if (!std::strcmp(argv[i], "--case")) {
             if (i + 1 >= argc) { usage(); return 2; }
             g_case = argv[++i];
@@ -40919,11 +40941,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-#ifdef RAD_SELFTEST_HALO
-    if (!path) path = "libhalo.so";
-#else
-    if (!path) path = "libr4d.so";
-#endif
+    if (!g_halo && argc > 0 && argv[0] && std::strstr(argv[0], "halo_selftest")) g_halo = true;
+    if (!g_halo && path && std::strstr(path, "libhalo")) g_halo = true;
+    if (!path) path = g_halo ? "libhalo.so" : "libr4d.so";
 
     Plugin pl;
 
@@ -41016,18 +41036,36 @@ int main(int argc, char** argv) {
     }, 0);
 #undef RUN_PERF_MODE
 
-    /* The child: one row, no catalogue or static checks, and an exit code for the parent, since
-     * a faulting row may print nothing. */
+    /* The child: one row (or comma-separated batch of rows), no catalogue or static checks. */
     if (g_case) {
         if (!load(&pl, path)) return CH_FAIL;
         g_plugin = path;
-        device_phase(pl);
-        if (!g_matched) skip(g_case, "no smoke case");
+        const std::string spec(g_case);
+        size_t pos = 0;
+        int any_skip = 0;
+        while (pos <= spec.size()) {
+            const size_t comma = spec.find(',', pos);
+            const std::string one = (comma == std::string::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+            if (!one.empty()) {
+                g_case = one.c_str();
+                g_matched = false;
+                const int skip_before = g_skip;
+                device_phase(pl);
+                if (!g_matched) skip(g_case, "no smoke case");
+                if (g_skip > skip_before) ++any_skip;
+#ifdef RAD_HAVE_HIP
+                dfree_all();
+#endif
+                if (g_fail) break;
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
         std::fflush(stdout);
-        return g_fail ? CH_FAIL : (g_skip ? CH_SKIP : CH_OK);
+        return g_fail ? CH_FAIL : (any_skip ? CH_SKIP : CH_OK);
     }
 
-    std::printf("r4d_selftest  %s\n\n", path);
+    std::printf("%s  %s\n\n", g_halo ? "halo_selftest" : "r4d_selftest", path);
     if (!load(&pl, path)) {
         std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
         return g_fail ? g_fail : 1;
@@ -41044,7 +41082,7 @@ int main(int argc, char** argv) {
         return g_fail;
     }
     self[n] = '\0';
-    run_isolated(pl, self, path, jobs);
+    run_isolated(pl, self, path, jobs, batch_size);
 
     std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
     return g_fail;

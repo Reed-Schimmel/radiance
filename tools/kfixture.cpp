@@ -88,7 +88,12 @@ bool operand_valid(const KfOperand& o) {
         n *= x;
     }
     if (o.fill < KF_FILL_NORMAL || o.fill > KF_FILL_SAMPLE_PARAMS) return false;
-    if (o.idx_max < 0 || o.fill_chunk < 0 || o.idx_const < -1) return false;
+    if (o.idx_max < 0 || o.idx_max > KF_MAX_NUMEL ||
+        o.fill_chunk < 0 || o.fill_chunk > KF_MAX_NUMEL || o.idx_const < -1)
+        return false;
+    constexpr int64_t kMaxIdxWork = (int64_t)1 << 28;
+    if ((o.idx_unique || o.idx_prefix) && o.idx_max > kMaxIdxWork) return false;
+    if (o.idx_unique && o.idx_max == 0 && n > kMaxIdxWork) return false;
     if (o.has_enc) {
         if (o.sel.empty() || o.sel.size() != o.sel_rows.size() ||
             o.sel.size() != o.sel_cols.size())
@@ -629,7 +634,7 @@ void kf_draw(const std::vector<KfOperand>& opd, size_t k, int64_t M, int64_t voc
              * comparison would measure the condition number, not the kernel. */
             const int64_t ch = d.fill_chunk > 0 ? d.fill_chunk : 1;
             const int64_t heads = d.shape.size() >= 3 ? d.shape[1] : 1;
-            const int64_t rows = (heads * ch) != 0 ? n / (heads * ch) : n;
+            const int64_t rows = (ch <= n && heads > 0 && heads <= n / ch) ? n / (heads * ch) : 0;
             for (int64_t t = 0; t < rows; ++t)
                 for (int64_t h = 0; h < heads; ++h)
                     for (int64_t j = 0; j < ch; ++j) {

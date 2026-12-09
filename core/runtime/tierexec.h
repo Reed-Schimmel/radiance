@@ -39,6 +39,7 @@ namespace rad { class P2PParcelArena; }
 #include "plugin/registry.h"
 #include "rad_core.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -285,10 +286,10 @@ private:
     /* The rows are a host library's (the host backend, where no device kernel serves them):
      * run_rows drains the stream before each launch. */
     bool      host_rows_ = false;
-    bool      warned_ = false;
+    std::atomic<bool> warned_{false};
     /* Separate from `warned_`: an unaddressable id is a broken invariant, not a transfer failure.
      * Logged once, since the pass retries the refusal every tick. */
-    bool      warned_unbacked_ = false;
+    std::atomic<bool> warned_unbacked_{false};
     /* This rank's card. Allocations and launches use the current device, and the engine loop leaves
      * the last rank's device current, so it is set explicitly. */
     int       device_ = -1;

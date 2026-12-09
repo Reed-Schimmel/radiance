@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_gqa8.hip by the libhalo rename transform (2026-10-26), then
- * ported to gfx1151; see libhalo/README.md. */
 // Halo paged attention dispatch at eight queries per KV head, head_dim 256 and 128.
 //
 // Instantiations of the h256/gqa6 kernel templates (templated on head_dim and gqa), for the gqa-8

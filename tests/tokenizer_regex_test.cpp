@@ -14,6 +14,7 @@
 
 #include "rad_internal.h"
 #include "text/tokenizer_regex.h"
+#include "text/unicode_norm.h"
 
 #include <cstdio>
 #include <memory>
@@ -693,6 +694,63 @@ TEST(deeply_nested_groups_classes_and_inline_flags_are_refused) {
     auto ok_c = compile(std::string(32, '[') + "a" + std::string(32, ']'));
     REQUIRE(ok_c != nullptr);
     CHECK_EQ(ok_c->match_at("a", 0), 1);
+}
+
+TEST(dead_walk_and_combining_mark_runs_finish_in_linear_or_nlogn_time) {
+    /* 1. TokRegex::find_iter dead-walk memoization: 50k spaces + 'x' against \s+$ must finish
+     * quickly with zero matches rather than spending O(N^2) transitions. */
+    auto re = compile("\\s+$");
+    REQUIRE(re != nullptr);
+    const std::string spaces_x = std::string(50000, ' ') + "x";
+    std::vector<TokSpan> spans;
+    const uint64_t t0 = rad_mono_ns();
+    re->find_iter(spaces_x, spans);
+    const uint64_t dt_ms = (rad_mono_ns() - t0) / 1000000ull;
+    CHECK(spans.empty());
+    CHECK(dt_ms < 2000ull);
+
+    /* Ensure trailing match still returns the exact full trailing whitespace span. */
+    const std::string x_spaces = "x" + std::string(200, ' ');
+    spans.clear();
+    re->find_iter(x_spaces, spans);
+    REQUIRE_EQ(spans.size(), 1u);
+    CHECK_EQ(spans[0].begin, 1u);
+    CHECK_EQ(spans[0].end, 201u);
+
+    /* 2. Unicode canonical_order O(N log N): 10k U+0300 (ccc=230) followed by 10k U+0316 (ccc=220)
+     * must canonicalize in milliseconds instead of O(N^2) swaps. */
+    std::string marks;
+    marks.reserve(40000);
+    for (int i = 0; i < 10000; ++i) marks += "\xcc\x80";  /* U+0300, ccc=230 */
+    for (int i = 0; i < 10000; ++i) marks += "\xcc\x96";  /* U+0316, ccc=220 */
+    const uint64_t t1 = rad_mono_ns();
+    const std::string norm = unorm_utf8(marks, false, false);
+    const uint64_t dt2_ms = (rad_mono_ns() - t1) / 1000000ull;
+    CHECK_EQ(norm.size(), marks.size());
+    CHECK(norm.substr(0, 2) == "\xcc\x96");
+    CHECK(norm.substr(norm.size() - 2, 2) == "\xcc\x80");
+    CHECK(dt2_ms < 2000ull);
+}
+
+TEST(audit24_lookbehind_dead_walk_finishes_in_linear_time) {
+    /* Pattern with lookbehind (uses_behind = true) over a long non-matching run must memoize dead
+     * (q, state) pairs and finish in milliseconds instead of O(N^2) transitions. */
+    auto re = compile("(?<=x)a+z|a+z");
+    REQUIRE(re != nullptr);
+    const std::string text = "x" + std::string(40000, 'a');
+    std::vector<TokSpan> spans;
+    const uint64_t t0 = rad_mono_ns();
+    re->find_iter(text, spans);
+    const uint64_t dt_ms = (rad_mono_ns() - t0) / 1000000ull;
+    CHECK(spans.empty());
+    CHECK(dt_ms < 2000ull);
+
+    /* Ensure positive lookbehind match still extracts the exact span. */
+    spans.clear();
+    re->find_iter("xaaaz", spans);
+    REQUIRE_EQ(spans.size(), 1u);
+    CHECK_EQ(spans[0].begin, 1u);
+    CHECK_EQ(spans[0].end, 5u);
 }
 
 RAD_TEST_MAIN()

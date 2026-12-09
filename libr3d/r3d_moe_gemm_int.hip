@@ -81,7 +81,7 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_int_i8_kernel(
     typename Policy::APtr __restrict__ a, const float* __restrict__ a_scale,
     const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, R3dMoeTabs tw,
     uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
-    int n_expert, int top_k, int a_sorted)
+    int n_expert, int top_k, int a_sorted, int agsh)
 {
     __shared__ __align__(16) uint32_t s_a[MR * kPitch];
     __shared__ int32_t s_tok[MR];
@@ -124,7 +124,8 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_int_i8_kernel(
                 }
                 group_barrier();
 
-                const uint32_t* ap = s_a + (size_t)r * kPitch;
+                const uint32_t ar = (r < (uint32_t)MR) ? r : 0u;
+                const uint32_t* ap = s_a + (size_t)ar * kPitch;
                 v8int sub = v8int{ 0, 0, 0, 0, 0, 0, 0, 0 };
 #pragma unroll
                 for (int k = 0; k < kGroup; k += 16) {
@@ -134,7 +135,10 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_int_i8_kernel(
                 }
 
                 const float sw = r3d_moe::bf16_f32(wsb[(size_t)n_real * ws_ld + b]);
-                r3d_moe::fold_scales(acc, sub, a_scale, sw, s_tok, r0, rs, re, as_ld, b, lane);
+                /* agsh 1: one activation scale per 256 of K (a_group 256, IQ8R's activation),
+                 * so 128-block b reads scale b / 2; the weight's scale stays per 128 */
+                r3d_moe::fold_scales(acc, sub, a_scale, sw, s_tok, r0, rs, re, as_ld, b >> agsh,
+                                     lane);
                 group_barrier();
             }
         }
@@ -150,22 +154,22 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_w4a8_e4m3_kernel
     uint16_t* __restrict__ y, int T, int N, int K, int a_ld, int as_ld, int y_ld,
     int n_expert, int top_k, int a_sorted)
 {
-    __shared__ __align__(16) uint32_t s_a[16 * kPitch];
-    __shared__ __align__(16) uint32_t s_w[kWaves * 16 * kPitch];
+    __shared__ __align__(16) uint32_t s_a[MR * kPitch];
+    __shared__ __align__(16) uint32_t s_w[(WV * 16) * kPitch];
     __shared__ __align__(16) uint16_t s_tbl[R3D_E4M3_TBL];
-    __shared__ int32_t s_tok[16];
+    __shared__ int32_t s_tok[MR];
     __shared__ int32_t s_nruns;
-    __shared__ int32_t s_rs[16], s_re[16], s_e[16];
+    __shared__ int32_t s_rs[MR], s_re[MR], s_e[MR];
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & (kWave - 1);
     const uint32_t wave = tid / kWave;
     const uint32_t r    = lane & 15;
 
-    r3d_e4m3_f16_init(s_tbl, (int)tid, kThreads);
+    r3d_e4m3_f16_init(s_tbl, (int)tid, WV * kWave);
 
     const uint32_t r0 = (uint32_t)blockIdx.y * MR;
-    const uint32_t n0 = (uint32_t)blockIdx.x * kWaves * 16;
+    const uint32_t n0 = (uint32_t)blockIdx.x * (WV * 16);
     const uint32_t r1 = (r0 + MR < (uint32_t)T) ? r0 + MR : (uint32_t)T;
 
     r3d_moe::setup_runs(sorted, off, r0, r1, tid, MR, T, n_expert, top_k, a_sorted,
@@ -195,7 +199,7 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_w4a8_e4m3_kernel
                     s_a[(size_t)row * kPitch + d] =
                         *(const uint32_t*)(a + (size_t)rr * a_ld + kt + 4 * d);
                 }
-                for (int i = (int)tid; i < kWaves * 16 * (kGroup / 8); i += (WV * kWave)) {
+                for (int i = (int)tid; i < (WV * 16) * (kGroup / 8); i += (WV * kWave)) {
                     const int col = i / (kGroup / 8), d = i % (kGroup / 8);
                     const int nn = (int)(n0 + col < (uint32_t)N ? n0 + col : (uint32_t)N - 1);
                     s_w[(size_t)col * kPitch + d] =
@@ -203,7 +207,8 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_w4a8_e4m3_kernel
                 }
                 group_barrier();
 
-                const uint32_t* ap = s_a + (size_t)r * kPitch;
+                const uint32_t ar = (r < (uint32_t)MR) ? r : 0u;
+                const uint32_t* ap = s_a + (size_t)ar * kPitch;
                 const uint32_t* wp = s_w + (size_t)(wave * 16 + r) * kPitch;
                 v8float blk = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
@@ -247,7 +252,7 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_w4a8_e4m3_kernel
 
 template <typename Policy>
 int launch_int_i8(const RadArgs* a, const R3dMoeCall& c, const R3dMoeTabs& tw, int a_ld,
-                  RadStream s)
+                  RadStream s, int agsh = 0)
 {
     const int as_ld = (int)c.a_scale->stride[0], y_ld = (int)c.y->stride[0];
     const int mrows = (int)r3d_geti_or(a, "mrows", 16);
@@ -263,20 +268,20 @@ int launch_int_i8(const RadArgs* a, const R3dMoeCall& c, const R3dMoeTabs& tw, i
     if (mrows == 8 && wv == 4)
         moe_int_i8_kernel<Policy, 8, 4><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
-            (int)c.n_expert, (int)c.top_k, c.a_sorted);
+            (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
     else if (mrows == 8)
         moe_int_i8_kernel<Policy, 8, 8><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
-            (int)c.n_expert, (int)c.top_k, c.a_sorted);
+            (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
     else if (wv == 4)
         moe_int_i8_kernel<Policy, 16, 4><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
-            (int)c.n_expert, (int)c.top_k, c.a_sorted);
+            (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
     else
         moe_int_i8_kernel<Policy, 16, 8><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tw, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
-            (int)c.n_expert, (int)c.top_k, c.a_sorted);
-    return (int)hipGetLastError();
+            (int)c.n_expert, (int)c.top_k, c.a_sorted, agsh);
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // namespace
@@ -327,7 +332,7 @@ int r3d_rad_moe_gemm_w4a8(const RadArgs* a, RadStream s)
                          (const int32_t*)r3d_p(c.sorted), (const int32_t*)r3d_p(c.off), tw,
                          (uint16_t*)r3d_wp(c.y), (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
                          (int)c.n_expert, (int)c.top_k, c.a_sorted);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s)
@@ -341,15 +346,18 @@ int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s)
     const char* wdt = r3d_gets(a, "dtype");
     if (!wdt || (std::strcmp(wdt, "i8a8") && std::strcmp(wdt, "i8a8h")))
         return R3D_NO(RAD_E_DTYPE);
-    if (r3d_geti_or(a, "a_group", kGroup) != kGroup) return R3D_NO(RAD_E_UNSUPPORTED);
-    if (c.K % kGroup || c.N % 64) return R3D_NO(RAD_E_SHAPE);
+    /* a_group: the K one activation scale covers, 128 or 256 (an activation quantised as
+     * IQ8R's are; libhalo's and libr4d's rows take both) */
+    const long long a_group = r3d_geti_or(a, "a_group", kGroup);
+    if (a_group != kGroup && a_group != 2 * kGroup) return R3D_NO(RAD_E_UNSUPPORTED);
+    if (c.K % a_group || c.N % 64) return R3D_NO(RAD_E_SHAPE);
 
     R3dMoeTabs tw;
     rc = r3d_moe_q_tabs(c, RAD_I8, 8, RAD_BF16, 16, c.N, c.K / kGroup, &tw);
     if (rc != RAD_OK) return rc;
     for (int i = 0; i < 2; ++i)
         if ((tw.w[i].ld & 15) || (tw.w[i].s0 & 15)) return R3D_NO(RAD_E_STRIDE);
-    return launch_int_i8<PolicyI8A8>(a, c, tw, (int)c.a->stride[0], s);
+    return launch_int_i8<PolicyI8A8>(a, c, tw, (int)c.a->stride[0], s, a_group != kGroup);
 }
 
 }  // extern "C"

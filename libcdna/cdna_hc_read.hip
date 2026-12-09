@@ -257,8 +257,8 @@ had_quant_e4m3_kernel(const uint16_t* __restrict__ x, long long xrow, uint8_t* _
                       long long qrow, float* __restrict__ sc, long long srow, int n)
 {
     const int lane = (int)threadIdx.x & 63;
-    const int g = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 6);
-    const int r = (int)blockIdx.y;
+    const int g = (int)blockIdx.y * 4 + ((int)threadIdx.x >> 6);
+    const int r = (int)blockIdx.x;
     if (g * 128 >= n) return;
     const uint16_t* xr = x + (long long)r * xrow + g * 128;
     float v0 = bfv(xr[2 * lane]), v1 = bfv(xr[2 * lane + 1]);
@@ -632,7 +632,7 @@ extern "C" int cdna_rad_hc_read(const RadArgs* a, RadStream s)
             const long long srow = cdna_rows_pitch(rs, n / 128, &sr_);
             if (qrow < n || srow < n / 128 || qr_ < rows || sr_ < rows || qrow % 2)
                 return CDNA_NO(RAD_E_STRIDE);
-            CDNA_KLAUNCH(had_quant_e4m3_kernel, dim3((unsigned)((n / 128 + 3) / 4), (unsigned)rows),
+            CDNA_KLAUNCH(had_quant_e4m3_kernel, dim3((unsigned)rows, (unsigned)((n / 128 + 3) / 4)),
                          dim3(256), (hipStream_t)s, (const uint16_t*)x->data, xrow,
                          (uint8_t*)rq->data, qrow, (float*)rs->data, srow, (int)n);
             if (hipGetLastError() != hipSuccess) return CDNA_NO(RAD_E_DEVICE);

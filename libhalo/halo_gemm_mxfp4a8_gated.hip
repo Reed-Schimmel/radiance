@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_mxfp4a8_gemv.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_mxfp4a8_gated.hip - gemm_mxfp4a8_gated_gemv: the m64 kernel's WMMA form over a gate_up
 // weight with gated_quant_fp8's pass in its epilogue, gfx1151. The row's constraint set is M <= 8,
 // K a multiple of 128, N a multiple of 256. A block is one 16-column tile of the gated output:

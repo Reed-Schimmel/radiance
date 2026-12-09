@@ -48,9 +48,9 @@
  * public ABI and the installed common headers. Single rank: the RDA block runs single rank
  * (rad_block_raon_rda.h), and tensor parallelism is a later pass.
  */
-#include <arch/rad_block_raon_rda.h>
-#include <arch/rad_block_raon_mla.h>
-#include <arch/rad_block_raon_mhc.h>
+#include "rad_block_raon_rda.h"
+#include "rad_block_raon_mla.h"
+#include "rad_block_raon_mhc.h"
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
 #include "dflash2.h"

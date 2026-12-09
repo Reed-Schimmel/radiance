@@ -24,7 +24,7 @@
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
 
-#include <arch/rad_inkling2_chat.h>
+#include "../arch/inkling2/rad_inkling2_chat.h"
 
 #include "util/json.h"
 

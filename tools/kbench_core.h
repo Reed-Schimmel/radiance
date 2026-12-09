@@ -11,6 +11,7 @@
 #include "opshapes.h"
 
 #include <chrono>
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -455,6 +456,12 @@ bool satisfy_constraints(const RadKernelInfo* ki, Geometry* g);
  * phase and a recording (which draws every weight) run on it, while it occupies a few megabytes
  * on disk whatever the model's size. RAD_OK, or an error with `err` set. */
 int write_skeleton(const std::string& src, const std::string& dst, std::string* err);
+
+inline double median_of(std::vector<double> v) {
+    if (v.empty()) return -1.0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
 
 }  /* namespace kb */
 }  /* namespace rad */

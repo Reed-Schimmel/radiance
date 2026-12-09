@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_logits_vocab.hip by the libhalo rename transform (2026-11-17),
- * then ported to gfx1151; see libhalo/README.md. */
 // logits_gemm_vocab: the lm_head stored as width classes of the vocabulary's rows, each an IQR
 // computed trellis (halo_iqr.h: tcq_code=mad, one f32 scale a row under a factor a 128-K block,
 // fwht128) decoded where it is read.

@@ -1282,4 +1282,60 @@ TEST(cast_v3_single_stream_hc1_and_think_exit) {
     CHECK_NEAR(logits[2], 7.0f, 1e-6);
 }
 
+TEST(slotted_control_vector_fold_and_slots_reject_cast_mode) {
+    rad::ControlVector cv;
+    cv.n_layers = 4;
+    cv.n_embd = 4;
+    cv.first = 1;
+    cv.last = 2;
+    cv.user_scale = 1.0f;
+    cv.mode = rad::CvecMode::Cast;
+    cv.dir.assign(16, 0.5f);
+    cv.norms.assign(4, 1.0f);
+    cv.scales.assign(4, 1.0f);
+    std::vector<float> rows;
+    std::string err;
+    CHECK(rad::control_vector_fold(cv, &rows, &err) < 0);
+    CHECK(err.find("cast") != std::string::npos);
+
+    rad::CvecSlots slots(2, "qwen35", 4, 4, { 1.0f, 1.0f, 1.0f, 1.0f }, true);
+    err.clear();
+    const int rc = slots.install("badcast", cv, [&](int, const std::vector<float>&, std::string*) {
+        return RAD_OK;
+    }, &err);
+    CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+}
+
+TEST(audit27_cast_tgate_c_subnormal_overflow_is_refused) {
+    const int64_t n = 16, n_layers = 5;
+    GgufWriter w;
+    w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+    w.ints = { { "controlvector.per_stream", 1 } };
+    w.tensors.push_back({ "router.mu", std::vector<float>((size_t)n, 0.0f), 1 });
+    std::vector<float> rw((size_t)(2 * n), 0.0f);
+    rw[0] = 1.0f; rw[(size_t)(n + 1)] = 1.0f;
+    w.tensors.push_back({ "router.w", rw, 2 });
+    w.tensors.push_back({ "direction.2", std::vector<float>((size_t)(2 * n), 0.25f), 2 });
+    w.tensors.push_back({ "tgate.mu", std::vector<float>((size_t)n, 0.0f), 1 });
+    /* Subnormal tgate.c whose 1/norm overflows f32 to +Inf and produces NaN on 0.0f * Inf. */
+    std::vector<float> tc((size_t)n, 0.0f);
+    tc[0] = 1e-40f;
+    w.tensors.push_back({ "tgate.c", tc, 1 });
+    w.tensors.push_back({ "tgate.dir.g0.2", std::vector<float>((size_t)n, 0.5f), 1 });
+    const char* json = R"({
+        "mode": "cast", "scale": 1.0, "layer_range": [2, 2],
+        "cast": {
+            "router_layer": 1, "n_routes": 2, "n_experts": 2,
+            "router_bias": [0.0, 0.0],
+            "route_map": [[0, 1], [1, 0]]
+        },
+        "token_gates": {
+            "gate_layer": 2, "layer_range": [2, 2], "scale": 1.0,
+            "gates": [ { "name": "g0", "tau_lo": 0.1, "tau_hi": 0.5, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+        }
+    })";
+    const Loaded bad = load(w, n, n_layers, "v3-subnormal-tgate.gguf", json, "qwen35");
+    CHECK(bad.rc < 0);
+}
+
 RAD_TEST_MAIN()

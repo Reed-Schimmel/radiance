@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_ar_twoshot_Nrank_exact.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_ar_twoshot_Nrank_exact.hip: halo_ar_twoshot_{3,4,8}rank_exact -- reduce-scatter +
 // all-gather at 3, 4 or 8 ranks, exact bf16/fp16/fp32 wire. Per-block pipelined handshake
 // instead of a grid arrival election. Sends 2*(ws-1)/ws*N bytes per rank in two hops, so it

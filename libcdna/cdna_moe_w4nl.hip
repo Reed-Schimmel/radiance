@@ -589,9 +589,9 @@ moe_w4nl_mfma_kernel(const int8_t* __restrict__ A, long long lda, const float* _
 __global__ void moe_zero_tail_kernel(const int32_t* __restrict__ off, int ne, uint16_t* __restrict__ Y,
                                      long long ldy, int N, int T)
 {
-    const int i = (int)blockIdx.y + off[ne];
+    const int i = (int)blockIdx.x + off[ne];
     if (i >= T) return;
-    for (int n = (int)(blockIdx.x * blockDim.x + threadIdx.x); n < N; n += (int)(gridDim.x * blockDim.x))
+    for (int n = (int)(blockIdx.y * blockDim.x + threadIdx.x); n < N; n += (int)(gridDim.y * blockDim.x))
         Y[(long long)i * ldy + n] = 0;
 }
 
@@ -732,7 +732,7 @@ extern "C" int cdna_rad_moe_gemm_w4nl(const RadArgs* a, RadStream s)
 #undef MG_L
 #undef MG_LAUNCH
 #undef MG_LAUNCH1
-    CDNA_KLAUNCH(moe_zero_tail_kernel, dim3((unsigned)((N + 255) / 256), (unsigned)T), dim3(256), st,
+    CDNA_KLAUNCH(moe_zero_tail_kernel, dim3((unsigned)T, (unsigned)((N + 255) / 256)), dim3(256), st,
                  (const int32_t*)off->data, (int)ne, (uint16_t*)Y->data, ldy, (int)N, (int)T);
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }

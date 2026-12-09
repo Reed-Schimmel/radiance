@@ -1,10 +1,3 @@
-/* Ported from libhalo/halo_common.h, verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads
- * on its own. libhalo's gated-delta-net kernels are libr4d's ported to the gfx11 wave matrix and
- * checked against libref on gfx1151 (rad-kbench); they compile for gfx11-generic unchanged. */
-/* Derived from libr4d/r4d_common.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 // Shared device-side machinery for Halo. The layout algebra here was verified on hardware with
 // targeted probes; do not "fix" it from a vendor doc.
 #pragma once

@@ -12,7 +12,7 @@
  *
  * A container built with `--draft-model` also carries a DSpark drafter, which reads the residual
  * stream after the trunk layers its config names and denoises a block of masked positions in one
- * pass. The drafter itself is bf16 whatever the trunk's quantisation (arch/rad_block_muse_dflash.h
+ * pass. The drafter itself is bf16 whatever the trunk's quantisation (arch/common/rad_block_dflash1.h
  * says why); the trunk's part is the taps and the drafter pass dispatch below.
  */
 #include <arch/rad_arch.h>

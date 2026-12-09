@@ -1,9 +1,3 @@
-/* Ported from libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip, verbatim but for the
- * r4d_ -> r3d_ rename and the gfx11 adaptations: the wave exchanges use __shfl_xor (a DPP exchange
- * in a loop body miscompiles on gfx1102), the conv-weight helpers and the arrival-counter
- * allocator are this unit's own (libr3d's r3dh_gdn_conv_tap.h and keyed allocator predate them),
- * and the f32 conv weight path is kept. Only the two `_tree` entry points are wired; the chain
- * forms are r3dh_gdn_recurrent_update.hip's. */
 // r3d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip -- the gated-delta-net recurrent state
 // update, run by decode (prefill runs the chunked scan). One kernel for the whole step:
 //
@@ -62,8 +56,8 @@ void r3d_gdn_recurrent_update_kernel(RU_PARAMS)
   if (CH::on) r3dh_chain_wait();
   ru_update_body<ABF16, NORM, VS, NT, ANC, STG, SDT, CV, TREE>(
       q, k, v, av, bv, ab_stride, A_log, dt_bias, state, st_slot, st_head, o, oq, os, oq_pitch,
-      os_ld, cu, sidx, sidx_stride, naccept, zg, zg_pitch, nw, neps, nact, H, Hg, scale, sp_thr,
-      cv);
+      os_ld, cu, sidx, sidx_stride, sidx_width, naccept, zg, zg_pitch, nw, neps, nact, H, Hg,
+      scale, sp_thr, cv);
   if (CH::on) r3dh_chain_done();
 }
 #undef RU_PARAMS
@@ -121,12 +115,12 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                                          long ab_stride, const void* A_log, const void* dt_bias,
                                          void* state, long st_slot, long st_head, void* o,
                                          void* oq, void* os, long oq_pitch, long os_ld,
-                                         const void* cu, const void* sidx, long sidx_stride,
+                                         const void* cu, const void* sidx, long sidx_stride, int sidx_width,
                                          const void* nacc, const void* z, long z_pitch,
                                          const void* nw, float neps, int nact, int N, int H,
                                          int Hg, float scale, float thr, int state_fp16,
                                          RadStream stream, int oq_i8, bool chain) {
-  if (sidx_stride < 6) return RAD_E_SHAPE;
+  if (sidx_width < 6) return RAD_E_SHAPE;
   if ((long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long flood = (long)N * st_slot * (sdt ? 2 : 4);
@@ -138,7 +132,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                      ab_stride, (const float*)A_log, (const float*)dt_bias,                    \
                      (ru_state<SDTC>::T*)state, st_slot, st_head, (unsigned short*)o,          \
                      (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,          \
-                     (const int*)sidx, sidx_stride, (const int*)nacc,                          \
+                     (const int*)sidx, sidx_stride, sidx_width, (const int*)nacc,            \
                      (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg,   \
                      scale, thr, cv)
 #define RT_LAUNCH(NM, NTC, SDTC)                                                              \
@@ -219,6 +213,12 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
     int rc = seqs_of(cu, &N);
     if (rc != RAD_OK) return rc;
     if (sidx->shape[0] != N) return R3DH_NO(RAD_E_SHAPE);
+    R3DH_DT(sidx, RAD_I32);
+    R3DH_DT(nacc, RAD_I32);
+    const int sidx_w = sidx->rank >= 2 ? (int)sidx->shape[1] : 1;
+    if (sidx_w < 1) return R3DH_NO(RAD_E_SHAPE);
+    if (cidx->shape[0] < N) return R3DH_NO(RAD_E_SHAPE);
+    R3DH_DT(cidx, RAD_I32);
 
     /* Head geometry from o ([tokens, H, V]) and x ([q | k | v] columns, 2 Hg K + H V wide). */
     const long long T  = o->shape[0];
@@ -304,7 +304,7 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
             cv, ta->data, tb->data, (long)ab_stride, alog->data, dtb->data, state->data,
             (long)state->stride[0], (long)state->stride[1], o->data, oq ? oq->data : nullptr,
             os ? os->data : nullptr, oq ? (long)r3dh_row_pitch(oq) : 0,
-            os ? (long)r3dh_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0],
+            os ? (long)r3dh_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0], sidx_w,
             nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
             (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
             wide ? 3 : had ? 2 : oq && oq->dtype == RAD_I8 ? 1 : 0,

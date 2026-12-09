@@ -25,7 +25,7 @@
  *   biases, refines the prompt before it joins the sequence, and the output stage normalises the
  *   image rows, applies a head modulation and projects to 128 latent channels.
  *
- *   Decoder: the FLUX.2 VAE (AutoencoderKLFlux2), arch/common/rad_block_flux2_vae.h.
+ *   Decoder: the FLUX.2 VAE (AutoencoderKLFlux2), arch/mossimage/rad_block_flux2_vae.h.
  *
  * The passes are the core generator's (core/gen) in the JOINT_STEP layout: COND leaves the
  * conditioning rows in this plugin's store at every lane and branch, DENOISE runs the joint
@@ -71,7 +71,7 @@ enum { kMaxLanes = 1 };
 /* MOSSImagePipeline's default `uncond_skip_layers=(22,)`, active over the whole denoise (its
  * slg_start/stop are 0/1): the negative branch's forward runs the DiT WITHOUT block 22. */
 enum { kUncondSkip = 22 };
-/* The delta net's tile, which `gdn_conv_prep`'s gate cumsum is cut at (rad_block_gdn.h's 64). */
+/* The delta net's tile, which `gdn_conv_prep`'s gate cumsum is cut at (rad_block_gdn_q.h's 64). */
 enum { kGdnChunk = 64 };
 
 /* Weight groups: the trunk's layers take 0..31, so everything model-level starts well clear. */
@@ -256,7 +256,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_tx   = decl_b(b, nm.f("te.x"), RAD_BF16, { T, E });
     m.b_th   = decl_b(b, nm.f("te.h"), RAD_BF16, { T, E });
     /* The query-and-gate projection is rank 3 so the interleaving is addressable: query and gate
-     * are the two head_dim halves of the last dimension (rad_block_attn_gated.h's idiom). */
+     * are the two head_dim halves of the last dimension (rad_block_attn_gated_q.h's idiom). */
     m.b_tqg  = decl_b(b, nm.f("te.qg"), RAD_BF16, { T, nh_a, 2 * hd });
     m.b_tk   = decl_b(b, nm.f("te.k"), RAD_BF16, { T, kvda });
     m.b_tv   = decl_b(b, nm.f("te.v"), RAD_BF16, { T, kvda });
@@ -333,7 +333,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
             /* q_proj emits the query and a per-head output gate interleaved at a pitch of
              * 2*head_dim (`attn_output_gate`), so it is one 2*q_dim projection into a rank-3
              * buffer and the per-head q norm de-interleaves it in the same pass
-             * (rad_block_attn_gated.h's idiom). k and v are separate projections into separate
+             * (rad_block_attn_gated_q.h's idiom). k and v are separate projections into separate
              * buffers: the k norm reads head_dim of every head and must see a contiguous row
              * (rad_block_attn_gated_q.h declares them exactly so). */
             L.w_qn = wcopy(b, nm.f("te.blk.%d.q_norm.weight", li),
@@ -861,7 +861,7 @@ static int declare_unused(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 /* ================================================================== the decoder */
 /* FLUX.2's VAE decoder: the latent denormalised by the BatchNorm over the packed width, unpacked
  * 2x2 to 32 channels, then GroupNorm residual blocks, the mid-block attention and nearest-neighbour
- * upsampling, run whole on every rank (arch/common/rad_block_flux2_vae.h). */
+ * upsampling, run whole on every rank (arch/mossimage/rad_block_flux2_vae.h). */
 static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int64_t NT = m.max_tok;
     const int64_t zc = rad_meta_geti(meta, "vae.latent_channels", 32);
@@ -1135,13 +1135,6 @@ static void step_te(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadOperand pos = praw2(batch->rope_pos, RAD_I32, 3, T);
     const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_tx, T));
-    /* The convolution window starts empty every pass. `has_init` is left absent, so a kernel
-     * convolves against the slot's window, which this fill has just zeroed. */
-    /* `RAD_ISSUE_N(..., 1, ...)`: the fill declares M 1..1 (one row whatever the prompt's length)
-     * and takes exactly one operand, so the faults were the rows and the stray RAD_NONE. The
-     * operand's spelling was never one: flux3 and anima pass rad_buf_ptr on device buffers, and
-     * both address the buffer; the handle is kept as the plainer form. */
-    RAD_ISSUE_N(c, m.op_conv_zero, 1, brows(m.b_tconv, 1));
     for (const TeLayer& L : m.te) {
         RAD_ISSUE(c, L.op_n1, brows(m.b_tx, T), RAD_W(L.w_n1), brows(m.b_th, T));
         m.q_th.step(c, T);
@@ -1167,6 +1160,10 @@ static void step_te(RadCtx* c, const RadBatch* batch, const Model& m) {
             m.q_tattn.step(c, T);
             L.o.step(c, m.a_tattn, m.b_tadd, T);
         } else {
+            /* Zero the shared conv-state slot before every GDN layer: each layer writes its
+             * final (conv_width - 1) tokens back into `m.b_tconv`, and CPU backends (libref/libavx)
+             * treat absent `has_init` as warm and read that slot as initial history. */
+            RAD_ISSUE_N(c, m.op_conv_zero, 1, brows(m.b_tconv, 1));
             RAD_ISSUE(c, L.op_in, brows(m.b_th, T), RAD_W(L.w_in), brows(m.b_tin, T));
             RAD_ISSUE(c, L.op_z, brows(m.b_th, T), RAD_W(L.w_z), brows(m.b_tz, T));
             /* Sixteen operands, inputs before outputs. `a` and `b_gate` are the last 2*value-head

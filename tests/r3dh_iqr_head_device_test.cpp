@@ -237,11 +237,24 @@ void embed_case(const RadKernelInfo& row, RadStream stream, int rows, int dim, f
 }
 
 int main(int argc, char** argv) try {
-    const bool catalogue = argc == 3 && !std::strcmp(argv[2], "--catalogue-only");
-    if (argc != 2 && !catalogue) { std::fprintf(stderr, "usage: %s path/to/libr3d.so [--catalogue-only]\n", argv[0]); return 2; }
-    KernelPlugin library;
-    library.open_or_throw(argv[1], false);
-    const auto& row = *library.row_or_throw("embed_lookup_iqr", nullptr, true);
+    const bool catalogue = argc >= 3 && !std::strcmp(argv[argc - 1], "--catalogue-only");
+    const int npaths = argc - 1 - (catalogue ? 1 : 0);
+    if (npaths < 1 || npaths > 2) {
+        std::fprintf(stderr, "usage: %s path/to/libr3d.so [path/to/libgeneric.so] [--catalogue-only]\n", argv[0]);
+        return 2;
+    }
+    const std::string r3d_path = argv[1];
+    std::string gen_path;
+    if (npaths == 2) {
+        gen_path = argv[2];
+    } else {
+        const size_t slash = r3d_path.find_last_of('/');
+        gen_path = (slash == std::string::npos ? "" : r3d_path.substr(0, slash + 1)) + "libgeneric.so";
+    }
+    KernelPlugin library, generic;
+    library.open_or_throw(r3d_path.c_str(), false);
+    generic.open_or_throw(gen_path.c_str(), false);
+    const auto& row = *generic.row_or_throw("embed_lookup_iqr", nullptr, true);
     if (!row.layout || !row.relayout || row.unrelayout)
         throw std::runtime_error("invalid packed hooks");
     const RadParam params[]{RAD_INT("n_vocab", 300), RAD_INT("n_embd", 256)};
@@ -258,8 +271,8 @@ int main(int argc, char** argv) try {
     for (int device = 0; device < rad_dev_count(); ++device) {
         RadDeviceProps props{};
         check(rad_dev_props(device, &props), "device properties");
-        if (props.is_host_backend || std::strcmp(props.arch, "gfx1100")) continue;
-        check(rad_dev_set(device), "select visible gfx1100");
+        if (props.is_host_backend || std::strncmp(props.arch, "gfx11", 5)) continue;
+        check(rad_dev_set(device), "select visible gfx11");
         RadStreamGuard queue;
         embed_case(row, queue.stream, 300, 256, 1.0f);
         embed_case(row, queue.stream, 300, 640, 3.25f);
@@ -270,7 +283,7 @@ int main(int argc, char** argv) try {
         std::printf("passed 2 logits_gemm_vocab_iqr cases on %s\n", props.name);
         return 0;
     }
-    std::fprintf(stderr, "skipped: no visible gfx1100 device\n");
+    std::fprintf(stderr, "skipped: no visible gfx11 device\n");
     return 77;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what()); return 1;

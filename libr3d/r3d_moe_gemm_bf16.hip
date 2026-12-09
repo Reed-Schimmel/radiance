@@ -120,7 +120,7 @@ __attribute__((amdgpu_num_vgpr(MBE_VGPR))) void MBE_KNAME(                      
     }                                                                             \
     /* The runs in [r0, r1): each a contiguous set of rows for one expert. The block walks them. */ \
     if (tid == 0) {                                                               \
-        int nruns = 0, i = (int)r0;                                               \
+        int nruns = 0, i = (int)r0 < off[0] ? off[0] : (int)r0;                   \
         while (i < (int)r1) {                                                     \
             int32_t ee = -1;                                                       \
             for (int32_t x = 0; x < n_expert; ++x) if (off[x] <= i && i < off[x + 1]) ee = x; \
@@ -333,7 +333,7 @@ int r3d_rad_moe_gemm_bf16(const RadArgs* a, RadStream s)
         else R3D_LM(64, moe_bf16_kernel64);
     }
 #undef R3D_LM
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

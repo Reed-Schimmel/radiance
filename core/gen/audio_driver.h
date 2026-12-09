@@ -36,6 +36,8 @@
 #include "audio.h"
 #include "driver_base.h"
 
+#include <algorithm>
+
 namespace rad {
 struct IKVManager;
 namespace gen {
@@ -101,7 +103,9 @@ public:
     static int64_t device_bytes(const Program& prog);
     /* The longest sequence a branch holds: the whole prompt and every frame. The KV group is
      * sized from it. */
-    static int64_t max_seq_rows(const RadAudioGenDecl& d) { return d.max_prompt + d.max_frames + 1; }
+    static int64_t max_seq_rows(const RadAudioGenDecl& d) {
+        return d.max_prompt + d.max_frames + std::max<int64_t>(d.first_frame, 0) + 1;
+    }
     /* State slots a state_index row holds at most: the state, and the scratch a kernel serving
      * speculation asks for (RadKVGroupBatch::state_index_pitch), which a generator never runs. */
     static constexpr int64_t kMaxStateWidth = 8;

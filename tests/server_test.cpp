@@ -8018,4 +8018,131 @@ TEST(admin_prefix_cache_save) {
     }
 }
 
+TEST(adversarial_anthropic_citations_flat_tool_depth_tokenize_and_penalty_bounds) {
+    Fixture f;
+    /* Anthropic document citations.enabled with non-boolean must be HTTP 400, never 500. */
+    {
+        const HttpResponse r = f.post(
+            "/v1/messages",
+            R"({"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":[{"type":"document","citations":{"enabled":"true"},"source":{"type":"text","media_type":"text/plain","data":"hi"}}]}]})");
+        CHECK_EQ(r.status, 400);
+    }
+    /* Deeply nested JSON string in flat tool_calls[].arguments and /tokenize must be HTTP 400. */
+    {
+        const std::string deep = std::string(kJsonMaxDepth + 50, '[') + std::string(kJsonMaxDepth + 50, ']');
+        const json body = {
+            { "messages", json::array({
+                json{ { "role", "assistant" }, { "content", "" },
+                      { "tool_calls", json::array({
+                          json{ { "id", "c1" }, { "name", "f" }, { "arguments", deep } }
+                      }) } },
+                json{ { "role", "user" }, { "content", "hi" } },
+            }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+        CHECK_EQ(f.post("/tokenize", body.dump()).status, 400);
+    }
+    /* Out-of-range penalty values that would overflow float32 to +Inf/0 must be HTTP 400. */
+    {
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"repetition_penalty":1e39})")
+                     .status,
+                 400);
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"repetition_penalty":1e-40})")
+                     .status,
+                 400);
+        CHECK_EQ(f.post("/v1/chat/completions",
+                        R"({"messages":[{"role":"user","content":"hi"}],"dry_multiplier":1e39})")
+                     .status,
+                 400);
+    }
+}
+
+TEST(audit22_batch_limits_sse_usage_and_linear_escape) {
+    /* 1. Streaming /v1/responses with usage.include=true must not append a stray OpenAI chunk. */
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+        HttpResponse r = f.post(
+            "/v1/responses",
+            R"({"model":"test-model","input":"hi","stream":true,"usage":{"include":true}})");
+        CHECK_EQ(r.status, 200);
+        const std::string body = drain(r);
+        CHECK(body.find("event: response.completed") != std::string::npos);
+        CHECK(body.find("chat.completion.chunk") == std::string::npos);
+        CHECK(body.find("[DONE]") == std::string::npos);
+    }
+    /* 2. Streaming /completion (LlamaNative) must not append an OpenAI text_completion usage chunk. */
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+        HttpResponse r = f.post(
+            "/completion",
+            R"({"prompt":"hi","stream":true,"stream_options":{"include_usage":true}})");
+        CHECK_EQ(r.status, 200);
+        const std::string body = drain(r);
+        CHECK(body.find("text_completion") == std::string::npos);
+    }
+    /* 3. Pre-admission batch limit rejects oversized /v1/completions batches with HTTP 400. */
+    {
+        Fixture f(Fixture::Tweak{ [](ServerOptions& o, Deps&) { o.queue_depth = 4; } });
+        json batch = json::array();
+        for (int i = 0; i < 8; ++i) batch.push_back("hi");
+        const HttpResponse r = f.post("/v1/completions", json{ { "prompt", batch } }.dump());
+        CHECK_EQ(r.status, 400);
+    }
+    /* 4. Linear replace_all handles large repeated matches without quadratic blowup. */
+    {
+        std::string s;
+        s.reserve(50000 * 6);
+        for (int i = 0; i < 50000; ++i) s += "[MASK]";
+        const std::string out = replace_all(s, "[MASK]", " ");
+        CHECK_EQ(out.size(), (size_t)50000);
+        CHECK(out.find('[') == std::string::npos);
+    }
+}
+
+TEST(audit24_reserved_chat_template_kwargs_rejected) {
+    Fixture f;
+    for (const char* key : { "messages", "tools", "bos_token", "eos_token",
+                             "strftime_now", "raise_exception" }) {
+        json body = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+            { "chat_template_kwargs", json::object({ { key, "override" } }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+        CHECK_EQ(f.post("/tokenize", body.dump()).status, 400);
+    }
+    /* Non-reserved chat_template_kwargs remain accepted. */
+    {
+        json ok = {
+            { "messages", json::array({ { { "role", "user" }, { "content", "hi" } } }) },
+            { "chat_template_kwargs", json::object({ { "custom_flag", true } }) },
+        };
+        CHECK_EQ(f.post("/v1/chat/completions", ok.dump()).status, 200);
+        CHECK_EQ(f.post("/tokenize", ok.dump()).status, 200);
+    }
+}
+
+TEST(audit25_sink_wait_done_does_not_spin_after_cancel) {
+    Sink sink(16);
+    sink.request_cancel();
+    /* wait() returns immediately on cancel_, whereas wait_done() must actually sleep until
+     * finish() is called (or timeout expires) so cancelled prefill handoff never busy-spins. */
+    CHECK(sink.wait(50));
+    const uint64_t t0 = rad_mono_ns();
+    CHECK(!sink.wait_done(40));
+    const uint64_t dt_ms = (rad_mono_ns() - t0) / 1000000ull;
+    CHECK(dt_ms >= 20ull);
+
+    std::thread finisher([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        sink.finish(Finish::Cancelled);
+    });
+    CHECK(sink.wait_done(500));
+    CHECK(sink.done());
+    finisher.join();
+}
+
 RAD_TEST_MAIN()

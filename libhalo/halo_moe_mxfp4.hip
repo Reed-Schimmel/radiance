@@ -1,4 +1,3 @@
-/* Derived from libr4d/r4d_moe_mxfp4.hip, then ported to gfx1151; see libhalo/README.md. */
 // halo_moe_mxfp4.hip - moe_gemm_mxfp4a8: the grouped MXFP4 expert GEMM at every routed height,
 // gfx1151.
 //

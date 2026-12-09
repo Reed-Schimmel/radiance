@@ -26,14 +26,14 @@
 #include "rad_builder.h"
 #include "sample/gbnf.h"
 #include "sample/vocab_view.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/json_partial.h"
 #include "server/oai.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
 
-#include <arch/rad_museglimmer_chat.h>
-#include <arch/rad_deepseek41_chat.h>
+#include "../arch/museglimmer/rad_museglimmer_chat.h"
+#include "../arch/deepseek41/rad_deepseek41_chat.h"
 #include <arch/rad_gemma4_chat.h>
 
 #include "util/json.h"
@@ -563,6 +563,7 @@ static std::string qbare(const std::string& name,
     return s + "</function>";
 }
 
+namespace {
 struct Shape {
     std::string name, text;
     size_t calls;
@@ -571,6 +572,7 @@ struct Shape {
      * the prompt already closed it, so the text is content and the call is a call. */
     bool in_reasoning = false;
 };
+}  // namespace
 
 static std::vector<Shape> bare_shapes() {
     const std::string T = "Thinking it over.\n</think>\n\n";
@@ -2663,6 +2665,7 @@ static const json& glm_tools() {
     return t;
 }
 
+namespace {
 /* GLM's template, the format derived from it, and the request every reply here answers. */
 struct Glm {
     ChatTemplate tmpl;
@@ -2671,6 +2674,7 @@ struct Glm {
     std::shared_ptr<const ReplyParser> parser;
     std::string  grammar;
 };
+}  // namespace
 
 static const Glm* glm() {
     static std::unique_ptr<Glm> g = []() -> std::unique_ptr<Glm> {
@@ -3347,6 +3351,61 @@ TEST(reply_stream_finish_is_idempotent_and_ignores_post_finish_feed) {
     CHECK_EQ(s->message().content, snap.content);
     CHECK_EQ(s->message().calls.size(), snap.calls.size());
     CHECK_EQ(s->message().calls[0].arguments, snap.calls[0].arguments);
+}
+
+TEST(leading_whitespace_value_suffix_preserves_json_typed_arguments) {
+    RadChatFormat abi = qwen_abi();
+    abi.arg_value_suffix = "\n</parameter>\n";
+    const ChatFormat format = abi_format(&abi);
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"f",
+        "parameters":{"type":"object","properties":{
+            "n":{"type":"integer"},
+            "flag":{"type":"boolean"},
+            "arr":{"type":"array"}
+        }}}}])");
+    ReplyOptions options;
+    options.tools = &tools;
+    const auto parser = parser_of(format, options);
+    REQUIRE(parser);
+    const std::string reply =
+        "<tool_call>\n<function=f>\n"
+        "<parameter=n>\n42\n</parameter>\n"
+        "<parameter=flag>\ntrue\n</parameter>\n"
+        "<parameter=arr>\n[1, 2]\n</parameter>\n"
+        "</function>\n</tool_call>";
+    const auto parsed = reply_parse(*parser, reply);
+    REQUIRE_EQ(parsed.calls.size(), size_t(1));
+    const json args = json::parse(parsed.calls[0].arguments);
+    CHECK(args.at("n").is_number_integer() && args.at("n").get<int>() == 42);
+    CHECK(args.at("flag").is_boolean() && args.at("flag").get<bool>() == true);
+    CHECK(args.at("arr").is_array() && args.at("arr").size() == 2u);
+    check_stream_ok(*parser, reply);
+}
+
+TEST(loose_dsml_stays_within_single_tag_and_preserves_prose) {
+    const ChatFormat format = typed_tags_format();
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"read",
+        "parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}])");
+    ReplyOptions options;
+    options.tools = &tools;
+    const auto parser = parser_of(format, options);
+    REQUIRE(parser);
+    const std::string reply =
+        "<invoke >prose before call\n"
+        "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke name=\"read\">"
+        "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "parameter name=\"path\">a.txt</parameter></invoke>";
+    const auto parsed = reply_parse(*parser, reply);
+    REQUIRE_EQ(parsed.calls.size(), size_t(1));
+    CHECK_EQ(parsed.calls[0].name, std::string("read"));
+    CHECK_EQ(json::parse(parsed.calls[0].arguments).at("path").get<std::string>(), std::string("a.txt"));
+    CHECK(parsed.content.find("prose before call") != std::string::npos);
+
+    /* Many unclosed "<invoke " openers must finish linearly without hanging. */
+    std::string bomb;
+    bomb.reserve(40000);
+    for (int i = 0; i < 4000; ++i) bomb += "<invoke ";
+    const auto bparsed = reply_parse(*parser, bomb);
+    CHECK(bparsed.calls.empty());
 }
 
 RAD_TEST_MAIN()

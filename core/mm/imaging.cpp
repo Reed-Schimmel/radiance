@@ -109,6 +109,10 @@ void resize_bilinear_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA*
 
 static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out) {
     const int iw = src.w, ih = src.h;
+    if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0) {
+        out->w = 0; out->h = 0; out->rgba.clear();
+        return;
+    }
     /* Image.resize returns a copy at the same size. The premultiplied round trip below is not
      * lossless where alpha is below 255. */
     if (w == iw && h == ih) {
@@ -127,50 +131,91 @@ static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinea
     });
     const bool horiz = w != iw, vert = h != ih;
     const Axis ax = coeffs(iw, w, bilinear), ay = coeffs(ih, h, bilinear);
-    /* the rows the vertical pass reads */
+    /* Pick the smaller intermediate buffer when both axes resize (e.g., 16x65536 -> 65536x16),
+     * matching processor.cpp's resize_bicubic_aa_f32. */
     const int y_first = ay.bounds[0];
     const int y_last = ay.bounds[(size_t)(h - 1) * 2] + ay.bounds[(size_t)(h - 1) * 2 + 1];
-    std::vector<uint8_t> tmp;
-    const uint8_t* rows = pre.data();
-    int rw = iw, row0 = 0;
-    if (horiz) {
-        const int th = vert ? y_last - y_first : ih;
-        const int off = vert ? y_first : 0;
-        tmp.assign((size_t)w * th * 4, 0);
-        run_rows(th, [&](int yy) {
-            for (int xx = 0; xx < w; ++xx) {
-                const int xmin = ax.bounds[(size_t)xx * 2], xn = ax.bounds[(size_t)xx * 2 + 1];
-                const int* k = &ax.kk[(size_t)xx * ax.ksize];
-                int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
-                             1 << (kPrecision - 1) };
-                const uint8_t* p = pre.data() + ((size_t)(yy + off) * iw + xmin) * 4;
-                for (int x = 0; x < xn; ++x)
-                    for (int c = 0; c < 4; ++c) s[c] += (int)p[(size_t)x * 4 + c] * k[x];
-                for (int c = 0; c < 4; ++c) tmp[((size_t)yy * w + xx) * 4 + c] = clip8(s[c]);
-            }
-        });
-        rows = tmp.data();
-        rw = w;
-        row0 = vert ? y_first : 0;
-    }
-    std::vector<uint8_t> res;
-    if (vert) {
-        res.assign((size_t)rw * h * 4, 0);
+    const int th = vert ? y_last - y_first : ih;
+    /* Keep Pillow's exact H-then-V pass order for all normal images (bit-for-bit parity); switch
+     * to V-then-H only when H-then-V would allocate an oversized (>64 MiB) intermediate that
+     * V-then-H shrinks (blocking tall->wide OOM amplification). */
+    const bool h_first = !vert || !horiz ||
+                         (int64_t)w * th * 4 <= (64ll << 20) ||
+                         (int64_t)w * th <= (int64_t)iw * h;
+    std::vector<uint8_t> tmp, res;
+    if (h_first) {
+        const uint8_t* rows = pre.data();
+        int rw = iw, row0 = 0;
+        if (horiz) {
+            const int off = vert ? y_first : 0;
+            tmp.assign((size_t)w * th * 4, 0);
+            run_rows(th, [&](int yy) {
+                for (int xx = 0; xx < w; ++xx) {
+                    const int xmin = ax.bounds[(size_t)xx * 2], xn = ax.bounds[(size_t)xx * 2 + 1];
+                    const int* k = &ax.kk[(size_t)xx * ax.ksize];
+                    int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
+                                 1 << (kPrecision - 1) };
+                    const uint8_t* p = pre.data() + ((size_t)(yy + off) * iw + xmin) * 4;
+                    for (int x = 0; x < xn; ++x)
+                        for (int c = 0; c < 4; ++c) s[c] += (int)p[(size_t)x * 4 + c] * k[x];
+                    for (int c = 0; c < 4; ++c) tmp[((size_t)yy * w + xx) * 4 + c] = clip8(s[c]);
+                }
+            });
+            rows = tmp.data();
+            rw = w;
+            row0 = vert ? y_first : 0;
+        }
+        if (vert) {
+            res.assign((size_t)rw * h * 4, 0);
+            run_rows(h, [&](int yy) {
+                const int ymin = ay.bounds[(size_t)yy * 2] - row0, yn = ay.bounds[(size_t)yy * 2 + 1];
+                const int* k = &ay.kk[(size_t)yy * ay.ksize];
+                for (int xx = 0; xx < rw; ++xx) {
+                    int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
+                                 1 << (kPrecision - 1) };
+                    for (int y = 0; y < yn; ++y) {
+                        const uint8_t* p = rows + ((size_t)(y + ymin) * rw + xx) * 4;
+                        for (int c = 0; c < 4; ++c) s[c] += (int)p[c] * k[y];
+                    }
+                    for (int c = 0; c < 4; ++c) res[((size_t)yy * rw + xx) * 4 + c] = clip8(s[c]);
+                }
+            });
+        } else {
+            res = horiz ? std::move(tmp) : std::move(pre);
+        }
+    } else {
+        /* Vertical pass first: intermediate is [h, iw] instead of [th, w]. */
+        tmp.assign((size_t)iw * h * 4, 0);
         run_rows(h, [&](int yy) {
-            const int ymin = ay.bounds[(size_t)yy * 2] - row0, yn = ay.bounds[(size_t)yy * 2 + 1];
+            const int ymin = ay.bounds[(size_t)yy * 2], yn = ay.bounds[(size_t)yy * 2 + 1];
             const int* k = &ay.kk[(size_t)yy * ay.ksize];
-            for (int xx = 0; xx < rw; ++xx) {
+            for (int xx = 0; xx < iw; ++xx) {
                 int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
                              1 << (kPrecision - 1) };
                 for (int y = 0; y < yn; ++y) {
-                    const uint8_t* p = rows + ((size_t)(y + ymin) * rw + xx) * 4;
+                    const uint8_t* p = pre.data() + ((size_t)(y + ymin) * iw + xx) * 4;
                     for (int c = 0; c < 4; ++c) s[c] += (int)p[c] * k[y];
                 }
-                for (int c = 0; c < 4; ++c) res[((size_t)yy * rw + xx) * 4 + c] = clip8(s[c]);
+                for (int c = 0; c < 4; ++c) tmp[((size_t)yy * iw + xx) * 4 + c] = clip8(s[c]);
             }
         });
-    } else {
-        res.assign(rows, rows + (size_t)rw * (horiz ? h : ih) * 4);
+        if (horiz) {
+            res.assign((size_t)w * h * 4, 0);
+            run_rows(h, [&](int yy) {
+                for (int xx = 0; xx < w; ++xx) {
+                    const int xmin = ax.bounds[(size_t)xx * 2], xn = ax.bounds[(size_t)xx * 2 + 1];
+                    const int* k = &ax.kk[(size_t)xx * ax.ksize];
+                    int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
+                                 1 << (kPrecision - 1) };
+                    const uint8_t* p = tmp.data() + ((size_t)yy * iw + xmin) * 4;
+                    for (int x = 0; x < xn; ++x)
+                        for (int c = 0; c < 4; ++c) s[c] += (int)p[(size_t)x * 4 + c] * k[x];
+                    for (int c = 0; c < 4; ++c) res[((size_t)yy * w + xx) * 4 + c] = clip8(s[c]);
+                }
+            });
+        } else {
+            res = std::move(tmp);
+        }
     }
     /* RGBa -> RGBA */
     out->w = w;

@@ -1,4 +1,4 @@
-/* clef_test.cpp -- clef's prompt, spans and answer (core/server/clef.h).
+/* clef_test.cpp -- clef's prompt, spans and answer (core/server/adapters/clef.h).
  *
  * The head reads spans of the prompt, so the spans are checked as text: the ids of a question's
  * span decode to its rendered instructions, an option's to its rendered semantics. With a
@@ -7,8 +7,8 @@
  */
 #include "rad_test.h"
 
-#include "server/adapters.h"
-#include "server/clef.h"
+#include "server/bridges.h"
+#include "server/adapters/clef.h"
 #include "text/tokenizer.h"
 #include "rad_clef.h"
 
@@ -224,7 +224,10 @@ TEST(too_many_questions_are_a_400) {
     body += "}}";
     ClefRequest r;
     ApiError e;
-    CHECK_OK(parse(tok, body, &r, &e));
+    CHECK(parse(tok, body, &r, &e) < 0);
+    CHECK_EQ(e.status, 400);
+    CHECK_EQ(e.param, "questions");
+    r.questions.resize((size_t)RAD_CLEF_MAX_QUESTIONS + 1);
     std::vector<int32_t> w;
     CHECK(clef_words(r, &w, &e) < 0);
     CHECK_EQ(e.param, "questions");

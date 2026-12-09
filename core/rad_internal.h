@@ -44,6 +44,13 @@ inline bool log_once(std::atomic<bool>& flag) {
     return flag.compare_exchange_strong(expected, true);
 }
 
+/* Atomically write `n` bytes to `path` via a sibling temporary file, fsync, and rename.
+ * Returns RAD_OK or RAD_E_IO. */
+int write_file_atomic(const std::string& path, const void* data, size_t n, int mode = 0644);
+inline int write_file_atomic(const std::string& path, std::string_view s, int mode = 0644) {
+    return write_file_atomic(path, s.data(), s.size(), mode);
+}
+
 /* The bytes of a file into `*out`; false when it cannot be opened. No size limit: for files a
  * container supplies use read_text_file. */
 bool read_file_bytes(const std::string& path, std::string* out);
@@ -94,6 +101,20 @@ private:
     const char* prev_model_;
 };
 
+/* The Error lines this thread logs while one lives, joined by "; ", for a caller that answers
+ * with the reason as well as logging it (a fleet reload refused over HTTP). */
+class LogErrors {
+public:
+    LogErrors();
+    ~LogErrors();
+    LogErrors(const LogErrors&) = delete;
+    LogErrors& operator=(const LogErrors&) = delete;
+    const std::string& text() const { return text_; }
+private:
+    std::string  text_;
+    std::string* prev_;
+};
+
 #define RAD_LOG(lvl, ...)                                                        \
     do { if ((int)::rad::Log::lvl <= (int)::rad::log_level())                     \
              ::rad::log_emit(::rad::Log::lvl, __FILE__, __LINE__, __VA_ARGS__); } while (0)
@@ -123,7 +144,38 @@ private:
 /* ------------------------------------------------------------------ small helpers */
 std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
 
+inline constexpr int64_t kMiB = 1ll << 20;
+
 inline int64_t align_up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
+inline int64_t ceil_div(int64_t a, int64_t b) { return b > 0 ? (a + b - 1) / b : 0; }
+
+/* Standard 64-bit FNV-1a and SplitMix64 mixing helpers. */
+inline constexpr uint64_t kFnv1a64Basis = 0xcbf29ce484222325ull;
+inline constexpr uint64_t kFnv1a64Prime = 0x100000001b3ull;
+inline uint64_t fnv1a64(const void* p, size_t n, uint64_t h = kFnv1a64Basis) {
+    const auto* b = (const uint8_t*)p;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= kFnv1a64Prime;
+    }
+    return h;
+}
+inline uint64_t fnv1a64(std::string_view s, uint64_t h = kFnv1a64Basis) {
+    return fnv1a64(s.data(), s.size(), h);
+}
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+inline constexpr char kHexDigits[17] = "0123456789abcdef";
+
+inline std::string_view trim_ws(std::string_view s) {
+    while (!s.empty() && (unsigned char)s.front() <= ' ') s.remove_prefix(1);
+    while (!s.empty() && (unsigned char)s.back()  <= ' ') s.remove_suffix(1);
+    return s;
+}
 
 /* Human-readable byte counts, for every report that prints a size. */
 std::string humanb(int64_t bytes);

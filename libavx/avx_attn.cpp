@@ -427,7 +427,7 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
         const int64_t tok = tidx / kv_heads;
         int64_t s, qlen, i;
         seq_pos(cus, n_seq, q_len, tok, &s, &qlen, &i);
-        if (qlen <= 0) continue;
+        if (qlen <= 0 || i < 0 || i >= qlen) continue;
         const int64_t ctx = ldi(su, offlin(su, s));
         const int64_t pos = ctx - qlen + i;
         /* A tree row: its ancestors inside the block (a bit per row) and its depth. */
@@ -625,7 +625,7 @@ AVX_KERNEL(attn_paged_rel) {
         const int64_t tok = idx / q_heads;
         int64_t s, qlen, i;
         seq_pos(cus, n_seq, q_len, tok, &s, &qlen, &i);
-        if (qlen <= 0) continue;
+        if (qlen <= 0 || i < 0 || i >= qlen) continue;
         const int64_t kh  = h / gqa;
         const int64_t ctx = ldi(su, offlin(su, s));
         const int64_t pos = ctx - qlen + i;
@@ -2246,9 +2246,13 @@ AVX_KERNEL(attn_na3d) {
     const int64_t heads = q->shape[1] / head_dim;
     const int64_t T = ldi(G, offlin(G, 0)), H = ldi(G, offlin(G, 1)), W = ldi(G, offlin(G, 2));
     if (heads <= 0 || q->shape[1] % head_dim || T <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
-    const int64_t N = std::min(q->shape[0], T * H * W);
-    if (N <= 0 || numel(k) < N * heads * head_dim || numel(v) < N * heads * head_dim ||
-        numel(o) < N * heads * head_dim)
+    if (H > INT64_MAX / W) return RAD_E_SHAPE;
+    const int64_t hw = H * W;
+    if (T > INT64_MAX / hw) return RAD_E_SHAPE;
+    const int64_t N = T * hw;
+    if (N <= 0 || N > q->shape[0] || N > INT64_MAX / (heads * head_dim)) return RAD_E_SHAPE;
+    const int64_t need = N * heads * head_dim;
+    if (numel(k) < need || numel(v) < need || numel(o) < need)
         return RAD_E_SHAPE;
     const int64_t nt = std::min(kt, T), nh = std::min(kh, H), nw = std::min(kw, W);
     const HeadStrides qs = head_strides(q, heads, head_dim);

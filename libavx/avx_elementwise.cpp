@@ -50,9 +50,10 @@ static int elementwise2(const RadArgs* a) {
     const bool bcast = numel(B) == n && rows > 1;
     if (!bcast && numel(B) < rows * n) return RAD_E_SHAPE;
 
+    const size_t rt_n = (size_t)n * (rad_dtype_bits(Y->dtype) > 32 ? 2u : 1u);
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
-        float* sa = scratch_f32((size_t)n);
+        float* sa = scratch_f32(div != 1.0f ? rt_n : (size_t)n);
         float* sb = scratch_f32_b((size_t)n);
         float* sy = scratch_f32_c((size_t)n);
         const float* x = in_row(A, rowoff(A, r, n), n, sa);
@@ -152,7 +153,7 @@ AVX_KERNEL(situ_mul) {
  * large-|g| limits come out as g and 0. erf has no vector form here, so gelu stays scalar. */
 static inline float round1(uint32_t dt, float v) {
     if (dt == RAD_F32) return v;
-    uint16_t t;
+    uint64_t t = 0;
     row_from_f32(dt, &v, &t, 1);
     float r;
     row_to_f32(dt, &t, &r, 1);
@@ -204,9 +205,10 @@ AVX_KERNEL(act_mul) {
     const int act = p_enum(a, "act", kActs, 6, -1);
     if (act < 0) return RAD_E_INVAL;
 
+    const size_t rt_n = (size_t)n * (rad_dtype_bits(Y->dtype) > 32 ? 2u : 1u);
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
-        float* sa = scratch_f32((size_t)n);
+        float* sa = scratch_f32(rt_n);
         float* sb = scratch_f32_b((size_t)n);
         float* sy = scratch_f32_c((size_t)n);
         const float* g = in_row(A, rowoff(A, r, n), n, sa);
@@ -616,7 +618,7 @@ AVX_KERNEL(pool_rows) {
     AVX_PARALLEL_FOR_IF(rows * n * k >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* acc = scratch_f32((size_t)n);
-        float* sx = scratch_f32_b((size_t)n);
+        float* sx = scratch_f32_b((size_t)n * (rad_dtype_bits(Y->dtype) > 32 ? 2u : 1u));
         for (int64_t i = 0; i < n; ++i) acc[i] = 0.0f;
         for (int64_t j = 0; j < k; ++j) {
             const float* v = in_row(X, rowoff(X, r * k + j, n), n, sx);
@@ -647,7 +649,7 @@ AVX_KERNEL(pool_cols) {
     AVX_PARALLEL_FOR_IF(M * nw * k >= AVX_PAR_MIN)
     for (int64_t r = 0; r < M; ++r) {
         float* acc = scratch_f32((size_t)nw);
-        float* sx = scratch_f32_b((size_t)n);
+        float* sx = scratch_f32_b(std::max<size_t>((size_t)n, (size_t)nw * (rad_dtype_bits(Y->dtype) > 32 ? 2u : 1u)));
         const float* v = in_row(X, rowoff(X, r, n), n, sx);
         for (int64_t c = 0; c < nw; ++c) {
             float s = 0.0f;
@@ -746,7 +748,7 @@ AVX_KERNEL(scale_rows) {
     if (act && std::strcmp(act, "sigmoid") && std::strcmp(act, "none")) return RAD_E_INVAL;
 
     const int64_t ss = laststride(sc);
-    const size_t tmpb = (size_t)n * sizeof(float) + 64;
+    const size_t tmpb = (size_t)n * 8 + 64;
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         const float v0 = ldt(sc, r * ss);

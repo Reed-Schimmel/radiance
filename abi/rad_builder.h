@@ -483,7 +483,7 @@ typedef struct RadWeightGroup {
 
 /* Note: these are C compound literals, which C++ accepts only as a GNU extension. A C++ plugin
  * should use the equivalent grp_layer()/grp_expert()/grp_model() inline functions in
- * `<arch/rad_arch.h>`, as the in-tree plugins do. */
+ * `<arch/common/rad_arch.h>`, as the in-tree plugins do. */
 #define rad_group_layer(l)      ((RadWeightGroup){ (int32_t)(l), -1, 0 })
 #define rad_group_expert(l, e)  ((RadWeightGroup){ (int32_t)(l), (int32_t)(e), 0 })
 #define rad_group_model()       ((RadWeightGroup){ -1, -1, 0 })

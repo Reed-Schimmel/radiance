@@ -127,6 +127,9 @@ int gptq_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
         if (rad_param_geti(o, n_o, "cd", 0))
             return refuse(w, "cd= sweeps the columns in their stored order, and act_order=1 "
                              "stores them permuted; one or the other");
+        if (rad_param_geti(o, n_o, "rescale", 0))
+            return refuse(w, "rescale=1 uses the unpermuted Hessian, and act_order=1 stores "
+                             "columns permuted; one or the other");
         if (!g.vq.empty()) return refuse(w, "act_order=1 and vq= : a codeword spans adjacent columns");
         if (g.tcq_L) return refuse(w, "act_order=1 and tcq= : the columns are stored in order");
         rad_enc_copy_str(out->transform, "perm");

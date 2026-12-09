@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h256_gqa6_bs4.hip by the libhalo rename transform
- * (2026-10-26); see libhalo/README.md. */
 // Halo attention at six queries per KV head, head_dim 256, KV page of FOUR tokens: the TP4 leg of
 // Qwen3.8-Flash-Next's sparse (QSA) attention, where a four-rank world gives a rank the gqa12
 // geometry's ratio halved (12 query heads over 2 KV heads). Geometry only;

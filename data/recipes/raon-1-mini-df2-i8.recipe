@@ -1,5 +1,5 @@
 # raon-1-mini-df2-i8.recipe -- KRAFTON Raon-1-mini fully rotated-int8 (IQ8_R), as
-# raon-1-mini-full-iq8r.recipe makes it, with KRAFTON's DFlash2 drafter (Raon-1-mini-DFlash2)
+# raon-1-mini-iq8r.recipe makes it, with KRAFTON's DFlash2 drafter (Raon-1-mini-DFlash2)
 # merged under `draft.` at its own rotated int8. Served by arch/raon1mini (the drafter:
 # arch/raon1mini/dflash2.h).
 #

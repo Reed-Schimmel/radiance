@@ -83,7 +83,7 @@ const std::vector<NamedTable>& named_tables() {
         /* The 64-level form for libr4d's w6nl64a8h: 32 positive E4M3-exact magnitudes followed
          * by their negatives. Fitted to group-64 absmax-normalised FWHT-128 BF16 Flash-Next
          * down-weight samples for least weight error, not against activations
-         * (tools/fit_w6nl.py). The high code bit is the sign, and libr4d's layout verifies this
+         * (scripts/experiments/fit_w6nl.py). The high code bit is the sign, and libr4d's layout verifies this
          * complete table before serving it. */
         { "w6nl", { 0.875f, 2.75f, 4.5f, 6.0f, 6.5f, 7.0f, 7.5f, 8.0f,
                     9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f, 16.0f,
@@ -388,6 +388,10 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             for (float v : g->vq) ss += (double)v * v;
             unit = std::sqrt(ss / (double)g->vq.size());
         }
+        if (!(unit > 0.0) || !std::isfinite(unit)) {
+            if (why) *why = "the vq unit must be a positive finite number; check vq='s values";
+            return RAD_E_INVAL;
+        }
         g->vq_unit = unit;
         g->vq_soa.resize(g->vq.size());
         g->vq_n2.assign((size_t)g->ventries, 0.0f);
@@ -488,8 +492,8 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             return RAD_E_INVAL;
         }
         g->vq_unit = (lut_unit > 0.0 ? lut_unit : std::sqrt(ss / (double)S)) / gain;
-        if (!std::isfinite(g->vq_unit)) {
-            if (why) *why = "the tcq unit is not finite; check tcq_lut's values";
+        if (!(g->vq_unit > 0.0) || !std::isfinite(g->vq_unit)) {
+            if (why) *why = "the tcq unit must be a positive finite number; check tcq_lut's values";
             return RAD_E_INVAL;
         }
         if (rad_param_geti(o, n_o, "tcq_peak", 0))
@@ -1189,7 +1193,9 @@ std::vector<float> tcq_lut_mad(int L, uint32_t a, uint32_t b, bool wide) {
 
 int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const void* const* planes,
                     int64_t row0, int64_t rows, float* out) {
-    const int nm = (rad_enc_plane(e, "trellis.mad") ? 1 : 0) + (rad_enc_plane(e, "scale.col") ? 1 : 0);
+    const RadEncPlane* madp = rad_enc_plane(e, "trellis.mad");
+    const RadEncPlane* cfp  = rad_enc_plane(e, "scale.col");
+    const int nm = (madp ? 1 : 0) + (cfp ? 1 : 0);
     if (!rad_enc_is(e, "trellis") || (e->n_planes - nm != 3 && e->n_planes - nm != 4))
         return RAD_E_UNSUPPORTED;
     const RadEncPlane *cp = &e->plane[0], *sp = rad_enc_plane(e, "scale"),
@@ -1197,23 +1203,32 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
     int sg = 0;
     const int bits = cp->dtype == RAD_U8 ? 8
                    : rad_dtype_packed_int(cp->dtype, &sg) > 0 && !sg ? rad_dtype_bits(cp->dtype) : 0;
-    if (!bits || !sp || !tp || sp->kind != RAD_PLANE_TILED || sp->block[0] != 1 ||
+    if (!bits || cp->kind != RAD_PLANE_TILED || cp->block[0] != 1 || cp->block[1] != 1 ||
+        !sp || !tp || sp->kind != RAD_PLANE_TILED || sp->block[0] != 1 ||
         sp->block[1] < 0 || tp->kind != RAD_PLANE_TABLE || tp->dtype != RAD_I8 ||
         tp->extent[1] != 1 || tp->block[0] < 1 || (e->n_planes - nm == 4) != (s2p != nullptr))
         return RAD_E_UNSUPPORTED;
+    if (cfp && (cfp->kind != RAD_PLANE_TILED || cfp->dtype != RAD_F32 ||
+                cfp->block[0] != 0 || cfp->block[1] != 128))
+        return RAD_E_UNSUPPORTED;
+    if (s2p && (s2p->kind != RAD_PLANE_TILED || s2p->block[0] < 0 || s2p->block[1] < 0))
+        return RAD_E_UNSUPPORTED;
+    if (rows_all <= 0 || cols <= 0 || row0 < 0 || rows < 0 || row0 > rows_all ||
+        rows > rows_all - row0)
+        return RAD_E_SHAPE;
     /* a scale block of 0 columns is the whole row (tcq_colf's one scale a row) */
     const int64_t S = tp->extent[0], T = tp->block[0], bc = sp->block[1] ? sp->block[1] : cols,
                   rb = tp->block[1];
-    const RadEncPlane* cfp = rad_enc_plane(e, "scale.col");
     const float* cf = cfp ? (const float*)planes[cfp - e->plane] : nullptr;
     if (S < 2 || (S & (S - 1)) || cols % bc || rb < 1 || T % rb) return RAD_E_FORMAT;
     if (row0 % T || (rows % T && row0 + rows != rows_all)) return RAD_E_SHAPE;
     int L = 0;
     while (((int64_t)1 << L) < S) ++L;
     const int64_t c = (L + bits - 1) / bits, fw = rad_enc_fwht(e);
+    if (fw < 0 || (fw > 0 && cols % fw != 0)) return RAD_E_FORMAT;
     const uint32_t mask = (uint32_t)(S - 1);
     const uint8_t* codes = (const uint8_t*)planes[0];
-    const uint8_t* scale = (const uint8_t*)planes[1];
+    const uint8_t* scale = (const uint8_t*)planes[sp - e->plane];
     const int8_t* lut = (const int8_t*)planes[tp - e->plane];
     const int64_t crow = rad_enc_row_bytes(cp->dtype, cols);
     const int64_t srow = rad_enc_row_bytes(sp->dtype, cols / bc);
@@ -1267,7 +1282,7 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
                 const float sr = block_scale(r, j);
                 if (rb > 1) {
                     const float bm = bmax[(size_t)(j / bc)];
-                    o[j] = bm > 0.0f ? rb_round((float)lut[st[(size_t)j]], sr / bm, nm != 0) * bm : 0.0f;
+                    o[j] = bm > 0.0f ? rb_round((float)lut[st[(size_t)j]], sr / bm, madp != nullptr) * bm : 0.0f;
                 } else {
                     o[j] = (float)lut[st[(size_t)j]] * (cf ? sr * cf[j / 128] : sr);
                 }
@@ -1574,7 +1589,9 @@ int grid_rtn(const Grid& g, const float* w, int64_t row0, int64_t rows, int64_t 
                       g.rule != Grid::MX;
     if (one_scale && g.rule == Grid::FIXED) {
         const BlockScale b = grid_block_scale(g, w, cols, 0, 0, 0, 0);
-        grid_store_scale(g, b, p.scale, p.zero, 0);
+        const int64_t n_sc = (cols + bc - 1) / bc;
+        for (int64_t j = 0; j < n_sc; ++j)
+            grid_store_scale(g, b, p.scale, p.zero, j);
     }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)

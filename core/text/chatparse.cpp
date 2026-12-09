@@ -1,5 +1,6 @@
 #include "text/chatparse.h"
 #include "text/chatfmt.h"
+#include "rad_internal.h"
 
 /* Bind time only: the schema resolution that decides which arguments are strings. The grammar
  * generator uses the same function, so parser and grammar agree on every type. Nothing from
@@ -303,7 +304,6 @@ private:
  * two-character escapes where JSON has one, \u00XX in lower-case hex for other control
  * characters, and everything else (DEL and UTF-8 included) verbatim. */
 void json_escape_into(std::string& out, const char* p, size_t n) {
-    static const char hex[] = "0123456789abcdef";
     const char* run = p;
     const char* e = p + n;
     for (; p < e; ++p) {
@@ -321,8 +321,8 @@ void json_escape_into(std::string& out, const char* p, size_t n) {
         case '\t': out += "\\t"; break;
         default:
             out += "\\u00";
-            out += hex[c >> 4];
-            out += hex[c & 15];
+            out += kHexDigits[c >> 4];
+            out += kHexDigits[c & 15];
         }
     }
     out.append(run, (size_t)(e - run));
@@ -971,59 +971,62 @@ static bool loose_call_open(std::string_view s, size_t at, const std::vector<Too
         p += kDsml.size();
         while (p < s.size() && is_ws((unsigned char)s[p])) ++p;
     }
-    if (p + 7 <= s.size() && s.compare(p, 7, "invoke ") == 0) {
-        const size_t q = s.find("name=\"", p);
-        if (q == std::string_view::npos || q + 6 >= s.size()) return false;
-        const size_t e = s.find('"', q + 6);
+    const size_t tag_end = s.find_first_of("<>", p);
+    if (tag_end == std::string_view::npos || s[tag_end] != '>') return false;
+    const std::string_view tag = s.substr(0, tag_end);
+    if (p + 7 <= tag.size() && tag.compare(p, 7, "invoke ") == 0) {
+        const size_t q = tag.find("name=\"", p);
+        if (q == std::string_view::npos || q + 6 >= tag.size()) return false;
+        const size_t e = tag.find('"', q + 6);
         if (e == std::string_view::npos) return false;
-        name.assign(s.substr(q + 6, e - (q + 6)));
+        name.assign(tag.substr(q + 6, e - (q + 6)));
         if (!tool_declared(tools, name)) return false;
-        body = s.find('>', e);
-        return body != std::string_view::npos && ++body != 0;
+        body = tag_end + 1;
+        return true;
     }
     size_t q = p;
-    while (q < s.size() && (isalnum((unsigned char)s[q]) || s[q] == '_' || s[q] == '.' ||
-                            s[q] == ':' || s[q] == '-')) ++q;
+    while (q < tag.size() && (isalnum((unsigned char)tag[q]) || tag[q] == '_' || tag[q] == '.' ||
+                              tag[q] == ':' || tag[q] == '-')) ++q;
     if (q == p) return false;
-    name.assign(s.substr(p, q - p));
+    name.assign(tag.substr(p, q - p));
     if (!tool_declared(tools, name)) return false;
-    while (q < s.size() && is_ws((unsigned char)s[q])) ++q;
-    if (q >= s.size() || (s[q] != '>' && s[q] != '"')) return false;
-    body = s.find('>', q);
-    return body != std::string_view::npos && ++body != 0;
+    while (q < tag.size() && is_ws((unsigned char)tag[q])) ++q;
+    if (q < tag.size() && tag[q] != '"') return false;
+    body = tag_end + 1;
+    return true;
 }
 
 /* The argument tag after `at`: `<... parameter name="ARG" string="true|false">value</parameter>`.
  * The value is returned with its tag removed; `is_text` follows the tag's `string` attribute. */
 static bool loose_argument(std::string_view s, size_t at, size_t end, std::string& name,
                            std::string& value, bool& is_text, size_t& next_arg) {
-    const size_t p = s.find("parameter", at);
-    if (p == std::string_view::npos || p >= end) return false;
-    const size_t q = s.find("name=\"", p);
-    if (q == std::string_view::npos || q + 6 >= end) return false;
-    const size_t e = s.find('"', q + 6);
-    if (e == std::string_view::npos || e >= end) return false;
-    name.assign(s.substr(q + 6, e - (q + 6)));
-    const size_t close = s.find('>', e);
-    if (close == std::string_view::npos || close >= end) return false;
-    const size_t tail1 = s.find("</parameter", close + 1);
-    const size_t tail2 = s.find("</" + std::string(kDsml) + " parameter", close + 1);
+    const std::string_view sub = s.substr(0, std::min(end, s.size()));
+    const size_t p = sub.find("parameter", at);
+    if (p == std::string_view::npos) return false;
+    const size_t q = sub.find("name=\"", p);
+    if (q == std::string_view::npos || q + 6 >= sub.size()) return false;
+    const size_t e = sub.find('"', q + 6);
+    if (e == std::string_view::npos) return false;
+    name.assign(sub.substr(q + 6, e - (q + 6)));
+    const size_t close = sub.find('>', e);
+    if (close == std::string_view::npos) return false;
+    const size_t tail1 = sub.find("</parameter", close + 1);
+    const size_t tail2 = sub.find("</" + std::string(kDsml) + " parameter", close + 1);
     size_t tail = std::string_view::npos;
-    if (tail1 != std::string_view::npos && tail1 <= end) tail = tail1;
-    if (tail2 != std::string_view::npos && tail2 <= end &&
-        (tail == std::string_view::npos || tail2 < tail))
+    if (tail1 != std::string_view::npos) tail = tail1;
+    if (tail2 != std::string_view::npos && (tail == std::string_view::npos || tail2 < tail))
         tail = tail2;
     if (tail == std::string_view::npos) return false;
-    const size_t gt = s.find('>', tail);
-    next_arg = (gt == std::string_view::npos || gt >= end) ? end : gt + 1;
+    const size_t gt = sub.find('>', tail);
+    next_arg = (gt == std::string_view::npos) ? sub.size() : gt + 1;
     is_text = true;
-    const size_t type = s.find("string=\"", e);
+    const size_t type = sub.find("string=\"", e);
     if (type != std::string_view::npos && type < close) {
-        const size_t type_end = s.find('"', type + 8);
+        const size_t type_end = sub.find('"', type + 8);
         if (type_end != std::string_view::npos && type_end < close)
-            is_text = s.compare(type + 8, type_end - (type + 8), "false") != 0;
+            is_text = sub.compare(type + 8, type_end - (type + 8), "false") != 0;
     }
-    value.assign(s.substr(close + 1, tail - (close + 1)));
+    value.assign(sub.substr(close + 1, tail - (close + 1)));
     return true;
 }
 
@@ -1602,13 +1605,39 @@ struct ReplyStream::Impl {
             think_handoff = true;
         } else if (!final_feed) {
             /* Hold a tail that could still grow into the handoff framing: a partial
-             * `<|eom|>` / `<|start|>` / `<|message|>` marker, or a trailing ` to=NAME`. */
+             * `<|eom|>` / `<|start|>` / `<|message|>` marker, an `<|eom|>` followed by a valid
+             * prefix of `[<|start|>assistant][ws][to=...]`, or a trailing ` to=NAME`. */
             static const std::string markers[] = {"<|eom|>", "<|start|>", "<|message|>"};
             for (const std::string& mk : markers)
                 for (size_t k = std::min(mk.size(), think_hold.size()); k > 0; --k)
                     if (think_hold.compare(think_hold.size() - k, k, mk, 0, k) == 0)
                         emit = std::min(emit, think_hold.size() - k);
             const size_t wstart_t = think_hold.size() - std::min(kHoldWindow, think_hold.size());
+            {
+                static const std::string eom = "<|eom|>", start = "<|start|>assistant", to = "to=";
+                for (size_t q = think_hold.find(eom, wstart_t); q != std::string::npos;
+                     q = think_hold.find(eom, q + 1)) {
+                    size_t k = q + eom.size();
+                    if (k == think_hold.size()) { emit = std::min(emit, q); break; }
+                    /* Optional `<|start|>assistant` (complete or partial prefix at end of tail). */
+                    if (think_hold.compare(k, start.size(), start) == 0) {
+                        k += start.size();
+                    } else if (think_hold.size() - k < start.size() &&
+                               start.compare(0, think_hold.size() - k, think_hold, k,
+                                             think_hold.size() - k) == 0) {
+                        emit = std::min(emit, q);
+                        break;
+                    }
+                    while (k < think_hold.size() && is_ws((unsigned char)think_hold[k])) ++k;
+                    if (k == think_hold.size()) { emit = std::min(emit, q); break; }
+                    if (think_hold.size() - k < to.size() &&
+                        to.compare(0, think_hold.size() - k, think_hold, k,
+                                   think_hold.size() - k) == 0) {
+                        emit = std::min(emit, q);
+                        break;
+                    }
+                }
+            }
             size_t at = std::string::npos;
             for (size_t q = think_hold.find("to=", wstart_t); q != std::string::npos;
                  q = think_hold.find("to=", q + 1))
@@ -2552,7 +2581,9 @@ struct ReplyStream::Impl {
         }
 
         case St::ThinkOpenWs:
-            if (trail >= F.open_trail.size()) { st = St::Think; ds = 0; hold.clear(); return p; }
+            if (trail >= F.open_trail.size()) {
+                st = St::Think; ds = 0; hold.clear(); think_handoff = false; return p;
+            }
             if (*p == F.open_trail[trail]) { ++trail; return p + 1; }
             ++trail;
             return p;
@@ -2560,11 +2591,12 @@ struct ReplyStream::Impl {
         case St::Think: {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
-            if (hit == 0) { flush_think_hold(true); trail = 0; st = St::ThinkCloseWs; }
+            if (hit == 0) { flush_think_hold(true); think_handoff = false; trail = 0; st = St::ThinkCloseWs; }
             else if (hit > 0) {
                 const std::string& marker = d.pattern(hit);
                 if (!F.section_open_core.empty() && marker == F.section_open_core) {
                     flush_think_hold(true);
+                    think_handoff = false;
                     open_section();
                     st = St::Text;
                 } else if (!F.section_open_core.empty() && !section_active) {
@@ -2866,7 +2898,19 @@ struct ReplyStream::Impl {
                     vheld.clear();
                     return p + 1;
                 }
-                vs_pos = 0;
+                const std::string& vs = value_suffix();
+                size_t lead = 0;
+                while (lead < vs.size() &&
+                       (vs[lead] == ' ' || vs[lead] == '\t' || vs[lead] == '\n' || vs[lead] == '\r'))
+                    ++lead;
+                vs_pos = (lead > 0 && vheld.size() >= lead &&
+                          vheld.compare(vheld.size() - lead, lead, vs, 0, lead) == 0) ? lead : 0;
+                if (!vs.empty() && vs_pos == vs.size()) {
+                    json_value_done(std::string_view(vheld).substr(0, vheld.size() - vs.size()));
+                    vheld.clear();
+                    st = St::Body;
+                    return p;
+                }
                 st = St::ValJsonEnd;
                 return p;
             }
@@ -3852,7 +3896,8 @@ struct ReplyStream::Impl {
         /* The grammar opens a call only at name_prefix; an unconstrained DeepSeek reply can write
          * the typed tags without it. Recover that reply here, after content has been read, so a
          * finished message carries structured calls rather than markup. */
-        if (P.calls && msg.calls.empty() && parse_loose_dsml(msg, P.tools)) {
+        if (F.f.typed_tags() && P.calls && msg.calls.empty() && parse_loose_dsml(msg, P.tools)) {
+            if (sent_c > msg.content.size()) sent_c = msg.content.size();
             for (size_t i = 0; i < msg.calls.size(); ++i) {
                 event(ReplyEvent::CallBegin, (uint32_t)i, msg.calls[i].name);
                 if (!msg.calls[i].arguments.empty())
@@ -3974,12 +4019,7 @@ struct ReplyStream::Impl {
                 valid_json = true;
             }
         } else {
-            try {
-                (void)ojson::parse(trimmed);
-                valid_json = true;
-            } catch (...) {
-                valid_json = false;
-            }
+            valid_json = ojson::accept(trimmed);
         }
         if (!on_eof || valid_json) {
             if (trimmed.empty()) c.arguments = "{}";
@@ -4233,7 +4273,8 @@ ReplyHeld ReplyStream::held() const {
      * are in `att` already, counted as structure. */
     const size_t lhold = m.st == St::OpenPeekArg ? 0 : m.lhold.size();
     h.delimiter = m.hold.size() + lhold + m.val.held() + m.content.held_other() +
-                  (m.msg.reasoning.size() - m.sent_r) + (m.msg.content.size() - m.sent_c) +
+                  (m.msg.reasoning.size() > m.sent_r ? m.msg.reasoning.size() - m.sent_r : 0) +
+                  (m.msg.content.size() > m.sent_c ? m.msg.content.size() - m.sent_c : 0) +
                   (m.msg.calls.empty() || m.msg.calls.back().arguments.size() <= m.sent_a
                        ? 0
                        : m.msg.calls.back().arguments.size() - m.sent_a) +

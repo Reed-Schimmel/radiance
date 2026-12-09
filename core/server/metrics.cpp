@@ -260,7 +260,7 @@ namespace {
  * "inf" for +Inf, which does not. 17 significant digits round-trips a double exactly. */
 std::string num(double v) {
     if (std::isinf(v)) return v > 0 ? "+Inf" : "-Inf";
-    if (v == (double)(long long)v && std::fabs(v) < 1e15) {
+    if (std::isfinite(v) && std::fabs(v) < 1e15 && v == (double)(long long)v) {
         char b[32];
         snprintf(b, sizeof b, "%lld", (long long)v);
         return b;

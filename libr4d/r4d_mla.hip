@@ -683,8 +683,8 @@ struct ExpandMeta {
 template <int R>
 __global__ void expand_kv(const uint16_t* kv, const int* bt, const int* su, const uint16_t* w,
                           uint16_t* out, ExpandMeta m) {
-    const int lane = threadIdx.x & 31, col = blockIdx.x * 4 + (threadIdx.x >> 5), head = blockIdx.y;
-    const int z = blockIdx.z, seq = z / m.ngroups, group = z - seq * m.ngroups, r0 = group * R;
+    const int lane = threadIdx.x & 31, col = blockIdx.z * 4 + (threadIdx.x >> 5), head = blockIdx.y;
+    const int x = blockIdx.x, seq = x / m.ngroups, group = x - seq * m.ngroups, r0 = group * R;
     const int* bt_s = bt + (long)seq * m.bp;
     const int su_s = su[seq];
     /* The out's base for this sequence and head: the slot's pages, then the head's slice. */
@@ -811,7 +811,7 @@ int expand_body(const RadArgs* a, RadStream stream) {
         ExpandMeta mm = m;                                                                           \
         mm.ngroups = (int)groups;                                                                    \
         const int rc = R4D_EMIT(stream, (expand_kv<RR>),                                             \
-                                dim3(64, m.heads, (unsigned)m.seq * groups), dim3(128), 0,          \
+                                dim3((unsigned)m.seq * groups, m.heads, 64), dim3(128), 0,          \
                                 (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data, \
                                 (const uint16_t*)w.data, (uint16_t*)o.data, mm);                    \
         if (rc != RAD_OK) return rc;                                                                 \

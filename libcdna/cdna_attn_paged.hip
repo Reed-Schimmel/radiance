@@ -110,8 +110,8 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
     const int sw    = tid >> 5;       /* subwave 0..7 */
     const int hlane = tid & 31;       /* lane 0..31 within subwave */
 
-    const int h_kv     = (int)blockIdx.x % n_head_kv;
-    const int split_id = (int)blockIdx.x / n_head_kv;
+    const int h_kv     = (int)blockIdx.y % n_head_kv;
+    const int split_id = (int)blockIdx.y / n_head_kv;
     const int seq_id   = (int)blockIdx.z;
     if (seq_id >= num_seqs) return;
 
@@ -124,7 +124,7 @@ attn_paged_kernel(const uint16_t* __restrict__ q,
     if (q_seq_len <= 0) return;
 
     const int total_qg = q_seq_len * GQA;
-    const int qg_base  = (int)blockIdx.y * kSubWaves;
+    const int qg_base  = (int)blockIdx.x * kSubWaves;
     if (qg_base >= total_qg) return;
 
     const int kv_len = seqused[seq_id];
@@ -464,7 +464,7 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
     const int wid  = tid / kWave;
     const int r    = lane & 15, g = lane >> 4;
 
-    const int h_kv   = (int)blockIdx.x;
+    const int h_kv   = (int)blockIdx.y;
     const int seq_id = (int)blockIdx.z;
     if (seq_id >= num_seqs) return;
     int q_start = seq_id * q_len_param, q_seq_len = q_len_param;
@@ -474,7 +474,7 @@ attn_prefill_mfma_kernel(const uint16_t* __restrict__ q,
     }
     if (q_seq_len <= 0) return;
     const int total_qg = q_seq_len * GQA;
-    const int qg_base  = (int)blockIdx.y * ROWS;
+    const int qg_base  = (int)blockIdx.x * ROWS;
     if (qg_base >= total_qg) return;
     const int kv_len = seqused[seq_id];
 
@@ -681,12 +681,14 @@ template <int HD>
 __global__ void __launch_bounds__(HD)
 attn_merge_kernel(const float* __restrict__ partial_o,
                   const float* __restrict__ partial_lse,
+                  const int32_t* __restrict__ cu_seqlens,
                   uint16_t* __restrict__ out,
-                  int total_q_rows, int n_head_q, int num_splits, long long o_row_stride)
+                  int total_q_rows, int num_seqs, int n_head_q, int num_splits, long long o_row_stride)
 {
     const int row_qh = (int)blockIdx.x;
     if (row_qh >= total_q_rows * n_head_q) return;
     const int q_tok = row_qh / n_head_q;
+    if (cu_seqlens && (q_tok < cu_seqlens[0] || q_tok >= cu_seqlens[num_seqs])) return;
     const int h_q   = row_qh % n_head_q;
     const int tid   = (int)threadIdx.x;
 
@@ -862,7 +864,7 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     if (pf_max_q >= 16 && pf_cfg.splits <= 1 && kv_ok && (q_ld % 8) == 0 && (o_ld % 4) == 0 &&
         cdna_aligned(cdna_p(Q), 16) && cdna_aligned(cdna_p(Out), 8)) {
         const long long max_q_per_seq = pf_max_q;
-        const dim3 pgrid((unsigned)n_head_kv, (unsigned)((max_q_per_seq * GQA + 63) / 64), (unsigned)num_seqs);
+        const dim3 pgrid((unsigned)((max_q_per_seq * GQA + 63) / 64), (unsigned)n_head_kv, (unsigned)num_seqs);
         hipStream_t ps = (hipStream_t)(uintptr_t)stream;
 #define LAUNCH_PF2(KK, PB) \
         CDNA_KLAUNCH(CDNA_KNAME((attn_prefill_mfma_kernel<HD, GQA, KK, PB>)), pgrid, dim3(256), ps, \
@@ -906,7 +908,7 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
         if (max_q_per_seq <= 0 || max_q_per_seq > total_q) max_q_per_seq = total_q;
     }
     const int qg_tiles = (max_q_per_seq * GQA + kSubWaves - 1) / kSubWaves;
-    const dim3 grid((unsigned)(n_head_kv * num_splits), (unsigned)qg_tiles, (unsigned)num_seqs);
+    const dim3 grid((unsigned)qg_tiles, (unsigned)(n_head_kv * num_splits), (unsigned)num_seqs);
     const dim3 block(kNThreads);
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
 
@@ -945,8 +947,8 @@ int launch_attn_paged(const RadArgs* a, RadStream stream, bool allow_pitched_q, 
     if (num_splits > 1) {
         const dim3 mgrid((unsigned)(total_q * n_head_q)), mblock(HD);
         CDNA_KLAUNCH(CDNA_KNAME((attn_merge_kernel<HD>)), mgrid, mblock, s,
-                     partial_o, partial_lse, (uint16_t*)cdna_p(Out),
-                     (int)total_q, n_head_q, num_splits, o_ld);
+                     partial_o, partial_lse, CU ? (const int32_t*)cdna_p(CU) : nullptr,
+                     (uint16_t*)cdna_p(Out), (int)total_q, num_seqs, n_head_q, num_splits, o_ld);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
 }

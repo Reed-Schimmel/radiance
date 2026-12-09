@@ -32,7 +32,7 @@ int r3dh_gdn_chunk_scan_k128_v128_c64_bf16_sidx(
         long state_slot_stride, long state_head_stride,
         int N, int H, int Hg, int K, int V, int bt,
         float scale, int state_fp16, void* stream);
-void r3dh_gdn_dims(int* head_k, int* head_v, int* chunk);
+void halo_gdn_dims(int* head_k, int* head_v, int* chunk);
 
 // The chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^{g_i-g_j}))^-1 per chunk, i.e.
 // FLA's chunk_scaled_dot_kkt_fwd then solve_tril, with the fp32 gram kept out of HBM.

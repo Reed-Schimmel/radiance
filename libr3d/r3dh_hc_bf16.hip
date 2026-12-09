@@ -1,4 +1,3 @@
-/* Ported from libhalo/halo_hc_bf16.hip, verbatim but for the halo_ -> r3dh_ rename. */
 // r3dh_hc_bf16.hip -- the gated residual (hyper-connections): hc_enter and hc_write.
 //
 // Qwen4-Exp carries a residual stream `hc` times the model width, with no pre-norm and no residual
@@ -34,11 +33,11 @@ constexpr int kHcMax   = 8;      // streams; the reference refuses hc <= 1 and n
 __global__ __launch_bounds__(kThreads)
 void hc_enter_kernel(const unsigned short* __restrict__ x, unsigned short* __restrict__ h,
                      long rows, long n, int hc, long xrow, long hrow) {
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r >= rows) return;
     const unsigned short* xp = x + r * xrow;
     unsigned short*       hp = h + r * hrow;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < n; i += (long)gridDim.x * kThreads) {
+    for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
         const unsigned short v = xp[i];
         for (int c = 0; c < hc; ++c) hp[(long)c * n + i] = v;
     }
@@ -51,7 +50,7 @@ void hc_enter_kernel(const unsigned short* __restrict__ x, unsigned short* __res
 __device__ __forceinline__ void hc_write_kernel_body(const unsigned short* __restrict__ y, const unsigned short* __restrict__ inj,
                      unsigned short* __restrict__ h,
                      long rows, long n, int hc, long yrow, long irow, long hrow) {
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r >= rows) return;
     /* Gains go through LDS, not a register array: with a runtime `hc`, `g[c]` would be a dynamic
      * private index, which the compiler spills to scratch. */
@@ -60,7 +59,7 @@ __device__ __forceinline__ void hc_write_kernel_body(const unsigned short* __res
     __syncthreads();
     const unsigned short* yp = y + r * yrow;
     unsigned short*       hp = h + r * hrow;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < n; i += (long)gridDim.x * kThreads) {
+    for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
         const float v = bf2f(yp[i]);
         for (int c = 0; c < hc; ++c) {
             unsigned short* p = hp + (long)c * n + i;
@@ -96,18 +95,18 @@ __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
                        const int32_t* __restrict__ on, long rows, long n, long hrow, long vsep,
                        float scale) {
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
-    unsigned short* hp = h + r * hrow + (long)blockIdx.x * n;
+    unsigned short* hp = h + r * hrow + (long)blockIdx.y * n;
     if (sw < 0) {
-        const float* __restrict__ d = v + (-(long)sw - 1) + (long)blockIdx.x * vsep;
+        const float* __restrict__ d = v + (-(long)sw - 1) + (long)blockIdx.y * vsep;
         for (long i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
         return;
     }
-    const float* __restrict__ d = v + ((long)sw - 1) + (long)blockIdx.x * vsep; /* this row's direction */
+    const float* __restrict__ d = v + ((long)sw - 1) + (long)blockIdx.y * vsep; /* this row's direction */
 
     float acc = 0.0f;
     for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
@@ -156,10 +155,10 @@ extern "C" int r3d_rad_hc_enter(const RadArgs* a, RadStream s) {
     if (xrow < 0 || xrows < rows) return R3DH_NO(RAD_E_STRIDE);
 
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
-    hipLaunchKernelGGL(hc_enter_kernel, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,
+    hipLaunchKernelGGL(hc_enter_kernel, dim3((unsigned)rows, blocks), dim3(kThreads), 0,
                        (hipStream_t)s, (const unsigned short*)x->data, (unsigned short*)h->data,
                        (long)rows, (long)n, (int)hc, (long)xrow, (long)hrow);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }
 
 extern "C" int r3d_rad_hc_write(const RadArgs* a, RadStream stream) {
@@ -179,7 +178,7 @@ extern "C" int r3d_rad_hc_write(const RadArgs* a, RadStream stream) {
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
     /* The chained form (r3dh_chain.h) where the row resolved with `chain`. */
 #define R3DH_HCW(CH)                                                                              \
-    R3DH_EMIT(stream, hc_write_kernel<CH>, dim3(blocks, (unsigned)rows), dim3(kThreads), 0,       \
+    R3DH_EMIT(stream, hc_write_kernel<CH>, dim3((unsigned)rows, blocks), dim3(kThreads), 0,       \
               (const unsigned short*)y->data, (const unsigned short*)inj->data,                   \
               (unsigned short*)h->data, (long)rows, (long)n, (int)hc, (long)yrow, (long)irow,      \
               (long)hrow)
@@ -210,7 +209,7 @@ extern "C" int r3d_rad_hc_project(const RadArgs* a, RadStream stream) {
         return R3DH_NO(RAD_E_STRIDE);
     if (r3dh_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return R3DH_NO(RAD_E_STRIDE);
 
-    return R3DH_EMIT(stream, hc_project_kernel, dim3((unsigned)hc, (unsigned)rows), dim3(kThreads),
+    return R3DH_EMIT(stream, hc_project_kernel, dim3((unsigned)rows, (unsigned)hc), dim3(kThreads),
                     0, (unsigned short*)h->data, (const float*)v->data,
                     (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, (long)vsep,
                     (float)r3dh_getf(a, "scale", 1.0));

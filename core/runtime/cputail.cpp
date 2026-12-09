@@ -670,19 +670,20 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
  * pending, so the GEMM's own refresh after the stager patches them again. */
 int Ctx::ct_refresh_live(WeightTable& t) {
     if (!t.checked || !t.dev) return RAD_OK;
-    WtabPatch pt;
+    WtabBatch b;
+    const size_t slot = (size_t)(&t - wtabs_.data());
     auto one = [&](int64_t e) -> int {
         if (e < 0 || e >= t.n) return RAD_OK;
         void* p = resolve_weight((rad_weight)(t.first + e));   /* null: not staged yet */
+        for (uint32_t i = 0; i < b.patch.n; ++i)
+            if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = p; return RAD_OK; }
         if (t.cur[(size_t)e] == p) return RAD_OK;
-        t.cur[(size_t)e] = p;
-        pt.dst[pt.n] = static_cast<void**>(t.dev) + e;
-        pt.val[pt.n] = p;
-        if (++pt.n == (uint32_t)kWtabPatch) {
-            RAD_TRY(wtab_patch(pt, cur_stream()));
-            ++n_wtab_patches_;
-            pt.n = 0;
-        }
+        const uint32_t k = b.patch.n;
+        b.patch.dst[k] = static_cast<void**>(t.dev) + e;
+        b.patch.val[k] = p;
+        b.slot[k] = slot;
+        b.ent[k] = e;
+        if (++b.patch.n == (uint32_t)kWtabPatch) RAD_TRY(wtab_dispatch(b));
         return RAD_OK;
     };
     if (t.full) {
@@ -690,11 +691,7 @@ int Ctx::ct_refresh_live(WeightTable& t) {
     } else {
         for (int32_t e : t.pend) RAD_TRY(one(e));
     }
-    if (pt.n > 0) {
-        ++n_wtab_patches_;
-        RAD_TRY(wtab_patch(pt, cur_stream()));
-    }
-    return RAD_OK;
+    return wtab_dispatch(b);
 }
 
 /* One weight table brought up to the mover's residency ahead of the post, recorded on a tape as a

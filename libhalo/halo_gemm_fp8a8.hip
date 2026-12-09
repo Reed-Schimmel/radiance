@@ -935,12 +935,7 @@ __global__ __launch_bounds__(BW * 32) void halo_gemm_i8a8_kernel(
 #define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
 
 __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
-#if defined(__HIP__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#else
-    for (int i = 0; i < 4; ++i) c += (int)(int8_t)(a >> (8 * i)) * (int)(int8_t)(b >> (8 * i));
-    return c;
-#endif
 }
 
 template <int MR, int D, int SB>
@@ -1000,13 +995,9 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
         i = i < total ? i : total - 1;
         lds4[i] = stg[j];
     }
-#if defined(__HIP__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 
     float acc[MR];
     int part[MR];

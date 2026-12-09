@@ -302,6 +302,18 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __rest
             }
         }
     }
+    /* Zero dropped / remote-EP slots outside [off[0], off[ne]) so stale arena values never leak. */
+    if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
+        int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
+        int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
+        lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
+        hi0 = hi0 < lo0 ? lo0 : (hi0 > T ? T : hi0);
+        const __hip_bfloat16 z = __float2bfloat16(0.f);
+        for (int r = 0; r < lo0; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+        for (int r = hi0; r < T; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+    }
     if (CH::on) r4d_chain_done();
 }
 

@@ -784,6 +784,40 @@ TEST(a_sealed_writer_writes_the_same_file_with_no_spill) {
     CHECK(::access(c.c_str(), F_OK) != 0);
 }
 
+/* rad-convert learns how many calibrated weights found no Hessian only after the last plane.
+ * A key reserved before seal() can take its value then: meta_set_i() changes no table's size, so
+ * finish() keeps the file, and a key that was never reserved is refused instead of moving the
+ * blob. */
+TEST(a_reserved_int_key_can_be_set_after_the_seal) {
+    const RadWriter::Weight x = mkw("w", plain_bf16(), 4, 64, -1, -1, 0);
+    const Planes pl = planes_of(x, 5);
+    const std::string p = radtest::tmp_path("seal-reserved");
+    {
+        RadWriter w;
+        REQUIRE(w.begin(p.c_str()) >= 0);
+        w.set_arch("radtest");
+        w.meta_i("n_layers", 1);
+        w.meta_i("radiance.rtn-without-calib", 0);
+        const int64_t i = w.add_weight(x);
+        REQUIRE(i >= 0);
+        CHECK_OK(w.seal());
+        for (size_t k = 0; k < pl.bytes.size(); ++k)
+            CHECK_OK(w.write_plane(i, (int)k, 0, pl.bytes[k].data(), (int64_t)pl.bytes[k].size()));
+        CHECK_EQ(w.meta_set_i("never.reserved", 1), (int)RAD_E_INVAL);
+        CHECK_OK(w.meta_set_i("radiance.rtn-without-calib", 9));
+        CHECK_OK(w.finish());
+    }
+    RadFile f;
+    REQUIRE(f.open(p.c_str()) >= 0);
+    int64_t n = -1;
+    CHECK(f.get_i("radiance.rtn-without-calib", &n));
+    CHECK_EQ(n, (int64_t)9);
+    const RadFileEntry* e = f.find("w");
+    REQUIRE(e != nullptr);
+    CHECK(planes_match(f, *e, x, 5));
+    f.close();
+}
+
 TEST(a_plane_left_short_is_refused_at_finish) {
     /* An unwritten hole in a plane reads as zero codes (a quantiser that returned early, an
      * off-by-one block loop). The writer refuses the file and leaves neither target nor spill. */

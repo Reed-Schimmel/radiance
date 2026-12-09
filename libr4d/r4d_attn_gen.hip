@@ -670,6 +670,7 @@ static int r4d_attn_ps(const void* q, const void* k, const void* k8, const float
 {
     if (n_head <= 0 || n_head_kv <= 0 || n_head % n_head_kv) return -2;
     if ((q_ld | k_ld | v_ld | o_ld) & 7) return -3;
+    if (((uintptr_t)q | (uintptr_t)k | (uintptr_t)v | (uintptr_t)o | (uintptr_t)kvc) & 15) return -3;
     if (k8 && ((k8_ld & 15) || ((uintptr_t)k8 & 15) || !ks)) return -3;
     if (num_seqs <= 0 || max_q <= 0) return 0;
     const int gqa = n_head / n_head_kv;
@@ -758,7 +759,7 @@ extern "C" int r4d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     if (pv8 && r4d_geti_or(a, "gqa", 1) != 1) return R4D_NO(RAD_E_UNSUPPORTED);
     const long long hd = r4d_geti_or(a, "head_dim", 0), gqa = r4d_geti_or(a, "gqa", 1);
     if (hd != 128 || gqa <= 0) return R4D_NO(RAD_E_SHAPE);
-    if (pre && (kv->rank != 4 || kv->shape[2] != 16 || kv->shape[3] != 2 * hd))
+    if (pre && (kv->rank != 4 || kv->shape[2] != 16 || kv->shape[3] != 2 * hd || !r4d_contig(kv)))
         return R4D_NO(RAD_E_SHAPE);
     if (!r4d_contig(cu) || (pre && !r4d_contig(su)) || cu->rank != 1 || cu->shape[0] < 2)
         return R4D_NO(RAD_E_SHAPE);
@@ -774,8 +775,20 @@ extern "C" int r4d_rad_attn_prefix_self(const RadArgs* a, RadStream s) {
     if (hk != hv || ho != nh || hk * gqa != nh || (pre && hk != kv->shape[1]))
         return R4D_NO(RAD_E_SHAPE);
     if (tk < total || tv < total || to < total) return R4D_NO(RAD_E_SHAPE);
-    const long long bt_pitch = !pre ? 0 : bt->rank >= 2 ? bt->shape[1] : r4d_numel(bt) / num_seqs;
-    if (pre && bt->rank >= 2 && bt->stride[1] != 1) return R4D_NO(RAD_E_STRIDE);
+    long long bt_pitch = 0;
+    if (pre) {
+        if (bt->rank == 2) {
+            if (bt->shape[0] < num_seqs) return R4D_NO(RAD_E_SHAPE);
+            if (bt->stride[1] != 1 || bt->stride[0] < bt->shape[1]) return R4D_NO(RAD_E_STRIDE);
+            bt_pitch = bt->stride[0];
+        } else if (bt->rank == 1) {
+            if (!r4d_contig(bt)) return R4D_NO(RAD_E_STRIDE);
+            if (r4d_numel(bt) < num_seqs) return R4D_NO(RAD_E_SHAPE);
+            bt_pitch = r4d_numel(bt) / num_seqs;
+        } else {
+            return R4D_NO(RAD_E_SHAPE);
+        }
+    }
     const long long mq = total;
     /* Int8 Q.K form (`qk` "i8"): own-key codes [tokens, kv_heads * head_dim] and scales
      * [tokens, kv_heads], as quant_act_i8g writes them at group head_dim. */

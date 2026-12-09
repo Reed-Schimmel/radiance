@@ -74,13 +74,8 @@ struct Meta {
     float scale;
 };
 
-/* An f16 bit pattern as f32. The host emulator (tests/r4d_emu) has no HIP half builtins; a plain
- * _Float16 conversion is the same IEEE rounding on either side. */
-#ifdef R4D_EMU_HOST
-__device__ __forceinline__ float h2f(uint16_t h) { return (float)__builtin_bit_cast(__fp16, h); }
-#else
+/* An f16 bit pattern as f32. */
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
-#endif
 
 /* Sixteen latent columns of a query row (bf16), as libr4d's load_latent. */
 __device__ __forceinline__ void load_query(const uint16_t* p, float (&v)[16]) {

@@ -1,11 +1,11 @@
 /* rad_block_gdn_q.h -- the gated-delta-net block over LinearQ projections.
  *
  * The architecture (A_log convention, in-kernel L2 norm of q and k, the two declared paths,
- * `num_accepted`) is documented in rad_block_gdn.h and does not change with the weight format.
+ * `num_accepted`) is documented in rad_block_gdn_q.h and does not change with the weight format.
  *
  * ============================== a AND b SPLIT OUT; z FUSED ==============================
  *
- * rad_block_gdn.h fuses in_proj_qkv, in_proj_a and in_proj_b into one weight. Here the
+ * rad_block_gdn_q.h fuses in_proj_qkv, in_proj_a and in_proj_b into one weight. Here the
  * checkpoint prevents it:
  *
  *   in_proj_qkv.weight   F8_E4M3 [10240, 5120]   with weight_scale_inv [80, 40]
@@ -213,7 +213,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         return RAD_E_INVAL;
     }
 
-    /* The query scale is required; rad_block_gdn.h explains why the gated norm does not cancel
+    /* The query scale is required; rad_block_gdn_q.h explains why the gated norm does not cancel
      * it. */
     const double q_scale = 1.0 / std::sqrt((double)cfg.head_k);
 
@@ -433,7 +433,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                        RAD_INT("conv_width", cfg.conv_width)),
                             RAD_WEIGHTS(w_conv)),
                         {w.in.x}, {w.q, w.k, w.v});
-    /* `state_form`: anchor when speculating, else per_candidate (rad_block_gdn.h explains). */
+    /* `state_form`: anchor when speculating, else per_candidate (rad_block_gdn_q.h explains). */
     op_recur = rw(b, RAD_OP(b, "gdn_recurrent_update",
                       RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
                                  RAD_INT("head_v", cfg.head_v),

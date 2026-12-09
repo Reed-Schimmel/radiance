@@ -114,7 +114,7 @@ struct LiveCands {
     }
 };
 
-/* --draft-verify block (abi/rad_mtp_block.h). The workgroup of a block's round-1 row decides the
+/* --draft-verify block (plugin/spechub/rad_mtp_block.h). The workgroup of a block's round-1 row decides the
  * whole block and writes the tokens of rows 0 .. tau; the block's other rows return. Every FP64 sum
  * over a candidate plane is the header's fixed lane tree (slot j to lane j % 128, ascending within
  * the lane, butterfly over each wave's 32 lanes, the four wave sums as ((0+1)+(2+3))): the
@@ -284,7 +284,7 @@ __device__ void couple_verify_body(const RadMtpCoupleVerifyCall& c) {
 #endif
         return;
     }
-    /* A RheoSampling node (abi/rad_mtp_rrs.h): one thread runs the shared serial helper, which is
+    /* A RheoSampling node (plugin/spechub/rad_mtp_rrs.h): one thread runs the shared serial helper, which is
      * the host reference itself. Only a node with a RheoSampling scheme takes it. */
     if (s.scheme != 0) {
         if (threadIdx.x == 0) rad_mtp_couple_verify_row<false>(c, row);
@@ -294,7 +294,7 @@ __device__ void couple_verify_body(const RadMtpCoupleVerifyCall& c) {
     if (!valid || top == -INFINITY) return;
     const int L = nl;
     for (int i = threadIdx.x; i < L; i += blockDim.x) weight[i] = ::exp((double)val[lj[i]] - top);
-    /* A tree node with several drafted children (abi/rad_mtp_rrs.h, recursive rejection sampling):
+    /* A tree node with several drafted children (plugin/spechub/rad_mtp_rrs.h, recursive rejection sampling):
      * the workgroup has compacted the live candidates and computed every weight and every
      * candidate's slot in the node's support; one lane then runs the host reference's own decision
      * (rad_mtp_rrs_decide_over) over those stored values, in the same order, so the token is the
@@ -640,7 +640,7 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
 
 /* ------------------------------------------------------------------ traversal verification
  *
- * abi/rad_mtp_traversal.h, one workgroup a row; only a request's root row (topo parent -1) does
+ * plugin/spechub/rad_mtp_traversal.h, one workgroup a row; only a request's root row (topo parent -1) does
  * work, and it decides the whole request. Its four waves each take every fourth row of the request
  * and need nothing from each other until the tree is complete:
  *

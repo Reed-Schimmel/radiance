@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_wpa8i8_tiled.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_wpa8i8_tiled.hip - gemm_w4a8i8_tiled / gemm_w5a8i8_tiled: the 4- and 5-bit
 // asymmetric weight x int8 activation GEMM for prefill row counts (ParoQuant int4 / int5).
 // C[M,N] = A[M,K] @ dequant(Wq)[N,K]^T with dequant = scale[n][k/128] * (code - zero[n][k/128]),
@@ -141,7 +139,8 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wpa8i8_tiled_kernel(
       for (int x = 0; x < WPT4; x++) {
         const int t = tid + x * NT_, tl = t / 32, off4 = t % 32;
         const int tg = (n0 / 16 + tl) < ntlast ? (n0 / 16 + tl) : ntlast;
-        rw4[x] = *(const u4v_t*)(Wq + (unsigned)((tg * kpb + kk / HALO_WPT_KPB) * 128 + off4 * 4));
+        rw4[x] = *(const u4v_t*)(Wq + (((size_t)tg * (size_t)kpb + (size_t)(kk / HALO_WPT_KPB)) * 128 +
+                                       (size_t)off4 * 4));
       }
     }
 #pragma unroll
@@ -155,7 +154,7 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wpa8i8_tiled_kernel(
     for (int x = 0; x < WPT && !W128; x++) {
       const int t = tid + x * NT_, tl = t / 128, off = t % 128;
       const int tg = (n0 / 16 + tl) < ntlast ? (n0 / 16 + tl) : ntlast;
-      rw[x] = Wq[(unsigned)((tg * kpb + kk / HALO_WPT_KPB) * 128 + off)];
+      rw[x] = Wq[((size_t)tg * (size_t)kpb + (size_t)(kk / HALO_WPT_KPB)) * 128 + (size_t)off];
     }
     if (BITS == 5) {
 #pragma unroll
@@ -164,7 +163,7 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wpa8i8_tiled_kernel(
         if (t >= HW) continue;
         const int tl = t / 32, ln = t % 32;
         const int tg = (n0 / 16 + tl) < ntlast ? (n0 / 16 + tl) : ntlast;
-        rh[x] = Whi[(unsigned)((tg * kpb + kk / HALO_WPT_KPB) * 32 + ln)];
+        rh[x] = Whi[((size_t)tg * (size_t)kpb + (size_t)(kk / HALO_WPT_KPB)) * 32 + (size_t)ln];
       }
     }
   };
@@ -189,7 +188,7 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wpa8i8_tiled_kernel(
       }
     }
   };
-#define HALO_WS(g_, j_) Ws[(unsigned)((((n0 / 16 + wn * TN + (j_)) < ntlast ? (n0 / 16 + wn * TN + (j_)) : ntlast) * nsz + (g_)) * 16 + (lane & 15))]
+#define HALO_WS(g_, j_) Ws[(((size_t)((n0 / 16 + wn * TN + (j_)) < ntlast ? (n0 / 16 + wn * TN + (j_)) : ntlast) * (size_t)nsz + (size_t)(g_)) * 16 + (size_t)(lane & 15))]
 
   issue(0);
   commit(0);
@@ -293,7 +292,7 @@ static void wpa8i8_launch(long a, long ascale, long wq, long ws, long c, int M, 
                      (const unsigned*)wq, Whi, (const unsigned*)ws, (__hip_bfloat16*)c,
                      M, K, N, lda, as_rs, n0, n1);
   if (hipGetLastError() != hipSuccess)
-    throw std::runtime_error("r4d gemm_wpa8i8_tiled: launch failed");
+    throw std::runtime_error("halo gemm_wpa8i8_tiled: launch failed");
 }
 
 template <int BITS>

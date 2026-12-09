@@ -27,14 +27,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-/* An empty directory of its own under the test's temporary directory. */
-struct TempDir {
-    std::string path;
-    TempDir() : path(radtest::make_tmp_dir("dir")) {}
-    void touch(const std::string& name) const {
-        if (FILE* f = std::fopen((path + "/" + name).c_str(), "w")) std::fclose(f);
-    }
-};
+using TempDir = radtest::TempDir;
 
 }  /* namespace */
 

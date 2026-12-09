@@ -558,8 +558,12 @@ int FileStager::top_up(int32_t li, RadStream s, bool* resync) {
     *resync = true;
     const int rc = mover_->stage_file_units(again_, buf_[b], cap_, nullptr, done_[b], &rd_[b],
                                             ecnt, n_expert, protect, 3);
+    if (rc < 0) {
+        rd_[b].skipped.swap(again_);
+        again_.clear();
+        return rc;
+    }
     again_.clear();
-    RAD_TRY(rc);
     if (rd_[b].copied) pending_[b] = true;
     return wait(b, s);
 }

@@ -1,14 +1,14 @@
 /* mm_test.cpp -- the multimodal processor against the reference, number for number.
  *
- * Every expected value in mm_golden.h comes from transformers' own code (tests/mkgolden.py names
+ * Every expected value in mm_golden.h comes from transformers' own code (tests/gen/mkgolden.py names
  * the function behind each table), in lfm2_golden.h from its LFM2-VL processor
- * (tests/mklfm2golden.py), in gemma4_golden.h from its Gemma 4 processors
- * (tests/mkgemma4golden.py) and in glm5_golden.h from its GLM-5.3 processor
- * (tests/mkglm5golden.py): smart_resize in both forms, the frames a video keeps, the patches of a
+ * (tests/gen/mklfm2golden.py), in gemma4_golden.h from its Gemma 4 processors
+ * (tests/gen/mkgemma4golden.py) and in glm5_golden.h from its GLM-5.3 processor
+ * (tests/gen/mkglm5golden.py): smart_resize in both forms, the frames a video keeps, the patches of a
  * picture and a clip, the timestamps between a clip's groups, and get_rope_index's positions over
  * a prompt carrying both. A mistake in any of these still yields a model that answers, about a
  * slightly different picture or with positions a row off, so only this file can catch it.
- * imaging_golden.h holds Pillow's Lanczos resize and alpha paste (tests/mkimggolden.py).
+ * imaging_golden.h holds Pillow's Lanczos resize and alpha paste (tests/gen/mkimggolden.py).
  *
  * The decoder is checked on fixtures from tests/data/media (README.md there) and on files built
  * here: the refusals a hostile request reaches first, orientation, alpha, and audio downmixing.
@@ -36,7 +36,7 @@
 #include "rad_plugin.h"
 #include "uocr_golden.h"
 #include "uocr_resample_golden.h"
-#include "../arch/common/rad_resample.h"
+#include "../arch/unlimitedocr_bf16/rad_resample.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1789,7 +1789,7 @@ TEST(damaged_and_foreign_bytes_are_refused_with_a_reason) {
 }
 
 /* tests/data/media/quad.*: 33 x 17, red top left, green top right, blue bottom left, white bottom
- * right, split at x = 16 and y = 8, written by Pillow (tests/mkimggolden.py). A decoder that
+ * right, split at x = 16 and y = 8, written by Pillow (tests/gen/mkimggolden.py). A decoder that
  * flips the rows (BMP stores them bottom up), mirrors them, or takes the wrong stride on an odd
  * width puts a wrong colour in some quadrant. JPEG is checked away from the edges, to a
  * tolerance. */
@@ -2191,7 +2191,7 @@ TEST(a_resampled_stream_is_its_tone_whether_pushed_whole_or_in_pieces) {
 
 /* ================================================================== Unlimited-OCR
  *
- * The checkpoint's two picture modes, from its own remote code (tests/mkuocrgolden.py): the tile
+ * The checkpoint's two picture modes, from its own remote code (tests/gen/mkuocrgolden.py): the tile
  * grid dynamic_preprocess chooses (its ratio set sorted by area, ties in the set's order), the
  * placeholders that replace the picture (infer()'s global view plus crops; infer_multi()'s page),
  * and the pixels of the global view and of the tile mosaic, in the order Item::patch_raster
@@ -2614,7 +2614,7 @@ TEST(unlimitedocr_runs_follow_the_reference_layout) {
 /* The DeepEncoder's 40-tower absolute position tables are the 64/16 checkpoint tables resampled
  * with torch's bicubic + antialias (arch/common/rad_resample.h), computed host-side in
  * fill_tables() and rounded to bf16. Every golden here is torch's F.interpolate(mode="bicubic",
- * antialias=True) on CPU fp32 (tests/resample_golden.py), so this pins the load-time position
+ * antialias=True) on CPU fp32 (tests/gen/resample_golden.py), so this pins the load-time position
  * table number for number: a resample off by a row or a tap serves a slightly shifted picture. */
 TEST(unlimitedocr_bicubic_antialias_resample_is_the_reference) {
     uocr_golden::Golden gd;

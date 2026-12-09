@@ -20,6 +20,7 @@
 #include "build/rad_build.h"
 #include "format/safetensors.h"
 #include "lora/declare.h"
+#include "lora/library.h"
 #include "lora/lora.h"
 #include "lora/slots.h"
 #include "plugin/registry.h"
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -1659,6 +1661,41 @@ TEST(parallel_pack_modules_reports_deterministic_first_error) {
         CHECK_EQ(lora::pack_modules(sites, kMaxRank, mods, &info, &packed, &err), RAD_E_SHAPE);
         CHECK(has(err, "layers.5."));
     }
+}
+
+TEST(lora_sidecar_rejects_escaping_symlinks_and_deeply_nested_json) {
+    namespace fs = std::filesystem;
+    const fs::path base = fs::temp_directory_path() / ("rad_lora_sidecar_" + std::to_string(::getpid()));
+    const fs::path outside = fs::temp_directory_path() / ("rad_lora_outside_" + std::to_string(::getpid()) + ".json");
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    { std::ofstream(outside) << R"({"secret":"leak"})"; }
+    { std::ofstream(base / "a.safetensors") << "dummy"; }
+    fs::create_symlink(outside, base / "a.metadata.json", ec);
+    { std::ofstream(base / "deep.safetensors") << "dummy"; }
+    {
+        std::string deep = "{\"a\":";
+        deep.append(5000, '[');
+        deep.append(5000, ']');
+        deep += "}";
+        std::ofstream(base / "deep.metadata.json") << deep;
+    }
+    { std::ofstream(base / "good.safetensors") << "dummy"; }
+    { std::ofstream(base / "good.metadata.json") << R"({"tag":"ok"})"; }
+
+    const auto adapters = lora::discovered_adapters(base.string());
+    const Json data = lora::listing(adapters);
+    REQUIRE(data.is_array());
+    REQUIRE_EQ(data.size(), (size_t)3);
+    for (const Json& entry : data) {
+        const std::string id = entry.value("id", "");
+        if (id == "a") CHECK(!entry.contains("metadata"));
+        else if (id == "deep") CHECK(!entry.contains("metadata"));
+        else if (id == "good") CHECK_EQ(entry["metadata"].value("tag", ""), "ok");
+    }
+    fs::remove_all(base, ec);
+    fs::remove(outside, ec);
 }
 
 RAD_TEST_MAIN()

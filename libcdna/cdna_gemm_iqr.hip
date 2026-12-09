@@ -818,7 +818,7 @@ vocab_quant_kernel(const uint16_t* __restrict__ X, long long ldx, int8_t* __rest
 {
     __shared__ float v[128];
     __shared__ float wm[2];
-    const int t = (int)threadIdx.x, kb = (int)blockIdx.x, m = (int)blockIdx.y;
+    const int t = (int)threadIdx.x, kb = (int)blockIdx.y, m = (int)blockIdx.x;
     const int nkb = K / 128;
     v[t] = bf16_to_f32(X[(long long)m * ldx + kb * 128 + t]);
     __syncthreads();
@@ -895,7 +895,7 @@ iqr_embed_kernel(const int32_t* __restrict__ tok, const uint8_t* __restrict__ T,
 {
     __shared__ float v[128];
     const EForm f = eform_of(fw);
-    const int t = (int)threadIdx.x, kb = (int)blockIdx.x, m = (int)blockIdx.y;
+    const int t = (int)threadIdx.x, kb = (int)blockIdx.y, m = (int)blockIdx.x;
     const int nkb = K / 128;
     const int id = tok[m] - v_off;
     const bool live = id >= 0 && id < n_vocab;
@@ -1125,7 +1125,9 @@ extern "C" int cdna_relayout_embed_iqr(const RadParam* p, int n_p, int operand,
     const int rc = eview(p, n_p, operand, enc, sel, pl, n, &f, &v, &rows, &K);
     if (rc != RAD_OK) return rc;
     const EOff o = eoff(f, rows, K);
-    if (dst_bytes != o.bytes || !v.codes->data || !v.table->data || !v.scale->data) return RAD_E_SHAPE;
+    if (dst_bytes != o.bytes || !v.codes->data || !v.table->data || !v.scale->data ||
+        (v.s2 && !v.s2->data))
+        return RAD_E_SHAPE;
     uint8_t* d = (uint8_t*)dst;
     std::memset(d, 0, (size_t)dst_bytes);
     const int64_t crow = rad_dtype_bytes(v.codes->dtype, v.codes->shape[1]);
@@ -1179,7 +1181,7 @@ extern "C" int cdna_rad_embed_lookup_iqr(const RadArgs* a, RadStream stream)
     long long M = 0;
     const long long ldx = cdna_rows_pitch(X, K, &M);
     if (ldx < 0 || M <= 0 || cdna_numel(Tok) < M) return CDNA_NO(RAD_E_SHAPE);
-    const dim3 grid((unsigned)(K / 128), (unsigned)M), block(128);
+    const dim3 grid((unsigned)M, (unsigned)(K / 128)), block(128);
     CDNA_KLAUNCH(iqr_embed_kernel, grid, block, (hipStream_t)(uintptr_t)stream,
                  (const int32_t*)cdna_p(Tok), (const uint8_t*)cdna_p(Wte), Wte->dtype & kWordMask,
                  (uint16_t*)cdna_p(X), ldx, K, n_vocab, v_off);
@@ -1293,7 +1295,7 @@ extern "C" int cdna_rad_logits_gemm_vocab_iqr(const RadArgs* a, RadStream stream
     int8_t* xl = (int8_t*)(sp + align256(M * K));
     float* xs = (float*)(sp + 2 * align256(M * K));
     hipStream_t s = (hipStream_t)(uintptr_t)stream;
-    CDNA_KLAUNCH(vocab_quant_kernel, dim3((unsigned)(K / 128), (unsigned)M), dim3(128), s,
+    CDNA_KLAUNCH(vocab_quant_kernel, dim3((unsigned)M, (unsigned)(K / 128)), dim3(128), s,
                  (const uint16_t*)cdna_p(X), ldx, xh, xl, xs, K);
     for (int c = 0; c < 4; ++c) {
         const RadTensor* W = cdna_opt(a, V_W0 + 3 * c);

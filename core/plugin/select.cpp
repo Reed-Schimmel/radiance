@@ -234,10 +234,23 @@ std::string weight_refusal(const RadKernelInfo* ki, const Geometry& g, int opera
         return std::string();
     }
     RadLayout L{};
-    if (ki->layout(g.params(), g.n_params(), operand, &enc, sel, planes, n_sel, &L) ==
-        RAD_E_DTYPE) {
+    const int st = ki->layout(g.params(), g.n_params(), operand, &enc, sel, planes, n_sel, &L);
+    if (st == RAD_E_DTYPE) {
         rad_enc_format(&enc, es, sizeof es);
         return fmt("does not read '%.*s' encoded %s", (int)name.size(), name.data(), es);
+    }
+    if (st == RAD_E_UNSUPPORTED) {
+        if (ki->domain == RAD_DOMAIN_DEVICE && n_sel > 1) {
+            rad_enc_format(&enc, es, sizeof es);
+            return fmt("reads '%.*s' as stored, and it is %d planes of %s", (int)name.size(),
+                       name.data(), n_sel, es);
+        }
+        return std::string();
+    }
+    if (st < 0) {
+        rad_enc_format(&enc, es, sizeof es);
+        return fmt("cannot lay out '%.*s' (%d planes of %s): %s", (int)name.size(), name.data(),
+                   n_sel, es, rad_strerror(st));
     }
     return std::string();
 }

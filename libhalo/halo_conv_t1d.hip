@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_audio.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_conv_t1d.hip -- a vocoder's transposed convolution, gfx1151: the bf16 conv_t1d row, which
 // libr4d keeps inside r4d_audio.hip beside conv1d (libhalo's halo_audio.hip holds the rest of that
 // unit; this one is extracted so the two lanes' slices stay apart).
@@ -81,7 +79,7 @@ __global__ __launch_bounds__(256) void conv_t1d_kernel(
     for (int i = 0; i < AL; ++i) {
         const int c = tid + 256 * i, r = c / CPR, e = (c % CPR) * 8;
         const int m = p0 + r;
-        a_ok[i] = m < r_end;
+        a_ok[i] = m < r_end && m >= cu[0] && m < cu[n_seq];
         const int mm = a_ok[i] ? m : r_beg;
         const int sq = seq_of(cu, n_seq, mm);
         a_s0[i] = cu[sq];
@@ -171,13 +169,13 @@ __global__ __launch_bounds__(256) void conv_t1d_kernel(
         #pragma unroll
         for (int i = 0; i < TP; ++i) {
             const int m = p0 + (wp * TP + i) * 16 + accCol(lane);
-            if (m >= r_end) continue;
+            if (m >= r_end || m < cu[0] || m >= cu[n_seq]) continue;
             const int cb = c0 + (wc * TC + j) * 16;
             const int sq = seq_of(cu, n_seq, m);
             const int q = m - cu[sq] + qoff;
             const int orow = cu[sq] * s + q * s + ph - P;
             uint16_t* dst = y + (size_t)orow * y_ld + cb;
-            if (cb + 16 <= cout && (cout & 7) == 0) {
+            if (cb + 16 <= cout && ((uintptr_t)(dst + accPackRow(lane)) & 15) == 0) {
                 float f[8];
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) f[e] = acc[j][i][e] + bf2f(bias[cb + accRow(lane, e)]);

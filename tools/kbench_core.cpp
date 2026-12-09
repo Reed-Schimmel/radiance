@@ -1199,24 +1199,41 @@ int write_skeleton(const std::string& src, const std::string& dst, std::string* 
     struct stat st{};
     if (::fstat(in, &st) != 0) { ::close(in); return fail(RAD_E_IO, std::strerror(errno)); }
     const int64_t size = (int64_t)st.st_size;
+    if (size < (int64_t)sizeof h) { ::close(in); return fail(RAD_E_FORMAT, src + ": truncated header"); }
+    {
+        struct stat so{};
+        if (::stat(dst.c_str(), &so) == 0 && so.st_dev == st.st_dev && so.st_ino == st.st_ino) {
+            ::close(in);
+            return fail(RAD_E_INVAL, dst + ": output resolves to source container");
+        }
+    }
 
     /* The header and every table. The blob and anything between tables stay a hole. */
     struct Span { uint64_t off, bytes; };
-    const Span spans[] = {
-        { 0, sizeof h },
-        { h.str_off,   h.str_bytes },
-        { h.meta_off,  h.meta_count * sizeof(RadFileKV) },
-        { h.dir_off,   h.dir_count * sizeof(RadFileEntry) },
-        { h.plane_off, h.plane_count * sizeof(RadFilePlane) },
-        { h.enc_off,   h.enc_count * sizeof(RadEncoding) },
-        { h.vocab_off, h.vocab_bytes },
-        { h.prof_off,  h.prof_count * sizeof(RadFileProfile) },
+    auto checked_span = [&](uint64_t off, uint64_t count, size_t esz, Span* out_sp) -> bool {
+        if (count == 0) { *out_sp = { off, 0 }; return true; }
+        if (off > (uint64_t)size || count > ((uint64_t)size - off) / esz) return false;
+        *out_sp = { off, count * esz };
+        return true;
     };
+    Span spans[9]{};
+    bool ok_spans = true;
+    spans[0] = { 0, sizeof h };
+    spans[1] = { h.str_off, h.str_bytes };
+    ok_spans &= checked_span(h.meta_off,  h.meta_count,  sizeof(RadFileKV),      &spans[2]);
+    ok_spans &= checked_span(h.dir_off,   h.dir_count,   sizeof(RadFileEntry),   &spans[3]);
+    ok_spans &= checked_span(h.plane_off, h.plane_count, sizeof(RadFilePlane),   &spans[4]);
+    ok_spans &= checked_span(h.enc_off,   h.enc_count,   sizeof(RadEncoding),    &spans[5]);
+    spans[6] = { h.vocab_off, h.vocab_bytes };
+    spans[7] = { h.aux_vocab_off, h.aux_vocab_bytes };
+    ok_spans &= checked_span(h.prof_off,  h.prof_count,  sizeof(RadFileProfile), &spans[8]);
     for (const Span& s : spans)
-        if (s.bytes && (s.off > (uint64_t)size || s.bytes > (uint64_t)size - s.off)) {
-            ::close(in);
-            return fail(RAD_E_FORMAT, src + ": a table lies outside the file");
-        }
+        if (s.bytes && (s.off > (uint64_t)size || s.bytes > (uint64_t)size - s.off))
+            ok_spans = false;
+    if (!ok_spans) {
+        ::close(in);
+        return fail(RAD_E_FORMAT, src + ": a table lies outside the file");
+    }
 
     const int out = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (out < 0) { ::close(in); return fail(RAD_E_IO, dst + ": " + std::strerror(errno)); }

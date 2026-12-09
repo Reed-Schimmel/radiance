@@ -88,8 +88,8 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
 #pragma unroll
         for (int x = 0; x < WPT4; x++) {
           const int t = tid + x * NT_, tl = t / 32, off4 = t % 32;
-          rw4[x] = *(const u4v_t*)(Wq + (unsigned)(((n0 / 16 + tl) * kpb + kk / KPB) *
-                                                   128 + off4 * 4));
+          rw4[x] = *(const u4v_t*)(Wq + (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB)) *
+                                         128 + (size_t)off4 * 4));
         }
       }
     } else {
@@ -99,7 +99,7 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
         if (WPAD && t >= WWP) continue;
         const int tl = t / BK, rem = t % BK, kh = rem / 32, ln = rem % 32;
         rwu[x] = *((const u4v_t*)Wq +
-                   (size_t)(((n0 / 16 + tl) * kpb + kk / KPB + kh) * 32 + ln));
+                   (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB + kh)) * 32 + (size_t)ln));
       }
     }
 #pragma unroll
@@ -107,13 +107,13 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_wa8_tiled_kernel(
       const int t = tid + x * NT_, r = t / (BK / 4), c = t % (BK / 4);
       if (APAD && t >= AW) continue;
       const int mm = m0 + r < M ? m0 + r : M - 1;
-      ra[x] = *(const unsigned*)(A + (unsigned)(mm * K + kk + c * 4));
+      ra[x] = *(const unsigned*)(A + (size_t)mm * (size_t)K + (size_t)(kk + c * 4));
     }
     if constexpr (Bits == 4 && !W128) {
 #pragma unroll
       for (int x = 0; x < WPT; x++) {
         const int t = tid + x * NT_, tl = t / 128, off = t % 128;
-        rw[x] = Wq[(unsigned)(((n0 / 16 + tl) * kpb + kk / KPB) * 128 + off)];
+        rw[x] = Wq[(((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB)) * 128 + (size_t)off)];
       }
     }
   };

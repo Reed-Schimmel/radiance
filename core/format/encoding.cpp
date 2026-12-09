@@ -197,6 +197,7 @@ void enc_remove_decoder(RadQuantDecodeFn fn) {
 }
 
 int enc_decode_rows(const EncodedView& v, int64_t row0, int64_t n, float* out, std::string* why) {
+    if (row0 < 0 || n < 0 || row0 > v.rows || n > v.rows - row0) return RAD_E_SHAPE;
     const RadEncoding& e = v.enc;
     const bool plain  = rad_enc_is(&e, "plain");
     const bool affine = rad_enc_is(&e, "affine");

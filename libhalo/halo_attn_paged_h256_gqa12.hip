@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h256_gqa12.hip by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. */
 // Halo attention at twelve queries per KV head, head_dim 256: Qwen3.8-Flash-Next's QSA layers
 // (24 query heads over 2 KV heads). Geometry only; halo_attn_paged_gqa8.hip is the body. The ratio
 // changes two bounds, both stated in the row table:

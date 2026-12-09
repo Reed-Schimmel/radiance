@@ -1,6 +1,3 @@
-/* Derived from libr4d/r4d_nemotron_bf16.hip by the libhalo rename transform (2026-11-17),
- * then ported to gfx1151; see libhalo/README.md.
- * Model-local BF16 WMMA attention (embed_attn). Non-WMMA ops live in libgeneric/gen_nemotron_bf16.hip. */
 #include "halo.h"
 #include "halo_args.h"
 #include "halo_common.h"

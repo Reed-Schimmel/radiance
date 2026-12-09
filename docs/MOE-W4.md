@@ -400,6 +400,6 @@ within 1% for fp8, `w4a8`, `w4a8h` and GPTQ alike).
 `w6nl64a8h` extends the scalar codebook to 6 bits (64 E4M3-exact symmetric entries, bit 5 = sign,
 bits 0–4 = magnitude, `fp8_e4m3` scales per group of 64 under fixed upper scale `2^-13`, `fwht128`
 transform) for routed experts' down projection (`data/recipes/qwen4exp-u4-w6nl-bf16ple.recipe`,
-fitted via `tools/fit_w6nl.py`). Codes are packed LSB-first (`6*K/8` bytes/row) and rearranged by
+fitted via `scripts/experiments/fit_w6nl.py`). Codes are packed LSB-first (`6*K/8` bytes/row) and rearranged by
 `libr4d` into permuted low nibbles plus two bit planes. Synthetic kernel timing is available via
 `r4d_selftest libr4d.so --perfw6nl M [iters] [experts] [top_k]`.

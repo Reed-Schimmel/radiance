@@ -132,7 +132,7 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
     *reinterpret_cast<RadMtpCoupleState*>(c.state + (c.round - 1) * c.st_round + row * c.st_row) = s;
 }
 
-/* --draft-verify block (abi/rad_mtp_block.h). The sampler marks the chain rows of a request it
+/* --draft-verify block (plugin/spechub/rad_mtp_block.h). The sampler marks the chain rows of a request it
  * verifies as one block by `blk` = the block's length g (the rows 0 .. g-1 bound to rounds 1 .. g,
  * consecutive); the row of round 1 decides the whole block and writes the tokens of rows 0 .. tau,
  * the other rows do nothing (their tokens are written by it). Row i of the block is admitted only
@@ -197,7 +197,7 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_verify_row(const RadMtpCoupleVe
         return;
     }
     int32_t out = -1;
-    /* A RheoSampling node (state.scheme, abi/rad_mtp_rrs.h): the greedy multi-draft verifier. */
+    /* A RheoSampling node (state.scheme, plugin/spechub/rad_mtp_rrs.h): the greedy multi-draft verifier. */
     if (s.scheme != 0) {
         if (rad_mtp_rrs_decide_rheo(s, c.idx + row * c.ld[0], c.val + row * c.ld[1], c.n_cand, c.vocab,
                                     p.seed, p.pos, &out))

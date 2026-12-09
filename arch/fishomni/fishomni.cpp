@@ -298,18 +298,11 @@ static Model g_model[MAX_SLOTS];
 /* ================================================================== declare helpers */
 static rad_op norm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, double wadd,
                       rad_weight w, std::initializer_list<rad_buf> x, rad_buf y) {
-    return rw(b, RAD_OP(b, "rmsnorm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
-                                   RAD_F64("wadd", wadd), RAD_STR("dtype", "bf16")),
-                        RAD_WEIGHTS(w)),
-              x, { y });
+    return rmsnorm_op(b, rows, n, eps, w, x, y, wadd);
 }
 
 static rad_op cu_op(RadBuilder* b, int64_t mult, rad_buf len, rad_buf y) {
-    return rw(b, RAD_OP(b, "cu_repeat",
-                        RAD_PARAMS(RAD_RANGE("M", 1, 2), RAD_INT("mult", mult)),
-                        RAD_NOWEIGHTS),
-              { len }, { y });
+    return cu_repeat_op(b, mult, y, { len });
 }
 
 static rad_op ar_op(RadBuilder* b, const Geom& g, rad_buf x) {
@@ -328,13 +321,6 @@ static rad_op draw_op(RadBuilder* b, int64_t lanes, int64_t n, int64_t k, double
                                    RAD_STR("dtype", "f32"), RAD_F64("top_p", top_p)),
                         RAD_NOWEIGHTS),
               { logits }, { ids });
-}
-
-/* A plain weight copied from the checkpoint, declared at `dtype`, replicated. */
-static rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t dtype,
-                        std::initializer_list<int64_t> shape, int group) {
-    if (map_copy(b, dn, src) < 0) return 0;
-    return decl_w(b, dn, dtype, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(group));
 }
 
 /* ================================================================== check_format */

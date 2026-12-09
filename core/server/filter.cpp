@@ -16,11 +16,13 @@
  * The answer is the images API's: `data: [{b64_json}]` with the result's size.
  */
 #include "server.h"
+#include "media_req.h"
 #include "oai.h"
 
 #include "gen/filter.h"
 #include "mm/media.h"
 #include "rad_internal.h"
+#include "text/tokenizer.h"
 
 #include "util/json.h"
 
@@ -48,35 +50,45 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
     std::vector<std::vector<uint8_t>> files;
     if (!req.form.empty()) {
         for (const FormPart& p : req.form) {
-            if (p.name == "image" || p.name == "image[]")
+            if (p.name == "image" || p.name == "image[]") {
+                if (files.size() >= 1)
+                    return error_response(err_bad("image", "an upscale takes exactly one picture"),
+                                          req.peer);
                 files.emplace_back(p.data.begin(), p.data.end());
-            else if (p.name != "mask")
+            } else if (p.name != "mask") {
+                if (utf8_valid_prefix(p.data) != p.data.size())
+                    return error_response(err_bad(p.name, "expected valid UTF-8"), req.peer);
                 body[p.name] = std::string(p.data.begin(), p.data.end());
+            }
         }
     } else {
         ApiError err;
         if (parse_request_object(req.body, lim_, &body, &err) < 0)
             return error_response(err, req.peer);
         for (const char* key : { "images", "image" }) {
-            if (!body.contains(key)) continue;
-            const json v = body[key];
-            std::vector<json> list;
-            if (v.is_array()) list.assign(v.begin(), v.end());
-            else list.push_back(v);
-            for (const json& e : list) {
+            auto it = body.find(key);
+            if (it == body.end()) continue;
+            const json& v = *it;
+            const size_t count = v.is_array() ? v.size() : 1;
+            if (files.size() + count > 1)
+                return error_response(err_bad("image", "an upscale takes exactly one picture"),
+                                      req.peer);
+            auto decode_one = [&](const json& e) -> bool {
                 std::string u;
-                if (e.is_string()) u = e.get<std::string>();
-                else if (e.is_object() && e.contains("image_url") && e["image_url"].is_string())
-                    u = e["image_url"].get<std::string>();
-                else if (e.is_object() && e.contains("image_url") && e["image_url"].is_object() &&
-                         e["image_url"].contains("url") && e["image_url"]["url"].is_string())
-                    u = e["image_url"]["url"].get<std::string>();
-                else
-                    return error_response(err_bad(key, "a picture is a data: URL, or an object "
-                                                       "with an image_url"), req.peer);
+                if (!extract_image_url(e, &u)) {
+                    err = err_bad(key, "a picture is a data: URL, or an object with an image_url");
+                    return false;
+                }
                 std::vector<uint8_t> bytes;
-                if (decode_media_url(u, key, &bytes, &err) < 0) return error_response(err, req.peer);
+                if (decode_media_url(u, key, &bytes, &err) < 0) return false;
                 files.push_back(std::move(bytes));
+                return true;
+            };
+            if (v.is_array()) {
+                for (const json& e : v)
+                    if (!decode_one(e)) return error_response(err, req.peer);
+            } else {
+                if (!decode_one(v)) return error_response(err, req.peer);
             }
         }
     }
@@ -85,16 +97,8 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
 
     /* ---- the fields: numbers may arrive as strings from a form */
     auto num = [&](const char* k, double* out) -> int {
-        if (!body.contains(k) || body[k].is_null()) return 0;
-        const json& v = body[k];
-        if (v.is_number()) { *out = v.get<double>(); return 1; }
-        if (v.is_string()) {
-            char* end = nullptr;
-            const std::string s = v.get<std::string>();
-            *out = std::strtod(s.c_str(), &end);
-            if (end && *end == '\0' && !s.empty()) return 1;
-        }
-        return -1;
+        if (!has_nonnull(body, k)) return 0;
+        return json_or_str_num(body[k], out) ? 1 : -1;
     };
     double outscale = 0.0;
     if (num("outscale", &outscale) < 0 || !(outscale >= 0.0) || outscale > 16.0)

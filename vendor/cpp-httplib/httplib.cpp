@@ -18910,11 +18910,11 @@ WebSocket::~WebSocket() {
 }
 
 void WebSocket::start_heartbeat() {
+  // End a read() blocked on a peer whenever close() runs from another thread or
+  // a pong timeout trips, even when periodic pings are disabled.
+  strm_.set_read_interrupt(
+      [this] { return pong_timed_out_.load() || closed_.load(); });
   if (ping_interval_sec_ <= 0) { return; }
-  // A pong timeout ends a read() blocked on the silent peer
-  if (max_missed_pongs_ > 0) {
-    strm_.set_read_interrupt([this] { return pong_timed_out_.load(); });
-  }
   ping_thread_ = std::thread([this]() {
     std::unique_lock<std::mutex> lock(ping_mutex_);
     // The predicate keeps a spurious wakeup from sending a ping early

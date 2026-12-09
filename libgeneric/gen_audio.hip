@@ -384,6 +384,7 @@ __global__ __launch_bounds__(kT) void snake_kernel(
 // ---------------------------------------------------------------------------- the sampler
 // An order-preserving key: larger floats map to larger unsigned values.
 __device__ __forceinline__ uint32_t fkey(float f) {
+    if (isnan(f)) return 0u;
     const uint32_t b = __float_as_uint(f);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
@@ -479,7 +480,7 @@ __global__ __launch_bounds__(kT) void cfg_topk_kernel(
             g = u + gl * (c - u);
         }
         if (hb >= 0 && !fresh && hist[hb + j] != 0) g = g > 0.0f ? g / pen : g * pen;
-        return g;
+        return isnan(g) ? -INFINITY : g;
     };
     // The candidates: every entry outside the suppressed range, or of those the ones at or above
     // the conditional's cond_k-th largest (taken over every entry, as libref takes it).
@@ -583,7 +584,7 @@ __global__ __launch_bounds__(kT) void cfg_topk_kernel(
         if (fresh)
             for (int j = j0; j < j1; ++j) hist[hb + j] = 0;
         __syncthreads();
-        if (tid == 0) hist[hb + s_pick] = 1;
+        if (tid == 0 && s_pick >= 0 && s_pick < V) hist[hb + s_pick] = 1;
     }
 }
 

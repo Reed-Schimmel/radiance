@@ -35,7 +35,7 @@
 #include "build/startup.h"
 #include "device/device.h"
 #include "place/xstats.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/oai.h"
 #include "server/sink.h"
 
@@ -60,11 +60,6 @@ namespace rad {
 namespace {
 
 using json = diag::json;
-
-int64_t steady_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 /* The environment knobs that change what is measured, so a report says what it was measured
  * under: several are read once into statics and cannot be seen any other way. Names only, from the
@@ -269,10 +264,29 @@ int Engine::run_diagnose() {
         const uint64_t seq0 = sched_.step_record_count();
 
         std::vector<std::unique_ptr<server::Sink>> sinks;
+        std::vector<char> admitted;
+        struct DrainAdmitted {
+            Engine* eng;
+            std::vector<std::unique_ptr<server::Sink>>* sinks;
+            std::vector<char>* admitted;
+            ~DrainAdmitted() {
+                for (size_t i = 0; i < admitted->size(); ++i)
+                    if ((*admitted)[i] && !(*sinks)[i]->done()) eng->sched_.cancel((*sinks)[i]->id);
+                for (size_t i = 0; i < admitted->size(); ++i) {
+                    if (!(*admitted)[i]) continue;
+                    while (!(*sinks)[i]->done() && eng->loop_status_.load(std::memory_order_acquire) >= 0)
+                        (*sinks)[i]->wait(200);
+                    eng->sched_.reap((*sinks)[i]->id);
+                    (*admitted)[i] = 0;
+                }
+            }
+        } drain_guard{ this, &sinks, &admitted };
         auto submit = [&](const std::vector<Job>& jobs) -> int {
+            const size_t base = sinks.size();
             std::vector<std::unique_ptr<Request>> reqs;
             for (const Job& jb : jobs) {
                 sinks.push_back(std::make_unique<server::Sink>((size_t)jb.max_tokens + 64));
+                admitted.push_back(0);
                 auto r = std::make_unique<Request>();
                 r->id = next_id++;
                 r->prompt = jb.prompt;
@@ -288,12 +302,15 @@ int Engine::run_diagnose() {
             std::vector<int> rc(reqs.size(), RAD_OK);
             /* All at once, under one hold of the queue: the streams are admitted into the same steps. */
             sched_.add_all(reqs.data(), reqs.size(), rc.data());
-            for (int c : rc)
-                if (c < 0) {
-                    RAD_ERR("diagnose: the scheduler refused a %s request: %s", name.c_str(), rad_strerror(c));
-                    return c;
+            int err = RAD_OK;
+            for (size_t i = 0; i < rc.size(); ++i) {
+                if (rc[i] >= 0) { admitted[base + i] = 1; continue; }
+                if (err == RAD_OK) {
+                    RAD_ERR("diagnose: the scheduler refused a %s request: %s", name.c_str(), rad_strerror(rc[i]));
+                    err = rc[i];
                 }
-            return RAD_OK;
+            }
+            return err;
         };
         auto produced_all = [&](size_t from, size_t to, int64_t n) {
             for (size_t i = from; i < to; ++i)
@@ -309,7 +326,7 @@ int Engine::run_diagnose() {
             return RAD_OK;
         };
 
-        const int64_t t0 = steady_ns();
+        const int64_t t0 = (int64_t)rad_mono_ns();
         RAD_TRY(submit(early));
         const size_t n_early = sinks.size();
         if (!late.empty()) {
@@ -342,7 +359,7 @@ int Engine::run_diagnose() {
         in->name = name;
         in->kind = kind;
         in->streams = (int)sinks.size();
-        in->wall_ns = steady_ns() - t0;
+        in->wall_ns = (int64_t)rad_mono_ns() - t0;
         in->before = before;
         in->after = sched_.metrics();
         in->steps_lost = sched_.step_records(seq0, &in->steps);
@@ -377,6 +394,7 @@ int Engine::run_diagnose() {
             }
             in->requests.push_back(t);
             sched_.reap(s.id);
+            admitted[i] = 0;
         }
         int64_t cached = 0;
         for (const auto& t : in->requests) cached += t.cached;

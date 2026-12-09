@@ -54,12 +54,7 @@ constexpr int64_t kMaxSeconds = 3600;
 /* Clips submitted together. */
 constexpr size_t kWave = 8;
 
-std::string trim(const std::string& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && std::isspace((unsigned char)s[a])) ++a;
-    while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
-    return s.substr(a, b - a);
-}
+std::string trim(const std::string& s) { return std::string(rad::trim_ws(s)); }
 
 /* Where a long recording is cut: [start, end) clips of at most `max_n` samples, each ending at the
  * quietest point in the last five seconds (or half a clip, if that is shorter) before the clip

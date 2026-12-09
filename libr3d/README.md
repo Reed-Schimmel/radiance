@@ -615,14 +615,14 @@ pending asynchronous error first). Clear the flag after the arguments are staged
 launch, read it straight back, and on a refusal name the error and print the grid, block, waves,
 splits and width the launcher chose.
 
-**Collective rows.** The all-reduce family is libhalo's, ported (`r3dh_ar_*.hip`): 30 rows over 10 ops
+**Collective rows.** The all-reduce family is compiled directly from `libhalo` (`libhalo/halo_ar_*.hip`): 30 rows over 10 ops
 (`all_reduce`, `all_gather`, and the fused `ar_rmsnorm_quant_i8`, `ar_rmsnorm_quant_i8g`,
 `ar_rmsnorm_quant_fp8`, `ar_rmsnorm_post_quant_fp8`, `ar_rmsnorm_had_quant_i8g`, `ar_ln_had_quant_i8`,
 `ar_hc_write`, `ar_gather_hc_write`), at the rank counts libhalo has each form for (2, 3, 4, 8), each
 with a derived `_host` twin that exchanges through a pinned-host mailbox, chosen when the cards
 cannot reach each other. Every row requires `world_size` >= 2, so a one-card engine resolves none of
 them. The peer scratch and flags are allocated `hipDeviceMallocUncached` on gfx110x and
-`hipDeviceMallocFinegrained` elsewhere (`r3dh_ar_oneshot_2rank_exact.hip`, `r3dh_ar_peer_flags`):
+`hipDeviceMallocFinegrained` elsewhere (`libhalo/halo_ar_oneshot_2rank_exact.hip`, `halo_ar_peer_flags`):
 fine-grained peer memory hung both cards on the first request of a two-card 7900 XTX run (upstream
 issue 742). The rows have no operand description (a collective needs a peer, so a single-process
 tool cannot describe one); `ar_rmsnorm_quant_fp8` and `ar_gather_hc_write` carry libhalo's fusion
@@ -637,7 +637,7 @@ its lane form) by value with the ranks as threads: on two cards rank r on card r
 `R3D_SELFTEST_ONE_CARD=1` both ranks on card 0 (the allocation, the rendezvous, the handshake and the
 arithmetic; not the cross-card link). Each rank runs three rounds back to back on one instance with no
 host rendezvous between them -- the engine's rank barrier is per step, not per launch
-(`core/runtime/rank_barrier.h`), so the per-launch seq/slot protocol of `r3dh_ar_seq.h` is what is
+(`core/runtime/rank_barrier.h`), so the per-launch seq/slot protocol of `libhalo/halo_ar_seq.h` is what is
 under test. `--case ar_two_rank` reruns just this check. The fused rows, the wider rank counts and
 the host twins have no run here. A tp 2 run over two real cards has NOT been done: see the next
 section.

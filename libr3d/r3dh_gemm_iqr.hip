@@ -1,6 +1,3 @@
-/* Ported from libhalo/halo_gemm_iqr.hip (the GEMM rows; the gated fold is ticket 20e), verbatim but for the halo_ -> r3dh_ rename. */
-/* Derived from libr4d/r4d_gemm_iqr.hip by the libhalo rename transform (2026-11-17), then ported
- * to gfx1151; see libhalo/README.md. */
 // r3dh_gemm_iqr.hip -- gemm_nt_q over IQR weights (r3dh_iqr.h), decoded from their codes where they
 // are read; memory holds a B-bit weight in B bits. Two rows, as libr4d's:
 //

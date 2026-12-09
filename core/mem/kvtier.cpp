@@ -111,7 +111,13 @@ bool IdleTiers::wants_copy(const Rec& r) const {
 }
 
 void IdleTiers::queue_copy(const BlockHash& key, Rec& r) {
-    if (r.queued || !wants_copy(r)) return;
+    if (!wants_copy(r)) return;
+    /* A fresh entry worth more than the coldest host entry can make room via plan_writeback,
+     * even if it was already queued while the tier was stuck. */
+    if (wb_stuck_ && !host_lru_.empty() &&
+        LruOrder()(host_lru_.begin()->first, LruKey{ r.used_ns, r.depth }))
+        wb_stuck_ = false;
+    if (r.queued) return;
     wb_q_.push_back(key);
     r.queued = true;
 }
@@ -315,7 +321,6 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
         refused.push_back(j.key);
         out->erase(out->begin() + (long)i);
     }
-    if (want > 0 && slots.empty()) wb_stuck_ = true;
     for (size_t i = first; i < out->size(); ++i) {
         Rec& r = recs_[(*out)[i].key];
         unlist(r);
@@ -339,17 +344,20 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
               [&less](const auto& a, const auto& b) { return less(b.first, a.first); });
     std::unordered_set<BlockHash, BlockHashHash> keep;
     int64_t held = 0;
+    bool saw_pinned = false;
     auto victim = host_lru_.begin();
     auto next_unpinned = [&]() {
         while (victim != host_lru_.end()) {
             auto ri = recs_.find(victim->second);
             if (ri != recs_.end() && arena_.is_pinned(ri->second.host_slot)) {
+                saw_pinned = true;
                 ++victim;
                 continue;
             }
             break;
         }
     };
+    const bool had_room = !room_.empty();
     next_unpinned();
     for (const auto& kv : by_value) {
         if (victim != host_lru_.end() && less(victim->first, kv.first)) {
@@ -357,9 +365,19 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
             keep.insert(kv.second);
             ++victim;
             next_unpinned();
+        } else if (saw_pinned && victim == host_lru_.end() &&
+                   !host_lru_.empty() && less(host_lru_.begin()->first, kv.first)) {
+            /* Colder host entries exist, but an off-lock prefix-cache save currently pins them.
+             * Defer rather than discarding fresh VRAM entries as held_back. */
+            keep.insert(kv.second);
         } else {
             ++held;
         }
+    }
+    if (had_room && room_.size() > 1) {
+        std::sort(room_.begin(), room_.end(),
+                  [&less](const LruKey& a, const LruKey& b) { return less(b, a); });
+        if (room_.size() > host_lru_.size()) room_.resize(host_lru_.size());
     }
     /* Requeue at the front, in order, so the oldest is still copied first. */
     for (auto it = refused.rbegin(); it != refused.rend(); ++it) {
@@ -369,6 +387,13 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
         wb_q_.push_front(*it);
         ri->second.queued = true;
     }
+    /* Pause writeback polling only once nothing more in wb_q_ can make room right now: either
+     * room_ is already queued for plan() to drop, no unpinned host entry is available to drop,
+     * or wb_q_ has been drained. no_copy_coming() checks room_.empty() so pending room_ entries
+     * are never prematurely treated as un-copyable. */
+    if (want > 0 && slots.empty() &&
+        (!room_.empty() || host_lru_.empty() || wb_q_.empty() || saw_pinned))
+        wb_stuck_ = true;
     if (held == 0) return;
     stats_.held_back += held;
     const uint64_t now = rad_mono_ns();
@@ -404,7 +429,7 @@ bool IdleTiers::no_copy_coming(const BlockHash& key) const {
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
     if (r.pending || r.doomed || r.tier != KVTier::Device || r.host_slot >= 0) return false;
-    return !r.queued || (wb_stuck_ && arena_.full());
+    return !r.queued || (wb_stuck_ && room_.empty() && arena_.full());
 }
 
 bool IdleTiers::droppable(const BlockHash& key) const {
@@ -439,12 +464,14 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
     const int64_t want = std::min<int64_t>((int64_t)room_.size(), budget);
     const LruOrder less;
     auto it = host_lru_.begin();
-    for (int64_t k = 0; k < want && it != host_lru_.end();) {
+    int64_t k = 0;
+    bool saw_pinned = false;
+    for (; k < want && it != host_lru_.end();) {
         if (!less(it->first, room_[(size_t)k])) break;
         auto ri = recs_.find(it->second);
         if (ri == recs_.end()) { it = host_lru_.erase(it); continue; }
         Rec& r = ri->second;
-        if (arena_.is_pinned(r.host_slot)) { ++it; continue; }
+        if (arena_.is_pinned(r.host_slot)) { saw_pinned = true; ++it; continue; }
         ++it;
         TierJob j;
         j.kind = TierJob::Kind::DropHost;
@@ -456,7 +483,11 @@ void IdleTiers::plan(int budget, std::vector<TierJob>* out) {
         out->push_back(std::move(j));
         ++k;
     }
-    room_.clear();
+    if (k < want && saw_pinned) {
+        room_.erase(room_.begin(), room_.begin() + k);
+    } else {
+        room_.clear();
+    }
 }
 
 void IdleTiers::expired(uint64_t cutoff_ns, size_t max, std::vector<BlockHash>* out) const {
@@ -687,10 +718,23 @@ void IdleTiers::find_sessions(const std::string& label, uint64_t id,
     }
 }
 
-void IdleTiers::for_each_session(
+void IdleTiers::session_roots(std::vector<BlockHash>* out) const {
+    out->clear();
+    std::lock_guard lk(mu_);
+    out->reserve(roots_.size());
+    for (const auto& kv : roots_) out->push_back(kv.first);
+}
+
+void IdleTiers::for_each_session_with_root(
+        const BlockHash& root,
         const std::function<void(uint64_t, const std::vector<BlockHash>&)>& f) const {
     std::lock_guard lk(mu_);
-    for (const auto& kv : sessions_) f(kv.first, kv.second.chain);
+    auto ro = roots_.find(root);
+    if (ro == roots_.end()) return;
+    for (uint64_t sid : ro->second) {
+        auto it = sessions_.find(sid);
+        if (it != sessions_.end()) f(it->first, it->second.chain);
+    }
 }
 
 int64_t IdleTiers::shared_prefix_blocks(const std::vector<BlockHash>& chain,

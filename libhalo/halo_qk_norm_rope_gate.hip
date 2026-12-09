@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_qk_norm_rope_gate.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_qk_norm_rope_gate.hip -- halo_qk_norm_rope_gate: the whole gated-attention QKV preamble in one
 // pass: split [q|gate] per head, QK RMS norm over the head, partial NeoX RoPE, and the gate copy.
 //

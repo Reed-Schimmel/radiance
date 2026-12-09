@@ -1,10 +1,3 @@
-/* Ported from libhalo/halo_gdn_args.h, verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads
- * on its own. libhalo's gated-delta-net kernels are libr4d's ported to the gfx11 wave matrix and
- * checked against libref on gfx1151 (rad-kbench); they compile for gfx11-generic unchanged. */
-/* Derived from libr4d/r4d_gdn_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* r3dh_gdn_args.h -- argument helpers shared by the gated-delta-net kernels (and the DFlash ops):
  * dtype checks, num_seqs from cu_seqlens, the compiled-geometry check and a row-pitch reader.
  */
@@ -39,6 +32,7 @@ static inline int r3dh_raw_status(int rc, const char* file, int line) {
  * keeps an off-by-one N from reaching kernels that index cu[N] unconditionally. */
 static inline int seqs_of(const RadTensor* cu, int* out) {
     if (!cu || cu->rank != 1 || cu->shape[0] < 2) return R3DH_NO(RAD_E_SHAPE);
+    if (cu->dtype != RAD_I32) return R3DH_NO(RAD_E_DTYPE);
     if (!r3dh_contig(cu)) return R3DH_NO(RAD_E_STRIDE);
     *out = (int)(cu->shape[0] - 1);
     return RAD_OK;
@@ -48,7 +42,7 @@ static inline int seqs_of(const RadTensor* cu, int* out) {
  * the rows mean. */
 static inline int gdn_dims_ok(void) {
     int hk = 0, hv = 0, ch = 0;
-    r3dh_gdn_dims(&hk, &hv, &ch);
+    halo_gdn_dims(&hk, &hv, &ch);
     return (hk == 128 && hv == 128 && ch == 64) ? RAD_OK : RAD_E_SHAPE;
 }
 

@@ -87,8 +87,6 @@ set(R3D_UNITS
   "r3d_attn_decode_h256|"
   # Paged causal prefill at head_dim 256 over the int8 KV cache, libhalo's body (r3dh_ headers).
   "r3d_attn_prefill_h256|"
-  # Dense non-causal vision attention at head_dim 72, libhalo's WMMA kernel (r3dh_ headers).
-  "r3dh_attn_vit_h72|"
   # libhalo's windowed paged attention (scalar split-KV and wave-matrix), head_dim 256 / gqa 2 and
   # 512 / gqa 8, bf16 and int8 caches.
   "r3dh_attn_window|"
@@ -106,7 +104,6 @@ set(R3D_UNITS
   "r3d_quant_cols_fp8|"
   # gated_had_quant_i8g at group 128, any n % 128, libhalo's kernel (r3dh_ headers); the gated IQR GEMM's second launch.
   "r3dh_gated_quant|"
-  "r3dh_quant_act_fp8|"
   "r3d_rmsnorm_had_quant_i8g|"
   # The skinny bf16/f16 GEMM for decode, M <= 16 (dot2 arm + WMMA arm).
   "r3d_gemm_dt16_nt_m16|"
@@ -116,38 +113,12 @@ set(R3D_UNITS
   "r3d_gemm_bf16_nt_m64_wmma|"
   # The 4-bit and 5-bit weight against an f16 activation, M up to 64.
   "r3d_gemm_wa16_nt_m64|"
-  # The gated-delta-net chunk preamble, chunked scan and recurrent update: libhalo's kernels
-  # (r3dh_*, the halo_ -> r3dh_ rename), checked against libref on gfx1151 and compiled here for
-  # the whole family. The recurrent update serves both state forms (per_candidate and anchor).
-  "r3dh_gdn_kkt_solve|"
-  "r3dh_gdn_chunk_scan|"
   "r3dh_gdn_recurrent_update|"
-  "r3dh_gemm_nt_bias|"
   "r3dh_gemm_i8a8|"
-  "r3dh_gemm_bf16_nt_m16|"
-  "r3dh_gemm_bf16_nt_m64|"
-  "r3dh_gemm_bf16_nt_tiled|"
   "r3dh_gemm_w2a8_nt|"
-  # The collective family, libhalo's units (r3dh_*, the halo_ -> r3dh_ rename): the peer exchange, the
-  # one-shot and two-shot all-reduces, the gathers and the fused all-reduce + norm + quantiser.
-  # r3dh_ar_entry holds the shims, init and fini and is the only unit that owns the shared scratch.
-  "r3dh_ar_entry|"
-  "r3dh_ar_gather_2rank|"
-  "r3dh_ar_gather_Nrank|"
-  "r3dh_ar_ln_had_quant_i8|"
-  "r3dh_ar_oneshot_2rank_exact|"
-  "r3dh_ar_oneshot_2rank_wht6|"
-  "r3dh_ar_oneshot_Nrank_exact|"
-  "r3dh_ar_twoshot_Nrank_exact|"
-  "r3dh_ar_twoshot_Nrank_ti8|"
-  "r3dh_fused_quant_fp8|"
-  "r3dh_rmsnorm_quant_i8|"
   "r3dh_hc_bf16|"
   "r3dh_hc_read|"
-  "r3dh_mtp_enter|"
-  "r3dh_qsa_score_bf16|"
   "r3dh_logits_gemm_bf16|"
-  "r3dh_moe|"
   "r3d_gdn_conv_recurrent_update_had|"
   # The conv+recurrent fold over a tree verify (libr4d's TREE kernel): anchor form, the state in
   # registers stays the anchor and each row is computed from it in low-rank form.
@@ -205,18 +176,42 @@ foreach(u ${R3D_UNITS})
 endforeach()
 
 # These kernels use the gfx11 wave32 instructions shared by RDNA3 and Strix Halo.
-# Compile the same sources for this target so their attention and norm stay in sync.
+# Compile the same sources from libhalo directly so both libraries stay in sync without forks.
 list(APPEND R3D_SRC
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_entry.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_gather_2rank.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_gather_Nrank.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_ln_had_quant_i8.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_oneshot_2rank_exact.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_oneshot_2rank_wht6.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_oneshot_Nrank_exact.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_twoshot_Nrank_exact.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_ar_twoshot_Nrank_ti8.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_gen.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_dense_bf16.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_attn_vit_h72_bf16.hip"
   "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_conv2d_nhwc.hip"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_lora_bf16.hip")
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_fused_quant_fp8.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gdn_chunk_scan.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gdn_kkt_solve.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gemm_bf16_nt_m16.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gemm_bf16_nt_m64.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gemm_bf16_nt_tiled.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_gemm_nt_bias.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_lora_bf16.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_moe.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_mtp_enter.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_qsa_score_bf16.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_quant_act_fp8.hip"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_rmsnorm_quant_i8.hip")
 
 # The host sources are declaration only: the row table and the operand descriptions. They are pure
 # host C++ that includes neither r3d.h nor hip_runtime.h, so the tables compile and can be inspected
 # without ROCm. On every gfx11 target the dense and routed IQR rows add their reversible host weight
 # layouts.
-set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp r3dh_hc_layout.cpp r3dh_moe_w4_layout.cpp r3dh_i8_layout.cpp r3dh_w2a8_layout.cpp)
+set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_layout.cpp
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_fp8_layout.cpp)
 list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_iqr.hip")
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_gemm_iqr.hip")
@@ -236,7 +231,7 @@ target_include_directories(libr3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelc
 # (core/plugin/loader.cpp, target_covers). A library built for two archs says two.
 string(REPLACE ";" " " R3D_BUILD_TARGET "${R3D_GPU_TARGETS}")
 target_compile_definitions(libr3d PRIVATE R3D_BUILD_TARGET="${R3D_BUILD_TARGET}")
-target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR)
+target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUANT_SINGLE_PASS)
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol

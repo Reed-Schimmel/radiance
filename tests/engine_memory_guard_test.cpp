@@ -280,6 +280,13 @@ TEST(follower_transfer_fence_prevents_shared_block_recycling) {
     CHECK(jobs[0].blocks.empty() && jobs[1].blocks.empty());
 }
 TEST(persistent_teardown_fence_exits_before_freeing_device_memory) {
+#if defined(__SANITIZE_THREAD__)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#endif
+#endif
     const pid_t child = fork();
     REQUIRE(child >= 0);
     if (child == 0) {
@@ -486,13 +493,9 @@ TEST(idle_restore_denied_by_the_broker_does_not_request_peer_eviction) {
 }
 
 TEST(disk_checkpoint_host_spare_released_reports_pinned_staging_not_disk_cap) {
-    std::string tmpl = "/tmp/rad-eng-ckpt-XXXXXX";
-    char* dir = ::mkdtemp(tmpl.data());
-    REQUIRE(dir != nullptr);
-    struct Guard {
-        std::string p;
-        ~Guard() { if (!p.empty()) std::filesystem::remove_all(p); }
-    } cleanup{dir};
+    radtest::TempDir td("rad-eng-ckpt");
+    REQUIRE(!td.path.empty());
+    const char* dir = td.path.c_str();
 
     Engine e(rad::Config{});
     REQUIRE_EQ(Access::open_disk_ckpt(e, dir, /*slot_bytes=*/4096, /*cap_slots=*/16,

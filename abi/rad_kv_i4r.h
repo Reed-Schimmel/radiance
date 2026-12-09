@@ -183,6 +183,7 @@ static inline uint16_t rad_kvr_scale_of(float amax, int bits, int j) {
 static inline int rad_kvr_code_of(float y, float s, float inv, int bits) {
     if (!(s > 0.0f)) return 0;
     float c = floorf(y * inv);
+    if (!(c == c)) return 0;
     if (c < (float)rad_kvr_cmin(bits)) c = (float)rad_kvr_cmin(bits);
     if (c > (float)rad_kvr_cmax(bits)) c = (float)rad_kvr_cmax(bits);
     return (int)c;

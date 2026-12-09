@@ -1,4 +1,4 @@
-/* mica_test.cpp -- Mica's rows, prompts and answers (core/server/mica.h), against the contract
+/* mica_test.cpp -- Mica's rows, prompts and answers (core/server/adapters/mica.h), against the contract
  * fixtures Mica's own repository ships (tests/data/golden/mica_contract_cases.json, from
  * github.com/akivet/Mica's tests/fixtures/contract_cases.json; its `source` names the commit). Each
  * case holds a request, the prompts Mica's native.py renders for it, a distribution a row and the
@@ -7,7 +7,7 @@
  * no weights.
  */
 #include "rad_test.h"
-#include "server/mica.h"
+#include "server/adapters/mica.h"
 
 #include "util/json.h"
 

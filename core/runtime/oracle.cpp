@@ -118,6 +118,7 @@ struct Ctx::OracleState {
     /* Entry count for a weight table, 0 for a plane. A table is materialised stacked because the
      * operand is an array of pointers; see oracle_size. */
     int64_t                           tab [MAX_OPERANDS] = {0};
+    int64_t                           snap_bytes[MAX_OPERANDS] = {0};  /* max bytes over alias group */
     int                               alias[MAX_OPERANDS] = {0};   /* which operand owns the copy */
     RadTensor                         ht[MAX_OPERANDS]{};
 };
@@ -312,10 +313,17 @@ void Ctx::oracle_size(rad_op h, int n_opd) {
 
         /* Aliased operands share one host buffer, as on the device. A residual add {x, h} -> {x}
          * with separate copies would report a false mismatch the size of the addend. The first
-         * operand with a given pointer owns the copy. */
+         * operand with a given pointer owns the copy, sized to the largest byte span in the group. */
         o.alias[i] = i;
+        o.snap_bytes[i] = 0;
         for (int j = 0; j < i; ++j)
-            if (t.data && tbuf_[j].data == t.data) { o.alias[i] = o.alias[j]; break; }
+            if (t.data && tbuf_[j].data == t.data && o.tab[j] == o.tab[i] &&
+                (!o.tab[i] || o.ent[j] == o.ent[i])) {
+                o.alias[i] = o.alias[j];
+                break;
+            }
+        const int owner = o.alias[i];
+        o.snap_bytes[owner] = std::max(o.snap_bytes[owner], oracle_opd_bytes(i));
     }
 }
 
@@ -338,7 +346,7 @@ void Ctx::oracle_snap(int n_opd, bool post) {
     for (int i = 0; i < n_opd; ++i) {
         const RadTensor& t = tbuf_[i];
         if (o.alias[i] != i) continue;
-        const int64_t bytes = oracle_opd_bytes(i);
+        const int64_t bytes = o.snap_bytes[i];
         /* The maxbytes cap applies to repeat mode only: the oracle's host kernel needs every
          * operand, while repeat re-launches on the device operands in place and just skips
          * restoring and comparing the capped ones. */
@@ -908,7 +916,7 @@ const IssuePlan* Ctx::oracle_before(rad_op h, int band, int n_opd) {
      * get the process OOM-killed with nothing logged. */
     for (int i = 0; i < n_opd; ++i) {
         if (!tbuf_[i].data || oracle_->alias[i] != i) continue;
-        const int64_t b = oracle_opd_bytes(i);
+        const int64_t b = oracle_->snap_bytes[i];
         if (b <= oracle_->maxopd) continue;
         const OpInfo& oi = *plans_[h].info;
         const char* wn = nullptr;

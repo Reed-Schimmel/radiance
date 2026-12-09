@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gen.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_conv2d_nhwc.hip -- the image decoder's convolution, gfx1151: an implicit GEMM over
 // (tap, channel) with the weight stored tap-major, plus the direct form for an input whose channel
 // count is not a multiple of eight.
@@ -183,7 +181,7 @@ __global__ __launch_bounds__(256) void conv_igemm_kernel(
             const int cb = c0 + (wc * TC + j) * 16;
             const int oy = px / Wo, ox = px % Wo;
             uint16_t* dst = y + (size_t)oy * y_ld + (size_t)ox * cout;
-            if (cb + 16 <= cout && (cout & 7) == 0) {
+            if (cb + 16 <= cout && ((uintptr_t)(dst + cb + accPackRow(lane)) & 15) == 0) {
                 float f[8];
                 #pragma unroll
                 for (int e = 0; e < 8; ++e)

@@ -29,23 +29,17 @@ enum class WNorm {
 
 inline rad_weight ac_wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t dtype,
                            std::initializer_list<int64_t> shape, int group) {
-    if (map_copy(b, dn, src) < 0) return 0;
-    return decl_w(b, dn, dtype, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(group));
+    return wcopy(b, dn, src, dtype, shape, group);
 }
 
 inline rad_weight ac_wcat(RadBuilder* b, const char* dn, std::initializer_list<const char*> src,
                           std::initializer_list<int64_t> shape, int group) {
-    if (map_concat(b, dn, src) < 0) return 0;
-    return decl_w(b, dn, RAD_BF16, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(group));
+    return wcat(b, dn, src, shape, group);
 }
 
 inline rad_op ac_norm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w,
                          rad_buf x, rad_buf y) {
-    return rw(b, RAD_OP(b, "rmsnorm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
-                                   RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
-                        RAD_WEIGHTS(w)),
-              { x }, { y });
+    return rmsnorm_op(b, rows, n, eps, w, x, y);
 }
 
 /* ================================================================== CodecLayer (transformer) */

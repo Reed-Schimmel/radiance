@@ -70,7 +70,7 @@ __device__ __forceinline__ void setup_runs(
         s_tok[tid] = (f < 0) ? -1 : (a_sorted ? (int32_t)i : f / top_k);
     }
     if (tid == 0) {
-        int nruns = 0, i = (int)r0;
+        int nruns = 0, i = (int)r0 < off[0] ? off[0] : (int)r0;
         while (i < (int)r1) {
             int32_t ee = -1;
             for (int32_t x = 0; x < n_expert; ++x)

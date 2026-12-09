@@ -21,7 +21,7 @@
  * Why this keeps the verify exact. The decision "x_j is drafted" reads Q_1 .. Q_{j-1-lag} and, for
  * `path`, x_1 .. x_{j-1-lag}: draft-side quantities of the chain's ANCESTORS of x_j only, never a
  * target output and never x_j itself. For a row-wise verify any such stopping time is exact (each
- * verified position is exact on its own). For the traversal walk (abi/rad_mtp_traversal.h) the step
+ * verified position is exact on its own). For the traversal walk (abi/rad_spechub.h) the step
  * of its induction at a node v needs v's number of children to be independent of the tokens drawn
  * AT v; the shape of a child's subtree may depend on the child's own token, because the induction
  * hypothesis is applied per child value. Here node v (the prefix x_1 .. x_{j-1}) has a child iff

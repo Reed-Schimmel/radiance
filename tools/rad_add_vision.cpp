@@ -86,7 +86,7 @@ int copy_vocab(RadWriter& writer, const RadFile& base, bool aux) {
 
 }  /* namespace */
 
-int rad_add_gemma4_vision(const std::string& base_path, const std::string& input,
+int rad_add_vision(const std::string& base_path, const std::string& input,
                          const std::string& config_dir, const std::string& out,
                          const std::string& home, const std::vector<std::string>& hierarchy,
                          bool plan_only) {

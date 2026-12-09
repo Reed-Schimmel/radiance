@@ -38,6 +38,11 @@ int responses_part(const json& p, json* out, ApiError* err) {
         *out = json{ { "type", "image_url" }, { "image_url", { { "url", url } } } };
         return RAD_OK;
     }
+    /* A file goes on as it is; the chat path reads it (documents.h). */
+    if (type == "input_file") {
+        *out = p;
+        return RAD_OK;
+    }
     *err = err_unsupported("input[].content[].type",
                            "a content part of type \"" + type + "\" is not served");
     return RAD_E_UNSUPPORTED;
@@ -148,7 +153,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
     for (const char* k : { "input", "instructions", "tools", "tool_choice", "max_output_tokens",
                            "reasoning", "text", "previous_response_id", "store", "metadata",
                            "include", "truncation", "background", "conversation", "prompt",
-                           "stream_options", "return_progress", "logprobs", "top_logprobs",
+                           "stream_options", "usage", "return_progress", "logprobs", "top_logprobs",
                            "n_probs" })
         o.erase(k);
     json msgs = json::array();

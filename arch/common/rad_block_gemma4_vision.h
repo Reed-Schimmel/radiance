@@ -117,6 +117,7 @@ struct Gemma4Vision {
         const int64_t kk = pool * pool;
         P = ctx->max_enc_patches;
         if (P % kk) P -= P % kk;
+        if (P <= 0) return RAD_E_INVAL;
         R = P / kk;
         const int A = RAD_ACCESS_PER_REQUEST, N = RAD_SHARD_NONE;
         char V[64];

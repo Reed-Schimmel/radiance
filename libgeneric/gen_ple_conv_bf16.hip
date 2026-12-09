@@ -84,6 +84,7 @@ __device__ __forceinline__ void ple_conv_body(PLE_CONV_PARAMS) {
      * the previous sequence's tail into its first `hist` tokens. */
     const bool warm = cs && (!hini || hini[s] != 0);
     const long long off = nacc ? (long long)nacc[s] - 1 : 0;
+    if (cs && (off < 0 || off + (long long)hist > state_len)) return;
 
     /* This channel's taps, read once for the whole tile. */
     float wt[kPcMaxW];
@@ -194,6 +195,7 @@ __device__ __forceinline__ void sconv_res_w4_vec8_body(
     if (slot < 0) return;
     const bool warm = cs && (!hini || hini[s] != 0);
     const long long off = nacc ? (long long)nacc[s] - 1 : 0;
+    if (cs && (off < 0 || off + 3 > state_len)) return;
 
     float wt[8][4];
 #pragma unroll
@@ -212,22 +214,8 @@ __device__ __forceinline__ void sconv_res_w4_vec8_body(
     uint16_t* __restrict__ yc = y + (size_t)bos * yld + c8;
     const uint16_t* __restrict__ dc = HAS_DYN ? dyn + (size_t)bos * dld + (c8 / hch) * 4u : nullptr;
 
-    auto ld_u4 = [](const void* p) -> uint4 {
-#ifdef __HIP__
-        return *(const uint4*)p;
-#else
-        uint4 v;
-        __builtin_memcpy(&v, p, sizeof v);
-        return v;
-#endif
-    };
-    auto st_u4 = [](void* p, uint4 v) {
-#ifdef __HIP__
-        *(uint4*)p = v;
-#else
-        __builtin_memcpy(p, &v, sizeof v);
-#endif
-    };
+    auto ld_u4 = [](const void* p) -> uint4 { return *(const uint4*)p; };
+    auto st_u4 = [](void* p, uint4 v) { *(uint4*)p = v; };
     auto ld_hist = [&](int32_t src) -> uint4 {
         if (src >= 0) return ld_u4(xc + (size_t)src * xld);
         if (!hc) return make_uint4(0u, 0u, 0u, 0u);
@@ -455,6 +443,7 @@ int conv_launch(const RadArgs* a, RadStream s, bool silu, const RadTensor* x, co
     const uint32_t tb = (uint32_t)((T + kPcBT - 1) / kPcBT);
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && T <= 64;
     const bool sconv_w4_vec8 = sconv && wid == 4 && dil == 1 && !b && (n % 8) == 0 &&
+                               rad_ptr_aligned(w->data, 8) && (wld % 4) == 0 &&
                                (!dyn || ((hch % 8) == 0 && rad_ptr_aligned(dyn->data, 8) && (dld % 4) == 0)) &&
                                rad_ptr_aligned(x->data, 16) && (xld % 8) == 0 &&
                                rad_ptr_aligned(y->data, 16) && (yld % 8) == 0 &&

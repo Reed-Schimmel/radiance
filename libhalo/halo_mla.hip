@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_mla.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 /* Absorbed MLA keeps a single 512-wide latent per token. Decode splits the
  * selected history across waves, then merges FP32 softmax statistics. It never
  * materializes per-head K/V in the growing cache. */

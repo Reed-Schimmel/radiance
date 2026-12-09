@@ -115,9 +115,10 @@ __device__ __forceinline__ float uniform01(uint64_t seed, uint64_t pos) {
 }
 
 // A float's order-preserving 32-bit key: flip the sign bit of a positive and every bit of a
-// negative, so unsigned comparison matches float comparison. -infinity maps to 0, so a dropped
-// candidate sorts last without a branch.
+// negative, so unsigned comparison matches float comparison. -infinity and NaN map to 0, so a
+// dropped or NaN candidate sorts last and never beats a finite logit.
 __device__ __forceinline__ uint32_t fkey(float f) {
+    if (isnan(f)) return 0u;
     const uint32_t u = __builtin_bit_cast(uint32_t, f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
@@ -726,8 +727,10 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
     extern __shared__ float sh_qd[];
     const bool staged = n_cand <= kMaxCand;
     if (staged) {
-        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads)
-            sh_qd[i] = oi[i] >= 0 ? expf(ov[i] - mx) : -1.0f;
+        for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
+            const float e = oi[i] >= 0 ? expf(ov[i] - mx) : -1.0f;
+            sh_qd[i] = (e >= 0.0f) ? e : -1.0f;
+        }
         __syncthreads();
     }
     if (staged && threadIdx.x < kWave) {
@@ -745,7 +748,10 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
     } else if (!staged && threadIdx.x == 0) {
         float sum = 0.0f;
         for (uint32_t i = 0; i < n_cand; ++i)
-            if (oi[i] >= 0) sum += expf(ov[i] - mx);
+            if (oi[i] >= 0) {
+                const float e = expf(ov[i] - mx);
+                if (e >= 0.0f) sum += e;
+            }
         sh_inv = sum > 0.0f ? 1.0f / sum : 0.0f;
     }
     __syncthreads();
@@ -776,7 +782,7 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
 #pragma unroll
                 for (uint32_t j = 0; j < kWave; ++j) {
                     const float e = __int_as_float(__shfl(__float_as_int(mine), (int)j, 32));
-                    if (done || e < 0.0f) continue;
+                    if (done || !(e >= 0.0f)) continue;
                     cum += e * inv;
                     if (cum >= p.top_p) { cut = i0 + j + 1; done = true; }   // keep at least one
                 }
@@ -787,7 +793,9 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
             uint32_t cut = n_cand;
             for (uint32_t i = 0; i < n_cand; ++i) {
                 if (oi[i] < 0) continue;
-                cum += expf(ov[i] - mx) * inv;
+                const float e = expf(ov[i] - mx);
+                if (!(e >= 0.0f)) continue;
+                cum += e * inv;
                 if (cum >= p.top_p) { cut = i + 1; break; }   // always keep at least one
             }
             sh_cut = cut;
@@ -987,7 +995,8 @@ __device__ __forceinline__ void pick_body(
         for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
             const int32_t id = oi[i];
             const float v = ov[i];
-            sh_e[i] = id >= 0 ? expf(v - mx) : -1.0f;
+            const float e = id >= 0 ? expf(v - mx) : -1.0f;
+            sh_e[i] = (e >= 0.0f) ? e : -1.0f;
             sh_w[i] = (uint32_t)id | (v > -INFINITY ? 0u : 0x80000000u);
         }
         __syncthreads();
@@ -1019,7 +1028,7 @@ __device__ __forceinline__ void pick_body(
             for (uint32_t j = 0; j < kWave; ++j) {
                 const float e = __int_as_float(__shfl(__float_as_int(me), (int)j, 32));
                 const uint32_t w = (uint32_t)__shfl((int)mw, (int)j, 32);
-                if (done || e < 0.0f) continue;
+                if (done || !(e >= 0.0f)) continue;
                 const int32_t id = (int32_t)(w & 0x7fffffffu);
                 if (!(w & 0x80000000u)) last = id;
                 cum += e * inv;
@@ -1030,14 +1039,19 @@ __device__ __forceinline__ void pick_body(
     } else {
         float sum = 0.0f;
         for (uint32_t i = 0; i < n_cand; ++i)
-            if (oi[i] >= 0) sum += expf(ov[i] - mx);
+            if (oi[i] >= 0) {
+                const float e = expf(ov[i] - mx);
+                if (e >= 0.0f) sum += e;
+            }
         const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
         for (uint32_t i = 0; i < n_cand; ++i) {
             const int32_t id = oi[i];
             if (id < 0) continue;
             const float v = ov[i];
+            const float e = expf(v - mx);
+            if (!(e >= 0.0f)) continue;
             if (v > -INFINITY) last = id;
-            cum += expf(v - mx) * inv;
+            cum += e * inv;
             if (u < cum) { chosen = id; break; }
         }
     }

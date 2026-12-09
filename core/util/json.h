@@ -529,13 +529,20 @@ public:
     const Json& operator[](std::string_view key) const { return at(std::string(key)); }
 
     Json& operator[](size_t idx) {
+        if (idx == SIZE_MAX) fail("json: array index overflow");
         if (is_null()) v_ = array_t();
         if (!is_array()) fail_type("array");
         if (idx >= arr().size()) arr().resize(idx + 1);
         return arr()[idx];
     }
-    Json& operator[](int idx) { return operator[]((size_t)idx); }
-    Json& operator[](int64_t idx) { return operator[]((size_t)idx); }
+    Json& operator[](int idx) {
+        if (idx < 0) fail("json: negative array index");
+        return operator[]((size_t)idx);
+    }
+    Json& operator[](int64_t idx) {
+        if (idx < 0) fail("json: negative array index");
+        return operator[]((size_t)idx);
+    }
     const Json& operator[](size_t idx) const { return at(idx); }
     const Json& operator[](int idx) const { return at((size_t)idx); }
     const Json& operator[](int64_t idx) const { return at((size_t)idx); }
@@ -893,7 +900,7 @@ public:
 
     /* The bounded read core/server's parse_json_bounded is built on: at most `budget`
      * values (containers count once, keys not at all), nothing nested deeper than
-     * max_depth below the root (root depth 0). Sets *over/*deep and returns null instead
+     * max_depth below the root (root depth 0). Sets *over / *deep and returns null instead
      * of a tree when a bound trips; returns discarded on a syntax error. */
     static Json parse_bounded(std::string_view text, int64_t budget, int max_depth, bool* over,
                               bool* deep);

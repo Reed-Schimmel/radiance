@@ -27,6 +27,13 @@ TEST(a_failed_device_selection_cannot_publish_a_pager_stream) {
     CHECK_OK(rad_dev_set(0));
 }
 TEST(a_read_error_cannot_hide_an_unproven_readback_fence) {
+#if defined(__SANITIZE_THREAD__)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#endif
+#endif
     if (!rad::device_is_host()) SKIP("host backend only");
     const pid_t child = fork();
     REQUIRE(child >= 0);

@@ -719,6 +719,11 @@ int ref_hc_token_gate_pid(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     if (num_acc_t && numel(num_acc_t) < n_seq) return RAD_E_SHAPE;
 
+    if (row_gates->dtype != RAD_F32 || pid_cfg->dtype != RAD_F32 || gcfg->dtype != RAD_F32 ||
+        pid_state->dtype != RAD_F32 || on->dtype != RAD_I32 || cu->dtype != RAD_I32 ||
+        (num_acc_t && num_acc_t->dtype != RAD_I32))
+        return RAD_E_DTYPE;
+
     const float* pcfg  = (const float*)pid_cfg->data;
     const float* gc    = (const float*)gcfg->data;
     const int32_t* onp = (const int32_t*)on->data;

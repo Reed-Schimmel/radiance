@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 # VERSION is the server release that /version reports. The plugin ABI version is separate and is
 # read from abi/rad_abi.h below.
-project(radiance VERSION 2.7.0 LANGUAGES C CXX)
+project(radiance VERSION 2.8.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -95,9 +95,13 @@ if(RAD_ASAN AND RAD_TSAN)
   message(FATAL_ERROR "RAD_ASAN and RAD_TSAN cannot be combined; use a build directory for each.")
 endif()
 if(RAD_ASAN)
+  # -fdata-sections gives each global its own aligned section, avoiding a Clang 22 ASan+UBSan
+  # codegen bug that emits a global's label before .p2align in shared .rodata and aborts in
+  # __asan_register_globals.
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
                       $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
-                      $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>)
+                      $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>
+                      $<$<COMPILE_LANGUAGE:CXX>:-fdata-sections>)
   add_link_options(-fsanitize=address,undefined)
 endif()
 if(RAD_TSAN)
@@ -319,6 +323,26 @@ if(NOT RAD_WITH_FFMPEG STREQUAL "OFF")
   endif()
 endif()
 
+# ---------------------------------------------------------------- PDF documents
+# A PDF in a chat message (core/server/documents.h) is read by tools/rad-pdf, a process of its own
+# built on pdfium; the engine itself links none of it. -DRAD_PDFIUM_DIR names a pdfium build with
+# include/fpdfview.h and lib/libpdfium.so, such as github.com/bblanchon/pdfium-binaries' plain
+# (no V8, no XFA) build. Without it rad-pdf is not built and PDF parts are refused.
+set(RAD_PDFIUM_DIR "" CACHE PATH "a pdfium build (include/, lib/libpdfium.so) for rad-pdf")
+set(RAD_PDFIUM_FOUND OFF)
+if(RAD_PDFIUM_DIR)
+  find_path(RAD_PDFIUM_INCLUDE fpdfview.h PATHS ${RAD_PDFIUM_DIR}/include NO_DEFAULT_PATH)
+  find_library(RAD_PDFIUM_LIB pdfium PATHS ${RAD_PDFIUM_DIR}/lib NO_DEFAULT_PATH)
+  if(RAD_PDFIUM_INCLUDE AND RAD_PDFIUM_LIB)
+    set(RAD_PDFIUM_FOUND ON)
+    message(STATUS "radiance: PDF documents via pdfium in ${RAD_PDFIUM_DIR}")
+  else()
+    message(FATAL_ERROR "RAD_PDFIUM_DIR=${RAD_PDFIUM_DIR} holds no include/fpdfview.h and lib/libpdfium.so")
+  endif()
+else()
+  message(STATUS "radiance: no RAD_PDFIUM_DIR -- PDF document parts will be refused")
+endif()
+
 add_subdirectory(vendor)
 add_subdirectory(core)
 # Kernel plugins, one root directory each. Each holds its kernels, row table and layouts and links
@@ -348,6 +372,12 @@ endif()
 # (rad_plugin_open), so other RDNA3 cards get libr3d alone.
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libhalo/CMakeLists.txt)
   add_subdirectory(libhalo)
+endif()
+# libr2d: the RDNA2 (gfx103x, `gfx10-3-generic`) kernel library, built only when RAD_GPU_TARGETS
+# names an RDNA2 target. RDNA2 has no matrix cores, so its rows are wave32 VALU kernels; every
+# hardware-neutral op is libgeneric's, which the loader ranks right behind this library.
+if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libr2d/CMakeLists.txt)
+  add_subdirectory(libr2d)
 endif()
 # libv20: Vega 20 / MI60 (gfx906, wave64) kernel library, built only when RAD_GPU_TARGETS names gfx906.
 if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libv20/CMakeLists.txt)
@@ -438,7 +468,7 @@ install(FILES vendor/yyjson/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME yyjson.LICENSE)
 install(FILES vendor/cpp-httplib/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME cpp-httplib.LICENSE)
-install(FILES core/server/LICENSE.lfm
+install(FILES core/server/adapters/LICENSE.lfm
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME liquidai-d1.LICENSE)
 install(FILES dashboard/THIRD-PARTY-LICENSES.txt
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME dashboard.LICENSES)

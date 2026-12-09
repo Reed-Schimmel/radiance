@@ -296,15 +296,20 @@ static const int kKOFF[8] = {0, 8, 1, 9, 2, 10, 3, 11};
 int ref_dequant_w4(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *wq = &a->t[0], *ws = &a->t[1], *y = &a->t[2];
+    if (y->rank < 2) return RAD_E_SHAPE;
     const int64_t N = y->shape[0], K = y->shape[1];
     const int64_t group = p_int(a, "group", 128);
     const int64_t twos  = p_int(a, "twos", 1);
     if (N <= 0 || K <= 0 || N % 16 || K % 64 || group < 1 || K % group) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(wq) || !rad_tensor_is_contiguous(ws)) return RAD_E_STRIDE;
+    const int64_t nkb = K / 64, ng = K / group;
+    if (rad_dtype_bytes(wq->dtype, numel(wq)) < (N * K / 8) * 4 ||
+        rad_dtype_bytes(ws->dtype, numel(ws)) < N * ng * 4)
+        return RAD_E_SHAPE;
 
     const uint32_t* Wq = (const uint32_t*)wq->data;
     const uint32_t* Ws = (const uint32_t*)ws->data;
-    const int64_t nkb = K / 64, ng = K / group;
-    const int64_t ys = y->stride[1];
+    const int64_t y_s0 = y->stride[0], y_s1 = y->stride[1];
 
     for (int64_t idx = 0; idx < N * K / 8; ++idx) {
         const int s  = (int)(idx & 3);
@@ -325,7 +330,7 @@ int ref_dequant_w4(const RadArgs* a, RadStream) {
             const int n = (int)((w >> (4 * i)) & 0xF);
             const float q = twos ? (float)((n ^ 8) - 8) : (float)n;
             const int k = kbase + kKOFF[i];
-            stt(y, (size_t)row_n * K + k, (q - (twos ? 0.f : zero)) * sc);
+            stt(y, (int64_t)row_n * y_s0 + (int64_t)k * y_s1, (q - (twos ? 0.f : zero)) * sc);
         }
     }
     return RAD_OK;

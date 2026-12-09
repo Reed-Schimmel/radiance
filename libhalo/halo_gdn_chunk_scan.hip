@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gdn_chunk_scan_k128_v128_c64_bf16.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gdn: the gated-delta-net chunked scan, gfx1201 WMMA. Entry point
 // halo_gdn_chunk_scan_k128_v128_c64_bf16 -- head_k 128, head_v 128, chunk 64, bf16 in.
 // Used by prefill and chunked prefill; decode uses the recurrent update kernel. Replaces FLA's

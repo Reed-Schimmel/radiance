@@ -413,21 +413,30 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     } else {
         /* Entries that may have moved: resolve each (which also orders the stream behind an
          * in-flight transfer) and patch only those whose pointer differs. Into the op's gather
-         * when there is one (wtab_flush), else a dispatch of this table's own. */
-        WtabPatch own;
-        WtabPatch& pt = wtab_gather_ ? wtab_acc_ : own;
+         * when there is one (wtab_flush), else a dispatch of this table's own. `t.cur` is updated
+         * only when the patch dispatch succeeds, so a partial failure never desynchronises `t.cur`
+         * from `t.dev`. */
+        WtabBatch own;
+        WtabBatch& b = wtab_gather_ ? wtab_acc_ : own;
+        const size_t slot = (size_t)(&t - wtabs_.data());
         auto one = [&](int64_t e) -> int {
             void* p = nullptr;
             RAD_TRY(resolve(e, &p));
             ++walked;
+            for (uint32_t i = 0; i < b.patch.n; ++i)
+                if (b.slot[i] == slot && b.ent[i] == e) { b.patch.val[i] = p; return RAD_OK; }
             if (t.cur[(size_t)e] == p) return RAD_OK;
-            t.cur[(size_t)e] = p;
-            pt.dst[pt.n] = static_cast<void**>(t.dev) + e;
-            pt.val[pt.n] = p;
-            if (++pt.n == (uint32_t)kWtabPatch) {
-                RAD_TRY(wtab_patch(pt, cur_stream()));
-                ++n_wtab_patches_;
-                pt.n = 0;
+            const uint32_t k = b.patch.n;
+            b.patch.dst[k] = static_cast<void**>(t.dev) + e;
+            b.patch.val[k] = p;
+            b.slot[k] = slot;
+            b.ent[k] = e;
+            if (++b.patch.n == (uint32_t)kWtabPatch) {
+                const int rc = wtab_dispatch(b);
+                if (rc < 0)
+                    return abort_step_msg(h, rc,
+                                          fmt("operand %d: the weight table could not be patched",
+                                              operand));
             }
             return RAD_OK;
         };
@@ -437,8 +446,7 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
             for (int32_t e : t.pend) RAD_TRY(one(e));
         }
         if (!wtab_gather_) {
-            if (pt.n > 0) ++n_wtab_patches_;
-            const int rc = wtab_patch(pt, cur_stream());
+            const int rc = wtab_dispatch(b);
             if (rc < 0)
                 return abort_step_msg(h, rc,
                                       fmt("operand %d: the weight table could not be patched",
@@ -455,13 +463,21 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     return RAD_OK;
 }
 
+int Ctx::wtab_dispatch(WtabBatch& b) {
+    if (b.patch.n == 0) return RAD_OK;
+    const int rc = wtab_patch(b.patch, cur_stream());
+    if (rc == RAD_OK) {
+        ++n_wtab_patches_;
+        b.commit(wtabs_);
+    } else {
+        b.rollback(wtabs_);
+    }
+    return rc;
+}
+
 /* Dispatches what the op's tables gathered (ctx.h, wtab_acc_) on the current stream. */
 int Ctx::wtab_flush() {
-    if (wtab_acc_.n == 0) return RAD_OK;
-    ++n_wtab_patches_;
-    const int rc = wtab_patch(wtab_acc_, cur_stream());
-    wtab_acc_.n = 0;
-    return rc;
+    return wtab_dispatch(wtab_acc_);
 }
 
 /* Queues the residency table's changes against every table holding each weight. A weight also
@@ -1189,7 +1205,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     if (hold) {
         const int hs = rad_link_hold(cur_stream(), 1);
         if (hs < 0) return abort_step(h, b, dom, ip, n, hs);
-        if (ip.gate_p) {
+        if (hs == RAD_OK && ip.gate_p) {
             gate_args = ip.args;
             gate_args.p = ip.gate_p;
             gate_args.n_p = ip.gate_n_p;

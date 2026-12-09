@@ -18,7 +18,7 @@
 #include "gen/audio.h"
 #include "gen/gen.h"
 #include "mm/processor.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/http.h"
 #include "server/json_partial.h"
 #include "server/oai.h"

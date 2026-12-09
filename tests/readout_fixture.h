@@ -6,8 +6,8 @@
 #pragma once
 
 #include "rad_test.h"
-#include "server/readout.h"
-#include "server/readout_template.h"
+#include "server/adapters/readout.h"
+#include "server/adapters/readout_template.h"
 #include "text/tokenizer.h"
 
 #include "util/json.h"

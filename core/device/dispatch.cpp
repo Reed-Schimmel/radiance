@@ -348,6 +348,30 @@ void VMem::rekey(VMem* from, VMem* to) {
     if (to) g_vmem_owner[to] = owner;
 }
 
+void VMem::move_from(VMem& o) noexcept {
+    std::lock_guard<std::mutex> lk(g_page_mu);
+    base_ = o.base_;
+    size_ = o.size_;
+    committed_ = o.committed_;
+    ext_ = std::move(o.ext_);
+    device_ = o.device_;
+    copy_ = std::move(o.copy_);
+    parked_ = std::move(o.parked_);
+    discarded_ = o.discarded_;
+    auto it = g_vmem_owner.find(&o);
+    if (it != g_vmem_owner.end()) {
+        const int owner = it->second;
+        g_vmem_owner.erase(it);
+        g_vmem_owner[this] = owner;
+    }
+    o.base_ = nullptr;
+    o.size_ = o.committed_ = 0;
+    o.ext_.clear();
+    o.copy_ = HostCopy{};
+    o.parked_.clear();
+    o.discarded_ = false;
+}
+
 void VMem::release() {
     owner_add(vmem_owner_of(this), device_, -committed_);
     rekey(this, nullptr);
@@ -518,6 +542,7 @@ void VMem::add_extent(int64_t off, int64_t bytes) {
     owner_add(vmem_owner_of(this), device_, bytes);
     committed_ += bytes;
     g_vmem_committed.fetch_add(bytes, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_page_mu);
     /* Insert in order, then merge touching neighbours, so is_committed() stays a short scan
      * although pools grow one granule at a time. */
     size_t i = 0;
@@ -551,11 +576,17 @@ int64_t VMem::page_out(RadStream s, bool discard) {
     if (const int rc = copy_.alloc(total); rc < 0) return rc;
     int64_t at = 0;
     for (const auto& e : ext_) {
-        if (const int rc = rad_memcpy_async((char*)copy_.host + at, (char*)base_ + e.first, e.second, s); rc < 0)
+        if (const int rc = rad_memcpy_async((char*)copy_.host + at, (char*)base_ + e.first, e.second, s); rc < 0) {
+            if (at > 0 && rad_stream_sync(s) < 0)
+                fatal("vmem: page-out copy stream did not drain; refusing to free its host buffer");
+            copy_.release();
             return rc;
+        }
         at += e.second;
     }
-    if (const int rc = rad_stream_sync(s); rc < 0) return rc;
+    if (const int rc = rad_stream_sync(s); rc < 0)
+        fatal("vmem: page-out copy stream did not drain (%s); refusing to free its host buffer",
+              rad_strerror(rc));
     parked_ = ext_;
     for (const auto& e : parked_)
         if (const int rc = decommit(e.first, e.second); rc < 0) return rc;
@@ -609,26 +640,37 @@ int dev_settle_maps() {
 
 int VMem::page_in(RadStream s) {
     if (parked_.empty()) return RAD_OK;
+    auto rollback = [&]() {
+        const auto cur = ext_;
+        for (const auto& e : cur) (void)decommit(e.first, e.second);
+        if (!discarded_ && copy_.on_disk) copy_.drop_host();
+    };
     MapBatch maps;
     if (discarded_) {
         for (const auto& e : parked_)
-            if (const int rc = commit(e.first, e.second); rc < 0) return rc;
-        if (const int rc = maps.end(); rc < 0) return rc;
+            if (const int rc = commit(e.first, e.second); rc < 0) { rollback(); return rc; }
+        if (const int rc = maps.end(); rc < 0) { rollback(); return rc; }
         parked_.clear();
         discarded_ = false;
         return RAD_OK;
     }
     if (const int rc = copy_.load(); rc < 0) return rc;
     for (const auto& e : parked_)
-        if (const int rc = commit(e.first, e.second); rc < 0) return rc;
-    if (const int rc = maps.end(); rc < 0) return rc;
+        if (const int rc = commit(e.first, e.second); rc < 0) { rollback(); return rc; }
+    if (const int rc = maps.end(); rc < 0) { rollback(); return rc; }
     int64_t at = 0;
     for (const auto& e : parked_) {
-        if (const int rc = rad_memcpy_async((char*)base_ + e.first, (char*)copy_.host + at, e.second, s); rc < 0)
+        if (const int rc = rad_memcpy_async((char*)base_ + e.first, (char*)copy_.host + at, e.second, s); rc < 0) {
+            if (at > 0 && rad_stream_sync(s) < 0)
+                fatal("vmem: page-in copy stream did not drain; refusing to unmap active targets");
+            rollback();
             return rc;
+        }
         at += e.second;
     }
-    if (const int rc = rad_stream_sync(s); rc < 0) return rc;
+    if (const int rc = rad_stream_sync(s); rc < 0)
+        fatal("vmem: page-in copy stream did not drain (%s); refusing to unmap active targets",
+              rad_strerror(rc));
     parked_.clear();
     copy_.release();
     return RAD_OK;
@@ -746,6 +788,7 @@ void VMem::drop_extent(int64_t off, int64_t bytes) {
     owner_add(vmem_owner_of(this), device_, -bytes);
     committed_ -= bytes;
     g_vmem_committed.fetch_sub(bytes, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_page_mu);
     for (size_t i = 0; i < ext_.size(); ++i) {
         const int64_t es = ext_[i].first, ee = es + ext_[i].second;
         if (off < es || off + bytes > ee) continue;
@@ -825,12 +868,13 @@ void* rad_dev_alloc(int64_t bytes, int kind) {
 }
 void  rad_dev_free(void* p, int kind) {
     const int64_t bytes = rad::ledger_drop(p);
-    if (!(p && kind == RAD_MEM_DEVICE && rad::page_free(p))) dev()->free(p, kind);
-    /* Kernel libraries drop state they keep for addresses in the freed range (rad_plugin_freed). */
+    /* Run rad_plugin_freed hooks BEFORE returning the device VA to the allocator, so another
+     * thread cannot reuse `p` and populate fresh plugin state before our eviction hook runs. */
     if (p && bytes > 0 && kind == RAD_MEM_DEVICE) {
         std::shared_lock<std::shared_mutex> lk(rad::g_free_hooks_mu);
         for (const auto& h : rad::g_free_hooks) h.first(p, bytes);
     }
+    if (!(p && kind == RAD_MEM_DEVICE && rad::page_free(p))) dev()->free(p, kind);
 }
 void* rad_dev_host_ptr(void* p)                   { return dev()->host_ptr(p); }
 void* rad_dev_device_ptr(void* p)                 { return dev()->device_ptr(p); }

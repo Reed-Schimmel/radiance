@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_gemm_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* halo_gemm_args.h -- the skinny GEMMs' operand lists and their split law.
  *
  * The launch law (ladders, caps, `pick_sk`, a bound rule per weight grid) lives beside the kernels
@@ -41,7 +37,7 @@ static inline int gemm_caught(const char* who, const char* what) {
     static bool said = false;
     if (!said) {
         said = true;
-        std::fprintf(stderr, "[r4d] %s threw: %s\n", who, what ? what : "(null)");
+        std::fprintf(stderr, "[halo] %s threw: %s\n", who, what ? what : "(null)");
     }
     return HALO_NO(RAD_E_DEVICE);
 }

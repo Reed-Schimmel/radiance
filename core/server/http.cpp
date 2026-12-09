@@ -662,13 +662,32 @@ static bool offers_key(const std::string& protocols, const std::string& key) {
     return false;
 }
 
+static bool has_header_token(const httplib::Request& q, const char* name,
+                             const std::string& want_lower) {
+    const auto range = q.headers.equal_range(name);
+    for (auto it = range.first; it != range.second; ++it) {
+        const std::string& v = it->second;
+        size_t i = 0;
+        while (i < v.size()) {
+            size_t j = v.find(',', i);
+            if (j == std::string::npos) j = v.size();
+            size_t a = i, b = j;
+            while (a < b && (v[a] == ' ' || v[a] == '\t')) ++a;
+            while (b > a && (v[b - 1] == ' ' || v[b - 1] == '\t')) --b;
+            if (ascii_lower(v.substr(a, b - a)) == want_lower) return true;
+            i = j + 1;
+        }
+    }
+    return false;
+}
+
 /* httplib's own test for a WebSocket upgrade (RFC 6455 §4.2.1), which it applies before the
  * pre-routing handler and does not export. A request it rejects is routed as a plain GET, so the
  * pre-routing handler must not leave such a request to httplib either. */
 static bool is_socket_upgrade(const httplib::Request& q) {
-    if (q.method != "GET" || ascii_lower(q.get_header_value("Upgrade")) != "websocket")
+    if (q.method != "GET" || !has_header_token(q, "Upgrade", "websocket"))
         return false;
-    if (ascii_lower(q.get_header_value("Connection")).find("upgrade") == std::string::npos)
+    if (!has_header_token(q, "Connection", "upgrade"))
         return false;
     const std::string key = q.get_header_value("Sec-WebSocket-Key");
     if (key.size() != 24 || key[22] != '=' || key[23] != '=') return false;
@@ -729,18 +748,28 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
      * the caller the vouched chain names. Only the first is ever read for authority. The
      * attributed name arrives in a header, so it is sanitized where it is made — `peer` is
      * log-facing text by construction, and a guard must never meet it anyway. */
-    auto fill_peers = [trusted](HttpRequest& req, const httplib::Request& hreq) {
+    /* Combine all X-Forwarded-For header lines in wire order: proxies that append a separate
+     * header line rather than comma-extending an existing one must not be masked by a client-
+     * forged first line. */
+    auto xff_all = [](const httplib::Request& q) -> std::string {
+        auto [it, end] = q.headers.equal_range("X-Forwarded-For");
+        if (it == end) return {};
+        std::string out = it->second;
+        for (++it; it != end; ++it) {
+            out += ", ";
+            out += it->second;
+        }
+        return out;
+    };
+    auto fill_peers = [trusted, xff_all](HttpRequest& req, const httplib::Request& hreq) {
         req.raw_peer = hreq.remote_addr + ":" + std::to_string(hreq.remote_port);
-        req.peer = log_sanitize(attributed_client(hreq.remote_addr,
-                                                  hreq.get_header_value("X-Forwarded-For"),
-                                                  trusted))
+        req.peer = log_sanitize(attributed_client(hreq.remote_addr, xff_all(hreq), trusted))
                    + ":" + std::to_string(hreq.remote_port);
     };
     /* The same identity for refusals answered before any HttpRequest exists (the key gate, the
      * duplicated security header): one audit trail, whoever the socket belongs to. */
-    auto who = [trusted](const httplib::Request& q) {
-        return log_sanitize(attributed_client(q.remote_addr,
-                                              q.get_header_value("X-Forwarded-For"), trusted))
+    auto who = [trusted, xff_all](const httplib::Request& q) {
+        return log_sanitize(attributed_client(q.remote_addr, xff_all(q), trusted))
                + ":" + std::to_string(q.remote_port);
     };
     /* The headers a cross-origin client sends: the body type, either form of the API key, and the
@@ -894,8 +923,13 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             over = true;
             return false;
         };
+        constexpr size_t kMaxFormParts = 1024;
         const bool ok = q.is_multipart_form_data()
-            ? read([&form](const httplib::FormData& f) {
+            ? read([&form, &room](const httplib::FormData& f) {
+                       if (form.size() >= kMaxFormParts) return false;
+                       const size_t overhead =
+                           sizeof(FormPart) + f.name.size() + f.filename.size() + f.content_type.size();
+                       if (!room(overhead)) return false;
                        form.push_back(FormPart{ f.name, f.filename, f.content_type, {} });
                        return true;
                    },
@@ -958,6 +992,7 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             RAD_INFO("req refused from %s -> %d %s: %s", who(q).c_str(),
                      status, type, why.c_str());
             s.status = status;
+            if (status == 401) s.set_header("Connection", "close");
             s.set_content(error_body(q.path, status, type, why), "application/json");
             return false;
         };
@@ -969,8 +1004,13 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
                 return refuse(403, "permission_error",
                               "a page on another origin may not open this socket (--no-cors)");
         }
-        if (!api_key.empty() && !key_ok(q) &&
-            !offers_key(q.get_header_value("Sec-WebSocket-Protocol"), api_key))
+        bool proto_key_ok = false;
+        if (!api_key.empty() && !key_ok(q)) {
+            const auto range = q.headers.equal_range("Sec-WebSocket-Protocol");
+            for (auto it = range.first; it != range.second && !proto_key_ok; ++it)
+                proto_key_ok = offers_key(it->second, api_key);
+        }
+        if (!api_key.empty() && !key_ok(q) && !proto_key_ok)
             return refuse(401, "authentication_error", "invalid api key");
         return true;
     };
@@ -978,13 +1018,15 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
         const SocketHandler h = *router.socket_for(path);
         svr.WebSocket(
             path,
-            [h, fill_peers](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
+            [h, fill_peers, api_key](const httplib::Request& hreq, httplib::ws::WebSocket& ws) {
                 HttpRequest req;
                 req.method = hreq.method;
                 req.path = hreq.path;
+                req.authenticated = !api_key.empty();
                 fill_peers(req, hreq);
                 for (auto& hd : hreq.headers) req.headers[hd.first] = hd.second;
                 for (auto& p : hreq.params) req.query[p.first] = p.second;
+                req.closed = [&hreq] { return hreq.is_connection_closed(); };
                 HttplibConn conn(ws);
                 try {
                     h(req, conn);
@@ -1039,6 +1081,16 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
             return httplib::Server::HandlerResponse::Handled;
         }
         if (!gate(q, s)) return httplib::Server::HandlerResponse::Handled;
+        /* POST /ping is auth-exempt and ignores any body: answer directly here (closing the
+         * socket if an unauthenticated client sent a framed body) so it never buffers up to
+         * max_body_bytes or consumes the global inflight body budget. */
+        if (q.method == "POST" && q.path == "/ping") {
+            if (q.has_header("Transfer-Encoding") ||
+                (q.has_header("Content-Length") && q.get_header_value("Content-Length") != "0"))
+                s.set_header("Connection", "close");
+            bridge(q, std::string(), s);
+            return httplib::Server::HandlerResponse::Handled;
+        }
         if (q.method != "GET" && q.method != "HEAD" && router.allows(q.method, q.path))
             return httplib::Server::HandlerResponse::Unhandled;
         bridge(q, std::string(), s);

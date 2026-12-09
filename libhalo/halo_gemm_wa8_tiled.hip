@@ -106,8 +106,8 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wa8_tiled_kernel(
 #pragma unroll
         for (int x = 0; x < WPT4; x++) {
           const int t = tid + x * NT_, tl = t / 32, off4 = t % 32;
-          rw4[x] = *(const u4v_t*)(Wq + (unsigned)(((n0 / 16 + tl) * kpb + kk / KPB) *
-                                                   128 + off4 * 4));
+          rw4[x] = *(const u4v_t*)(Wq + (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB)) *
+                                         128 + (size_t)off4 * 4));
         }
       }
     } else {
@@ -117,7 +117,8 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wa8_tiled_kernel(
         if (WPAD && t >= WWP) continue;
         const int tl = t / BK, rem = t % BK, kh = rem / 32, ln = rem % 32;
         rwu[x] = *((const u4v_t*)Wq +
-                   (size_t)(((n0 / 16 + tl) * kpb + kk / KPB + kh) * 32 + ln));
+                   (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB) + (size_t)kh) * 32 +
+                    (size_t)ln));
       }
     }
 #pragma unroll
@@ -125,13 +126,13 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wa8_tiled_kernel(
       const int t = tid + x * NT_, r = t / (BK / 4), c = t % (BK / 4);
       if (APAD && t >= AW) continue;
       const int mm = m0 + r < M ? m0 + r : M - 1;
-      ra[x] = *(const unsigned*)(A + (unsigned)(mm * K + kk + c * 4));
+      ra[x] = *(const unsigned*)(A + (size_t)mm * (size_t)K + (size_t)kk + (size_t)c * 4);
     }
     if constexpr (Bits == 4 && !W128) {
 #pragma unroll
       for (int x = 0; x < WPT; x++) {
         const int t = tid + x * NT_, tl = t / 128, off = t % 128;
-        rw[x] = Wq[(unsigned)(((n0 / 16 + tl) * kpb + kk / KPB) * 128 + off)];
+        rw[x] = Wq[((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / KPB)) * 128 + (size_t)off];
       }
     }
   };
@@ -177,8 +178,9 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wa8_tiled_kernel(
       if ((k0 % GRP) == 0) {
 #pragma unroll
         for (int j = 0; j < TN; j++) {
-          const unsigned idx =
-              (unsigned)(((n0 / 16 + wn * TN + j) * nsz + (k0 / GRP)) * 16 + (lane & 15));
+          const size_t idx =
+              ((size_t)(n0 / 16 + wn * TN + j) * (size_t)nsz + (size_t)(k0 / GRP)) * 16 +
+              (size_t)(lane & 15);
           if constexpr (Bits == 4) scv[j] = Ws[idx];
           else                     scv[j] = (unsigned)((const unsigned short*)Ws)[idx];
         }
@@ -304,7 +306,7 @@ void halo_tiled_launch(long a, long ascale, long wq, long ws, long asum, long c,
                        int N, long stream) {
   constexpr int BM = WM * TM * 16, BN = WN * TN * 16;
   if (N % BN)
-    throw std::runtime_error("r4d gemm_wa8_tiled: N is not a multiple of this variant's block");
+    throw std::runtime_error("halo gemm_wa8_tiled: N is not a multiple of this variant's block");
   dim3 grid(N / BN, (M + BM - 1) / BM), block(WM * WN * 32);
   if (CANPART && M % BM)
     hipLaunchKernelGGL((halo_gemm_wa8_tiled_kernel<Bits, WM, WN, TM, TN, ASYM, UNR, CANPART>),
@@ -324,9 +326,9 @@ void halo_gemm_wa8_tiled_impl(long a, long ascale, long wq, long ws, long asum, 
   constexpr int GRP  = Bits == 4 ? HALO_GEMM_W4A8_GROUP : HALO_GEMM_W8A8_GROUP;
   constexpr int BK   = Bits == 4 ? 64 : 32;
   constexpr int UNRG = GRP / BK;
-  if (N % 256) throw std::runtime_error("r4d gemm_wa8_tiled: N must be a multiple of 256");
-  if (K % GRP) throw std::runtime_error("r4d gemm_wa8_tiled: K must be a multiple of the scale group");
-  if (M < 1)   throw std::runtime_error("r4d gemm_wa8_tiled: M must be positive");
+  if (N % 256) throw std::runtime_error("halo gemm_wa8_tiled: N must be a multiple of 256");
+  if (K % GRP) throw std::runtime_error("halo gemm_wa8_tiled: K must be a multiple of the scale group");
+  if (M < 1)   throw std::runtime_error("halo gemm_wa8_tiled: M must be positive");
 #define HALO_TL(...) halo_tiled_launch<Bits, __VA_ARGS__>(a, ascale, wq, ws, asum, c, M, K, N, stream)
   if constexpr (Bits == 4) {
     if (asym) {
@@ -366,7 +368,7 @@ void halo_gemm_w4a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
 
 void halo_gemm_w4a8_asym_tiled(long a, long ascale, long wq, long ws, long asum, long c, int M,
                                int K, int N, long stream, int variant) {
-  if (!asum) throw std::runtime_error("r4d gemm_w4a8_asym_tiled: asum is required");
+  if (!asum) throw std::runtime_error("halo gemm_w4a8_asym_tiled: asum is required");
   halo_gemm_wa8_tiled_impl<4>(a, ascale, wq, ws, asum, c, M, K, N, stream, variant, true);
 }
 

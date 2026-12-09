@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_plugin.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* halo_plugin.h -- what libhalo's translation units share.
  *
  * The row table (halo_rows.cpp) and the weight layouts (halo_layout.cpp) are pure host C++ and
@@ -372,7 +368,6 @@ int     halo_rad_mla_attn_paged(const RadArgs*, RadStream);
 int64_t halo_rad_mla_attn_paged_scratch(const RadArgs*);
 int     halo_rad_mla_attn_rows_fp8kv(const RadArgs*, RadStream);
 /* attn_dense_h64_f32: the audio encoder's f32 causal attention (halo_attn_dense_f32.hip). */
-int     halo_rad_attn_dense_h64_f32(const RadArgs*, RadStream);
 /* Unlimited-OCR's SAM tower: windowed tiles with decomposed relative position
  * (halo_sam_attn_bf16.hip). */
 int     halo_rad_sam_attn              (const RadArgs*, RadStream);

@@ -12,11 +12,9 @@
 namespace rad {
 
 namespace {
-int64_t ceil_div(int64_t a, int64_t b) { return b > 0 ? (a + b - 1) / b : 0; }
-
 /* Each array starts 8-byte aligned: `ctl`'s counters are read as u64 pairs, and an odd block
  * count or ring depth would misalign the next array. The pool base is RAD_ALIGN_UNIT aligned. */
-int64_t align8(int64_t n) { return (n + 7) & ~(int64_t)7; }
+int64_t align8(int64_t n) { return align_up(n, 8); }
 
 /* The maps' one layout, shared by alloc(), init() and kvstream_map_bytes(). */
 struct MapLayout {

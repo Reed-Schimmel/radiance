@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -112,8 +113,20 @@ protected:
         }
         j->id = next_id_++;
         j->req = std::move(r);
-        jobs_.push_back(std::move(j));
+        /* Waiting jobs stay in (priority desc, arrival asc), as the scheduler's waiting queue;
+         * a job never passes an admitted one. */
+        const int p = priority_of(*j->req);
+        auto at = jobs_.end();
+        while (at != jobs_.begin() && !(*std::prev(at))->admitted &&
+               priority_of(*(*std::prev(at))->req) < p)
+            --at;
+        jobs_.insert(at, std::move(j));
         return RAD_OK;
+    }
+
+    static int priority_of(const Req& r) {
+        if constexpr (requires { r.priority; }) return r.priority;
+        else return 0;
     }
 
     Job* job_locked(uint64_t id) {
@@ -181,7 +194,7 @@ protected:
     Pass                             pass_;
 
     mutable std::mutex               mu_;
-    std::deque<std::unique_ptr<Job>> jobs_;     /* arrival order */
+    std::deque<std::unique_ptr<Job>> jobs_;     /* admitted, then priority and arrival order */
     std::vector<int32_t>             free_lanes_;
     uint64_t                         next_id_ = 1;
     bool                             closed_ = false;

@@ -39,7 +39,7 @@
 #include "iface.h"
 #include "sample/grammar.h"
 #include "sample/vocab_view.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/json_partial.h"
 #include "server/oai.h"
 #include "text/chatfmt.h"

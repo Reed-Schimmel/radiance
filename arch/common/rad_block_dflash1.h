@@ -812,7 +812,7 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
 
         op_gu[j] = quant ? w_gu[j].gemm(b, qrows, 2 * g.n_ff, E, adt, {w.h.q, w.h.s}, {w.gate_up})
                          : w_gu[j].gemm(b, qrows, 2 * g.n_ff, E, adt, {w.h.x}, {w.gate_up});
-        if (quant && !i8 && !w_gu[j].f.w8h) {
+        if (quant && !i8 && !w_gu[j].f.w8h && (!cfg.act || !std::strcmp(cfg.act, "silu"))) {
             if (is_f32)
                 op_gug[j] = w_gu[j].f.mx
                     ? decl_gated_fold_mx(b, qrows, 2 * g.n_ff, E, w_gu[j].w, w_gu[j].s,

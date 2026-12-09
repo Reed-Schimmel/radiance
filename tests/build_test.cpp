@@ -2800,4 +2800,30 @@ TEST(rad_kv_group_row_elems_handles_null) {
     CHECK_EQ(rad_kv_group_row_elems(nullptr), 0LL);
 }
 
+TEST(audit27_decl_weight_rejects_overflowing_shape_and_oob_row_parts) {
+    Registry reg;
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadWeightDecl wd{};
+        wd.dtype = RAD_BF16;
+        wd.rank = 2;
+        wd.shape[0] = (int64_t)1 << 40;
+        wd.shape[1] = (int64_t)1 << 40;
+        CHECK_EQ(b.decl_weight("overflow_w", &wd), RAD_NULL_HANDLE);
+        CHECK_EQ(b.status(), (int)RAD_E_SHAPE);
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        RadWeightDecl wd{};
+        wd.dtype = RAD_BF16;
+        wd.rank = 2;
+        wd.shape[0] = 64;
+        wd.shape[1] = 64;
+        wd.shard = RAD_SHARD_ROW;
+        wd.n_row_parts = RAD_MAX_ROW_PARTS + 1;
+        CHECK_EQ(b.decl_weight("oob_parts_w", &wd), RAD_NULL_HANDLE);
+        CHECK_EQ(b.status(), (int)RAD_E_INVAL);
+    }
+}
+
 RAD_TEST_MAIN()

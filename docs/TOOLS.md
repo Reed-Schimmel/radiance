@@ -1,6 +1,6 @@
 # CLI Tools & Recipe Syntax
 
-Radiance installs **8 binaries** plus the `rad-export` helper script (and builds 2 additional test/dev tools). Run `<tool> --help` for full option lists.
+Radiance installs **8 C++ binaries** (plus optional `rad-pdf` when built with `RAD_PDFIUM_DIR`) and the `rad-export` Python helper script, and builds 2 additional test/dev tools. Run `<tool> --help` for full option lists.
 
 ## Installed Tools
 
@@ -14,9 +14,10 @@ Radiance installs **8 binaries** plus the `rad-export` helper script (and builds
 | `rad-schemas` | Print and diff op schemas declared by kernel `.so` plugins |
 | `rad-tokcheck` | Validate Radiance's tokenizer against `tokref` and Hugging Face token IDs |
 | `rad-yaml` | Convert pre-2.0 `radiance` CLI flags into a `radiance.yaml` file |
+| `rad-pdf` | *(Optional, when `RAD_PDFIUM_DIR` is set)* Render PDF document parts to images for VLM ingestion |
 | `rad-export` | Python helper script to export a finetuned checkpoint to `.rad` using a stock recipe |
 
-*(Build/test-only tools, not installed: `rad-gbnf-check` for GBNF grammar mask differential checks, `rad-chatparse` for reply/tool parser checks.)*
+*(Build/test-only C++ tools, not installed: `rad-gbnf-check` for GBNF grammar mask differential checks, `rad-chatparse` for reply/tool parser checks. Offline Python utilities in `tools/`: `dashboard_embed.py`, `gen_grapheme_ucd.py`, `gg_mr_forms.py`, `gptoss_prep.py`, `pad_tp.py`, `pad_verify.py`, `vhead.py`.)*
 
 ---
 

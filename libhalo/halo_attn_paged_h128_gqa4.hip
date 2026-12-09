@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h128_gqa4.hip by the libhalo rename transform (2026-10-27),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo attention dispatch for the DFlash2 drafter: head_dim 128, 4 queries per KV head, paged
 // block 16, sliding window. Instantiations of the split-KV decode body
 // (halo_attn_decode_h256_gqa6.hip) with WIN = 1, as the Gemma 4 and Gemma 3 legs do at h256/gqa2

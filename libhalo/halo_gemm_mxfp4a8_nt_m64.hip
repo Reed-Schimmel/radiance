@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_mxfp4a8_nt_m64.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_mxfp4a8_nt_m64.hip - halo_gemm_mxfp4a8_nt_m64: OCP-MXFP4 weight, fp8 activation
 // skinny GEMM for M up to 64, gfx1151. C[M,N] = A[M,K] @ dequant(Wq)[N,K]^T, A quantised per
 // row (or per (row, 128)) to e4m3, W an e2m1 element per nibble with one E8M0 exponent per
@@ -269,17 +267,17 @@ static void gemm_mxfp4a8_m64_impl(long a, long ascale, long wq, long ws, long wr
                                   int as_group, int as_rs, long stream, int lda, int ldws,
                                   int ldc, long adq = 0) {
   if (M < 1 || M > HALO_GEMM_MXFP4_MAX_M)
-    throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: M must be 1..64");
-  if (N % 16) throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: N must be a multiple of 16");
+    throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: M must be 1..64");
+  if (N % 16) throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: N must be a multiple of 16");
   if (K % (SK * HALO_GEMM_MXFP4_GROUP))
-    throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: K must be divisible by SK*32");
+    throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: K must be divisible by SK*32");
   if (WV * SK * WAVE32 > HALO_MX_BOUNDS(MB, NPW))
-    throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: WV*SK*32 exceeds this tile's launch bound");
-  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: MB must be 1..4");
+    throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: WV*SK*32 exceeds this tile's launch bound");
+  if (MB < 1 || MB > 4) throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: MB must be 1..4");
   if (NPW != 1 && NPW != 2 && NPW != 4 && NPW != 8)
-    throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: NPW must be 1, 2, 4 or 8");
+    throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: NPW must be 1, 2, 4 or 8");
   if (as_group != 0 && as_group != 128)
-    throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: the activation scale is per row or per 128 of K");
+    throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: the activation scale is per row or per 128 of K");
   if (!lda) lda = K;
   if (!ldws) ldws = N;
   if (!ldc) ldc = N;
@@ -288,7 +286,7 @@ static void gemm_mxfp4a8_m64_impl(long a, long ascale, long wq, long ws, long wr
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
   size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
-  if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_mxfp4a8_nt_m: WV*NPW*SK too large");
+  if (smem > 64 * 1024) throw std::runtime_error("halo gemm_mxfp4a8_nt_m: WV*NPW*SK too large");
   auto Ap = (const unsigned char*)a;
   auto Sp = (const float*)ascale;
   auto Wp = (const unsigned char*)wq;
@@ -317,13 +315,13 @@ static void gemm_mxfp4a8_m64_impl(long a, long ascale, long wq, long ws, long wr
     case 2: MX_LAUNCH(2, NPv); break; \
     case 3: MX_LAUNCH(3, NPv); break; \
     case 4: MX_LAUNCH(4, NPv); break; \
-    default: throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: MB unsupported"); }
+    default: throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: MB unsupported"); }
   switch (NPW) {
     case 1: MX_LAUNCH_MB(1); break;
     case 2: MX_LAUNCH_MB(2); break;
     case 4: MX_LAUNCH_MB(4); break;
     case 8: MX_LAUNCH_MB(8); break;
-    default: throw std::runtime_error("r4d gemm_mxfp4a8_nt_m64: NPW must be 1, 2, 4 or 8");
+    default: throw std::runtime_error("halo gemm_mxfp4a8_nt_m64: NPW must be 1, 2, 4 or 8");
   }
 #undef MX_LAUNCH_MB
 #undef MX_LAUNCH

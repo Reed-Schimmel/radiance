@@ -623,6 +623,9 @@ public:
      * issued: what the kept-free turnover follows under MoverConfig::turnover_adaptive, as a
      * running mean over about kTurnMean steps. */
     void swap_demand(int64_t proposed);
+    /* Re-invalidate every range written by async mover copies since the last quiet drain, so a
+     * concurrent dev_page_promote() that snapshotted gen mid-copy sees the post-drain write. */
+    void flush_invalidations();
     /* The turnover slots kept free now, summed over the slab classes: turnover_slots(), or under
      * MoverConfig::turnover_adaptive what the demand asks for. */
     int64_t turnover_now() const {
@@ -872,6 +875,8 @@ private:
      * backend without a DMA queue as one list with each move's event recorded after it. */
     std::vector<RadCopySeg> move_segs_;
     std::vector<int32_t>    move_recs_;
+    std::vector<std::pair<const void*, int64_t>> pending_inv_;
+    void note_write(const void* dst, int64_t bytes);
     void queue_move_copy(void* dst, const void* src, int64_t bytes, int rec);
     int  flush_moves();
     std::vector<ClassPools> pools_;

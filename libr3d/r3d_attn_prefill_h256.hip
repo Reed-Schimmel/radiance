@@ -1,8 +1,8 @@
 /* r3d_attn_prefill_h256.hip -- paged causal prefill attention at head_dim 256, paged block 16, bf16 query, over the
  * int8 KV cache (2 * head_dim + 4 bytes a token), at 6 and at 8 queries per KV head.
  *
- * Copied from libhalo/r3dh_attn_prefill_h256_gqa6.hip (the body, lines 79-985) and the int8 prefill entries of
- * libhalo/r3dh_attn_paged_h256_gqa6.hip and libhalo/r3dh_attn_paged_gqa8.hip, verbatim but for the r3dh_ -> r3dh_ rename
+ * Copied from libhalo/halo_attn_prefill_h256_gqa6.hip (the body, lines 79-985) and the int8 prefill entries of
+ * libhalo/halo_attn_paged_h256_gqa6.hip and libhalo/halo_attn_paged_gqa8.hip, verbatim but for the r3dh_ -> r3dh_ rename
  * and the dropped check_dims_once guards. Do not include r3d_common.h, r3d_args.h or r3d_fwht.h here: they clash with r3dh_common.h.
  */
 #include <hip/hip_runtime.h>
@@ -992,7 +992,7 @@ static int r3dh_prefill_launch(const HaloArgs* a, hipStream_t s) {
     return 0;
 }
 
-/* ---- gqa 6: libhalo/r3dh_attn_paged_h256_gqa6.hip geometry, launch, i8 scratch and entries ---- */
+/* ---- gqa 6: libhalo/halo_attn_paged_h256_gqa6.hip geometry, launch, i8 scratch and entries ---- */
 #define A_HEAD_DIM   256
 #define A_GQA          6
 #define A_BLOCK_SIZE  16
@@ -1078,7 +1078,7 @@ extern "C" int r3d_rad_attn_prefill_h256_bf16(const RadArgs* a, RadStream s) {
     return prefill_launch<1>(&r, (hipStream_t)s);
 }
 
-/* ---- gqa 8: libhalo/r3dh_attn_paged_gqa8.hip geometry, launch and the i8 prefill pair ---- */
+/* ---- gqa 8: libhalo/halo_attn_paged_gqa8.hip geometry, launch and the i8 prefill pair ---- */
 #ifndef R3DH_ATTN_GQA
 #define R3DH_ATTN_GQA  8
 #define R3DH_ATTN_H128 1      /* this ratio also serves head_dim 128 -- MiniCPM5-2B is 16 over 2 */

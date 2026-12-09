@@ -234,6 +234,9 @@ public:
     void meta_i(std::string_view k, int64_t v);
     void meta_f(std::string_view k, double v);
     void meta_s(std::string_view k, std::string_view v);
+    /* Sets an int key that meta_i() already added. It changes no table's size, so it is allowed
+     * after seal(); returns RAD_E_INVAL when the key was never added. */
+    int  meta_set_i(std::string_view k, int64_t v);
 
     struct Weight {
         std::string name;                /* the logical weight's name */
@@ -272,6 +275,8 @@ public:
 
     /* `bytes` of plane `k` of weight `idx`, at byte `off` within the plane. */
     int write_plane(int64_t idx, int k, int64_t off, const void* data, int64_t bytes);
+    /* Flush dirty output plane data to disk (used before committing a resume journal record). */
+    int sync();
     int64_t plane_bytes(int64_t idx, int k) const;
 
     /* Intern into the .rad's single string blob. Public for core/text's vocab writer (via
@@ -298,6 +303,7 @@ public:
 
     int64_t data_bytes() const { return blob_bytes_; }
     int64_t weight_count() const { return (int64_t)dir_.size(); }
+    uint64_t data_offset() const { return sealed_ ? hdr_.data_off : 0; }
 
 private:
     rad_stroff intern(std::string_view s);

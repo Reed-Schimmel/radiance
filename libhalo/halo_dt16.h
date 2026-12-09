@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_dt16.h by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_dt16.h -- 16-bit operand traits for the attention kernels, gfx1151.
 //
 // This is the gfx11 counterpart of libr4d's DT16 layer, and the difference is the

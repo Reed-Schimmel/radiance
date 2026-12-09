@@ -53,21 +53,12 @@ Two properties of the part shape everything here and are not restated per kernel
 - ~256 GB/s of LPDDR5X shared with the CPU, 40 CUs, wave32. Decode is a pure weight stream at
   a quarter of the R9700's bandwidth; launch geometry that fills 64 CUs idles here.
 
-## Porting state
-
-Kernel units land family by family in `HALO_UNITS` (`CMakeLists.txt`). Until a unit lands, its
-rows resolve to generated stubs in `halo_stubs.cpp` that return `RAD_E_UNSUPPORTED`, so the
-library loads, selection works, and the gap is reported by name at first use. The stub count is
-the parity scoreboard; done means zero. Chained launch forms (`halo_chain.h`) follow the plain
-forms per family; `rad_kernel_chain` names a row only once all of its kernels have one.
-
 ## Adding a kernel
 
 As in libr4d: write the `.hip` named for its entry point and geometry, declare it in `halo.h`,
-add or adjust the `RadKernelInfo` row in `halo_rows.cpp`, and add a case to `halo_selftest.cpp`.
-`HALO_UNITS` and the stubs are generated: run `python3 libhalo/gen_stubs.py` after adding the
-file instead of editing either by hand (`libhalo/PORTING.md`). Stubs are weak, so there is no
-stub line to delete when a unit lands. Check numerics with `halo_selftest <path to libhalo.so>
---case <row>` and `rad-kbench --kernels libhalo,libref`; check speed on the card, in the same
-run, against the shape's roofline. `libhalo/PORTING.md` is the porting guide: the rename
-transform, the gfx1151 fragment rules, the wrapper-file pattern and the gotchas already paid for.
+add the unit to `HALO_UNITS` in `CMakeLists.txt`, add or adjust the `RadKernelInfo` row in
+`halo_rows.cpp`, and add a case to `libr4d/r4d_selftest.cpp` (built as `halo_selftest` with
+`-DRAD_SELFTEST_HALO=1`). Chained launch forms (`halo_chain.h`) are listed in `rad_kernel_chain`
+once all of a row's kernels support chaining. Check numerics with
+`halo_selftest <path to libhalo.so> --case <row>` and `rad-kbench --kernels libhalo,libref`;
+check speed on the card against the shape's roofline.

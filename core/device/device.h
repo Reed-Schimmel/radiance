@@ -114,9 +114,12 @@ extern "C" int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned fla
 /* Holds the card's link for the work `s` issues between two calls. `on` = 1 where step-critical
  * link traffic (a collective) starts, 0 where it ends, or 2 where the work in between released the
  * hold itself (rad_link_gate). RAD_COPY_YIELD lists for that card pause between pieces while held.
- * A card's holds alternate on/off in issue order across all its streams; they never nest or
- * overlap. Between the two calls the holding stream must not wait on anything behind a yielding
- * list, or the list and the hold deadlock. A backend without a DMA engine holds nothing.
+ * A stream's holds alternate on/off in issue order; they never nest. When a card is shared across
+ * multiple engines or another stream already holds the card's gate, `on = 1` returns a positive
+ * value (non-error, > 0) meaning the gate was not acquired by this stream and the launch must not
+ * be passed `rad_link_gate`. Between the two calls the holding stream must not wait on anything
+ * behind a yielding list, or the list and the hold deadlock. A backend without a DMA engine holds
+ * nothing.
  *
  * Why: collective peer bytes and stager copies share the inbound link, and the DMA engine takes
  * its share at full rate. A 4 MB all-reduce message takes 165 us alone and 301 us beside a layer's
@@ -586,35 +589,13 @@ public:
     VMem(const VMem&) = delete;
     VMem& operator=(const VMem&) = delete;
     /* Movable, since owners live in vectors. The source is left empty so its destructor does not
-     * unmap the range the destination now owns. */
-    VMem(VMem&& o) noexcept
-        : base_(o.base_), size_(o.size_), committed_(o.committed_), ext_(std::move(o.ext_)),
-          device_(o.device_), copy_(std::move(o.copy_)), parked_(std::move(o.parked_)),
-          discarded_(o.discarded_) {
-        rekey(&o, this);
-        o.base_ = nullptr;
-        o.size_ = o.committed_ = 0;
-        o.ext_.clear();
-        o.copy_ = HostCopy{};
-        o.parked_.clear();
-    }
+     * unmap the range the destination now owns. Moves under g_page_mu so dev_fault_where() never
+     * observes a moved-from or partially moved ext_ vector. */
+    VMem(VMem&& o) noexcept { move_from(o); }
     VMem& operator=(VMem&& o) noexcept {
         if (this != &o) {
             release();
-            base_ = o.base_;
-            size_ = o.size_;
-            committed_ = o.committed_;
-            ext_ = std::move(o.ext_);
-            device_ = o.device_;
-            copy_ = std::move(o.copy_);
-            parked_ = std::move(o.parked_);
-            discarded_ = o.discarded_;
-            rekey(&o, this);
-            o.base_ = nullptr;
-            o.size_ = o.committed_ = 0;
-            o.ext_.clear();
-            o.copy_ = HostCopy{};
-            o.parked_.clear();
+            move_from(o);
         }
         return *this;
     }
@@ -674,6 +655,7 @@ private:
     /* The owner registry follows the object when it moves (reserve() files it under the thread's
      * engine owner). */
     static void rekey(VMem* from, VMem* to);
+    void move_from(VMem& o) noexcept;
     void*   base_ = nullptr;
     int64_t size_ = 0;
     int64_t committed_ = 0;

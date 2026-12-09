@@ -309,7 +309,7 @@ public:
     /* Release only the final snapshot pin (when an export aborts before begin_export_locked). */
     void finish_export_snap(uint64_t id, uint32_t gen, bool fenced = true);
     void finish_export(uint64_t id, uint32_t gen, int status, bool fenced = true,
-                       bool is_final = true);
+                       bool is_final = true, bool copy_owned = true);
     /* Requests waiting in that state, for the idle loop: it keeps turning while there are any. */
     int  exporting() const { return n_exporting_.load(std::memory_order_acquire); }
     int  exports_pending() const { return n_export_due_.load(std::memory_order_acquire); }
@@ -404,12 +404,18 @@ public:
     /* ---------------------------------------------------------- media the encoder owes
      * A request carrying media is admitted only once every item is encoded; until then it keeps
      * its queue position and later requests are admitted around it. The engine takes the items
-     * (take_encodes) and encodes them between steps, which keeps the encoder off the step path. */
+     * (take_encodes) and runs at most one pass per step-loop iteration between steps, returning
+     * unfinished items (requeue_encodes) and yielding to decoding sequences under
+     * --prefill-interleave (encode_due). */
     bool     encodes_pending() const;
+    bool     encode_due() const;
+    bool     has_running() const;
     void     take_encodes(std::vector<std::shared_ptr<mm::Item>>* out);
-    /* The end of the run take_encodes began: its items and patches are added to the counters
-     * with the time since it began (SchedMetrics::encode_items). */
-    void     encodes_done(int64_t items, int64_t patches);
+    void     requeue_encodes(std::vector<std::shared_ptr<mm::Item>>* items);
+    /* The end of the pass take_encodes began: its finished items and encoded patches are added
+     * to the counters with the time since it began (SchedMetrics::encode_items), and decode
+     * interleave is armed when sequences are actively decoding. */
+    void     encodes_done(int64_t items, int64_t patches, double wall_s = -1.0);
     /* An encoder pass over whole segments; see BatchBuilder::build_encoder. */
     const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step,
                                   const RadEncoderDecl& enc) {
@@ -685,6 +691,7 @@ public:
      * Visible for tests, as is note_step_cost, which feeds auto a step's wall time as
      * step_finished does: `chunk` for a step that carried a prefill chunk, else a decode step. */
     int64_t interleave_steps() const;
+    int64_t interleave_steps_for(double chunk_s) const;
     void    note_step_cost(bool chunk, double seconds);
 
 private:
@@ -1047,6 +1054,7 @@ private:
     static constexpr double  kInterleaveEma = 0.25;
     static constexpr int64_t kInterleaveAutoMax = 64;
     double  ema_chunk_s_ = 0.0, ema_decode_s_ = 0.0;
+    bool    has_decoding_locked() const;
     void    step_cost_locked(bool chunk, double seconds);
     /* --mixed-step-target-ms: learned mixed-step cap and whether this planning pass has a decoder
      * whose output latency the cap protects. */

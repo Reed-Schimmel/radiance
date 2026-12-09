@@ -121,6 +121,9 @@ public:
     /* Sleeps until there is something to read, the request is terminal, or `timeout_ms` elapses.
      * Returns true if there is now something to look at. */
     bool wait(int timeout_ms = RAD_SINK_POLL_MS);
+    /* Sleeps until the request is terminal (`done()`) or `timeout_ms` elapses, ignoring cancel_
+     * so callers waiting for producer teardown after request_cancel() do not busy-spin. */
+    bool wait_done(int timeout_ms = RAD_SINK_POLL_MS);
 
     bool   done() const { return finish_.load(std::memory_order_acquire) != (int)Finish::None; }
     Finish finish_reason() const { return (Finish)finish_.load(std::memory_order_acquire); }

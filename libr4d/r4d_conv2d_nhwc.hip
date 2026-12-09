@@ -178,7 +178,8 @@ __global__ __launch_bounds__(256) void conv_igemm_kernel(
             if (px >= Mpx || co >= cout) continue;
             const int oy = px / Wo, ox = px % Wo;
             uint16_t* dst = y + (size_t)oy * y_ld + (size_t)ox * cout + co;
-            if (co + 8 <= cout && (cout & 7) == 0) {
+            if (co + 8 <= cout && ((uintptr_t)dst & 15) == 0 &&
+                ((uintptr_t)(bias + co) & 15) == 0) {
                 float f[8], b[8];
                 ld8(bias + co, b);
                 #pragma unroll

@@ -142,7 +142,7 @@ int halo_rad_lora_shrink_wmma(const RadArgs* a, RadStream s);
 int64_t halo_rad_lora_shrink_wmma_scratch(const RadArgs* a);
 int halo_rad_lora_expand_tiled(const RadArgs* a, RadStream s);
 int halo_rad_lora_expand_mm(const RadArgs* a, RadStream s);
-extern "C" int r3dh_rad_attn_vit(const RadArgs* a, RadStream s);   /* r3dh_attn_vit_h72.hip */
+extern "C" int halo_rad_attn_vit(const RadArgs* a, RadStream s);   /* ../libhalo/halo_attn_vit_h72_bf16.hip */
 
 /* --- r3d_quant_fp8.hip --- */
 int r3d_rad_quant_act_fp8   (const RadArgs* a, RadStream s);
@@ -158,6 +158,7 @@ int r3d_rad_gemm_nt_f16_m16  (const RadArgs* a, RadStream s);
  * codes are read in the container's order; the layout and relayout hooks present the
  * (scale, zero) pair as the rad.planes joined operand, the rule's own form. --- */
 int r3d_rad_gemm_nt_q_w4a16_m64 (const RadArgs* a, RadStream s);
+int64_t r3d_scratch_gemm_nt_q_wa16_m64(const RadArgs* a);
 int r3d_layout_gemm_nt_q_w4a16 (const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                 const int* sel, const RadTensor* pl, int n, RadLayout* out);
 int r3d_relayout_gemm_nt_q_w4a16(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
@@ -176,11 +177,11 @@ int r3d_rad_gemm_nt_q_fp8    (const RadArgs* a, RadStream s);
 
 /* --- r3dh_gdn_kkt_solve.hip (libhalo's): the gated-delta-net chunk preamble, the gram and the
  * blocked inverse of I + the strictly lower decayed gram, one 64-chunk a workgroup. --- */
-extern "C" int r3dh_rad_gdn_kkt_solve(const RadArgs* a, RadStream s);
+extern "C" int halo_rad_gdn_kkt_solve(const RadArgs* a, RadStream s);
 
 /* --- r3dh_gdn_chunk_scan.hip (libhalo's): the gated-delta-net chunked scan, the chunk's output
  * and its closing state, the recurrent state in wave-matrix accumulators. --- */
-extern "C" int r3dh_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
+extern "C" int halo_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
 
 /* --- r3d_gdn_gated_rmsnorm_h128.hip: the gated RMS norm a gated-delta-net layer applies to its
  * own output, one wave per (token, head) row. */
@@ -194,9 +195,9 @@ extern "C" int r3dh_rad_gdn_chunk_scan(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_recurrent_update(const RadArgs* a, RadStream s);
 extern "C" int r3dh_rad_gdn_conv_recurrent_update(const RadArgs* a, RadStream s);
 
-/* --- r3dh_gemm_nt_bias.hip (libhalo's): the bf16 tiled WMMA GEMM with the bias, activation and
+/* --- ../libhalo/halo_gemm_nt_bias.hip: the bf16 tiled WMMA GEMM with the bias, activation and
  * residual epilogue, C = res + act(A @ W^T + bias), three RNE roundings in the store. --- */
-extern "C" int r3dh_rad_gemm_nt_bias(const RadArgs* a, RadStream s);
+extern "C" int halo_rad_gemm_nt_bias(const RadArgs* a, RadStream s);
 
 /* --- r3dh_rope_axial.hip (libhalo's): rope at mode axial over [C, M] component-major positions. */
 extern "C" int r3dh_rad_rope_axial(const RadArgs* a, RadStream s);
@@ -241,12 +242,12 @@ int r3d_rad_moe_gemm_i8a8(const RadArgs* a, RadStream s);
 /* --- r3dh_moe_gemm_q.hip + r3dh_moe_gemv.hip, r3dh_moe_w4_layout.cpp: libhalo's moe_gemm_w4a8i8, renamed. */
 int r3dh_rad_moe_gemm_w4a8i8(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_moe_gemm_w4a8_scratch(const RadArgs* a);
-int r3dh_rad_layout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+int halo_rad_layout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                            const int* sel, const RadTensor* pl, int n, RadLayout* out);
-int r3dh_rad_relayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+int halo_rad_relayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                              const int* sel, const RadTensor* pl, int n, void* dst,
                              int64_t dst_bytes);
-int r3dh_rad_unrelayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
+int halo_rad_unrelayout_moe_w4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                const int* sel, const void* src, int64_t src_bytes,
                                const RadTensor* pl, int n);
 
@@ -329,7 +330,7 @@ int r3d_rad_hc_enter(const RadArgs* a, RadStream s);
 int r3d_rad_hc_write(const RadArgs* a, RadStream s);
 int r3d_rad_hc_project(const RadArgs* a, RadStream s);
 /* --- r3dh_qsa_score_bf16.hip (libhalo's kernel, r3dh_ renamed): the QSA indexer's block score. */
-int r3d_rad_qsa_score(const RadArgs* a, RadStream s);
+int halo_rad_qsa_score(const RadArgs* a, RadStream s);
 
 /* --- r3d_shapes.cpp --- */
 int r3d_shape_rmsnorm         (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -345,14 +346,14 @@ int r3d_shape_mtp_enter       (const RadParam* p, int n_p, int operand, RadOpdDe
 int     r3d_rad_hc_read            (const RadArgs* a, RadStream s);
 int     r3d_rad_hc_write_read      (const RadArgs* a, RadStream s);
 int64_t r3d_rad_hc_read_scratch    (const RadArgs* a);
-int     r3d_rad_mtp_enter          (const RadArgs* a, RadStream s);
-int64_t r3d_rad_mtp_enter_scratch  (const RadArgs* a);
-int r3dh_rad_layout_hc_e4m3   (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
-int r3dh_rad_relayout_hc_e4m3 (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
-int r3dh_rad_unrelayout_hc_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
-int r3dh_rad_layout_mtp_e4m3  (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
-int r3dh_rad_relayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
-int r3dh_rad_unrelayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int     halo_rad_mtp_enter          (const RadArgs* a, RadStream s);
+int64_t halo_rad_mtp_enter_scratch  (const RadArgs* a);
+int halo_rad_layout_hc_e4m3   (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int halo_rad_relayout_hc_e4m3 (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int halo_rad_unrelayout_hc_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+int halo_rad_layout_mtp_e4m3  (const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int halo_rad_relayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int halo_rad_unrelayout_mtp_e4m3(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 int r3d_shape_layernorm       (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_add             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3d_shape_mul             (const RadParam* p, int n_p, int operand, RadOpdDesc* out);

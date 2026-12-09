@@ -157,6 +157,12 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `plugin-options` | none | Plugin settings for this model, over the server-wide ones (see [Plugin options](#plugin-options)) |
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
+| `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
+| `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |
+| `document-text-order` | `layout` | The order of a page's text: `layout` (line by line down the page, each line left to right, far-apart cells split by a tab, columns of prose one after another) or `stream` (as the page draws it). `layout` keeps a table's rows together when the page draws it a column at a time, as statements printed from web pages often do; in `stream` order a charge's amount and its card member can land lines apart |
+| `document-max-pages` / `document-max-mib` | `100` / `50` | Pages a request's files may have together, and the largest decoded file |
+| `document-page-tokens` | `1568` | Image tokens a page's picture may cost at `detail: auto` (`low` 512, `high` twice this) |
+| `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
 | `lora` / `max-loras` / `max-lora-rank` | off | Runtime PEFT LoRA adapter slots ([`docs/LORA-ROTATED.md`](LORA-ROTATED.md)) |
 | `control-vector` | off | Additive or CAST v3 geometry-preserving steering vector file(s); up to 2 stacked slots |
 | `control-vector-file` | discovery | Exact path to this model's control-vector GGUF, bypassing discovery (sidecar, model dir, `$RADIANCE_HOME/vectors`); implies `control-vector: off`, and a file that does not load refuses startup |
@@ -236,7 +242,7 @@ option reads no plugin.
 | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
 | **Tokenizer & LoRA** | `POST /tokenize`, `POST /detokenize`, `GET /get_tokenizer_info`, `GET /v1/loras`, `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`, `POST /v1/loras/validate` |
 | **Health & Metrics** | `GET /health`, `GET\|POST /ping`, `GET /load`, `GET /version`, `GET /server_info`, `GET /metrics` (Prometheus), `GET /` (`/dashboard`), `GET /stats`, `GET /graph`, `GET /sessions`, `GET /history` |
-| **Admin & Fleet** | `GET /diagnostics`, `POST /reset_prefix_cache`, `POST /admin/prefix-cache/save`, `POST /admin/max-in-flight`, `GET\|POST /admin/control-vector[s]`, `DELETE /sessions[/:label]`, `GET /admin/fleet`, `POST /admin/reload`, `POST /admin/models/:name/:action` |
+| **Admin & Fleet** | `GET /diagnostics`, `POST /reset_prefix_cache`, `POST /admin/prefix-cache/save`, `POST /admin/max-in-flight`, `GET\|POST /admin/control-vector[s]`, `DELETE /sessions[/:label]`, `GET /admin/fleet`, `POST /admin/reload`, `POST /admin/reload/check`, `POST /admin/models/:name/:action` |
 
 *(Chat, embeddings, images, models, rerank, audio and responses routes are also available without the `/v1` prefix.)*
 
@@ -278,6 +284,15 @@ request's total output allowance cannot also hold the reasoning close and an ans
   {"type": "text", "text": "Describe this image."}
 ]}
 ```
+
+**Files** (with `documents: true`): a PDF or a text file, inline as base64 or a `data:` URL, in OpenAI's `file` part, the Responses API's `input_file` or Anthropic's `document` block (`base64`, `text` and `content` sources; `file_id`, URLs and citations are refused):
+```json
+{"role": "user", "content": [
+  {"type": "file", "file": {"filename": "report.pdf", "file_data": "data:application/pdf;base64,..."}},
+  {"type": "text", "text": "Summarise the second section."}
+]}
+```
+Each page becomes a header (`--- report.pdf, page 3 of 12 ---`), a picture of the page for a model that takes images, and the page's text, as the hosted APIs give a PDF to their models. The picture is drawn to a token budget (`document-page-tokens`; a part's `detail: "low"|"high"` changes it), not at a resolution. The PDF is read by `rad-pdf` (pdfium) in a process of its own with memory, CPU and time limits, so a broken or hostile file fails its own request only. Pages render deterministically and the prefix cache keys a picture by its pixels, so a conversation that sends the same file every turn reuses its prefix; the read itself is cached by content (`document-cache-mib`). A text file (by its type or name, valid UTF-8) becomes one text part under its name. Scanned pages have no text layer: the picture carries them. Fonts a PDF does not embed are drawn with pdfium's built-in fallbacks, so a CJK document without embedded fonts may draw poorly while its text still reads.
 
 **Image generation:**
 ```sh

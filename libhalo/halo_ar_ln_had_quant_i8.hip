@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_ar_ln_had_quant_i8.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_ar_ln_had_quant_i8.hip -- halo_ar_ln_had_quant_i8: the tensor-parallel all-reduce plus the
 // residual add, RMS norm, block Hadamard and int8 quantiser that always follow it, in one kernel.
 //

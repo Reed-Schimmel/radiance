@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_upscaler.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. conv3d_ndhwc is the one body whose staged tile
- * was k-relabelled for gfx12; its gfx1151 form drops the relabelling and packs the accumulator
- * store (see the section comment). */
 // Halo -- a video latent upscaler's ops (docs/OPS.md, "The latent upscaler"): MiniMax-H3's 3D-conv
 // latent resizer, a stack of 3x3x3 convolutions over 512-channel voxel rows with group norms,
 // depthwise temporal convolutions and one spatial resize between two resolutions, plus the patch

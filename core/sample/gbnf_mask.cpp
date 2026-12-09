@@ -53,6 +53,7 @@
  * with slow masks. Grammars from chat templates and the JSON Schema converter are not affected.
  */
 #include "gbnf_internal.h"
+#include "rad_internal.h"
 
 #include <bit>
 #include <chrono>
@@ -292,7 +293,7 @@ std::shared_ptr<const VocabIndex> vocab_index_build(const VocabView& v) {
     for (int32_t id = 0; id < x->n_tokens; ++id) {
         if (v.is_eog(id)) { x->eog.push_back(id); continue; }
         const std::string& piece = v.token_piece(id);
-        if (piece.empty() || piece[0] == 0) continue;
+        if (piece.empty() || piece.find('\0') != std::string::npos) continue;
 
         const auto dec = decode_utf8(piece, PartialUtf8{});
         x->off[(size_t)id]  = (uint32_t)x->cps.size();
@@ -300,9 +301,8 @@ std::shared_ptr<const VocabIndex> vocab_index_build(const VocabView& v) {
         x->cps.insert(x->cps.end(), dec.first.begin(), dec.first.end());
         ents.push_back({ x->off[(size_t)id], dec.second, id });
 
-        /* Leading continuation bytes and their bits. Like decode_utf8, the piece is read as a C
-         * string, so a NUL ends it: continuation bytes followed by a NUL count as a short piece. */
-        const size_t len = ::strnlen(piece.c_str(), piece.size());
+        /* Leading continuation bytes and their bits. */
+        const size_t len = piece.size();
         size_t k = 0;
         uint32_t bits = 0;
         while (k < len && ((uint8_t)piece[k] >> 6) == 2 && k < 3) {
@@ -418,11 +418,11 @@ public:
      * of `owned` when the caller passes its own vector. */
     int32_t intern_ptrs(const std::vector<const GbnfStack*>& ps, GbnfStacks* owned = nullptr) {
         if (ps.empty()) return -1;
-        uint64_t h = 1469598103934665603ull;
+        uint64_t h = kFnv1a64Basis;
         size_t   elems = 0;
         for (const GbnfStack* k : ps) {
             h ^= stack_hash(*k);
-            h *= 1099511628211ull;
+            h *= kFnv1a64Prime;
             elems += k->size() + 1;
         }
         work_->add(elems);
@@ -625,8 +625,8 @@ private:
     };
     struct IdsHashFn {
         size_t operator()(const std::vector<int32_t>& v) const {
-            uint64_t h = 1469598103934665603ull;
-            for (int32_t x : v) { h ^= (uint32_t)x; h *= 1099511628211ull; }
+            uint64_t h = kFnv1a64Basis;
+            for (int32_t x : v) { h ^= (uint32_t)x; h *= kFnv1a64Prime; }
             return (size_t)h;
         }
     };

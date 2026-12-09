@@ -171,7 +171,7 @@ refusals).
 ### 3.5 Prefill: the union, and the stage
 
 Above `qsa_exact_to = budget + ratio - 1 = 2051`, prefill is per-query sparse: every row of a chunk
-selects its own 512 blocks. One launch's union (`scripts/kv-union.sh`, Flash-Next `tp: 2`):
+selects its own 512 blocks. One launch's union (`scripts/experiments/kv-union.sh`, Flash-Next `tp: 2`):
 
 | prompt tokens | ring that held | largest union | largest misses of one call |
 |---|---|---|---|
@@ -424,12 +424,12 @@ whole context resident during prefill (the group would still carve `n_layers x c
 | a pool whose depth disagrees with its id space | `n_blocks`, `n_slots` and `depth` written together | `a_streamed_group_addresses_its_context_but_backs_only_the_resident_window` |
 | a streamed window group, or a window that does not fit | refused by name | `a_streamed_window_group_is_refused_by_name` |
 | a ring under one decode step's selection | raised at startup | `a_ring_below_one_decode_step_s_selection_is_raised_to_the_ceiling` |
-| a covering ring paying for streaming | `streams()` false, null `RadKVStream` | `a_ring_that_covers_the_context_streams_nothing_and_the_engine_pays_nothing`; `scripts/kv-parity.sh` |
+| a covering ring paying for streaming | `streams()` false, null `RadKVStream` | `a_ring_that_covers_the_context_streams_nothing_and_the_engine_pays_nothing`; `scripts/experiments/kv-parity.sh` |
 | a wide decode-classified pass resolving a ring it cannot fit | `kv_pass_view` takes the stage | `a_decode_pass_wider_than_a_verify_stages_instead_of_resolving_the_ring` |
 | a mirror nothing writes | the store must resolve to a kernel for the group's geometry | `a_declared_streamed_store_with_no_kernel_is_not_a_streamed_path`; `a_packed_cache_warns_that_the_layout_has_no_writer_and_serves_non_streamed`; `a_resolve_declared_for_another_group_does_not_enable_streaming` |
 | the flag honoured with no streamed path | the capability gate | `a_model_whose_architecture_declares_no_streamed_ops_ignores_the_flag`; `a_streamed_op_exists_only_for_a_capable_architecture_and_a_ring` |
-| a stage reading the previous layer's bytes | the ordering rule (§3.5.1) | `a_streamed_groups_layers_may_all_alias_one_pool_slot`; `scripts/kv-stage-parity-64k.sh` |
-| a stage copying less than the pass reads | the ranges of the step's own tables | `the_stage_ranges_cover_every_block_a_table_names`; `scripts/kv-stage-parity-64k.sh` |
+| a stage reading the previous layer's bytes | the ordering rule (§3.5.1) | `a_streamed_groups_layers_may_all_alias_one_pool_slot`; `scripts/experiments/kv-stage-parity-64k.sh` |
+| a stage copying less than the pass reads | the ranges of the step's own tables | `the_stage_ranges_cover_every_block_a_table_names`; `scripts/experiments/kv-stage-parity-64k.sh` |
 | a stage copying what other conversations hold | the ranges of the step's own tables | `the_stage_ranges_leave_out_blocks_no_table_of_the_step_names` |
 | a stage list's mark reused while the list still polls it, both cards stopped | the signal pool holds a mark until its list's engine is past the poll | `device_test` `a_dma_lists_mark_stays_out_of_the_pool_until_the_engine_has_read_it` |
 | maps leaving the pool short of the probe | `kvstream_maps_charged` in both paths | `a_streamed_groups_maps_are_charged_before_the_pool_is_sized` |
@@ -456,7 +456,7 @@ its reader.
 
 `r4d_selftest --case kv_store_streamed_i8`, `_fp8` and `_bf16` put the mirror in
 mapped pinned memory, run the kernel and compare the bytes the host reads after the sync with
-libref's; `scripts/kv-stage-parity-64k.sh` exercises the same write in the served path.
+libref's; `scripts/experiments/kv-stage-parity-64k.sh` exercises the same write in the served path.
 
 ### 6.3 Rank coverage
 

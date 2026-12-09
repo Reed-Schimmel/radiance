@@ -383,7 +383,7 @@ struct Decl {
      * scale or two, a codebook, a zero point), and only a kernel's layout can join planes into one
      * operand; with no op to name that kernel, each plane is declared as its own view, at its own
      * dtype and extents, the codes under the weight's name and the others as `<stem>.<role>`
-     * (`blk.3.ffn_down_exps.7.scale` beside `.weight`, the spelling rad_block_moe_fp8.h uses).
+     * (`blk.3.ffn_down_exps.7.scale` beside `.weight`, the spelling rad_block_moe_q.h uses).
      * Every view takes the weight's movement group. The block that will serve the weight declares
      * the views its ops take; these only keep the manifest whole.
      *
@@ -736,9 +736,11 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
         RAD_ARCH_TRY(eg.declare_attn_fuse(b, lay.hc_attn, lay.attn_gain, m.tr.xn, m.tr.post, ep,
                                           calib_on));
     }
-    /* The previous layer's junction into this connection (one with an Engram in front of it
+    /* The previous layer's junction into this connection (one with an Engram in front of it,
+     * or a steered layer whose projection modifies `m.tr.h` between `j_end` and the next layer,
      * declared its tail 0 form behind the previous layer). */
-    if (l > 0 && lay.engram < 0) {
+    if (l > 0 && lay.engram < 0 && !m.layers[(size_t)l - 1].j_end &&
+        !m.layers[(size_t)l - 1].proj.steered()) {
         Layer& pv = m.layers[(size_t)l - 1];
         const Codes::Pair* jp = nullptr;
         if (E % 128 == 0) {
@@ -760,7 +762,8 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
                                s.kv_lora, a.qk_rope);
     if (!kv) return RAD_E_INVAL;
     const int64_t block = lay.sliding ? (int64_t)RAD_KV_BLOCK : s.ix_pool;
-    const bool entered_j = (l > 0 && lay.engram < 0 && (bool)m.layers[(size_t)l - 1].j_end);
+    const bool entered_j = (l > 0 && lay.engram < 0 && (bool)m.layers[(size_t)l - 1].j_end &&
+                            m.layers[(size_t)l - 1].j_end.tail);
     const bool entered_eg =
         (lay.engram >= 0 && (bool)m.engrams[(size_t)lay.engram].op_gate_ihc_attn);
     const ActQ* in_codes =
@@ -838,12 +841,18 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     RAD_ARCH_TRY(lay.ffn.declare(b, nm, s, g, l, m.tr.xn, m.tr.y, m.mw, m.dense_gu, &m.dense_ff,
                                  m.dense_out, msrc, lay.j_mid.codes_if(), &m.mw.sff));
     RAD_ARCH_TRY(lay.hc_ffn.declare_post(b, s, T, m.tr.h, m.tr.post, m.tr.y));
-    /* An Engram opens the next layer: the junction stops behind the write (tail 0). */
+    /* An Engram opens the next layer, or a control-vector projection steers this layer's residual
+     * streams before the next layer / final head reads them: the junction stops behind the write
+     * (tail 0) so `lay.proj` runs on `m.tr.h` before the consumer reads it. */
+    bool need_tail0 = m.proj_on != 0 &&
+                      (HcProject::layer_active(cvec, l) ||
+                       (cvec && cvec->mode == RAD_CVEC_MODE_CAST && HcCastAdd::eligible(g, l, cvec)));
     for (int e : s.engram_layers)
-        if (e == l + 1)
-            RAD_ARCH_TRY(lay.j_end.declare(b, s, g, T, m.tr, lay.ffn.junction_a(),
-                                           lay.ffn.junction_b(), lay.ffn.post_gain, nullptr, 0, 0,
-                                           lay.ffn.op_join, lay.ffn.op_ar, nullptr));
+        if (e == l + 1) need_tail0 = true;
+    if (need_tail0)
+        RAD_ARCH_TRY(lay.j_end.declare(b, s, g, T, m.tr, lay.ffn.junction_a(),
+                                       lay.ffn.junction_b(), lay.ffn.post_gain, nullptr, 0, 0,
+                                       lay.ffn.op_join, lay.ffn.op_ar, nullptr));
     /* The projection reads the streams after this layer's final write, so it is declared after
      * j_end / hc_ffn.declare_post and before the next reader, t_resid. */
     RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l),
@@ -1097,7 +1106,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    grp_model(), true, m.tr.h, m.tr.x, 0));
     RAD_ARCH_TRY(m.t_hc_head.declare(b, nm, T, "hc_head_out", -1, RAD_BF16, E, m.tr.x));
     m.op_norm = decl_rmsnorm(b, T, E, s.eps, m.final_gain, m.tr.x, m.final_hidden);
-    if (m.op_norm && !m.layers.empty()) {
+    if (m.op_norm && !m.layers.empty() && !m.layers.back().j_end && !m.layers.back().proj.steered()) {
         Layer& lt = m.layers.back();
         RAD_ARCH_TRY(lt.j_end.declare(b, s, g, T, m.tr, lt.ffn.junction_a(), lt.ffn.junction_b(),
                                       lt.ffn.post_gain, &m.hc_head, m.final_gain, m.final_hidden,

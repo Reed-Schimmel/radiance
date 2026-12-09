@@ -118,13 +118,13 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
       const int t = tid + x * NT_, r = t >> 2, q = t & 3;
       if (APAD && t >= AU) continue;
       const int mm = m0 + r < M ? m0 + r : M - 1;
-      ra[x] = *(const u4v_t*)(A + (unsigned)(mm * K + kk + q * 16));
+      ra[x] = *(const u4v_t*)(A + (size_t)mm * (size_t)K + (size_t)(kk + q * 16));
     }
 #pragma unroll
     for (int x = 0; x < WPT; x++) {
       const int t = tid + x * NT_, tl = t >> 5, o4 = t & 31;
       if (WPAD && t >= WU) continue;
-      rw[x] = *(const u4v_t*)(Wq + (unsigned)(((n0 / 16 + tl) * kpb + kk / BK) * 128 + o4 * 4));
+      rw[x] = *(const u4v_t*)(Wq + (((size_t)(n0 / 16 + tl) * (size_t)kpb + (size_t)(kk / BK)) * 128 + (size_t)o4 * 4));
     }
   };
   auto commit = [&](int buf) {

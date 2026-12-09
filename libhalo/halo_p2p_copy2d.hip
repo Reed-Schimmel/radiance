@@ -1,8 +1,3 @@
-/* Derived from the copy helpers in libr4d/r4d_ar_oneshot_2rank_exact.hip by the
- * libhalo rename transform (2026-10-26), then ported to gfx1151; see
- * libhalo/README.md. These live apart from the all-reduce unit until that unit
- * lands, because the model ops' strided cast needs the local copy now. */
-
 // halo_p2p_copy2d as a kernel with a bounded workgroup count.
 //
 // On the R9700 libr4d measured hipMemcpy2DAsync as `__amd_rocclr_copyBufferRectAligned`, one
@@ -41,6 +36,7 @@ int halo_p2p_copy2d_kernel(long dst, long src, long dpitch, long spitch, long wi
   if (bx > 64) bx = 64;
   if (by <= 0) by = (int)height;
   if (by > (int)height) by = (int)height;
+  if (by > 65535) by = 65535;
   hipLaunchKernelGGL(halo_p2p_copy2d_k, dim3(bx, by), dim3(threads), 0, (hipStream_t)stream,
                      (const halo_u4v*)src, (halo_u4v*)dst, spitch / 16, dpitch / 16, wpr,
                      (int)height);

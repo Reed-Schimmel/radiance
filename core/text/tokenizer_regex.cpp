@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace rad {
 
@@ -1066,7 +1068,7 @@ int TokRegex::compile(std::string_view pattern, std::unique_ptr<TokRegex>* out, 
         for (size_t k = 0; k < behind.size(); ++k)
             if (behind[k] == set) return 1u << (k + 1);
         behind.push_back(set);
-        return 1u << behind.size();
+        return behind.size() <= 30 ? (1u << behind.size()) : 0u;
     };
     struct Look { uint8_t kind; int set; uint32_t bbit; };
     std::unordered_map<int, Look> looks;     /* NFA assert state -> what it tests */
@@ -1362,28 +1364,53 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
             uint32_t state = start;
             int64_t best = -1;         /* match end match_at(pos) would report so far */
             size_t q = 0;              /* walk position */
+            /* Lazily activated dead-(q, state) memoization: prevents O(N^2) worst-case scans on
+             * patterns like `\s+$` over long non-matching runs while adding zero allocations on
+             * normal short-token inputs. */
+            const bool can_memo = n < (1ull << 32);
+            std::vector<std::pair<size_t, uint32_t>> walk_log;
+            std::unordered_set<uint64_t> dead_states;
+            size_t walk_steps = 0;
+            auto dead_key = [](size_t bp, uint32_t st) -> uint64_t {
+                return ((uint64_t)(uint32_t)bp << 32) | (uint64_t)st;
+            };
             for (;;) {
                 int64_t e;
                 if (q < n) {
-                    uint32_t len, t;
-                    const uint32_t b = s[q];
-                    if (b < 0x80) {
-                        t = Ascii ? ta[state + b] : ta[state + d.ascii[b]];
-                        len = 1;
-                    } else if (Ascii) {
-                        t = d.trans_cls[(state >> 7) * d.ncls +
-                                        d.cls_of(decode_canon(s + q, &len))];
+                    if (can_memo && best < 0 && !dead_states.empty() && q > pos &&
+                        dead_states.count(dead_key(q, state))) {
+                        e = -1;
                     } else {
-                        t = ta[state + d.cls_of(decode_canon(s + q, &len))];
+                        if (can_memo && best < 0) {
+                            ++walk_steps;
+                            if (walk_steps >= 64 || !dead_states.empty())
+                                walk_log.emplace_back(q, state);
+                        }
+                        uint32_t len, t;
+                        const uint32_t b = s[q];
+                        if (b < 0x80) {
+                            t = Ascii ? ta[state + b] : ta[state + d.ascii[b]];
+                            len = 1;
+                        } else if (Ascii) {
+                            t = d.trans_cls[(state >> 7) * d.ncls +
+                                            d.cls_of(decode_canon(s + q, &len))];
+                        } else {
+                            t = ta[state + d.cls_of(decode_canon(s + q, &len))];
+                        }
+                        if (t & Dfa::kMatch) { best = (int64_t)q; walk_log.clear(); }
+                        state = t & ~Dfa::kMatch;
+                        if (state != 0) { q += len; continue; }
+                        e = best;              /* died: match_at(pos) returns here */
                     }
-                    if (t & Dfa::kMatch) best = (int64_t)q;
-                    state = t & ~Dfa::kMatch;
-                    if (state != 0) { q += len; continue; }
-                    e = best;              /* died: match_at(pos) returns here */
                 } else {
                     const uint32_t sid = Ascii ? state >> 7 : state / d.ncls;
                     e = d.eoi_match[sid] ? (int64_t)n : best;
                 }
+                if (e < 0 && !walk_log.empty()) {
+                    for (const auto& [bp, st] : walk_log) dead_states.insert(dead_key(bp, st));
+                }
+                walk_log.clear();
+                walk_steps = 0;
                 if (e >= 0 && !((size_t)e == pos && have_prev && prev_end == pos)) {
                     out.push_back({ (uint32_t)pos, (uint32_t)e });
                     have_prev = true;
@@ -1409,13 +1436,67 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
         else                        run(std::false_type{});
         return;
     }
+    const Dfa& d = *dfa_;
     const uint8_t* s = (const uint8_t*)text.data();
     const size_t n = text.size();
+    const bool can_memo = n < (1ull << 32);
+    std::vector<std::pair<size_t, uint32_t>> walk_log;
+    std::unordered_set<uint64_t> dead_states;
+    auto dead_key = [](size_t bp, uint32_t st) -> uint64_t {
+        return ((uint64_t)(uint32_t)bp << 32) | (uint64_t)st;
+    };
     size_t pos = 0;
     bool have_prev = false;
     size_t prev_end = 0;
     while (pos <= n) {
-        const int64_t e = match_at(text, pos);
+        int64_t e = -1;
+        {
+            const bool ascii = !d.trans_ascii.empty();
+            uint32_t state = ascii
+                ? (pos == 0 ? d.start_text_a : d.start_after_a[d.prev_class(s, pos)])
+                : (pos == 0 ? d.start_text   : d.start_after[d.prev_class(s, pos)]);
+            const uint32_t* ta = ascii ? d.trans_ascii.data() : d.trans.data();
+            const uint32_t* tc = d.trans_cls.data();
+            size_t q = pos;
+            int64_t best = -1;
+            size_t walk_steps = 0;
+            walk_log.clear();
+            while (q < n) {
+                if (can_memo && best < 0 && !dead_states.empty() && q > pos &&
+                    dead_states.count(dead_key(q, state))) {
+                    best = -1;
+                    state = 0;
+                    break;
+                }
+                if (can_memo && best < 0 && q > pos) {
+                    ++walk_steps;
+                    if (walk_steps >= 64 || !dead_states.empty())
+                        walk_log.emplace_back(q, state);
+                }
+                uint32_t len, t;
+                const uint32_t b = s[q];
+                if (b < 0x80) {
+                    t = ascii ? ta[state + b] : ta[state + d.ascii[b]];
+                    len = 1;
+                } else if (ascii) {
+                    t = tc[(state >> 7) * d.ncls + d.cls_of(decode_canon(s + q, &len))];
+                } else {
+                    t = ta[state + d.cls_of(decode_canon(s + q, &len))];
+                }
+                if (t & Dfa::kMatch) { best = (int64_t)q; walk_log.clear(); }
+                state = t & ~Dfa::kMatch;
+                if (state == 0) break;
+                q += len;
+            }
+            if (q == n && state != 0) {
+                const uint32_t sid = ascii ? (state >> 7) : (state / d.ncls);
+                if (d.eoi_match[sid]) best = (int64_t)n;
+            }
+            e = best;
+            if (e < 0 && !walk_log.empty()) {
+                for (const auto& [bp, st] : walk_log) dead_states.insert(dead_key(bp, st));
+            }
+        }
         if (e >= 0 && !((size_t)e == pos && have_prev && prev_end == pos)) {
             out.push_back({ (uint32_t)pos, (uint32_t)e });
             have_prev = true;

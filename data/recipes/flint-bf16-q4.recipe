@@ -6,7 +6,7 @@
 #
 #   rad-convert <flint checkpoint> --add data/flint-zero-bias.safetensors \
 #       --recipe data/recipes/flint-bf16-q4.recipe \
-#       --chat-template data/flint-chat-template.jinja \
+#       --chat-template deploy/chat-templates/flint-chat-template.jinja \
 #       -o flint-q4.rad
 #
 # Serve:

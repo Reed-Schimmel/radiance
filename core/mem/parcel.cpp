@@ -458,13 +458,18 @@ int P2PParcelArena::open_snaps(const std::vector<int64_t>& rank_snap_bytes, int6
             const int64_t bytes = max_snaps * rank_snap_bytes[r];
             snap_ranks_[r].base = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
             if (!snap_ranks_[r].base) { st = RAD_E_NOMEM; break; }
-            if (!streams.empty() && streams[r]) {
-                if (rad_memset_async(snap_ranks_[r].base, 0, bytes, streams[r]) != RAD_OK ||
-                    rad_stream_sync(streams[r]) != RAD_OK) {
-                    st = RAD_E_DEVICE;
-                    break;
-                }
+            RadStream zero_s = (!streams.empty() && r < streams.size()) ? streams[r] : nullptr;
+            RadStream tmp_s = nullptr;
+            if (!zero_s) {
+                if (rad_stream_create(&tmp_s, 0) != RAD_OK) { st = RAD_E_DEVICE; break; }
+                zero_s = tmp_s;
             }
+            const int zrc = (rad_memset_async(snap_ranks_[r].base, 0, bytes, zero_s) != RAD_OK ||
+                             rad_stream_sync(zero_s) != RAD_OK)
+                                ? RAD_E_DEVICE
+                                : RAD_OK;
+            if (tmp_s) rad_stream_destroy(tmp_s);
+            if (zrc != RAD_OK) { st = zrc; break; }
         }
     }
     if (st != RAD_OK) {

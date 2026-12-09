@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h256_gqa8_bs4.hip by the libhalo rename transform
- * (2026-12-04), then ported to gfx1151; see libhalo/README.md. */
 // Halo attention at 8 queries per KV head, head_dim 256, KV page of 4 tokens: Qwen4-35B-A3B's QSA
 // layers at one or two ranks (16 query heads over 2). Geometry only; halo_attn_paged_gqa8.hip is
 // the body, as halo_attn_paged_h256_gqa6_bs4.hip for Qwen3.8-Flash-Next at four ranks. The page is

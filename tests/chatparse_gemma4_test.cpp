@@ -22,7 +22,7 @@
 #include "rad_builder.h"
 #include "sample/gbnf.h"
 #include "sample/vocab_view.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
@@ -313,6 +313,7 @@ TEST(every_truncation_of_a_rendered_reply_keeps_the_contract) {
  * Replies as the model writes them, including ways it leaves its format. Each reads as stated,
  * streams under the contract, and where `oracle` is set matches llama.cpp's parser byte for byte. */
 
+namespace {
 struct Call { std::string name, args; bool closed = true; };
 struct Shape {
     const char* what;
@@ -323,6 +324,7 @@ struct Shape {
     bool strict;
     bool oracle;          /* llama.cpp's parser reads it the same */
 };
+}  // namespace
 
 static std::vector<Shape> shapes() {
     const std::string ls = G("bash", "command:" + S("ls"));

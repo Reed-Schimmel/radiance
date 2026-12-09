@@ -51,7 +51,7 @@
 
 namespace radtest {
 
-struct Case { const char* name; std::function<void()> fn; };
+struct Case { const char* name; const char* suite; std::function<void()> fn; };
 inline std::vector<Case>& cases() { static std::vector<Case> v; return v; }
 inline std::atomic<int>& failures() { static std::atomic<int> n{0}; return n; }
 /* Assertions that ran; zero means every selected case skipped itself. */
@@ -62,7 +62,11 @@ inline std::atomic<bool>& case_skipped() { static std::atomic<bool> b{false}; re
 /* The binary's name, for the temporary directory. */
 inline std::string& program() { static std::string s = "test"; return s; }
 
-struct Reg { Reg(const char* n, std::function<void()> f) { cases().push_back({n, f}); } };
+struct Reg {
+    Reg(const char* n, std::function<void()> f, const char* s = "") {
+        cases().push_back({n, s ? s : "", std::move(f)});
+    }
+};
 
 inline void fail(const char* file, int line, const std::string& what) {
     failures().fetch_add(1);
@@ -156,6 +160,7 @@ inline std::string make_tmp_dir(const std::string& stem) {
 
 struct Options {
     std::vector<std::string> include, exclude;
+    std::string suite;
     int  shard = 0, shards = 1;
     bool list = false;
 };
@@ -184,6 +189,12 @@ inline bool parse(int argc, char** argv, Options& o) {
         const std::string a = argv[i];
         if (a == "--list") {
             o.list = true;
+        } else if (a == "--suite" || a.rfind("--suite=", 0) == 0) {
+            o.suite = a == "--suite" ? (i + 1 < argc ? argv[++i] : "") : a.substr(8);
+            if (o.suite.empty()) {
+                fprintf(stderr, "--suite requires a suite name\n");
+                return false;
+            }
         } else if (a == "--shard" || a.rfind("--shard=", 0) == 0) {
             const std::string v = a == "--shard" ? (i + 1 < argc ? argv[++i] : "") : a.substr(8);
             int k = -1, n = 0;
@@ -228,11 +239,14 @@ inline int run_all(int argc, char** argv) {
     }
     Options o;
     if (!parse(argc, argv, o)) return 2;
+    if (!o.suite.empty()) program() = o.suite;
 
     std::vector<const Case*> run;
     size_t index = 0;
-    for (const Case& c : cases())
+    for (const Case& c : cases()) {
+        if (!o.suite.empty() && o.suite != c.suite) continue;
         if (selected(c.name, o) && (int)(index++ % (size_t)o.shards) == o.shard) run.push_back(&c);
+    }
     if (o.list) {
         for (const Case* c : run) printf("%s\n", c->name);
         return 0;
@@ -319,11 +333,46 @@ inline int run_all(int argc, char** argv) {
     return rc;
 }
 
+/* An empty directory under radtest::tmpdir() (or beside it when keep=true), optionally removed
+ * on destruction when owned=true. */
+struct TempDir {
+    std::string path;
+    bool owned = false;
+    explicit TempDir(const char* stem = "dir", bool keep = false, bool remove_on_dtor = false)
+        : owned(remove_on_dtor && !keep) {
+        if (keep) {
+            const std::string base =
+                std::filesystem::path(radtest::tmpdir()).parent_path().string();
+            std::string tmpl = base + "/radiance_" + stem + ".XXXXXX";
+            if (::mkdtemp(tmpl.data())) path = tmpl;
+        } else {
+            path = radtest::make_tmp_dir(stem);
+        }
+    }
+    ~TempDir() {
+        if (owned && !path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+    bool ok() const { return !path.empty(); }
+    std::string operator/(const std::string& name) const { return path + "/" + name; }
+    void touch(const std::string& name) const {
+        if (FILE* f = std::fopen((path + "/" + name).c_str(), "w")) std::fclose(f);
+    }
+};
+
 }  /* namespace radtest */
+
+#ifndef RAD_TEST_SUITE
+#define RAD_TEST_SUITE ""
+#endif
 
 #define TEST(name)                                                                    \
     static void radtest_##name();                                                     \
-    static ::radtest::Reg radtest_reg_##name(#name, radtest_##name);                  \
+    static ::radtest::Reg radtest_reg_##name(#name, radtest_##name, RAD_TEST_SUITE);  \
     static void radtest_##name()
 
 #define CHECK(cond)                                                                   \
@@ -382,8 +431,12 @@ inline int run_all(int argc, char** argv) {
     do { const std::string _p = (path);                                               \
          if (::access(_p.c_str(), R_OK) != 0) ARTIFACT_MISSING(_p); } while (0)
 
+#ifdef RAD_TEST_NO_MAIN
+#define RAD_TEST_MAIN()
+#else
 #define RAD_TEST_MAIN()                                                               \
     int main(int argc, char** argv) { return ::radtest::run_all(argc, argv); }
+#endif
 
 /* ------------------------------------------------------------------ helpers shared by the tests */
 

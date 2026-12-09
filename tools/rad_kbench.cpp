@@ -158,11 +158,7 @@ std::string domains_str(const std::set<int>& d) {
     return s.empty() ? "-" : s;
 }
 
-double median_of(std::vector<double> v) {
-    if (v.empty()) return -1;
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
-}
+using rad::kb::median_of;
 
 /* One stream for the whole run. The backend never reuses a queue id (event waiters name queues by
  * id), so a stream per case would exhaust the queues after about a thousand cases; per-stream

@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_attn_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* halo_attn_args.h -- the paged-attention operand reader shared by every paged kernel geometry.
  *
  * The paged kernels (h256/gqa6, h128/gqa4, the gqa8/gqa12 instantiations; prefill and decode) take

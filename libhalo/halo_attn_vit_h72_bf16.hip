@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_vit_h72_bf16.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo vision-encoder attention: dense, non-causal, head_dim 72, bf16 in and out.
 //
 // Same transposed core as the paged prefill kernel: S^T = K.Q^T, so each lane of the wave32

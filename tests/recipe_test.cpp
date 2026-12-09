@@ -866,4 +866,34 @@ TEST(the_qwen4_35b_a3b_iq5r_and_iq6r_df2_recipes_decide_the_model_they_were_writ
     }
 }
 
+TEST(spark_iq8r_recipes_allocate_the_quality_and_full_variants_explicitly) {
+    const char* projections[] = {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_up", "ffn_down"};
+    Recipe keep12, full;
+    REQUIRE(load_shipped("spark-x26-4b-iq8r-keep12.recipe", &keep12, "CALIB", "/test/spark-grams"));
+    REQUIRE(load_shipped("spark-x26-4b-iq8r.recipe", &full, "CALIB", "/test/spark-grams"));
+    const std::initializer_list<OptPair> cal = {
+        { "codes", "i8" }, { "group", "128" }, { "scale", "bf16" }, { "clamp", "sym" },
+        { "rule", "search" }, { "transform", "fwht128" }, { "calib", "/test/spark-grams" } };
+    const std::initializer_list<OptPair> uncal = {
+        { "codes", "i8" }, { "group", "128" }, { "scale", "bf16" }, { "clamp", "sym" },
+        { "rule", "search" } };
+
+    for (int layer = 0; layer < 36; ++layer) {
+        for (const char* projection : projections) {
+            const std::string name = "blk." + std::to_string(layer) + "." + projection + ".weight";
+            if (layer < 12) CHECK(keep12.match(name) == nullptr);
+            else check_rule(keep12, name.c_str(), "gptq", cal);
+            check_rule(full, name.c_str(), "gptq", cal);
+        }
+    }
+    check_rule(keep12, "output.weight", "rtn", uncal);
+    CHECK(!has_key(keep12.match("output.weight"), "transform"));
+    CHECK(!has_key(keep12.match("output.weight"), "calib"));
+    check_rule(full, "output.weight", "rtn", uncal);
+    CHECK(!has_key(full.match("output.weight"), "transform"));
+    CHECK(!has_key(full.match("output.weight"), "calib"));
+    check_kept(keep12, { "blk.0.attn_gate.weight", "token_embd.weight" });
+    check_kept(full, { "blk.35.input_norm.weight" });
+}
+
 RAD_TEST_MAIN()

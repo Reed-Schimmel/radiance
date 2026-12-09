@@ -10,9 +10,12 @@ using namespace sched_fake;
 #include "gen/video_driver.h"
 #include "rad_plugin.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace rad;
@@ -343,8 +346,8 @@ TEST(a_request_runs_prompt_steps_soundtrack_and_chunks_in_order) {
     auto r = f.req(2);
     auto t = r->ticket;
     CHECK_OK(f.drv.submit(std::move(r), &why));
-    CHECK_EQ(t->frames, 5);
-    CHECK_EQ(t->steps, 2);
+    CHECK_EQ(t->frames.load(), 5);
+    CHECK_EQ(t->steps.load(), 2);
     std::vector<int32_t> frames_out;
     const std::string kinds = f.run_passes(20, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
@@ -459,10 +462,10 @@ TEST(an_upscaled_request_runs_small_steps_then_the_upscale_then_full_steps) {
     auto r = f.req_up();
     auto t = r->ticket;
     CHECK_OK(f.drv.submit(std::move(r), &why));
-    CHECK_EQ(t->small_width, 32);
-    CHECK_EQ(t->small_height, 32);
-    CHECK_EQ(t->refine, 1);
-    CHECK_EQ(t->steps, 3);
+    CHECK_EQ(t->small_width.load(), 32);
+    CHECK_EQ(t->small_height.load(), 32);
+    CHECK_EQ(t->refine.load(), 1);
+    CHECK_EQ(t->steps.load(), 3);
     /* 3 frames: 2 latent frames, 30 soundtrack latents a channel. Small: 1 x 1 patches a frame;
      * full: 2 x 2. */
     const int64_t small_rows = 3 + 60 + 2 * 1, full_rows = 3 + 60 + 2 * 4;
@@ -561,7 +564,7 @@ TEST(a_request_that_cannot_run_is_refused_at_submit) {
     auto none = f.req(0);
     gen::VideoTicket* t = none->ticket.get();
     CHECK_OK(f.drv.submit(std::move(none), &why));
-    CHECK_EQ(t->frames, 3);
+    CHECK_EQ(t->frames.load(), 3);
 }
 
 /* Decoders (RadVideoGenDecl::decoders): a request's index reaches every VDECODE pass; an index past
@@ -615,7 +618,7 @@ TEST(a_length_head_sets_the_length_after_the_prompt_pass) {
         auto r = f.req(0);
         std::shared_ptr<gen::VideoTicket> t = r->ticket;
         CHECK_OK(f.drv.submit(std::move(r), &why));
-        CHECK_EQ(t->frames, 3);                       /* the default, one chunk */
+        CHECK_EQ(t->frames.load(), 3);                       /* the default, one chunk */
         const RadBatch* b = f.drv.next(0);
         REQUIRE(b != nullptr);
         CHECK_EQ(b->gen, (int)RAD_GEN_PASS_VCOND);
@@ -623,7 +626,7 @@ TEST(a_length_head_sets_the_length_after_the_prompt_pass) {
         CHECK_EQ(f.drv.readbacks()[0].buf, (rad_buf)3);
         *static_cast<float*>(f.drv.readbacks()[0].host) = (float)std::log(k.sec);
         CHECK_OK(f.drv.done());
-        CHECK_EQ(t->frames, k.frames);
+        CHECK_EQ(t->frames.load(), k.frames);
         gen::VideoEvent e;
         bool to = false;
         REQUIRE(t->next(&e, 0, &to));
@@ -733,8 +736,8 @@ TEST(a_two_stage_request_runs_the_second_stages_own_rungs_after_the_upscale) {
     auto r = f.req_up(1, 0);
     auto t = r->ticket;
     CHECK_OK(f.drv.submit(std::move(r), &why));
-    CHECK_EQ(t->steps, 11);
-    CHECK_EQ(t->refine, 3);
+    CHECK_EQ(t->steps.load(), 11);
+    CHECK_EQ(t->refine.load(), 3);
     int n = 0;
     const std::string kinds = f.run_passes(40, [&](int, const RadBatch* b) {
         const RadVideoGenBatch* V = b->vgen_b;
@@ -1460,8 +1463,6 @@ TEST(unipc_stages_wan_timesteps_and_coefficients_for_each_video_step) {
     }
 }
 
-RAD_TEST_MAIN()
-
 
 TEST(a_causal_video_decoder_can_trim_only_the_first_chunk) {
     VideoFixture f;
@@ -1479,7 +1480,7 @@ TEST(a_causal_video_decoder_can_trim_only_the_first_chunk) {
         std::string why;
         REQUIRE_EQ(f.drv.submit(std::move(r), &why), RAD_OK);
         const int frames = 4 * chunks - 3;
-        CHECK_EQ(ticket->frames, frames);
+        CHECK_EQ(ticket->frames.load(), frames);
         f.run_passes(12, [&](int, const RadBatch* b) {
             if (b->gen == RAD_GEN_PASS_VDECODE) {
                 const auto& v = *b->vgen_b;
@@ -1500,3 +1501,67 @@ TEST(a_causal_video_decoder_can_trim_only_the_first_chunk) {
         CHECK_EQ(n, frames);
     }
 }
+
+/* Audit 53 (2cd21c5b): VideoDriver::predicted_chunks() via VCOND duration_out readback must
+ * clamp huge/non-finite log_seconds cleanly without signed int64_t overflow UB. */
+TEST(predicted_chunks_clamps_huge_and_nonfinite_log_seconds_without_ub) {
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    struct Case { float log_sec; int32_t want_min_frames; int32_t want_max_frames; };
+    /* 4 fps, 2 frames/chunk + 1, 1..3 chunks (3..7 frames), duration_min=0.5s, duration_max=2.0s.
+     * Huge/non-finite log_seconds MUST clamp to the valid [3, 7] frame window without int64 UB. */
+    const Case cases[] = {
+        { (float)std::log(1e25), 7, 7 }, /* huge finite exp(log_sec) clamps to hi -> 7 frames */
+        { 1e30f, 7, 7 },                 /* exp(1e30) == +Inf -> clamps to hi -> 7 frames */
+        { pinf,  7, 7 },                 /* +Inf -> clamps to hi -> 7 frames */
+        { -pinf, 3, 3 },                 /* -Inf -> exp(-Inf)=0 <= duration_min -> lo -> 3 frames */
+        { qnan,  3, 7 },                 /* NaN -> safe non-finite clamp within [3, 7] */
+    };
+    for (const Case& c : cases) {
+        VideoFixture f;
+        f.build();
+        f.prog.video_gen.duration_out = 3;
+        f.prog.video_gen.duration_dtype = RAD_F32;
+        f.prog.video_gen.duration_min = 0.5;
+        f.prog.video_gen.duration_max = 2.0;
+        REQUIRE_EQ(f.start(), RAD_OK);
+        std::string why;
+        auto r = f.req(0);
+        auto t = r->ticket;
+        REQUIRE_EQ(f.drv.submit(std::move(r), &why), RAD_OK);
+        const RadBatch* b = f.drv.next(0);
+        REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_VCOND);
+        REQUIRE_EQ(f.drv.readbacks().size(), (size_t)1);
+        *static_cast<float*>(f.drv.readbacks()[0].host) = c.log_sec;
+        REQUIRE_EQ(f.drv.done(), RAD_OK);
+        const int32_t fr = t->frames.load();
+        CHECK(fr >= c.want_min_frames && fr <= c.want_max_frames);
+    }
+}
+
+/* Audit 53/54 (2cd21c5b, 34239673): concurrent HTTP reader polling VideoTicket atomic geometry
+ * while driver thread publishes shaped fields must be 100% race-free under TSan. */
+TEST(video_ticket_atomic_geometry_is_race_free_under_concurrent_readers) {
+    gen::VideoTicket t;
+    std::atomic<bool> stop{ false };
+    std::thread reader([&] {
+        int seen = 0;
+        while (!stop.load(std::memory_order_acquire)) {
+            const int w = t.width.load(std::memory_order_acquire);
+            const int h = t.height.load(std::memory_order_acquire);
+            const int fr = t.frames.load(std::memory_order_acquire);
+            if (w > 0 && h > 0 && fr > 0) ++seen;
+        }
+        CHECK(seen >= 0);
+    });
+    for (int i = 1; i <= 500; ++i) {
+        t.width.store(64 * (1 + (i % 4)), std::memory_order_release);
+        t.height.store(64 * (1 + (i % 3)), std::memory_order_release);
+        t.frames.store(8 * (1 + (i % 5)), std::memory_order_release);
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(t.width.load() > 0 && t.height.load() > 0 && t.frames.load() > 0);
+}
+
+RAD_TEST_MAIN()

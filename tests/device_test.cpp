@@ -694,6 +694,39 @@ TEST(link_gate_word_ends_a_hold_from_the_work_it_covers) {
     CHECK(std::memcmp(back, src, (size_t)n) == 0);
 }
 
+/* Concurrent link holds across two streams on the same card must not fail the second stream with
+ * RAD_E_STATE or leave the card's parity gate odd. */
+TEST(link_hold_concurrent_streams_keep_gate_even) {
+    const int64_t n = 4 << 20;
+    Stream a, b, t;
+    CHECK_OK(rad_memcpy_list_async(nullptr, 0, 0, t.s));
+    if (!rad_link_gate(a.s)) return;                 /* nothing to hold on this backend */
+    CHECK_EQ(rad_link_hold(a.s, 1), RAD_OK);
+    CHECK_EQ(rad_link_hold(a.s, 1), RAD_E_STATE);    /* same-stream double hold still refused */
+    (void)rad_dev_last_error();
+    const int hb = rad_link_hold(b.s, 1);            /* second stream piggybacks without error */
+    CHECK(hb > 0);
+    CHECK_EQ(rad_link_hold(b.s, 1), RAD_E_STATE);    /* same-stream double hold on b refused */
+    (void)rad_dev_last_error();
+    CHECK_OK(rad_link_hold(a.s, 0));                 /* release primary first */
+    CHECK_OK(rad_link_hold(b.s, 0));                 /* release secondary after */
+    CHECK_EQ(rad_link_hold(b.s, 0), RAD_E_STATE);
+    (void)rad_dev_last_error();
+
+    DevBuf<uint8_t> src(n, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> dst(n, RAD_MEM_DEVICE);
+    DevBuf<uint8_t> back(n, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dst && back);
+    fill(src, n, 0x3C71u);
+    const RadCopySeg seg{src, dst, n};
+    CHECK_OK(rad_memcpy_list_async(&seg, 1, RAD_COPY_YIELD, t.s));
+    CHECK_OK(rad_memcpy_async(back, dst, n, t.s));
+    CHECK_OK(rad_stream_sync(t.s));
+    CHECK(std::memcmp(back, src, (size_t)n) == 0);
+    CHECK_OK(rad_stream_sync(a.s));
+    CHECK_OK(rad_stream_sync(b.s));
+}
+
 TEST(memset_async) {
     const int64_t n = 1 << 20;
     Stream st;
@@ -1820,6 +1853,22 @@ TEST(a_no_wait_dma_list_is_refused_when_the_ring_is_full) {
     while (rad_xp_behind(0) > 0 && std::chrono::steady_clock::now() - t2 < std::chrono::seconds(10))
         std::this_thread::yield();
     CHECK_EQ(rad_xp_behind(0), (int64_t)0);   /* nothing outstanding when the buffers go */
+}
+
+/* A ride signal armed on a stream that is drained before any dispatch consumes it must be
+ * completed and cleared by rad_stream_sync so waiters unblock and later rides succeed. */
+TEST(ride_completes_on_stream_sync_without_dispatch) {
+    if (!rad_xp_supported(0)) return;
+    Stream s, waiter;
+    void* tok1 = nullptr;
+    REQUIRE_EQ(rad_ride(s.s, &tok1), RAD_OK);
+    CHECK_OK(rad_stream_sync(s.s));
+    CHECK_OK(rad_ride_wait(waiter.s, tok1));
+    CHECK_OK(rad_stream_sync(waiter.s));
+    void* tok2 = nullptr;
+    REQUIRE_EQ(rad_ride(s.s, &tok2), RAD_OK);
+    CHECK_OK(rad_stream_sync(s.s));
+    rad_ride_release(tok2, nullptr, 0);
 }
 
 /* A host wait on a stream at a closed gate could only end when the waiting thread opened it, so it

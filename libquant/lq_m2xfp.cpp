@@ -199,7 +199,8 @@ int m2xfp_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* s
  * core cannot follow it. RAD_E_UNSUPPORTED for an encoding this quantiser did not write. */
 int m2xfp_decode(const RadEncoding* e, const RadQuantWeight* w, const void* const* planes,
                  int64_t row0, int64_t rows, float* out) {
-    if (!rad_enc_is(e, kScheme) || e->n_planes != 3) return RAD_E_UNSUPPORTED;
+    if (!rad_enc_is(e, kScheme) || e->n_planes != 3 || e->transform[0] != '\0')
+        return RAD_E_UNSUPPORTED;
     const RadEncPlane* p = e->plane;
     if (p[0].dtype != RAD_FP4E2M1 || p[0].kind != RAD_PLANE_TILED || p[0].block[0] != 1 ||
         p[0].block[1] != 1 || std::strcmp(p[0].role, "codes") != 0)
@@ -210,7 +211,8 @@ int m2xfp_decode(const RadEncoding* e, const RadQuantWeight* w, const void* cons
             (i == 1 ? std::strcmp(p[i].role, "scale") != 0
                     : std::strcmp(p[i].role, "meta") != 0))
             return RAD_E_UNSUPPORTED;
-    if (!w || w->cols <= 0) return RAD_E_SHAPE;
+    if (!w || w->cols <= 0 || row0 < 0 || rows < 0 || row0 > w->rows || rows > w->rows - row0)
+        return RAD_E_SHAPE;
 
     const int64_t C = w->cols;
     const int64_t ng = (C + 31) / 32;

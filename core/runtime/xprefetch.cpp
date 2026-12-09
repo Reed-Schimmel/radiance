@@ -152,11 +152,21 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     x->box    = (XpBox*)rad_dev_alloc((int64_t)sizeof(XpBox) * kXpGroups, RAD_MEM_HOST_PINNED);
     x->done   = (uint32_t*)rad_dev_alloc(4 * kXpGroups, RAD_MEM_HOST_PINNED);
     x->stats_h = (XpStats*)rad_dev_alloc((int64_t)sizeof(XpStats), RAD_MEM_HOST_PINNED);
-    const bool ok = x->ring && x->rec && x->nrec && x->stats && x->logits && x->maps && x->places && x->box &&
-                    x->done && x->stats_h && rad_xp_stream_create(&x->stream) >= 0 &&
-                    rad_event_create_local(&x->tail) >= 0 && rad_event_create_local(&x->sync) >= 0 &&
-                    rad_memset_async(x->nrec, 0, 4 * kXpGroups, stream_) >= 0 &&
-                    rad_memset_async(x->stats, 0, sizeof(XpStats), stream_) >= 0 && rad_stream_sync(stream_) >= 0;
+    bool ok = x->ring && x->rec && x->nrec && x->stats && x->logits && x->maps && x->places && x->box &&
+              x->done && x->stats_h && rad_xp_stream_create(&x->stream) >= 0 &&
+              rad_event_create_local(&x->tail) >= 0 && rad_event_create_local(&x->sync) >= 0;
+    if (ok) {
+        bool enqueued = false;
+        if (rad_memset_async(x->nrec, 0, 4 * kXpGroups, stream_) >= 0) {
+            enqueued = true;
+            ok = rad_memset_async(x->stats, 0, sizeof(XpStats), stream_) >= 0;
+        } else {
+            ok = false;
+        }
+        if (enqueued && rad_stream_sync(stream_) < 0)
+            fatal("rank %d: compute stream did not drain during expert prefetch init; refusing to "
+                  "free its buffers", rank_);
+    }
     if (!ok) {
         const char* why = rad_dev_last_error();
         RAD_WARN("rank %d: expert prefetch off: %s", rank_, why && *why ? why : "no memory for it");
@@ -178,8 +188,12 @@ void Ctx::xp_close() {
     XpState& x = *xp_;
     /* Nothing may touch the ring when it is freed: issued compute work can read it through entries
      * still pointing at it, and queued DMA lists write it until they finish. */
-    if (stream_) rad_stream_sync(stream_);
-    if (lane1_) rad_stream_sync(lane1_);
+    if (stream_ && rad_stream_sync(stream_) < 0)
+        fatal("rank %d: compute stream did not drain during expert prefetch shutdown; refusing to "
+              "free its ring", rank_);
+    if (lane1_ && rad_stream_sync(lane1_) < 0)
+        fatal("rank %d: lane 1 compute stream did not drain during expert prefetch shutdown; "
+              "refusing to free its ring", rank_);
     {
         std::lock_guard<std::mutex> lk(x.mu);
         x.stop = true;
@@ -188,23 +202,21 @@ void Ctx::xp_close() {
     if (x.thr.joinable()) x.thr.join();
     const auto t0 = std::chrono::steady_clock::now();
     while (rad_xp_behind(x.device) > 0) {
-        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5)) {
-            RAD_WARN("rank %d: the prefetch DMA queue still has %lld lists after 5 s; its ring is freed anyway",
-                     rank_, (long long)rad_xp_behind(x.device));
-            break;
-        }
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(5))
+            fatal("rank %d: the prefetch DMA queue still has %lld lists after 5 s; refusing to "
+                  "free its ring while DMA is still active", rank_, (long long)rad_xp_behind(x.device));
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     /* Drain and release any leftover ride signals now that streams, worker thread, and DMA lists
      * have settled so closing a Ctx never leaks HSA signals. */
     for (auto& m : x.marks)
-        if (m.first) rad_ride_release(m.first, nullptr, 0);
+        if (m.first) rad_ride_release(m.first, nullptr, -1);
     x.marks.clear();
     for (XpReq& r : x.q)
-        if (r.mark) rad_ride_release(r.mark, nullptr, 0);
+        if (r.mark) rad_ride_release(r.mark, nullptr, -1);
     x.q.clear();
     if (x.pend.valid) {
-        if (x.pend.mark) rad_ride_release(x.pend.mark, nullptr, 0);
+        if (x.pend.mark) rad_ride_release(x.pend.mark, nullptr, -1);
         x.pend.mark = nullptr;
         x.pend.ms = nullptr;
         x.pend.valid = false;

@@ -254,12 +254,13 @@ Written by Deadcode, with contributions from:
   Recursive Flint -- its plugin, the sink-aware WMMA prefill attention and the fused prologue at
   rotary_dim 0
 - Kezi: the decode tile arms of the int4 and int5 x int8 GEMM, draft trees for Qwen3.8-27B's
-  DFlash2 drafts (the tree verify rows and the gdn fold), and sweeping unreachable KV cache entries
-  (#653)
+  DFlash2 drafts (the tree verify rows and the gdn fold), sweeping unreachable KV cache entries
+  (#653), and the libr2d RDNA2 / gfx10 kernel plugin
 - dschmitz: the two-rank fused writes' host-mailbox twins taking their chained forms, the card
   telemetry's junction temperature, and a replayed tool call's blank arguments read as the empty
   object with arguments that are not JSON refused naming the call
-- eniga: the diagnosis of GLM-5.3-Flash's template refused for tools (jinja's unique filter)
+- eniga: the diagnosis of GLM-5.3-Flash's template refused for tools (jinja's unique filter), and
+  rad-convert reserving radiance.rtn-without-calib before seal()
 - tnhnyzc: the mixed-step service-time target (mixed-step-target-ms)
 - aelfwyne: the diagnosis of draft trees refusing the int8 KV cache's rows
 - DokterSmol: LiquidAI's LFM3 (lfm3_bf16: bf16, int8 and IQ8R trunks, the windowed attention at
@@ -353,11 +354,16 @@ Written by Deadcode, with contributions from:
 - LazySaintDaniel: libr3d i4r/i6r rotated KV cache across GQA 4/6/8/12 (store, decode, prefill,
   gated, chained, and streamed forms), h256 GQA 8 bs4 attention for Qwen4-35B-A3B, hc_read,
   mtp_enter, E4M3 wide decode upmix, hc_write_read with its libref oracle, moe_gemm_iqr priority,
-  and best-of-5 measure_mem_bw
+  best-of-5 measure_mem_bw, and libr3d moe_gemm_i8a8 a_group 256 support
 - maxexcloo: cold model card max_model_len reporting, video and image model card capability limits,
-  and RAD_GEN_COND_INPAINT masked edit declaration
+  RAD_GEN_COND_INPAINT masked edit declaration, validate-only fleet reload check, cold model card
+  capabilities and cold generator adapter listings, operator metadata on model cards and adapters,
+  image card transparency/guidance/steps/adapters, image/video request priority, model attribution
+  in image responses, idle-KV image refusal, job-by-id model routing, and live-before-freed GPU
+  fault attribution
 - naghs: plugin sidecar weight and repeated-layer stager resync hooks, DeepSeek-V4.1 wider E4M3
-  decode attention and chained MoE block, and libr4d few-row lora_expand_tiled decode path
+  decode attention and chained MoE block, libr4d few-row lora_expand_tiled decode path, and
+  --documents PDF and text chat ingestion (rad-pdf)
 - vick2djax: libr4d four-rank chained and register fused sync for TP4, and --draft-depth-lawless
   block-drafter verify cap
 - Aaaandy: unified-memory 128 GiB fleet compose pair for Strix Halo
@@ -365,6 +371,7 @@ Written by Deadcode, with contributions from:
 - jbox5: AQL compatibility with rocprofv3 --pmc and --kernel-trace
 - ominiverdi: per-effort reasoning token bounds
 - omnicy: Qwen tool-call </parameter> lookahead suffix handling
+- bakon: unprefixed metadata key reading in deepseek41
 
 This product includes software from the following projects, each under the MIT License. The
 license text is in the file named beside each.
@@ -388,11 +395,11 @@ copied unchanged from tencent/Hy-Memory-30B-A3B on Hugging Face.
 Copyright (C) 2026 Tencent. All rights reserved. Licensed under Apache-2.0 (LICENSE).
 Its source and content checksum are recorded in tests/data/chat/hyv3/README.md.
 
-core/server/systemone.cpp carries text from Liquid AI's d1 (prompt.py and api.py in the
+core/server/adapters/systemone.cpp carries text from Liquid AI's d1 (prompt.py and api.py in the
 LiquidAI/d1-3B repository): the prompt it renders, its question blocks, the option codes and their
 fallback codebook and the answer spellings, unchanged, in code rewritten in C++. That text is Liquid
 AI, Inc.'s, under the LFM Open License v1.0, whose terms -- including its limit on commercial use --
-apply to it; the license is in core/server/LICENSE.lfm.
+apply to it; the license is in core/server/adapters/LICENSE.lfm.
 
 data/vectors/qwen4exp-control-vector.gguf and data/vectors/qwen4exp-control-vector.json are the
 published refusal-direction vector for Qwen3.8-Flash-Next, by Cudecnik
@@ -403,10 +410,10 @@ every copy of it, including its condition that a Model-as-a-Service or AI-work-a
 needs a separate license from Qwen to use it commercially. radiance's Apache-2.0 grant covers the
 code that loads and applies the file; it does not cover the file or its directions.
 
-core/server/clef.cpp carries clef's system prompt, and it and arch/common/rad_block_clef.h follow
+core/server/adapters/clef.cpp carries clef's system prompt, and it and arch/common/rad_block_clef.h follow
 clef's released joint head (Cloudflare's clef and clef-flash, Hugging Face, Apache-2.0).
-core/server/laya.cpp is a rewrite of the laya package (github.com/NandhaKishorM/laya, Apache-2.0).
-core/server/mica.cpp carries Mica's system prompt and option labels and is a rewrite of its
+core/server/adapters/laya.cpp is a rewrite of the laya package (github.com/NandhaKishorM/laya, Apache-2.0).
+core/server/adapters/mica.cpp carries Mica's system prompt and option labels and is a rewrite of its
 contract.py and native.py, and tests/data/golden/mica_contract_cases.json is its
 tests/fixtures/contract_cases.json (github.com/akivet/Mica, Apache-2.0).
 

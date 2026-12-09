@@ -31,9 +31,10 @@ static const RadChatFormat kHyv3ChatFormat = {
     .n_triggers = 1,
     .args_form = RAD_CHAT_ARGS_TAGGED,
 };
-extern "C" const RadChatFormat* rad_arch_chat_format(const RadModelMeta*) {
-    return &kHyv3ChatFormat;
+namespace hyv3 {
+inline const RadChatFormat* chat_format(const RadModelMeta*) { return &kHyv3ChatFormat; }
 }
+RAD_ARCH_CHAT_FORMAT(hyv3)
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN_CLAIMS(hyv3, "0.2.0",
                        "Tencent Hy-Memory HYV3: Q/K-normalized full attention and sigmoid MoE",

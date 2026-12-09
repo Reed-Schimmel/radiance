@@ -176,7 +176,7 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
         (const uint8_t*)r3d_p(c.a), (const float*)r3d_p(c.a_scale), (const int32_t*)r3d_p(c.sorted),
         (const int32_t*)r3d_p(c.off), tw, (uint16_t*)r3d_wp(c.y), (int)c.T, (int)c.N, (int)c.K,
         a_ld, as_ld, y_ld, (int)c.n_expert, (int)c.top_k, c.a_sorted);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

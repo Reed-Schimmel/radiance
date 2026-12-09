@@ -39,6 +39,15 @@ static bool g_counting = false;
 #  pragma GCC diagnostic ignored "-Wmismatched-new-delete"
 #endif
 
+#if defined(__SANITIZE_THREAD__)
+#  define RAD_SCHED_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define RAD_SCHED_TSAN 1
+#  endif
+#endif
+
+#ifndef RAD_SCHED_TSAN
 void* operator new(size_t n) {
     if (g_counting) ++g_allocs;
     void* p = std::malloc(n ? n : 1);
@@ -59,6 +68,7 @@ void  operator delete(void* p) noexcept { std::free(p); }
 void  operator delete[](void* p) noexcept { std::free(p); }
 void  operator delete(void* p, size_t) noexcept { std::free(p); }
 void  operator delete[](void* p, size_t) noexcept { std::free(p); }
+#endif
 
 #include "sched_fakes.h"
 
@@ -2405,6 +2415,57 @@ TEST(an_encoder_pass_reads_busy_while_it_runs) {
     CHECK(items.empty());
     f.sch.encodes_done(0, 0);
     CHECK_EQ(f.sch.metrics().encode_ns, o3.encode_ns);
+}
+
+/* Under --prefill-interleave, finishing an encoder pass while another sequence is actively
+ * decoding arms decode interleave so remaining queued encoder passes wait for decode steps
+ * instead of stalling concurrent sequences back to back. */
+TEST(encoder_passes_interleave_with_running_decode_sequences) {
+    Fixture f;
+    f.cfg.prefill_interleave = 2;
+    CHECK_OK(f.start());
+    /* Start a text request and finish its prefill so it is actively decoding. */
+    f.submit(4, /*max_tokens=*/16);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    f.commit_plain(10);
+    CHECK(f.sch.has_running());
+
+    /* Submit two unencoded media items; step() queues both while continuing to decode text. */
+    std::shared_ptr<mm::Item> ia, ib;
+    f.submit_unencoded(160, 8, &ia);
+    f.submit_unencoded(160, 8, &ib);
+    b = f.sch.step();
+    REQUIRE(b != nullptr);
+    CHECK(f.sch.encodes_pending());
+    CHECK(f.sch.encode_due());
+    f.commit_plain(11);
+
+    /* First pass takes both items, finishes ia, requeues ib, and arms 2 decode interleave steps. */
+    std::vector<std::shared_ptr<mm::Item>> items;
+    f.sch.take_encodes(&items);
+    REQUIRE_EQ(items.size(), 2u);
+    ia->encoded = true;
+    std::vector<std::shared_ptr<mm::Item>> rest{ items[1] };
+    f.sch.requeue_encodes(&rest);
+    f.sch.encodes_done(1, 400, 0.25);
+    CHECK(f.sch.encodes_pending());
+    CHECK(!f.sch.encode_due());          /* held for 2 decode steps */
+
+    /* Two decode steps drain interleave_left_, then the second encoder pass becomes due. */
+    for (int s = 0; s < 2; ++s) {
+        CHECK(!f.sch.encode_due());
+        b = f.sch.step();
+        REQUIRE(b != nullptr);
+        f.commit_plain(12 + s);
+    }
+    CHECK(f.sch.encode_due());
+    f.sch.take_encodes(&items);
+    REQUIRE_EQ(items.size(), 1u);
+    CHECK(items[0].get() == ib.get());
+    ib->encoded = true;
+    f.sch.encodes_done(1, 400, 0.25);
+    CHECK(!f.sch.encodes_pending());
 }
 
 /* A request whose media is not encoded yet waits, and only it does: it is not admitted without
@@ -8753,7 +8814,9 @@ TEST(an_idle_capacity_blocked_head_fails_and_releases_its_hold_for_a_follower) {
     REQUIRE(f.sch.step() != nullptr);
     CHECK_EQ((int)f.sch.find(head)->state, (int)ReqState::Failed);
     CHECK_EQ((int)f.sch.find(small)->state, (int)ReqState::Running);
-    CHECK_EQ(f.sch.find(head)->n_computed, 64);
+    /* A refused admission drops its adopted blocks (undo_hit) so unadmitted waiters never pin KV
+     * blocks against eviction; the prefix stays pinned in LRU via pc_->hold(head). */
+    CHECK_EQ(f.sch.find(head)->n_computed, 0);
     CHECK(!f.kv.has_sequence(head));
     CHECK_EQ(std::count(f.pc.holds.begin(), f.pc.holds.end(), head), 1);
     CHECK_EQ(std::count(f.pc.releases.begin(), f.pc.releases.end(), head), 1);
@@ -10983,6 +11046,7 @@ namespace {
 /* A 64-bit FNV-1a fingerprint of a step: every plan entry the batch builder reads and every array
  * of the RadBatch it built, each over the extent the step fills. */
 struct StepFp {
+    /* Keep legacy 19-digit offset basis matching pinned step hashes in sched_test.cpp. */
     uint64_t h = 1469598103934665603ull;
     void raw(const void* p, size_t n) {
         const auto* c = (const unsigned char*)p;
@@ -11844,4 +11908,59 @@ TEST(publish_prefix_trims_sparing_the_just_published_chain) {
     CHECK_EQ(f.pc.spared_trims[0].id, id);
     CHECK_EQ(f.pc.spared_trims[0].n_tokens, f.pc.published[0].n_tokens);
     CHECK_EQ(f.pc.spared_trims[0].n_entries, 4ll);
+}
+
+TEST(cancelled_multimodal_request_prunes_queued_and_requeued_encodes) {
+    Fixture f;
+    f.cfg.prefill_interleave = 2;
+    CHECK_OK(f.start());
+
+    std::shared_ptr<mm::Item> it1;
+    const uint64_t r1 = f.submit_unencoded(100, 16, &it1);
+    REQUIRE(r1 != 0);
+    (void)f.sch.step();
+    CHECK(f.sch.encodes_pending());
+
+    /* Cancelling while still queued in enc_want_ immediately prunes it and marks item cancelled. */
+    CHECK_OK(f.sch.cancel(r1));
+    CHECK(it1->cancelled.load());
+    CHECK(!f.sch.encodes_pending());
+
+    /* Cancelling while an encoder pass holds the item drops it when requeue_encodes() returns it. */
+    std::shared_ptr<mm::Item> it2;
+    const uint64_t r2 = f.submit_unencoded(100, 16, &it2);
+    REQUIRE(r2 != 0);
+    (void)f.sch.step();
+    std::vector<std::shared_ptr<mm::Item>> taken;
+    f.sch.take_encodes(&taken);
+    REQUIRE_EQ(taken.size(), 1u);
+    CHECK_OK(f.sch.cancel(r2));
+    f.sch.requeue_encodes(&taken);
+    CHECK(!f.sch.encodes_pending());
+}
+
+/* Audit 54 (34239673): max_in_flight must count `took_.size()` when admitting multiple waiting
+ * sequences in one step while another running sequence emits no `plan_.e` entry (e.g. pending
+ * multimodal encode), so `running_.size()` NEVER exceeds `max_in_flight`. */
+TEST(max_in_flight_counts_took_across_multi_admission_with_deferred_running_seq) {
+    Fixture f(/*blocks=*/128, /*states=*/64);
+    f.cfg.max_seqs = 6;
+    f.cfg.prefill_interleave = 2;
+    CHECK_OK(f.start());
+    CHECK_OK(f.sch.set_max_in_flight(2));
+
+    /* One unencoded multimodal request + 3 plain waiting text requests: at most 2 may ever run! */
+    std::shared_ptr<mm::Item> it;
+    const uint64_t mm_req = f.submit_unencoded(64, 16, &it);
+    const uint64_t w1 = f.submit(16, 4);
+    const uint64_t w2 = f.submit(16, 4);
+    const uint64_t w3 = f.submit(16, 4);
+    REQUIRE(mm_req != 0 && w1 != 0 && w2 != 0 && w3 != 0);
+
+    for (int step = 0; step < 6; ++step) {
+        const RadBatch* b = f.sch.step();
+        CHECK(f.sch.metrics().running <= 2);
+        if (b) f.commit_plain(7);
+    }
+    CHECK_OK(f.sch.cancel(mm_req));
 }

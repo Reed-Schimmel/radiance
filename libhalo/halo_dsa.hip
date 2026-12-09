@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_dsa.hip by the libhalo rename transform (2026-10-26), then ported to
- * gfx1151; see libhalo/README.md. */
 #include <hip/hip_runtime.h>
 #include "halo_args.h"
 #include "halo_common.h"

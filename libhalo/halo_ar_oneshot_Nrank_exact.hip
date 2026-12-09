@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_ar_oneshot_Nrank_exact.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_ar_oneshot_Nrank_exact.hip: halo_ar_oneshot_3rank_exact, halo_ar_oneshot_4rank_exact,
 // halo_ar_oneshot_8rank_exact -- one-shot P2P push all-reduce, 3, 4 or 8 ranks, gfx1201. WS is
 // compile-time; the 2-rank kernel has its own file.

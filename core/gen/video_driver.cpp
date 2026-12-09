@@ -289,7 +289,9 @@ int32_t VideoDriver::predicted_chunks(double log_seconds, std::string* note) con
     auto round_even = [](double v) { return (int64_t)std::nearbyint(v); };
     const int64_t lo = std::max<int64_t>(1, round_even(d.duration_min * fps));
     const int64_t hi = round_even(d.duration_max * fps);
-    const int64_t want = std::isfinite(sec) ? round_even(sec * fps) : hi;
+    const int64_t want = (!std::isfinite(sec) || sec >= d.duration_max) ? hi
+                       : (sec <= d.duration_min)                        ? lo
+                       : round_even(sec * fps);
     const int64_t frames = std::max(lo, std::min(want, hi));
     int64_t n = std::max<int64_t>(0, (frames - d.frames_tail) / d.frames_per_chunk);
     if (d.frames_per_chunk * n + d.frames_tail < lo &&
@@ -539,6 +541,8 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
     j.sched = video_schedule(d, steps, first_tokens, own_refine, r.shift_video, r.shift_audio);
     if (j.sched.steps < 1) return no("the schedule has no steps");
     int32_t first_w = r.width, first_h = r.height;
+    int32_t tk_small_w = 0, tk_small_h = 0, tk_refine = 0;
+    bool has_upscale_ticket = false;
     if (upscaling) {
         if (!(d.upscale_max > 1.0)) return no("this model has no latent upscaler");
         if (d.upscale_exact) {
@@ -588,9 +592,10 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
         if (!j.ref_tab.empty() && j.ref_tab[1] > 0) RAD_TRY(plan_small_keys(j, r, why));
         j.split = evals - refine;
         j.factor = (float)(((double)r.width / sw + (double)r.height / sh) / 2.0);
-        r.ticket->small_width = sw;
-        r.ticket->small_height = sh;
-        r.ticket->refine = refine;
+        tk_small_w = sw;
+        tk_small_h = sh;
+        tk_refine = refine;
+        has_upscale_ticket = true;
         first_w = sw;
         first_h = sh;
     }
@@ -603,9 +608,14 @@ int VideoDriver::shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_
     j.n_chunks = chunks;
     j.n_samples = d.audio_channels > 0 ? (int64_t)s.n_audio * (d.sample_rate / d.audio_rate) : 0;
     VideoTicket& t = *r.ticket;
-    t.frames = s.frames;
-    t.steps = j.sched.steps;
-    t.rows = j.pack.rows > 0 ? j.pack.rows : j.rows;
+    if (has_upscale_ticket) {
+        t.small_width.store(tk_small_w, std::memory_order_release);
+        t.small_height.store(tk_small_h, std::memory_order_release);
+        t.refine.store(tk_refine, std::memory_order_release);
+    }
+    t.frames.store(s.frames, std::memory_order_release);
+    t.steps.store(j.sched.steps, std::memory_order_release);
+    t.rows.store(j.pack.rows > 0 ? j.pack.rows : j.rows, std::memory_order_release);
     return RAD_OK;
 }
 
@@ -666,6 +676,11 @@ int VideoDriver::submit(std::unique_ptr<VideoRequest> r, std::string* why) {
     auto j = std::make_unique<Job>();
     if (d.audio_channels == 0 && r->shift_audio != 0.0)
         return no("this model has no soundtrack schedule");
+    auto valid_shift = [](double v) {
+        return v == 0.0 || (std::isfinite(v) && v > 0.0 && v <= 100.0);
+    };
+    if (!valid_shift(r->shift_video) || !valid_shift(r->shift_audio))
+        return no("schedule shift must be 0 (model default) or finite in (0, 100]");
     /* Guidance: the request's terms over the model's defaults; a negative prompt only when a
      * scale asks for the unconditional branch. */
     bool named = r->has_neg;
@@ -1000,7 +1015,8 @@ void VideoDriver::stage_sched(const Job& j, int32_t i, bool to_clean) {
         const float sgn = to_clean ? 0.0f : sig[(size_t)i + 1];
         const float r = sg > 0.0f ? sgn / sg : 0.0f;
         float hb1 = 1.0f - r, hb2 = 0.0f, order = 1.0f;
-        const bool two = sgn > 0.0f && i > 0 && !(j.split > 0 && i == j.split);
+        const bool two = sgn > 0.0f && i > 0 && !(j.split > 0 && i == j.split) &&
+                         sg > sgn && sig[(size_t)i - 1] > sg;
         if (two) {
             const float h = std::log(sg / sgn);
             const float h_last = std::log(sig[(size_t)i - 1] / sg);

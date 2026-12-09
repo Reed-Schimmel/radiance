@@ -270,8 +270,14 @@ int clear_issue(const std::vector<Clear>& v, Streams& st) {
 }
 int clear_all(const std::vector<Clear>& v, Streams& st) {
     if (v.empty()) return RAD_OK;
-    if (const int rc = clear_issue(v, st); rc < 0) return rc;
-    return st.sync_all();
+    const int rc = clear_issue(v, st);
+    /* Always drain already-enqueued memsets even on partial clear_issue() failure so callers never
+     * unmap/decommit memory targeted by an in-flight GPU write. */
+    const int sc = st.sync_all();
+    if (sc < 0)
+        fatal("parking: clear streams did not drain (%s); refusing to unmap active targets",
+              rad_strerror(sc));
+    return rc;
 }
 int map_chunk(Page& pg, char* base, size_t i) { return map_dev(pg, base + pg.off(i), i); }
 
@@ -1071,8 +1077,8 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
     mapped.reserve(picks.size());
     const size_t refill0 = refill ? refill->size() : 0;
     auto undo = [&](int rc) -> int {
-        (void)pend->clear_st.sync_all();
-        (void)st.sync_all();
+        if (pend->clear_st.sync_all() < 0 || st.sync_all() < 0)
+            fatal("parking: page-in rollback streams did not drain; refusing to unmap active targets");
         const DeviceBackend* d = be();
         for (const Mapped& m : mapped) {
             rad_dev_set(m.pg->device);
@@ -1162,22 +1168,45 @@ int page_in_end(int owner, bool elastic) {
     }
     Streams& st = pend->st;
     const DeviceBackend* d = be();
-    if (const int rc = pend->clear_st.sync_all(); rc < 0) return rc;
-    if (const int rc = st.sync_all(); rc < 0) return rc;
-    for (const InPick& p : pend->host) {
+    const int clear_rc = pend->clear_st.sync_all();
+    const int st_rc = st.sync_all();
+    if (st_rc < 0)
+        fatal("parking: page-in copy streams did not drain; refusing to unmap destinations");
+    auto unmap_rest = [&](size_t from) {
+        for (size_t k = from; k < pend->host.size(); ++k) {
+            const InPick& p = pend->host[k];
+            rad_dev_set(p.pg->device);
+            (void)d->vmem_decommit(p.pg->shadow + p.pg->off(p.i), p.pg->len(p.i));
+        }
+    };
+    if (clear_rc < 0) {
+        unmap_rest(0);
+        return clear_rc;
+    }
+    size_t swapped = 0;
+    int rc = RAD_OK;
+    for (; swapped < pend->host.size(); ++swapped) {
+        const InPick& p = pend->host[swapped];
         rad_dev_set(p.pg->device);
-        if (const int rc = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i),
-                                        p.pg->len(p.i)); rc < 0)
-            return rc;
+        if ((rc = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i),
+                               p.pg->len(p.i))) < 0)
+            break;
     }
-    if (!pend->host.empty())
-        if (const int rc = dev_settle_maps(); rc < 0) return rc;
-    std::vector<Gone> gone;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (const InPick& p : pend->host) chunk_back(*p.pg, p.i, p.pg->ch[p.i], gone);
+    if (swapped > 0) {
+        const int settle_rc = dev_settle_maps();
+        if (rc == RAD_OK && settle_rc < 0) rc = settle_rc;
+        std::vector<Gone> gone;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (size_t k = 0; k < swapped; ++k) {
+                const InPick& p = pend->host[k];
+                chunk_back(*p.pg, p.i, p.pg->ch[p.i], gone);
+            }
+        }
+        release_all(gone);
     }
-    release_all(gone);
+    if (swapped < pend->host.size()) unmap_rest(swapped);
+    if (rc < 0) return rc;
     return elastic ? page_in_elastic(owner, st) : RAD_OK;
 }
 
@@ -1303,20 +1332,30 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
             rad_dev_set(p.pg->device);
             if (const int r = d->vmem_swap(p.base + p.pg->off(p.i), p.pg->shadow + p.pg->off(p.i), p.pg->len(p.i)); r < 0) {
                 if (swapped > 0) (void)dev_settle_maps();
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (size_t k = 0; k < swapped; ++k) {
+                    Chunk& c = picks[k].pg->ch[picks[k].i];
+                    c.out = false;
+                    c.hloc = kAtShadow;
+                    moved += picks[k].pg->len(picks[k].i);
+                }
                 return r;
             }
         }
-        return dev_settle_maps();
-    });
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        for (size_t k = 0; k < swapped; ++k) {
-            Chunk& c = picks[k].pg->ch[picks[k].i];
-            c.out = false;
-            c.hloc = kAtShadow;
-            moved += picks[k].pg->len(picks[k].i);
+        const int sr = dev_settle_maps();
+        /* Update chunk metadata INSIDE quiet() before the step loop resumes, so any subsequent
+         * dev_page_invalidate() sees c.out == false && c.hloc == kAtShadow instead of kAtBase. */
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (size_t k = 0; k < swapped; ++k) {
+                Chunk& c = picks[k].pg->ch[picks[k].i];
+                c.out = false;
+                c.hloc = kAtShadow;
+                moved += picks[k].pg->len(picks[k].i);
+            }
         }
-    }
+        return sr;
+    });
     unmap_rest(swapped);
     return qrc < 0 ? qrc : moved;
 }

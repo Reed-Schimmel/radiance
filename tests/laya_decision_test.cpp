@@ -5,7 +5,7 @@
  * model.safetensors with the release's tensor names), converted with `--set decision.type=laya`
  * and served by the radiance binary on the host backend. The answers and usage are checked against
  * tests/data/golden/laya_tiny.json, laya's own Agent.predict on the same checkpoint in float32,
- * made by tests/mklayagolden.py from the directory this test writes (RAD_E2E_KEEP=1 keeps it). The
+ * made by tests/gen/mklayagolden.py from the directory this test writes (RAD_E2E_KEEP=1 keeps it). The
  * golden carries the weights' hash, so a golden for other weights is refused by name.
  *
  * What one run covers: rad-convert reading the release's folders; each question's sequence, the
@@ -195,7 +195,7 @@ TEST(a_laya_container_answers_every_question_and_matches_the_package) {
     const std::string ck = dir / "laya-tiny";
     REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
     REQUIRE(write_tiny_laya(ck, 11));
-    if (keep) fprintf(stderr, "    the tiny Laya is kept at %s (tests/mklayagolden.py)\n", ck.c_str());
+    if (keep) fprintf(stderr, "    the tiny Laya is kept at %s (tests/gen/mklayagolden.py)\n", ck.c_str());
 
     const std::string rad = dir / "laya-tiny.rad";
     std::string log;
@@ -208,13 +208,13 @@ TEST(a_laya_container_answers_every_question_and_matches_the_package) {
     std::ifstream gf(RAD_LAYA_GOLDEN);
     if (!gf.is_open())
         fprintf(stderr, "    no golden at %s: run this test with RAD_E2E_KEEP=1, then "
-                        "tests/mklayagolden.py on the kept directory\n", RAD_LAYA_GOLDEN);
+                        "tests/gen/mklayagolden.py on the kept directory\n", RAD_LAYA_GOLDEN);
     REQUIRE(gf.is_open());
     const json gold = json::parse(gf);
     const std::string wf = hex16(fnv1a(ck + "/model.safetensors"));
     if (gold["weights_fnv"] != wf)
         fprintf(stderr, "    the golden was made from other weights (%s here): regenerate it with "
-                        "tests/mklayagolden.py\n", wf.c_str());
+                        "tests/gen/mklayagolden.py\n", wf.c_str());
     REQUIRE(gold["weights_fnv"] == wf);
 
     Server s;

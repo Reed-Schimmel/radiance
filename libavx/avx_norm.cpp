@@ -111,11 +111,12 @@ AVX_KERNEL(rmsnorm_add) {
     float* gain = (float*)scratch_raw((size_t)n * sizeof(float));
     widen_gain(w, n, wadd, gain);
     const uint32_t ro_dt = ro->dtype;
+    const size_t sr_n = (size_t)n * (rad_dtype_bits(ro_dt) > 32 ? 2u : 1u);
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* sx = scratch_f32((size_t)n);
-        float* sr = scratch_f32_b((size_t)n);
+        float* sr = scratch_f32_b(sr_n);
         float* sm = scratch_f32_c((size_t)n);
         const float* xv = in_row(x,   rowoff(x, r, n),   n, sx);
         const float* rv = in_row(res, rowoff(res, r, n), n, sr);

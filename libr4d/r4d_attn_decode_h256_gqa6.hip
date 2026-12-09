@@ -827,7 +827,8 @@ void splitkv_combine_vec_body(const R4DArgs& a, int splits, int tile, const R4DG
     const int job  = blockIdx.x * JPB + (int)(threadIdx.x >> 5);
     if (job >= r4d_q_total(a) * a.q_heads) return;
     const int tok = job / a.q_heads;
-    if (SPAN && a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
+    (void)SPAN;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r4d_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
     uint16_t* outp = (uint16_t*)a.out + (size_t)job * HEAD_DIM + lane * DPL;
@@ -1027,15 +1028,12 @@ template<int HEAD_DIM, int CHAINS, int PF16, int WIN, int GQ, int SPAN = 0, int 
 __device__ __forceinline__
 void splitkv_combine_body(const R4DArgs& a, int splits, int tile, const R4DGateQuant& gq)
 {
-#ifdef R4D_EMU_HOST /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
-    float* const sw = (float*)emu_dyn_lds();
-#else
     extern __shared__ float sw[];
-#endif
     __shared__ float red[HEAD_DIM];
     const int job = blockIdx.x, d = threadIdx.x;
     const int tok = job / a.q_heads;
-    if (SPAN && a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
+    (void)SPAN;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r4d_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
 

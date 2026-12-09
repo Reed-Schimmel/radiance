@@ -1316,30 +1316,33 @@ AaTaps aa_taps_f32(int32_t in, int32_t out) {
 }  /* namespace */
 
 void resize_bicubic_aa_f32(const Frame& in, int32_t w, int32_t h, std::vector<float>* out) {
+    if (w <= 0 || h <= 0 || in.w <= 0 || in.h <= 0) { out->clear(); return; }
     std::vector<float> src((size_t)in.w * in.h * 3);
     for (size_t i = 0; i < src.size(); ++i) src[i] = (float)in.rgb[i];
-    /* Width first, then height; a side that keeps its size is skipped (its taps are the identity). */
+    /* Pick whichever axis order yields the smaller intermediate buffer so extreme aspect ratios
+     * cannot blow up memory; a side that keeps its size is skipped (its taps are the identity). */
+    const bool horiz_first = (int64_t)w * in.h <= (int64_t)in.w * h;
     std::vector<float> mid;
     const std::vector<float>* cur = &src;
-    int32_t cw = in.w;
-    if (w != in.w) {
-        const AaTaps t = aa_taps_f32(in.w, w);
-        mid.assign((size_t)w * in.h * 3, 0.0f);
-        for (int32_t y = 0; y < in.h; ++y)
+    int32_t cw = in.w, ch = in.h;
+    auto do_horiz = [&](std::vector<float>* dst) {
+        const AaTaps t = aa_taps_f32(cw, w);
+        dst->assign((size_t)w * ch * 3, 0.0f);
+        for (int32_t y = 0; y < ch; ++y)
             for (int32_t x = 0; x < w; ++x)
                 for (int c = 0; c < 3; ++c) {
                     float acc = 0.0f;
                     const float* wt = &t.w[(size_t)x * t.width];
                     for (int32_t j = 0; j < t.n[(size_t)x]; ++j)
-                        acc += src[((size_t)y * in.w + t.lo[(size_t)x] + j) * 3 + c] * wt[j];
-                    mid[((size_t)y * w + x) * 3 + c] = acc;
+                        acc += (*cur)[((size_t)y * cw + t.lo[(size_t)x] + j) * 3 + c] * wt[j];
+                    (*dst)[((size_t)y * w + x) * 3 + c] = acc;
                 }
-        cur = &mid;
+        cur = dst;
         cw = w;
-    }
-    if (h != in.h) {
-        const AaTaps t = aa_taps_f32(in.h, h);
-        out->assign((size_t)cw * h * 3, 0.0f);
+    };
+    auto do_vert = [&](std::vector<float>* dst) {
+        const AaTaps t = aa_taps_f32(ch, h);
+        dst->assign((size_t)cw * h * 3, 0.0f);
         for (int32_t y = 0; y < h; ++y) {
             const float* wt = &t.w[(size_t)y * t.width];
             for (int32_t x = 0; x < cw; ++x)
@@ -1347,12 +1350,20 @@ void resize_bicubic_aa_f32(const Frame& in, int32_t w, int32_t h, std::vector<fl
                     float acc = 0.0f;
                     for (int32_t j = 0; j < t.n[(size_t)y]; ++j)
                         acc += (*cur)[((size_t)(t.lo[(size_t)y] + j) * cw + x) * 3 + c] * wt[j];
-                    (*out)[((size_t)y * cw + x) * 3 + c] = acc;
+                    (*dst)[((size_t)y * cw + x) * 3 + c] = acc;
                 }
         }
-        return;
+        cur = dst;
+        ch = h;
+    };
+    if (horiz_first) {
+        if (w != in.w) do_horiz(h != in.h ? &mid : out);
+        if (h != in.h) do_vert(out);
+    } else {
+        if (h != in.h) do_vert(w != in.w ? &mid : out);
+        if (w != in.w) do_horiz(out);
     }
-    *out = *cur;
+    if (cur != out) *out = *cur;
 }
 
 void cap_area(const Frame& in, int64_t max_pixels, Frame* out) {
@@ -1365,12 +1376,7 @@ void cap_area(const Frame& in, int64_t max_pixels, Frame* out) {
 
 namespace {
 
-inline uint64_t mix64(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    return x ^ (x >> 31);
-}
+inline uint64_t mix64(uint64_t x) { return rad::splitmix64(x); }
 
 /* Two independent 64-bit lanes over the patch bytes and the grid. The prefix cache folds the key
  * into a chained 128-bit block identity, and a collision would serve one picture's cache for
@@ -1797,7 +1803,7 @@ void lfm2_grid(int64_t h, int64_t w, int32_t min_tiles, int32_t max_tiles, int32
  * the reference's set order matters for exactly the (c, r) pairs below, the tall ones (c < r)
  * its `sorted(set(...), key=area)` visits after their wide transpose -- the order CPython's set
  * has for the 2..32-tile range the checkpoint states. It comes from the reference itself
- * (tests/mkuocrgolden.py dumps it); outside that range the wide side is taken as last. */
+ * (tests/gen/mkuocrgolden.py dumps it); outside that range the wide side is taken as last. */
 static constexpr int8_t kTallLast[][2] = {
     {1, 3},  {1, 4},  {1, 5},  {1, 6},  {1, 7},  {1, 9},  {1, 13}, {1, 14},
     {1, 16}, {1, 18}, {1, 20}, {1, 22}, {1, 27}, {1, 29}, {2, 3},  {2, 4},
@@ -2402,10 +2408,10 @@ int Processor::image_radio(const Frame& f, std::shared_ptr<Item>* out, std::stri
     const VisionConfig& c = cfg_;
     int32_t wp = 0, hp = 0;
     radio_size(f.w, f.h, c, &wp, &hp);
-    std::vector<float> px;
-    resize_bicubic_aa_f32(f, wp * c.patch, hp * c.patch, &px);
     auto it = make_grid_item(c, Kind::Image, 1, hp, wp, /*rope_1d=*/true, false, /*radio=*/true);
     if (const int st = check_image_patches(c, it->n_patch, why); st != RAD_OK) return st;
+    std::vector<float> px;
+    resize_bicubic_aa_f32(f, wp * c.patch, hp * c.patch, &px);
     patchify_radio(c, { &px }, false, it.get());
     one_run(it.get(), c.tok_start, it->seg_rows, c.tok_image, c.tok_end);
     *out = std::move(it);
@@ -2470,10 +2476,10 @@ int Processor::image_muse(const Frame& f, std::shared_ptr<Item>* out, std::strin
     const VisionConfig& c = cfg_;
     int64_t h = 0, w = 0;
     RAD_TRY(muse_size(f.h, f.w, c.factor(), c.max_image_tokens, &h, &w, why));
-    Frame r;
-    resize_lanczos_torch(f, (int32_t)w, (int32_t)h, &r);
     auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch));
     if (const int st = check_image_patches(c, it->n_patch, why); st != RAD_OK) return st;
+    Frame r;
+    resize_lanczos_torch(f, (int32_t)w, (int32_t)h, &r);
     /* An image fills the temporal depth by repetition, as the reference's expand does. */
     std::vector<const Frame*> frames((size_t)c.temporal, &r);
     patchify_muse(c, frames, it.get());

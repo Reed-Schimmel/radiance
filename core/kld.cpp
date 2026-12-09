@@ -30,12 +30,6 @@ namespace {
 constexpr const char* kFormat    = "radiance-kld-1";
 constexpr const char* kFormatTop = "radiance-kld-top-1";
 
-uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const auto* b = static_cast<const uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
-    return h;
-}
-
 bool pwrite_all(int fd, const void* p, size_t n, int64_t off) {
     const auto* b = static_cast<const char*>(p);
     while (n) {
@@ -114,7 +108,11 @@ Summary summarise(std::vector<float> kl, int64_t top1, double nll_q, double nll_
     Summary s;
     s.n = (int64_t)kl.size();
     if (!s.n) return s;
-    std::sort(kl.begin(), kl.end());
+    std::sort(kl.begin(), kl.end(), [](float a, float b) {
+        const bool na = std::isnan(a), nb = std::isnan(b);
+        if (na != nb) return !na;
+        return !na && a < b;
+    });
     double sum = 0;
     for (float v : kl) sum += v;
     s.mean   = sum / (double)s.n;
@@ -154,7 +152,10 @@ struct TopEntry { int32_t id; float lp; };
 /* The head's order: a min-heap on log p, so an entry leaves only for a strictly larger one and a
  * tie keeps the lower id, which is the candidate's argmax rule. */
 inline bool worse(const TopEntry& a, const TopEntry& b) {
-    return a.lp > b.lp || (a.lp == b.lp && a.id < b.id);
+    const bool na = std::isnan(a.lp), nb = std::isnan(b.lp);
+    if (na != nb) return !na;
+    if (!na && a.lp != b.lp) return a.lp > b.lp;
+    return a.id < b.id;
 }
 
 /* e^x for x <= 0 in f32, within 2 ulp: x = n ln 2 + r with |r| <= ln 2 / 2, Cephes's degree-6
@@ -302,10 +303,10 @@ int Kld::load_corpus(const std::string& path, const std::shared_ptr<const Vocab>
     RAD_TRY(tok.init(vocab));
     std::string line;
     int64_t lineno = 0;
-    corpus_hash_ = fnv1a(nullptr, 0);
+    corpus_hash_ = fnv1a64(nullptr, 0);
     while (std::getline(in, line)) {
         ++lineno;
-        corpus_hash_ = fnv1a(line.data(), line.size(), corpus_hash_);
+        corpus_hash_ = fnv1a64(line.data(), line.size(), corpus_hash_);
         if (line.empty()) continue;
         json j;
         try { j = json::parse(line); }
@@ -321,8 +322,17 @@ int Kld::load_corpus(const std::string& path, const std::shared_ptr<const Vocab>
          * prepended. */
         std::vector<int32_t> ids;
         RAD_TRY(tok.encode(j["prompt"].get<std::string>(), ids, false, true));
-        const int64_t from = j.value("score_from", (int64_t)0);
-        if (add_doc(j.value("source", std::string()), ids, from) < 0) {
+        int64_t from = 0;
+        std::string source;
+        try {
+            from = j.value("score_from", (int64_t)0);
+            source = j.value("source", std::string());
+        } catch (const std::exception& e) {
+            RAD_ERR("kld: %s line %lld has invalid metadata field: %s", corpus_.c_str(),
+                    (long long)lineno, e.what());
+            return RAD_E_FORMAT;
+        }
+        if (add_doc(source, ids, from) < 0) {
             RAD_ERR("kld: %s line %lld: %zu tokens leave nothing to score from position %lld",
                     corpus_.c_str(), (long long)lineno, ids.size(), (long long)from);
             return RAD_E_FORMAT;
@@ -404,27 +414,46 @@ int Kld::load_ref(const std::string& dir) {
                 dir.c_str(), (long long)m.value("n_vocab", (int64_t)0), (long long)n_vocab_);
         return RAD_E_INVAL;
     }
-    ref_model_ = m.value("model", std::string());
-    corpus_    = m.value("corpus", std::string());
     int64_t n_tok = 0;
-    for (const json& jd : m["docs"]) {
-        Doc d;
-        d.source     = jd.value("source", std::string());
-        d.off        = n_tok;
-        d.n          = jd.at("tokens").get<int64_t>();
-        d.score_from = jd.at("score_from").get<int64_t>();
-        d.row0       = jd.at("row0").get<int64_t>();
-        if (d.row0 != n_rows_ || d.rows() < 1) {
-            RAD_ERR("kld: %s/kld.json: document %zu does not follow on", dir.c_str(), docs_.size());
+    int64_t want_rows = -1;
+    try {
+        ref_model_ = m.value("model", std::string());
+        corpus_    = m.value("corpus", std::string());
+        if (!m.contains("docs") || !m["docs"].is_array()) {
+            RAD_ERR("kld: %s/kld.json: missing \"docs\" array", dir.c_str());
             return RAD_E_FORMAT;
         }
-        n_rows_ += d.rows();
-        n_tok   += d.n;
-        docs_.push_back(std::move(d));
+        for (const json& jd : m["docs"]) {
+            Doc d;
+            d.source     = jd.value("source", std::string());
+            d.off        = n_tok;
+            d.n          = jd.at("tokens").get<int64_t>();
+            d.score_from = jd.at("score_from").get<int64_t>();
+            d.row0       = jd.at("row0").get<int64_t>();
+            if (d.n < 2 || d.score_from < 0 || d.row0 != n_rows_ || d.rows() < 1 ||
+                d.rows() > INT64_MAX - n_rows_ || d.n > INT64_MAX - n_tok) {
+                RAD_ERR("kld: %s/kld.json: document %zu does not follow on", dir.c_str(), docs_.size());
+                return RAD_E_FORMAT;
+            }
+            n_rows_ += d.rows();
+            n_tok   += d.n;
+            docs_.push_back(std::move(d));
+        }
+        want_rows = m.value("rows", (int64_t)-1);
+    } catch (const std::exception& e) {
+        RAD_ERR("kld: %s/kld.json: malformed manifest: %s", dir.c_str(), e.what());
+        return RAD_E_FORMAT;
     }
-    if (n_rows_ != m.value("rows", (int64_t)-1)) {
+    if (n_rows_ != want_rows || n_rows_ <= 0 || n_tok <= 0 || n_vocab_ <= 0) {
         RAD_ERR("kld: %s/kld.json: its documents add up to %lld rows, not %lld", dir.c_str(),
-                (long long)n_rows_, (long long)m.value("rows", (int64_t)-1));
+                (long long)n_rows_, (long long)want_rows);
+        return RAD_E_FORMAT;
+    }
+    if (n_tok > INT64_MAX / 4 ||
+        (!sparse_ && n_rows_ > INT64_MAX / 2 / n_vocab_) ||
+        n_rows_ > INT64_MAX / (int64_t)sizeof(TopEntry) / top_ ||
+        n_rows_ > INT64_MAX / 4 / rows_w_) {
+        RAD_ERR("kld: %s/kld.json: reference dimensions overflow file size", dir.c_str());
         return RAD_E_FORMAT;
     }
     tokens_.resize((size_t)n_tok);
@@ -506,7 +535,7 @@ void Kld::record_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) 
                 if (n_top < top_) {
                     top[n_top++] = { (int32_t)(s.vocab0 + i), l[i] };
                     std::push_heap(top, top + n_top, worse);
-                } else if (l[i] > top[0].lp) {
+                } else if (!std::isnan(l[i]) && (std::isnan(top[0].lp) || l[i] > top[0].lp)) {
                     std::pop_heap(top, top + n_top, worse);
                     top[n_top - 1] = { (int32_t)(s.vocab0 + i), l[i] };
                     std::push_heap(top, top + n_top, worse);
@@ -551,7 +580,7 @@ void Kld::record_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) 
                 if (n_top < top_) {
                     top[n_top++] = { (int32_t)id, lp };
                     std::push_heap(top, top + n_top, worse);
-                } else if (lp > top[0].lp) {
+                } else if (!std::isnan(lp) && (std::isnan(top[0].lp) || lp > top[0].lp)) {
                     std::pop_heap(top, top + n_top, worse);
                     top[n_top - 1] = { (int32_t)id, lp };
                     std::push_heap(top, top + n_top, worse);
@@ -616,6 +645,10 @@ void Kld::score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
         }
     }
     for (const TopEntry& t : top) {
+        if (t.id < 0 || t.id >= n_vocab_) {
+            io_err_.store(1);
+            return;
+        }
         const double lq  = (double)logit_at(sh, j.at, t.id) - lse;
         const float lp16 = f16_lut_[f16[(size_t)t.id]];
         const double p16 = std::exp((double)lp16), px = std::exp((double)t.lp);
@@ -656,6 +689,12 @@ void Kld::score_row_top(const Job& j, const std::vector<KldShard>& sh, Scratch& 
     }
 
     /* The row's sum and its part outside the head in one vectorised pass (row_sums). */
+    for (int t = 0; t < top_; ++t) {
+        if (top[t].id < 0 || top[t].id >= n_vocab_) {
+            io_err_.store(1);
+            return;
+        }
+    }
     for (int t = 0; t < top_; ++t) w.mark[(size_t)top[t].id] = 1;
     double sum = 0, rest = 0;
     for (const KldShard& s : sh) {

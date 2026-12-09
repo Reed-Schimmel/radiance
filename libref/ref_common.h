@@ -327,6 +327,7 @@ static inline bool topk_next(const RadTensor* x, int64_t base, int64_t st, int64
     int64_t best_i = -1;
     for (int64_t i = 0; i < N; ++i) {
         const float v = ld_dt(x->dtype, x->data, base + i * st);
+        if (std::isnan(v)) continue;
         if (v > *pv) continue;                       /* strictly better than the last pick */
         if (v == *pv && i <= *pi) continue;          /* the last pick itself, or one before it */
         if (best_i < 0 || v > best_v) { best_v = v; best_i = i; }

@@ -42,16 +42,18 @@ class VideoTicket : public TicketChannel<VideoEvent> {
 public:
     /* What the request makes, written by the driver at submit: the frames and their size, the
      * steps, and the soundtrack's rate and channels. A request whose length the model predicts
-     * has its `frames`, `steps` and `rows` rewritten once, before its LENGTH event. */
-    int32_t frames = 0, width = 0, height = 0, steps = 0;
+     * has its `frames`, `steps`, `rows`, and upscale fields rewritten once before its LENGTH
+     * event, so these are atomic for concurrent reads from the HTTP thread right after submit(). */
+    std::atomic<int32_t> frames{0}, width{0}, height{0}, steps{0};
     int64_t sample_rate = 0, channels = 0;
     double  fps = 0.0;
     /* With latent upscaling, the size the first evaluations run at and the evaluations after the
      * upscale; zero without. */
-    int32_t small_width = 0, small_height = 0, refine = 0;
+    std::atomic<int32_t> small_width{0}, small_height{0}, refine{0};
     /* Usage, written by the driver before finish(): prompt tokens, rows a step and per-phase
      * times (t_small_ns the last small step done, t_upscaled_ns the upscale; zero without). */
-    int64_t in_tokens = 0, rows = 0;
+    int64_t in_tokens = 0;
+    std::atomic<int64_t> rows{0};
     int64_t t_submit_ns = 0, t_cond_ns = 0, t_small_ns = 0, t_upscaled_ns = 0, t_denoised_ns = 0,
             t_done_ns = 0;
 };
@@ -103,6 +105,7 @@ struct VideoRequest {
     double   upscale = 0.0;
     int32_t  refine = 0;
     uint64_t seed = 0;
+    int32_t  priority = 0;              /* higher is admitted first, as a chat request's */
     /* The reference media and keyframes, sorted by (kind, index). */
     std::vector<VideoRefMedia> refs;
     /* The pictures the prompt shows the text encoder's vision tower, placed in `tokens`; null for

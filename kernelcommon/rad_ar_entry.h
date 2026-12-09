@@ -135,6 +135,7 @@ int rv_barrier(int world) {
 #else
     const bool ok = g_rv.cv.wait_for(lk, std::chrono::seconds(60),
                                      [&] { return g_rv.epoch != e; });
+    if (!ok) --g_rv.arrived;
 #endif
     return ok ? RAD_OK : RAD_E_STATE;
 }
@@ -579,12 +580,17 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
         if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
         if (host) {
             sc = RAD_AR_FN(ar_host_alloc)((long)nslots * in->slot_bytes);
+            in->my_scratch = sc;
             fl = RAD_AR_FN(ar_host_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes);
+            in->my_flags = fl;
         } else {
             sc = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 1, handle, &hlen);
+            in->my_scratch = sc;
             fl = RAD_AR_FN(ar_ipc_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes, 1, handle, &hlen);
+            in->my_flags = fl;
         }
-        sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, handle, &hlen));
+        sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, handle, &hlen);
+        in->my_seq = sq);
 
 #if RAD_AR_EXTENDED
     /* A host mailbox is read over the link past every cache, so the 2-rank kernels' push check
@@ -595,7 +601,8 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     long stg = 0;
     if (host && world == 2) {
         RAD_AR_TRY("ar_ipc_alloc(stage)",
-            stg = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 0, handle, &hlen));
+            stg = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 0, handle, &hlen);
+            in->my_stage = stg);
     }
 
 #endif
@@ -607,7 +614,8 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     if (in->dtype != 2) {
         RAD_AR_TRY("ar_ipc_alloc(locpack)",
             lp = RAD_AR_FN(ar_ipc_alloc)(in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096, 0,
-                                  handle, &hlen));
+                                  handle, &hlen);
+            in->locpack = lp);
     }
 
     in->my_scratch = sc;
@@ -743,6 +751,22 @@ struct CacheSlot {
 std::mutex             g_cache_mu;
 std::vector<CacheSlot> g_cache;
 
+void free_allocs(ArInst* in) {
+    /* Free only this rank's own allocations; peer pointers belong to the peer. */
+    if (in->host) {
+        if (in->my_scratch) RAD_AR_FN(ar_host_free)(in->my_scratch);
+        if (in->my_flags)   RAD_AR_FN(ar_host_free)(in->my_flags);
+    } else {
+        if (in->my_scratch) RAD_AR_FN(ar_ipc_free)(in->my_scratch);
+        if (in->my_flags)   RAD_AR_FN(ar_ipc_free)(in->my_flags);
+    }
+    if (in->my_seq)  RAD_AR_FN(ar_ipc_free)(in->my_seq);
+    if (in->locpack) RAD_AR_FN(ar_ipc_free)(in->locpack);
+#if RAD_AR_EXTENDED
+    if (in->my_stage) RAD_AR_FN(ar_ipc_free)(in->my_stage);
+#endif
+}
+
 /* `row_window` and `model_window` are the two gates the caller resolved (see ar_init). They are not
  * part of the key: what an instance is made of follows from `whole` alone, and splitting the cache by
  * how it came to be would hand two models that agree on `whole` two copies of one buffer. They are
@@ -765,7 +789,7 @@ int acquire(const CacheKey& k, ArInst** out, int row_window = 0, int model_windo
     int rc = build(in, k.rank, k.world, k.numel, k.dtype, k.host, k.whole, row_window,
                    model_window);
 #endif
-    if (rc != RAD_OK) { delete in; return rc; }
+    if (rc != RAD_OK) { free_allocs(in); delete in; return rc; }
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
         g_cache.push_back(CacheSlot{ k, in, 1 });
@@ -802,19 +826,7 @@ void release(ArInst* in) {
             break;
         }
     }
-    /* Free only this rank's own allocations; peer pointers belong to the peer. */
-    if (in->host) {
-        RAD_AR_FN(ar_host_free)(in->my_scratch);
-        RAD_AR_FN(ar_host_free)(in->my_flags);
-    } else {
-        RAD_AR_FN(ar_ipc_free)(in->my_scratch);
-        RAD_AR_FN(ar_ipc_free)(in->my_flags);
-    }
-    RAD_AR_FN(ar_ipc_free)(in->my_seq);
-    RAD_AR_FN(ar_ipc_free)(in->locpack);
-#if RAD_AR_EXTENDED
-    RAD_AR_FN(ar_ipc_free)(in->my_stage);
-#endif
+    free_allocs(in);
     delete in;
 }
 

@@ -5,8 +5,8 @@
  * rad-kbench never reaches lora_shrink / lora_expand / lora_expand_mm (no recorded fixture carries
  * them), so this is their check. Two parts, both seeded, no data files:
  *
- *   1. tests/r4d_emu/lora_cases.h's matrix -- the one lora_ops_test holds libref and libavx to and
- *      r4d_emu holds libr4d to: M in {1, 3, 17, 64, 130}, R in {16, 32, 48}, K and N in {64, 256,
+ *   1. tests/lora_cases.h's matrix -- the one lora_ops_test holds libref and libavx to:
+ *      M in {1, 3, 17, 64, 130}, R in {16, 32, 48}, K and N in {64, 256,
  *      1000}, bf16 / E4M3 activations with a 128-column scale stream (and f16, f32, E5M2, i8 once),
  *      bf16 / f32 / f16 y, column-slice strides, slots mixing -1, -5, 0..3 and S. Shrink is held to
  *      the double-precision sums within the f32 accumulation bound, expand to libref's bytes, and
@@ -25,7 +25,7 @@
  */
 #include "rad_abi.h"
 #include "rad_plugin.h"
-#include "r4d_emu/lora_cases.h"
+#include "lora_cases.h"
 #include <hip/hip_runtime.h>
 
 #include <algorithm>

@@ -1,16 +1,13 @@
 #include "sink.h"
+#include "rad_internal.h"
 
 #include <algorithm>
-#include <chrono>
 #include <thread>
 
 namespace rad {
 namespace server {
 
-static int64_t now_ns() {
-    using namespace std::chrono;
-    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
-}
+static int64_t now_ns() { return (int64_t)rad_mono_ns(); }
 
 int64_t sink_now_ns() { return now_ns(); }
 
@@ -189,6 +186,18 @@ bool Sink::wait(int timeout_ms) {
     cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
     asleep_.store(false, std::memory_order_relaxed);
     return ready();
+}
+
+bool Sink::wait_done(int timeout_ms) {
+    auto finished = [&] {
+        return finish_.load(std::memory_order_acquire) != (int)Finish::None;
+    };
+    if (finished()) return true;
+    std::unique_lock<std::mutex> lk(m_);
+    asleep_.store(true, std::memory_order_seq_cst);
+    cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), finished);
+    asleep_.store(false, std::memory_order_relaxed);
+    return finished();
 }
 
 void Sink::request_cancel() {

@@ -1347,7 +1347,7 @@ int Checkpoint::open_sgm() {
                 const std::string rest = r.substr(dot + 1);
                 if (rest == "attn.in_proj_weight" || rest == "attn.in_proj_bias") {
                     const bool w = rest == "attn.in_proj_weight";
-                    if (t.shape.empty() || t.shape[0] % 3 || !t.data) {
+                    if (t.shape.empty() || t.shape[0] <= 0 || t.shape[0] % 3 || !t.data) {
                         RAD_ERR("%s: '%s' does not split into q, k and v", path_.c_str(),
                                 n.c_str());
                         return RAD_E_FORMAT;
@@ -1704,7 +1704,7 @@ int Checkpoint::open_realplksr(bool torch) {
     }
     const int64_t out_ch = lastw->shape[0], in_ch = first->shape[1];
     int64_t scale = 1;
-    while (scale * scale * 3 < out_ch) ++scale;
+    while (scale < 64 && scale * scale * 3 < out_ch) ++scale;
     if (in_ch != 3 || scale * scale * 3 != out_ch || lk->shape[2] != lk->shape[3] ||
         lk->shape[2] % 2 == 0) {
         RAD_ERR("%s: a RealPLKSR of %lld input and %lld output channels and a %lldx%lld large "
@@ -1798,6 +1798,11 @@ int Checkpoint::open_dat(bool torch) {
         return RAD_E_FORMAT;
     }
     const int64_t embed = first->shape[0], in_ch = first->shape[1];
+    if (in_ch != 3 || embed < 1) {
+        RAD_ERR("%s: a DAT with %lld input channels and %lld embed dim; served are RGB with positive embed",
+                path_.c_str(), (long long)in_ch, (long long)embed);
+        return RAD_E_UNSUPPORTED;
+    }
     int64_t layers = 0;
     while (get("layers." + std::to_string(layers) + ".blocks.0.attn.qkv.weight")) ++layers;
     std::vector<int64_t> depth, heads;
@@ -1808,14 +1813,15 @@ int Checkpoint::open_dat(bool torch) {
         depth.push_back(d);
         const SrcTensor* t = d >= 2 ? get(L + "1.attn.temperature") : nullptr;
         const SrcTensor* p3 = get(L + "0.attn.attns.0.pos.pos3.2.weight");
-        heads.push_back(t ? t->shape[0] : p3 ? p3->shape[0] * 2 : 0);
+        heads.push_back(t && !t->shape.empty() ? t->shape[0]
+                                               : p3 && !p3->shape.empty() ? p3->shape[0] * 2 : 0);
     }
     const SrcTensor* rpe = get("layers.0.blocks.0.attn.attns.0.rpe_biases");
     const SrcTensor* fc1 = get("layers.0.blocks.0.ffn.fc1.weight");
     const bool one_conv = get("conv_after_body.weight") != nullptr;
     const bool direct = get("conv_last.weight") == nullptr;
     if (layers < 1 || !rpe || rpe->shape.size() != 2 || rpe->shape[0] < 1 || rpe->shape[1] != 2 ||
-        !fc1 || (!one_conv && !get("conv_after_body.4.weight"))) {
+        !fc1 || fc1->shape.empty() || (!one_conv && !get("conv_after_body.4.weight"))) {
         RAD_ERR("%s: not a complete DAT (layers.N.blocks.M with spatial attention's rpe_biases, "
                 "the FFN, conv_after_body)", path_.c_str());
         return RAD_E_FORMAT;
@@ -1832,15 +1838,16 @@ int Checkpoint::open_dat(bool torch) {
             return RAD_E_FORMAT;
         }
         feat = u->shape[1];
-        while ((scale + 1) * (scale + 1) * in_ch <= u->shape[0]) ++scale;
+        while (scale < 64 && (scale + 1) * (scale + 1) * in_ch <= u->shape[0]) ++scale;
         if (scale * scale * in_ch != u->shape[0]) scale = 0;
     } else {
         const SrcTensor* cb = get("conv_before_upsample.0.weight");
-        feat = cb ? cb->shape[0] : 0;
-        while (get("upsample." + std::to_string(2 * ups) + ".weight")) ++ups;
+        feat = cb && !cb->shape.empty() ? cb->shape[0] : 0;
+        while (ups <= 8 && get("upsample." + std::to_string(2 * ups) + ".weight")) ++ups;
         const SrcTensor* u0 = get("upsample.0.weight");
-        if (u0 && u0->shape[0] == 9 * feat && ups == 1) scale = 3;
-        else if (u0 && u0->shape[0] == 4 * feat) scale = 1ll << ups;
+        if (u0 && !u0->shape.empty() && u0->shape[0] == 9 * feat && ups == 1) scale = 3;
+        else if (u0 && !u0->shape.empty() && ups >= 1 && ups <= 8 && u0->shape[0] == 4 * feat)
+            scale = 1ll << ups;
     }
     bool same_heads = !heads.empty();
     for (int64_t h : heads) same_heads = same_heads && h == heads[0] && h >= 2 && h % 2 == 0;
@@ -2872,11 +2879,13 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             return refuse(RAD_E_FORMAT, "'" + e->name + "' is not the e8m0 scale plane of '" +
                                         w->name + "'");
         if (w->rad_dtype == RAD_F8E4M3) {
+            if (w->shape.size() != 2)
+                return refuse(RAD_E_SHAPE, "'" + w->name + "' must be 2-D for an e8m0 scale plane");
             const bool blk = e->shape[0] == (w->shape[0] + 31) / 32 &&
                              e->shape[1] == (w->shape[1] + 31) / 32;
             const bool rowblk = e->shape[0] == w->shape[0] &&
                                 e->shape[1] == (w->shape[1] + 31) / 32;
-            if (w->shape.size() != 2 || !(blk || rowblk))
+            if (!(blk || rowblk))
                 return refuse(RAD_E_SHAPE, "'" + e->name + "' is not the e8m0 "
                                           "block plane or per-row 32-wide scale plane of '" +
                                           w->name + "'");
@@ -3185,6 +3194,11 @@ int Checkpoint::import_expert(const std::string& name, int index, const SrcTenso
     /* NVFP4's level: the expert's amax over the file's one divisor, one f32 in owned storage. */
     const SrcTensor* am = find(name + "_amax");
     const SrcTensor* dn = find(name + "_outer_scale_denominator");
+    if (!am || !am->data || am->rad_dtype != RAD_F32 ||
+        index < 0 || am->bytes < (int64_t)(index + 1) * 4)
+        return refuse(RAD_E_FORMAT, "'" + name + "_amax' is missing, wrong dtype, or too short");
+    if (!dn || !dn->data || dn->rad_dtype != RAD_F32 || dn->bytes < 4)
+        return refuse(RAD_E_FORMAT, "'" + name + "_outer_scale_denominator' is missing, wrong dtype, or too short");
     float a = 0.0f, d = 0.0f;
     std::memcpy(&a, (const uint8_t*)am->data + (size_t)index * 4, 4);
     std::memcpy(&d, dn->data, 4);
@@ -4936,7 +4950,7 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
         if (why) *why = std::move(m);
         return rc;
     };
-    if (r0 < 0 || nr < 0 || r0 + nr > w.rows) return refuse(RAD_E_SHAPE, "rows out of range");
+    if (r0 < 0 || nr < 0 || r0 > w.rows || nr > w.rows - r0) return refuse(RAD_E_SHAPE, "rows out of range");
     /* A rotated weight's codes are in the rotated basis; its f32 value needs the container's tables
      * to decode, and nothing re-quantises it. */
     if (w.paro)
@@ -5384,11 +5398,16 @@ int Checkpoint::qwen4exp_layouts() {
      * other 32-wide types at a 128-wide head), and a type whose block spans heads is refused
      * rather than re-quantised. */
     {
+        if (meta_.m.n_layers < 1 || meta_.m.n_layers > 4096) {
+            RAD_ERR("qwen4exp: block_count %lld is out of range (1..4096)",
+                    (long long)meta_.m.n_layers);
+            return RAD_E_FORMAT;
+        }
         int64_t hk = 0, hv = 0, inner = 0;
         const bool have = gguf_.get_i64("qwen4exp.ssm.group_count", &hk) &&
                           gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv) &&
                           gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
-        if (have && (hk <= 0 || hv <= 0 || hv % hk || inner <= 0 || inner % hv)) {
+        if (have && (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || inner <= 0 || inner % hv)) {
             RAD_ERR("qwen4exp: ssm.group_count %lld, time_step_rank %lld and inner_size %lld do "
                     "not describe whole value heads over whole key groups", (long long)hk,
                     (long long)hv, (long long)inner);
@@ -5914,7 +5933,7 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
     for (size_t p = 0; p < src.size() && k > 0; ++p)
         any_one = any_one || per_tensor_scale(*src[p], w.pieces[p]->shape[0]);
     if (w.imported && k > 0 &&
-        (dt != src[0]->rad_dtype || w.enc.plane[k].block[0] != 1 || any_one)) {
+        (dt != src[0]->rad_dtype || w.enc.plane[k].block[0] != 1 || w.form.block[1] != 0 || any_one)) {
         const int64_t br = w.enc.plane[k].block[0] > 0 ? w.enc.plane[k].block[0] : w.rows;
         for (int64_t i = r0; i < r0 + nr; ++i) {
             /* Logical row i * br's piece, and its scale. */

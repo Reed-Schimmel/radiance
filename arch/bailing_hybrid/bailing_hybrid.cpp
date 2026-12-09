@@ -239,7 +239,7 @@ struct LingMla {
     static constexpr int64_t kMaxPrefillSeq = 4;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, const Shape& shape, int l,
-                const Wire& wire, const char* pre, rad_kvgroup group) {
+                const Wire& wire, const char* pre, rad_kvgroup group, int64_t decomp_max_tok = 0) {
         g = geom;
         s = shape;
         w = wire;
@@ -385,10 +385,11 @@ struct LingMla {
          * Backends without these ops (libr3d, libhalo, libref) or higher concurrency deployments
          * keep the stock absorbed mla_attn_paged path. */
         prefill_decomp = false;
+        const int64_t check_tok = decomp_max_tok > 0 ? decomp_max_tok : g.max_tok;
         const bool can_decomp =
             heads >= 1 && heads <= 64 && s.latent == 512 && s.rope == 64 && s.nope == 128 &&
             s.v_dim == 128 && block == kBlock && g.max_seqs > 0 && g.max_seqs <= kMaxPrefillSeq &&
-            g.max_tok > 0 && g.max_tok <= kScratchRows &&
+            check_tok > 0 && check_tok <= kScratchRows &&
             rad_op_declared(b, "mla_q_pack") && rad_op_declared(b, "mla_expand_rows") &&
             rad_op_declared(b, "mla_expand_paged") && rad_op_declared(b, "attn_partial") &&
             rad_op_declared(b, "attn_partial_merge") && rad_op_declared(b, "attn_combine") &&
@@ -842,7 +843,7 @@ static int moe_buffers(RadBuilder* b, Model& m, const MoeQ::Config& mc, int64_t 
     mw.ids = decl_b(b, nm.f("expert_ids"), RAD_I32, { T, k });
     mw.ew = decl_b(b, nm.f("expert_weights"), RAD_F32, { T, k });
     mw.eoff = decl_b(b, nm.f("expert_offsets"), RAD_I32, { mc.n_expert + 1 });
-    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { mc.n_expert });
+    mw.ecnt = decl_b(b, nm.f("expert_counts"), RAD_I32, { mc.n_expert }, RAD_BUF_PERSIST);
     mw.sorted = decl_b(b, nm.f("expert_sorted"), RAD_I32, { T * k });
     mw.egu = bf("expert_gate_up", { T * k, 2 * F });
     mw.eff.x = bf("expert_ff", { T * k, F });
@@ -1147,7 +1148,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.norm.declare(b, g, lay.gain, m.x, m.act, g.n_embd));
         const char* ap = nm.ckpt("%s.attention", pre);
         if (lay.mla) {
-            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, m.aw, ap, m.latent));
+            const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
+                                         ? g_model[rad_build_slot(ctx)].g.max_tok
+                                         : g.max_tok;
+            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, s, l, m.aw, ap, m.latent, real_tok));
         } else {
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.conv));
@@ -1216,7 +1220,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.gain = decl_w(b, nn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                         grp_layer(l));
         RAD_ARCH_TRY(d.norm.declare(b, g, d.gain, mt.x, m.act, g.n_embd));
-        RAD_ARCH_TRY(d.attn.declare(b, nm, g, s, l, m.aw, nm.ckpt("%s.attention", pre), m.latent));
+        const int64_t real_tok = ctx->shape_probe && g_model[rad_build_slot(ctx)].g.max_tok > 0
+                                     ? g_model[rad_build_slot(ctx)].g.max_tok
+                                     : g.max_tok;
+        RAD_ARCH_TRY(d.attn.declare(b, nm, g, s, l, m.aw, nm.ckpt("%s.attention", pre), m.latent,
+                                    real_tok));
         RAD_ARCH_TRY(mt.declare_join(b, m.y));
         auto mw = m.mw;
         mw.x = mt.x;

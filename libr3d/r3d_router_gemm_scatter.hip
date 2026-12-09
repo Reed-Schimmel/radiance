@@ -642,5 +642,5 @@ extern "C" int r3d_rad_router_gemm_topk_scatter(const RadArgs* a, RadStream s) {
         }
     }
 #undef R3D_RG
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }

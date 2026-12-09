@@ -9,6 +9,7 @@ using namespace sched_fake;
 #include "gen/gen.h"
 
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -536,6 +537,46 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
     }
     CHECK_EQ(f.drv.submit(f.req(64, 64), &why), (int)RAD_E_UNSUPPORTED);
     CHECK(f.drv.next(1) == nullptr);
+}
+
+/* A request whose conditioning the KV cache cannot hold with nothing else running is refused as
+ * a request this deployment cannot serve (RAD_E_INVAL, which the server answers with a 400): here
+ * each guidance branch (4 rows and 1, one 16-token block each) fits the empty 1-block cache, but
+ * not both at once. */
+TEST(the_generator_refuses_a_request_the_idle_kv_cache_cannot_hold) {
+    GenFixture f;
+    f.build(/*max_tok=*/2048, /*kv_blocks=*/1);
+    CHECK_OK(f.start());
+    std::string why;
+    auto r = f.req(64, 64);
+    r->has_neg = true;
+    r->neg.tokens = { 1 };
+    auto t = r->ticket;
+    CHECK_OK(f.drv.submit(std::move(r), &why));
+    CHECK(f.drv.next(0) == nullptr);
+    CHECK(t->finished());
+    CHECK_EQ(t->status(), (int)RAD_E_INVAL);
+    CHECK(has(t->why(), "the KV cache cannot hold this prompt"));
+}
+
+/* A higher `priority` goes ahead of the requests waiting before it, as in the chat scheduler's
+ * waiting queue, but never ahead of one already admitted: C, at priority 1, takes the lane B (two
+ * images, priority 0) waits behind A for. */
+TEST(the_generator_admits_a_higher_priority_ahead_of_the_waiting_ones) {
+    GenFixture f;
+    f.build();
+    CHECK_OK(f.start());
+    std::string why;
+    CHECK_OK(f.drv.submit(f.req(64, 64, 3), &why));
+    CHECK(f.drv.next(0) != nullptr);                  /* A holds 3 of 4 lanes */
+    auto b = f.req(64, 64, 2), c = f.req(64, 64, 1);
+    c->priority = 1;
+    CHECK_OK(f.drv.submit(std::move(b), &why));
+    CHECK_OK(f.drv.submit(std::move(c), &why));
+    CHECK_OK(f.drv.done());
+    CHECK(f.drv.next(1) != nullptr);
+    CHECK_EQ(f.drv.running(), (int64_t)2);            /* A and C */
+    CHECK_EQ(f.drv.queued(), (int64_t)1);             /* B */
 }
 
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to
@@ -1161,7 +1202,7 @@ TEST(generator_waits_for_fleet_flex_kv_instead_of_refusing_prompt) {
     t1->cancel.store(true, std::memory_order_release);
     CHECK(f.drv.next(2) == nullptr);
 
-    /* Non-flex shortage with nothing running still fails immediately with RAD_E_FULL. */
+    /* Non-flex shortage with nothing running still fails immediately with RAD_E_INVAL. */
     REQUIRE_EQ(f.kv.add_sequence(1000), RAD_OK);
     REQUIRE_EQ(f.kv.ensure(1000, 48), RAD_OK);
     auto r2 = f.req(64, 64);
@@ -1170,8 +1211,41 @@ TEST(generator_waits_for_fleet_flex_kv_instead_of_refusing_prompt) {
     REQUIRE_EQ(f.drv.submit(std::move(r2), &why), RAD_OK);
     CHECK(f.drv.next(3) == nullptr);
     CHECK(t2->finished());
-    CHECK_EQ(t2->status(), (int)RAD_E_FULL);
+    CHECK_EQ(t2->status(), (int)RAD_E_INVAL);
     f.kv.free_sequence(1000);
+}
+
+/* Audit 53 (2cd21c5b): Driver::submit() must validate Pixels dimensions and bf16 buffer lengths
+ * even when grounded_joint_ is false (preventing heap OOB memcpy during staging). */
+TEST(submit_rejects_invalid_pixels_and_short_bf16_when_not_grounded_joint) {
+    GenFixture f;
+    f.build();
+    REQUIRE_EQ(f.start(), RAD_OK);
+    std::string why;
+
+    /* Invalid ref with w <= 0 */
+    {
+        auto r = f.req(64, 64);
+        gen::Pixels bad;
+        bad.w = 0; bad.h = 64; bad.ch = 3;
+        r->refs.push_back(std::move(bad));
+        CHECK(f.drv.submit(std::move(r), &why) != RAD_OK);
+    }
+    /* Ref with truncated bf16 buffer (< w * h * ch) */
+    {
+        auto r = f.req(64, 64);
+        gen::Pixels short_buf;
+        short_buf.w = 32; short_buf.h = 32; short_buf.ch = 3;
+        short_buf.bf16.assign(16, 0);
+        r->refs.push_back(std::move(short_buf));
+        CHECK(f.drv.submit(std::move(r), &why) != RAD_OK);
+    }
+    /* Non-finite ref_log_bias or guidance_scale must also be refused */
+    {
+        auto r = f.req(64, 64);
+        r->ref_log_bias = std::numeric_limits<float>::infinity();
+        CHECK(f.drv.submit(std::move(r), &why) != RAD_OK);
+    }
 }
 
 RAD_TEST_MAIN()

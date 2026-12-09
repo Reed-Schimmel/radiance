@@ -285,7 +285,7 @@ static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi,
   int emit_rc = RAD_OK;
   // R <= PT2 is what makes stage 2 exact for any candidates; a real limit, so checked, not
   // clamped.
-  if (M < 1 || N < 1 || N % 8 || R < 1 || R > GEN_TOPK_PT2 || RC < 1 ||
+  if (M < 1 || M > 65535 || N < 1 || N % 8 || R < 1 || R > GEN_TOPK_PT2 || RC < 1 ||
       RC > PT1 * GEN_TOPK_WAVE || NCH < 1)
     return GEN_NO(RAD_E_SHAPE);
   const int CH  = rowtopk_chunk_width(N, NCH);

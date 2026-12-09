@@ -26,7 +26,7 @@
  * A weight stored in a retired format (block fp8, MXFP4) is refused by name, the drafter's
  * included; `num-speculative-tokens: 0` serves the model without the drafter. */
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_deepseek41_chat.h>
+#include "rad_deepseek41_chat.h"
 #include <arch/rad_expert_split.h>
 #include <rad_kv_fp8.h>
 
@@ -126,11 +126,16 @@ static const char* release_key(const char* k) {
         if (std::strcmp(e.gguf, k) == 0) return e.hf;
     return nullptr;
 }
-/* deepseek41.<k>, else the release's spelling of it; null when neither is there. */
+/* deepseek41.<k>, else the release's spelling of it, else the bare key; null when none is there.
+ *
+ * The bare key matters for a merged container: its free-form metadata is handed over unprefixed, so a
+ * checkpoint that does carry the drafter answered nothing to the two lookups above and the arch dropped
+ * it silently (`dspark.block_size` read as 0 means "no drafter"). */
 static const char* gs(const RadModelMeta* m, const char* k) {
     const char* s = rad_meta_gets(m, key(k).c_str(), nullptr);
     if (!s)
         if (const char* r = release_key(k)) s = rad_meta_gets(m, r, nullptr);
+    if (!s) s = rad_meta_gets(m, k, nullptr);
     return s;
 }
 static int64_t gi(const RadModelMeta* m, const char* k, int64_t d) {
@@ -353,7 +358,7 @@ struct Layer {
  *                 the positions), while rope uses each row's own. The head: hc collapse with the last
  *                 stage's ffn gates, the stage's norm, the trunk's lm_head; the Markov bias
  *                 W2 . W1[prev] walked greedily over the head's top `cand` (dflash_select, as
- *                 arch/common/rad_block_dspark.h) into the proposal buffer. Every row predicts the token
+ *                 arch/common/rad_block_ernie_dspark.h) into the proposal buffer. Every row predicts the token
  *                 after it (forward_head: logits[i] + bias(output_ids[i]) -> output_ids[i + 1]), so the
  *                 block is the depth.
  *   not applied   the confidence head (adaptive block length; it changes no proposal), and, by default,

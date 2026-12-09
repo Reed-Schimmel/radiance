@@ -1,8 +1,3 @@
-/* Ported from libhalo/halo_dt16.h, verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads
- * on its own. libhalo's paged decode is libr4d's ported to the gfx11 wave matrix and checked
- * against libref on gfx1151 (rad-kbench); it compiles for gfx11-generic unchanged. */
-/* Derived from libr4d/r4d_dt16.h by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // r3dh_dt16.h -- 16-bit operand traits for the attention kernels, gfx1151.
 //
 // This is the gfx11 counterpart of libr4d's DT16 layer, and the difference is the

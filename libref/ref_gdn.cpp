@@ -270,18 +270,24 @@ int ref_gdn_conv_prep(const RadArgs* a, RadStream) {
     }
 
     /* ---- phase 2: the l2 norm over each q and k head, reading the rounded conv output -------- */
+    /* Only touch active rows inside [cu[n], cu[n+1]) so a shifted cu[0] > 0 leaves prior rows
+     * untouched (e.g. mixed prefill+decode steps or pipelined pieces). */
     REF_PAR_FOR(T * Hg * K * 2)
-    for (int64_t th = 0; th < T * Hg * 2; ++th) {
-        const int64_t which = th / (T * Hg);
-        const int64_t rest = th % (T * Hg);
-        const int64_t t = rest / Hg, h = rest % Hg;
+    for (int64_t nh = 0; nh < N * Hg * 2; ++nh) {
+        const int64_t which = nh / (N * Hg);
+        const int64_t rest = nh % (N * Hg);
+        const int64_t n = rest / Hg, h = rest % Hg;
+        const int64_t bos = cu_at(cu, n), eos = cu_at(cu, n + 1);
+        if (eos <= bos) continue;
         const RadTensor* z = which ? k : q;
         const V3& zv = which ? kv : qv;
-        float ss = 0.0f;
-        for (int64_t d = 0; d < K; ++d) { float u = ldt(z, at3(zv, t, h, d)); ss += u * u; }
-        const float inv = 1.0f / std::sqrt(ss + l2eps);
-        for (int64_t d = 0; d < K; ++d)
-            stt(z, at3(zv, t, h, d), ldt(z, at3(zv, t, h, d)) * inv);
+        for (int64_t t = bos; t < eos; ++t) {
+            float ss = 0.0f;
+            for (int64_t d = 0; d < K; ++d) { float u = ldt(z, at3(zv, t, h, d)); ss += u * u; }
+            const float inv = 1.0f / std::sqrt(ss + l2eps);
+            for (int64_t d = 0; d < K; ++d)
+                stt(z, at3(zv, t, h, d), ldt(z, at3(zv, t, h, d)) * inv);
+        }
     }
 
     /* ---- phase 3: the gate, its per-chunk cumsum, and beta ----------------------------------- */

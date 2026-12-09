@@ -1,6 +1,6 @@
 /* museglimmer_ct.cpp -- Meta's Muse Glimmer 30B under compressed-tensors quantisation.
  *
- * The same graph arch/museglimmer.cpp declares at the unquantised release, with every trunk
+ * The same graph arch/museglimmer/museglimmer.cpp declares at the unquantised release, with every trunk
  * linear encoding-aware (arch/gemma3's G3Linear shape, gemma4_bf16's G4Linear grids): the weight's
  * container encoding picks the op. Plain bf16 rides `gemm_nt`; the symmetric int4/int8 grid the
  * museglimmer-30b-w4a8 recipe writes (`codes=i4/i8 group=128 scale=f16`) rides quant_act_i8 +
@@ -28,7 +28,7 @@
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_dflash1.h>
 #include <arch/rad_calib_full.h>
-#include <arch/rad_museglimmer_chat.h>
+#include "rad_museglimmer_chat.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -109,7 +109,7 @@ struct Model {
     rad_op op_embed = 0, op_embed_ar = 0, op_embed_norm = 0;
     rad_op op_final_norm = 0, op_gather = 0, op_logits = 0, op_cap = 0;
 
-    /* ---- media (arch/common/rad_block_museglimmer_vision.h): the vision tower and the scatter of
+    /* ---- media (arch/museglimmer/rad_block_museglimmer_vision.h): the vision tower and the scatter of
      * its rows, declared only when the container carries a tower and the deployment asked for
      * media. The tower is declared last, so its activations share the arena with every buffer
      * above. */

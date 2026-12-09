@@ -1116,8 +1116,13 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 G func = seq({ open, eps(), space(), args, space(), wrap(lit(f.call_end)) });
                 choices.push_back(rule_ref(b.add_rule("tool-" + name, render(func))));
             }
-            if (choices.empty() && !req.only_tool.empty())
-                throw std::invalid_argument("no tool named \"" + req.only_tool + "\" to call");
+            if (choices.empty()) {
+                if (!req.only_tool.empty())
+                    throw std::invalid_argument("no tool named \"" + req.only_tool + "\" to call");
+                if (req.require_call)
+                    throw std::invalid_argument("tool_choice requires a tool call, but no function tools were declared");
+                return;
+            }
             if (typed) add_json_rules(b);
             if (!choices.empty() && f.object_args()) {
                 add_object_rules(b, f);

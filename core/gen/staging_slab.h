@@ -1,5 +1,5 @@
-/* staging_slab.h -- shared pinned-host + per-rank device staging slab for the four generator
- * pass drivers (Driver, VideoDriver, AudioDriver, ShapeDriver). */
+/* staging_slab.h -- shared pinned-host + per-rank device staging slab for the five generator
+ * pass drivers (Driver, VideoDriver, AudioDriver, ShapeDriver, FilterDriver). */
 #pragma once
 
 #include "device/device.h"

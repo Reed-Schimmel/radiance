@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_ar_oneshot_2rank_exact.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_ar_oneshot_2rank_exact.hip: halo_ar_oneshot_2rank_exact -- multi-block one-shot P2P-BAR
 // all-reduce, exactly two ranks, for dual R9700 (gfx1201/RDNA4, PCIe). One-shot: each rank pushes
 // its whole input, so scratch is sized by the full message and there is no ring or reduce-scatter

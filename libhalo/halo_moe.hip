@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_moe.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_moe.hip -- the MoE routing machinery: the stable counting sort that turns per-token expert
 // ids into the expert-sorted slot list (moe_scatter, moe_scatter_inv), and the weighted gather back
 // to token order (moe_gather, moe_gather_inv).

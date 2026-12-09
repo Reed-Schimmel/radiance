@@ -81,7 +81,8 @@ __global__ __launch_bounds__(WV * kWave) R3D_WAVES(WV) void moe_q_e4m3_kernel(
                 }
                 group_barrier();
 
-                const uint32_t* ap = s_a + (size_t)r * kPitch;
+                const uint32_t ar = (r < (uint32_t)MR) ? r : 0u;
+                const uint32_t* ap = s_a + (size_t)ar * kPitch;
                 const uint32_t* wp = s_w + (size_t)(wv * 16 + r) * kPitch;
                 v8float blk = v8float{ 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
 #pragma unroll
@@ -149,7 +150,7 @@ int r3d_moe_gemm_q_dispatch(const RadArgs* a, RadStream s, int alu)
         moe_q_e4m3_kernel<2, 0, 16, 8><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tp, py, (int)c.T, (int)c.N, (int)c.K, a_ld, as_ld, y_ld,
             (int)c.n_expert, (int)c.top_k, c.a_sorted);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // namespace
@@ -258,7 +259,7 @@ int r3d_rad_moe_gemm_q_mod4(const RadArgs* a, RadStream s)
         moe_q_e4m3_kernel<4, 0, 16, 8><<<grid, blk, 0, (hipStream_t)s>>>(
             pa, psa, ps, po, tp, py, (int)T, (int)N, (int)K, a_ld, as_ld, y_ld,
             (int)n_expert, (int)top_k, a_sorted);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

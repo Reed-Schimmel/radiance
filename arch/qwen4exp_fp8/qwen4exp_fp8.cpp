@@ -93,10 +93,10 @@
 #include <arch/rad_block_gdn_q.h>
 #include <arch/rad_block_hc.h>
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_block_mtp_hc.h>
-#include <arch/rad_block_ple.h>
+#include "rad_block_mtp_hc.h"
+#include "rad_block_ple.h"
 #include <arch/rad_calib_full.h>
-#include <arch/rad_qsa.h>
+#include "rad_qsa.h"
 #include <arch/rad_block_vit.h>
 
 namespace qwen4exp_fp8 {
@@ -383,181 +383,21 @@ static void block_slice(int64_t nb, int world, int64_t place, int64_t* lo, int64
  * acceptance (spec §17). */
 static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
                            Model& m, int base_layer) {
-    Names& nm = m.nm;
-    Geom   dg{};
-    Dflash2::Config dc{};
+    Dflash2MetaOpts o{};
+    o.base_layer   = base_layer;
+    o.n_taps       = m.n_taps;
+    o.src_buf      = m.b_dfsrc;
+    o.tok_embd     = m.w_tok;
+    o.head_w       = m.w_lm_head;
+    o.kv_repl_ok   = true;
+    o.allow_couple = true;
     {
         const char* re = std::getenv("RADIANCE_DF2_REPL");
         const bool repl_ok = !(re && re[0] == '0' && !re[1]);
-        if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) dc.repl_layers = true;
+        if (repl_ok && m.g.world > 1 && m.g.n_embd <= 2048) o.repl_layers = true;
     }
-    /* Decide layer replication before drafter_geom() so TP worlds where heads/FFN are not
-     * divisible (e.g. TP=3) succeed when layers are replicated; kv_repl_ok still handles sharded
-     * TP > n_head_kv_all when RADIANCE_DF2_REPL=0 or n_embd > 2048. */
-    RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "DFlash2", /*kv_repl_ok=*/true, dc.repl_layers));
-    dc.n_taps   = m.n_taps;
-    dc.block    = ctx->max_spec + 1;
-    dc.taps     = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);
-    dc.group    = rad_meta_geti(meta, "draft.dflash_config.conv_group_size", 16);
-    dc.sel_rank = rad_meta_geti(meta, "draft.dflash_config.selector_rank", 0);
-    dc.sel_topk = rad_meta_geti(meta, "draft.dflash_config.selector_top_k", 0);
-    dc.causal   = rad_meta_geti(meta, "draft.is_causal", 0) ? 1 : 0;
-    if (rad_meta_geti(meta, "draft.use_sliding_window", 0))
-        dc.window = rad_meta_geti(meta, "draft.dflash_config.swa_window_size",
-                                  rad_meta_geti(meta, "draft.sliding_window", 0));
-    if (dc.sel_rank <= 0 || dc.sel_topk <= 0) {
-        fprintf(stderr, "radiance: the DFlash2 drafter states no selector geometry "
-                        "(rank %lld, top_k %lld). Without it the block of drafts has no path "
-                        "through it.\n", (long long)dc.sel_rank, (long long)dc.sel_topk);
-        return RAD_E_INVAL;
-    }
-
-    /* The query block must be a power of two: the convolution masks a row's position with
-     * `block_size - 1`, so any other value convolves one sequence's block into the next. */
-    const long long trained = rad_meta_geti(meta, "draft.dflash_config.block_size", 0);
-    if (dc.block < 2 || (dc.block & (dc.block - 1))) {
-        fprintf(stderr, "radiance: DFlash2's convolution masks the block position with "
-                        "block_size - 1, so the query block has to be a power of two. This serve "
-                        "asks for %d draft tokens, which makes it %lld; the checkpoint was trained "
-                        "at %lld (%lld draft tokens).\n",
-                ctx->max_spec, (long long)dc.block, trained, trained - 1);
-        return RAD_E_UNSUPPORTED;
-    }
-    if (trained > 0 && trained != dc.block)
-        rad_note(b, "DFlash2 was trained at block_size %lld (%lld draft tokens) and runs at "
-                    "%lld; it accepts less away from its trained block length",
-                 trained, trained - 1, (long long)dc.block);
-
-    const double escale = rad_meta_getf(meta, "draft.dflash_config.input_embedding_scale", 1.0);
-    const double omul   = rad_meta_getf(meta, "draft.dflash_config.output_multiplier", 1.0);
-    const double scap   = rad_meta_getf(meta, "draft.dflash_config.final_logit_softcapping", 0.0);
-    if (escale != 1.0 || omul != 1.0 || scap != 0.0) {
-        fprintf(stderr, "radiance: this DFlash2 checkpoint scales its input embedding by %g and "
-                        "its draft logits by %g, and soft-caps them at %g. None of the three is "
-                        "implemented, and a drafter that ignored them would just accept less.\n",
-                escale, omul, scap);
-        return RAD_E_UNSUPPORTED;
-    }
-
-    /* The window bounds the cache: the drafter's 2048-token window, not the context length. */
-    RAD_ARCH_TRY(drafter_kv_group(b, nm, ctx, dg, dc.window, base_layer, &m.kv_draft));
-    if (dc.repl_layers) RAD_ARCH_TRY(rad_kv_group_replicated(b, m.kv_draft));
-
-    const int64_t qd  = dg.n_head * dg.head_dim;
-    const int64_t kvd = dg.n_head_kv * dg.head_dim;
-    int64_t qr = dg.max_seqs * dc.block;
-    if (qr > dg.max_tok) qr = dg.max_tok;
-    const int64_t sr   = dg.max_seqs * dc.steps();
-    const int64_t spad = ((sr + 15) / 16) * 16;
-
-    Dflash2::Wire& dw = m.dfw;
-    dw.src     = m.b_dfsrc;
-    dw.c       = decl_b(b, nm.f("df_c"),    dg.act_dtype, {dg.max_tok, dg.n_embd});
-    dw.ck      = decl_b(b, nm.f("df_ck"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.cv      = decl_b(b, nm.f("df_cv"),   dg.act_dtype, {dg.max_tok, kvd});
-    dw.x       = decl_b(b, nm.f("df_x"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h       = decl_b(b, nm.f("df_h"),    dg.act_dtype, {qr, dg.n_embd});
-    dw.h2      = decl_b(b, nm.f("df_h2"),   dg.act_dtype, {qr, dg.n_embd});
-    dw.coef    = decl_b(b, nm.f("df_coef"), dg.act_dtype, {qr, dc.coef_dim(dg.n_embd)});
-    dw.q       = decl_b(b, nm.f("df_q"),    dg.act_dtype, {qr, qd});
-    dw.k       = decl_b(b, nm.f("df_k"),    dg.act_dtype, {qr, kvd});
-    dw.v       = decl_b(b, nm.f("df_v"),    dg.act_dtype, {qr, kvd});
-    dw.attn    = decl_b(b, nm.f("df_attn"), dg.act_dtype, {qr, qd});
-    dw.gate_up = decl_b(b, nm.f("df_gate_up"), dg.act_dtype, {qr, 2 * dg.n_ff});
-    dw.ffn     = decl_b(b, nm.f("df_ffn"),  dg.act_dtype, {qr, dg.n_ff});
-    /* The codes the drafter's linears read: an 8-bit copy of every activation feeding one and
-     * its f32 scale plane, E4M3 per 128 or int8 per the drafter's own group (qwen35_fp8). */
-    RAD_ARCH_TRY(Dflash2::probe_i8(b, nm, "draft", &dc.act_i8, &dc.act_g8));
-    dc.fc_mapped = true;
-    const uint32_t dqt = dc.act_i8 ? RAD_I8 : RAD_F8E4M3;
-    const int64_t  dqg = dc.act_i8 ? dc.act_g8 : (int64_t)RAD_SCALE_GROUP;
-    if (dc.act_i8 && ((dc.n_taps * dg.n_embd) % dqg || dg.n_embd % dqg || qd % dqg ||
-                      dg.n_ff % dqg)) {
-        fprintf(stderr, "radiance: a rotated int8 drafter takes widths in whole %lld-column scale groups; "
-                        "this one is n_embd %lld, q %lld, n_ff %lld\n", (long long)dqg,
-                (long long)dg.n_embd, (long long)qd, (long long)dg.n_ff);
-        return RAD_E_INVAL;
-    }
-    auto dqs = [&](int64_t n) { return (n + dqg - 1) / dqg; };
-    dw.srcq    = decl_b(b, nm.f("df_srcq"), dqt,     {dg.max_tok, dc.n_taps * dg.n_embd});
-    dw.srcs    = decl_b(b, nm.f("df_srcs"), RAD_F32, {dg.max_tok, dqs(dc.n_taps * dg.n_embd)});
-    dw.cq      = decl_b(b, nm.f("df_cq"),   dqt,     {dg.max_tok, dg.n_embd});
-    dw.cs      = decl_b(b, nm.f("df_cs"),   RAD_F32, {dg.max_tok, dqs(dg.n_embd)});
-    dw.h2q     = decl_b(b, nm.f("df_h2q"),  dqt,     {qr, dg.n_embd});
-    dw.h2s     = decl_b(b, nm.f("df_h2s"),  RAD_F32, {qr, dqs(dg.n_embd)});
-    dw.atq     = decl_b(b, nm.f("df_atq"),  dqt,     {qr, qd});
-    dw.ats     = decl_b(b, nm.f("df_ats"),  RAD_F32, {qr, dqs(qd)});
-    dw.ffq     = decl_b(b, nm.f("df_ffq"),  dqt,     {qr, dg.n_ff});
-    dw.ffs     = decl_b(b, nm.f("df_ffs"),  RAD_F32, {qr, dqs(dg.n_ff)});
-    dw.sel_h   = decl_b(b, nm.f("df_selh"), dg.act_dtype, {sr, dg.n_embd});
-    dw.hp      = decl_b(b, nm.f("df_hp"),   dg.act_dtype, {sr, dc.sel_rank});
-    dw.dq      = decl_b(b, nm.f("df_dq"),   RAD_I8,  {sr, dg.n_embd});
-    dw.ds      = decl_b(b, nm.f("df_ds"),   RAD_F32, {sr, 1});
-    dw.dsum    = decl_b(b, nm.f("df_dsum"), RAD_F32, {dg.n_embd / 128, spad});
-    dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
-    /* Candidates are rescored against the target's head when logit_rerank can read its plane:
-     * the served lm_head is int8 rows in the qwen4-35b-a3b and Flash-Next recipes. */
-    {
-        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        if ((hd == RAD_F8E4M3 || hd == RAD_I8) && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
-            m.df.w_lm  = m.w_lm_head;
-            m.df.top_w = Dflash2::kRerankR;
-        }
-    }
-    const int64_t tw = m.df.w_lm ? m.df.top_w : dc.sel_topk;
-    dw.cand    = decl_b(b, nm.f("df_cand"), RAD_I32, {sr, tw});
-    dw.unary   = decl_b(b, nm.f("df_unary"), RAD_F32, {sr, tw});
-    if (Dflash2::head_sharded(dg)) {
-        dw.dpair = decl_b(b, nm.f("df_dpair"), RAD_F32, {sr, tw, 2});
-        dw.dgath = decl_b(b, nm.f("df_dgath"), RAD_F32, {sr, (int64_t)dg.world * tw, 2});
-    }
-    dw.tokens  = decl_b(b, nm.f("dflash_tokens"), RAD_I32, {dg.max_seqs, dc.steps()});
-    if (ctx->draft_coupling) {
-        if (dc.steps() > RAD_MTP_COUPLE_MAX_ROUNDS || dc.sel_topk > RAD_DFLASH_COUPLE_MAX_K ||
-            dc.sel_rank % RAD_DFLASH_EDGE_PARTS || dc.sel_rank > RAD_DFLASH_COUPLE_MAX_R) {
-            rad_note(b, "--draft-coupling on: DFlash2's coupled walk takes at most %d drafts, %d "
-                        "candidates and a selector rank that is a multiple of %d up to %d",
-                     RAD_MTP_COUPLE_MAX_ROUNDS, RAD_DFLASH_COUPLE_MAX_K, RAD_DFLASH_EDGE_PARTS,
-                     RAD_DFLASH_COUPLE_MAX_R);
-            return RAD_E_UNSUPPORTED;
-        }
-        dc.q_temp = 0.6;
-        dw.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
-                                 {dg.max_seqs, RAD_MTP_COUPLE_DRAW_WORDS}, RAD_BUF_PERSIST);
-        dw.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
-                                 {dc.steps(), dg.max_seqs, RAD_MTP_COUPLE_STATE_WORDS},
-                                 RAD_BUF_PERSIST);
-        if (!dw.couple_draws || !dw.couple_state) return RAD_E_INVAL;
-    }
-
-    RAD_ARCH_TRY(m.df.declare(b, nm, dg, dc, base_layer, m.kv_draft, m.w_tok, "draft",
-                              nm.ckpt("lm_head.weight"), dw));
+    RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df, &m.dfw, &m.kv_draft));
     m.have_df = true;
-
-    RadDrafterDecl drf{};
-    drf.name           = "dflash2";
-    drf.kind           = RAD_DRAFT_BLOCK;
-    drf.depth          = ctx->max_spec;
-    drf.block          = dc.block;
-    drf.proposal       = dw.tokens;
-    drf.proposal_pitch = dc.steps();
-    drf.window         = dc.window;
-    drf.mask_token     = (int32_t)rad_meta_geti(meta, "draft.dflash_config.mask_token_id", -1);
-    if (drf.mask_token < 0) {
-        fprintf(stderr, "radiance: this DFlash2 checkpoint declares no "
-                        "dflash_config.mask_token_id, and every drafted position embeds it -- "
-                        "there is nothing to run.\n");
-        return RAD_E_FORMAT;
-    }
-    RAD_ARCH_TRY(rad_declare_drafter(b, &drf));
-
-    rad_note(b, "DFlash2 drafter: %lld layers at absolute %d..%d, %lld heads / %lld kv x %lld, "
-                "ffn %lld, %s attention with a %lld-token window, %d tap(s) of the wide stream's "
-                "sub-stream mean; one forward proposes %lld tokens through the candidate selector",
-             (long long)dg.n_layer, base_layer, base_layer + (int)dg.n_layer - 1,
-             (long long)dg.n_head, (long long)dg.n_head_kv, (long long)dg.head_dim,
-             (long long)dg.n_ff, dc.causal ? "causal" : "non-causal", (long long)dc.window,
-             m.n_taps, (long long)dc.steps());
     return RAD_OK;
 }
 
@@ -2153,6 +1993,7 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
     }
     if (!m.pipe_cu_h) return nullptr;
     int32_t* d = (int32_t*)rad_buf_ptr(c, m.b_pipe_cu);
+    if (!d) return nullptr;
     if (batch->n_tok > m.piece_rows && batch->n_seq == 1) {
         const RadStream s = rad_stream(c);
         if (rad_memcpy_async(d, m.pipe_cu_h, 2 * sizeof(int32_t), s) != RAD_OK ||

@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h128_gqa2.hip by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. */
 /* halo_attn_paged_h128_gqa2.hip -- head_dim 128, two queries per KV head, paged block 16, no
  * window: the windowless h128/gqa2 rows. Gemma 3's sliding layers take their own unit
  * (halo_attn_paged_h128_gqa2w.hip) with the window bit on, so the global layers stay on the tuned

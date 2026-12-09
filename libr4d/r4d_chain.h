@@ -30,14 +30,6 @@
 struct r4dchain     { static constexpr bool on = true; };
 struct R4dUnchained { static constexpr bool on = false; };
 
-#if !defined(__HIP__)
-/* The host SIMT emulator (tests/r4d_emu) compiles some of these sources as C++: no engine record
- * ever reaches a launch there, so a chained form is its plain form. */
-__device__ __forceinline__ void r4d_chain_wait() {}
-__device__ __forceinline__ void r4d_chain_wait_vec() {}
-__device__ __forceinline__ void r4d_chain_done() {}
-#else
-
 struct R4dChainRec {
     unsigned long long  magic, target;
     unsigned long long* ctr;
@@ -162,7 +154,6 @@ __device__ __forceinline__ void r4d_chain_done() {
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
         __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
-#endif  /* __HIP__ */
 
 /* A chained launch only at steps of up to 32 token rows: above that the waiting blocks hold room
  * a wide predecessor needs. */

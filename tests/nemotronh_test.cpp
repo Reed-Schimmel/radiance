@@ -496,9 +496,11 @@ TEST(nemotronh_sizing_declares_match_the_real_graph_at_every_arena_level) {
             }
             CHECK_EQ(differ, 0);
             REQUIRE_EQ(small.bufs.size(), full.bufs.size());
-            for (size_t i = 0; i < full.bufs.size(); ++i)
+            for (size_t i = 0; i < full.bufs.size(); ++i) {
+                CHECK_EQ(small.bufs[i].name, full.bufs[i].name);
                 for (uint32_t d = 1; d < full.bufs[i].d.rank; ++d)
                     CHECK_EQ(small.bufs[i].d.shape[d], full.bufs[i].d.shape[d]);
+            }
         }
 }
 

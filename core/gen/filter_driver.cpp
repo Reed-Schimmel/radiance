@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstring>
 
@@ -70,7 +71,10 @@ FilterGrid filter_grid_hann(int32_t w, int32_t h, int32_t in_t, int32_t overlap_
 
 int32_t filter_out_side(int32_t side, int32_t scale, double outscale) {
     const double f = outscale > 0.0 ? outscale : (double)scale;
-    return std::max<int32_t>(1, (int32_t)std::lround((double)side * f));
+    const double raw = (double)side * f;
+    if (!std::isfinite(raw) || raw <= 1.0) return 1;
+    if (raw >= (double)INT32_MAX) return INT32_MAX;
+    return (int32_t)std::llround(raw);
 }
 
 /* Keys's cubic convolution at a = -0.75, torch's upsample_bicubic2d weights. */
@@ -260,10 +264,21 @@ int FilterDriver::submit(std::unique_ptr<FilterRequest> r, std::string* why) {
     if (r->level >= 0 && r->level >= std::max(info_.levels, 1))
         return no(info_.levels ? "level must be 0.." + std::to_string(info_.levels - 1)
                                : std::string("this model has no strength levels"));
+    constexpr int64_t kMaxFilterSide = 32768;
+    constexpr int64_t kMaxFilterArea = kMaxFilterSide * kMaxFilterSide;
+    constexpr int64_t kMaxHannPixels = 16384LL * 16384LL;  /* 4 GiB for float3 acc + float wsum */
+    const double fscale = r->outscale > 0.0 ? r->outscale : (double)sc;
+    const double ow_d = std::round((double)p.w * fscale);
+    const double oh_d = std::round((double)p.h * fscale);
+    if (p.w > kMaxFilterSide || p.h > kMaxFilterSide ||
+        (int64_t)p.w * sc > kMaxFilterSide || (int64_t)p.h * sc > kMaxFilterSide ||
+        !std::isfinite(ow_d) || !std::isfinite(oh_d) ||
+        ow_d > (double)kMaxFilterSide || oh_d > (double)kMaxFilterSide)
+        return no("the picture or result side would be past 32768 pixels");
     const int32_t ow = filter_out_side(p.w, sc, r->outscale);
     const int32_t oh = filter_out_side(p.h, sc, r->outscale);
-    if ((int64_t)ow * oh > (int64_t)32768 * 32768 ||
-        (int64_t)p.w * sc * (int64_t)p.h * sc > (int64_t)32768 * 32768)
+    if ((int64_t)ow * oh > kMaxFilterArea ||
+        (int64_t)p.w * sc * (int64_t)p.h * sc > kMaxFilterArea)
         return no("the result would be past 32768 x 32768 pixels");
 
     auto j = std::make_unique<Job>();
@@ -272,6 +287,12 @@ int FilterDriver::submit(std::unique_ptr<FilterRequest> r, std::string* why) {
     j->grid = info_.blend == RAD_FILTER_BLEND_HANN
                   ? filter_grid_hann(p.w, p.h, info_.in_tile(sc), info_.overlap)
                   : filter_grid(p.w, p.h, info_.in_tile(sc), info_.halo);
+    if (j->grid.hann) {
+        const int64_t pw_s = (int64_t)j->grid.pw * sc;
+        const int64_t ph_s = (int64_t)j->grid.ph * sc;
+        if (pw_s > kMaxFilterSide || ph_s > kMaxFilterSide || pw_s * ph_s > kMaxHannPixels)
+            return no("the padded HANN blend canvas exceeds the server's memory limit");
+    }
     FilterTicket& t = *r->ticket;
     t.tiles = j->grid.tiles();
     t.t_submit_ns = (int64_t)rad_mono_ns();
@@ -398,10 +419,12 @@ const RadBatch* FilterDriver::next(int step) {
         j.req->ticket->t_start_ns = (int64_t)rad_mono_ns();
         const int64_t sc = j.scale;
         if (j.grid.hann) {
-            j.acc.assign((size_t)(j.grid.pw * sc) * (size_t)(j.grid.ph * sc) * 3, 0.0f);
-            j.wsum.assign((size_t)(j.grid.pw * sc) * (size_t)(j.grid.ph * sc), 0.0f);
+            const size_t n_px = (size_t)((int64_t)j.grid.pw * sc) * (size_t)((int64_t)j.grid.ph * sc);
+            j.acc.assign(n_px * 3, 0.0f);
+            j.wsum.assign(n_px, 0.0f);
         } else {
-            j.out.assign((size_t)(j.grid.w * sc) * (size_t)(j.grid.h * sc) * 3, 0);
+            const size_t n_px = (size_t)((int64_t)j.grid.w * sc) * (size_t)((int64_t)j.grid.h * sc);
+            j.out.assign(n_px * 3, 0);
         }
     }
     return build(j, step);
@@ -418,10 +441,10 @@ void FilterDriver::finish_locked(Job& j) {
     up.rgba.resize((size_t)up.w * up.h * 4);
     if (j.grid.hann) {
         /* The weighted mean, cropped to the picture (the padding dropped). */
-        const int32_t PW = j.grid.pw * s;
+        const int64_t PW = (int64_t)j.grid.pw * s;
         for (int32_t y = 0; y < up.h; ++y)
             for (int32_t x = 0; x < up.w; ++x) {
-                const size_t o = (size_t)y * PW + x, i = (size_t)y * up.w + x;
+                const size_t o = (size_t)y * (size_t)PW + (size_t)x, i = (size_t)y * (size_t)up.w + (size_t)x;
                 const float inv = 1.0f / std::max(j.wsum[o], 1e-6f);
                 for (int c = 0; c < 3; ++c) {
                     const float v = std::clamp(j.acc[3 * o + c] * inv, 0.0f, 1.0f);
@@ -488,11 +511,11 @@ int FilterDriver::done() {
             };
             const std::vector<float> wy = window(T, ty == 0, ty == g.ny() - 1);
             const std::vector<float> wx = window(T, tx == 0, tx == g.nx() - 1);
-            const int32_t PW = g.pw * s;
-            const int32_t ox = g.xs[(size_t)tx] * s, oy = g.ys[(size_t)ty] * s;
+            const int64_t PW = (int64_t)g.pw * s;
+            const int64_t ox = (int64_t)g.xs[(size_t)tx] * s, oy = (int64_t)g.ys[(size_t)ty] * s;
             for (int32_t y = 0; y < T; ++y) {
                 const float* src = out_host_ + (size_t)y * T * 3;
-                const size_t row = (size_t)(oy + y) * PW + ox;
+                const size_t row = (size_t)(oy + y) * (size_t)PW + (size_t)ox;
                 for (int32_t x = 0; x < T; ++x) {
                     const float w = wy[(size_t)y] * wx[(size_t)x];
                     float* a = j.acc.data() + (row + x) * 3;
@@ -504,14 +527,14 @@ int FilterDriver::done() {
                 }
             }
         } else {
-            const int32_t H = g.halo * s;
-            const int32_t W = g.w * s, Hh = g.h * s, C = g.core * s;
-            const int32_t ox = tx * C, oy = ty * C;
-            const int32_t cw = std::min(C, W - ox), ch = std::min(C, Hh - oy);
-            for (int32_t y = 0; y < ch; ++y) {
-                const float* src = out_host_ + ((size_t)(H + y) * T + H) * 3;
-                uint8_t* dst = j.out.data() + ((size_t)(oy + y) * W + ox) * 3;
-                for (int32_t i = 0; i < cw * 3; ++i) {
+            const int64_t H = (int64_t)g.halo * s;
+            const int64_t W = (int64_t)g.w * s, Hh = (int64_t)g.h * s, C = (int64_t)g.core * s;
+            const int64_t ox = (int64_t)tx * C, oy = (int64_t)ty * C;
+            const int64_t cw = std::min(C, W - ox), ch = std::min(C, Hh - oy);
+            for (int64_t y = 0; y < ch; ++y) {
+                const float* src = out_host_ + ((size_t)(H + y) * T + (size_t)H) * 3;
+                uint8_t* dst = j.out.data() + ((size_t)(oy + y) * (size_t)W + (size_t)ox) * 3;
+                for (int64_t i = 0; i < cw * 3; ++i) {
                     const float v = std::clamp(src[i], 0.0f, 1.0f);
                     dst[i] = (uint8_t)std::lround(v * 255.0f);
                 }

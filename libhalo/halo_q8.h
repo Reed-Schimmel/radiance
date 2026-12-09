@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_q8.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 // halo_q8.h -- the 8-bit activation codes the trunk GEMMs read, written by every quantising producer:
 // E4M3 for the fp8a8 GEMMs, int8 for their int8 twins (gemm_i8a8_*). One scale per (row, 128
 // columns); only the largest code and the conversion differ.

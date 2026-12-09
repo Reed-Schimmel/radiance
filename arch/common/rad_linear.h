@@ -772,21 +772,20 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         }
         const int64_t rows = max_rows > 0 ? max_rows : g.max_tok;
         const bool hi8 = !bf16 && a.q8_fed && a.q8_rot;
-        const char* gq_chk = a.cg() == RAD_I8_GROUP_WIDE ? "gated_had_quant_iq8r"
-                                                         : "gated_had_quant_i8g";
-        if (hi8 && rad_op_declared(b, gq_chk)) {
+        if (hi8 && rad_op_declared(b, "gated_had_quant_i8g")) {
             op_q = 0;
-            op = RAD_OP(b, "gated_had_quant_i8g",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
-                                   RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype),
-                                   RAD_STR("act", "situ"), RAD_F64("gate_cap", situ_beta),
-                                   RAD_F64("up_cap", situ_linear_beta)),
-                        RAD_NOWEIGHTS);
-            if (!op) return RAD_E_INVAL;
-            const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
-            rad_op_reads(b, op, &gate_up, 1);
-            rad_op_writes(b, op, wr, want_x ? 3 : 2);
-            return RAD_OK;
+            op = RAD_OP_OPT(b, "gated_had_quant_i8g",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
+                                       RAD_INT("group", a.cg()), RAD_STR("dtype", g.dtype),
+                                       RAD_STR("act", "situ"), RAD_F64("gate_cap", situ_beta),
+                                       RAD_F64("up_cap", situ_linear_beta)),
+                            RAD_NOWEIGHTS);
+            if (op) {
+                const rad_buf wr[3] = { a.cq(), a.cs(), a.x };
+                rad_op_reads(b, op, &gate_up, 1);
+                rad_op_writes(b, op, wr, want_x ? 3 : 2);
+                return RAD_OK;
+            }
         }
         want_x = true;
         op = rw(b, RAD_OP(b, "situ_mul",

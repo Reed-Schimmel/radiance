@@ -1295,11 +1295,13 @@ void bpe_word(const TokEncoder& e, std::string_view w, std::vector<int32_t>& out
      * without it, the text table with it. */
     const int32_t whole = eow && !raw ? table.find(std::string(w) + e.eow) : table.find(w);
     if (whole >= 0 && (e.types[whole] == RAD_TT_USER_DEFINED ||
-                       (e.ignore_merges && e.types[whole] != RAD_TT_CONTROL))) {
+                       (e.ignore_merges && e.types[whole] == RAD_TT_NORMAL))) {
         out.push_back(whole);
         return;
     }
-    const uint8_t known = whole >= 0 ? e.self_merges[whole].load(std::memory_order_relaxed) : 0;
+    const bool whole_ok = whole >= 0 && (e.types[whole] == RAD_TT_NORMAL ||
+                                         e.types[whole] == RAD_TT_USER_DEFINED);
+    const uint8_t known = whole_ok ? e.self_merges[whole].load(std::memory_order_relaxed) : 0;
     if (known == 1) {
         out.push_back(whole);
         return;
@@ -1315,14 +1317,17 @@ void bpe_word(const TokEncoder& e, std::string_view w, std::vector<int32_t>& out
     } else {
         for (size_t i = 0; i < n; ) {
             const size_t len = std::min(unicode_len_utf8(w[i]), n - i);
-            syms.push_back({ (uint32_t)i, (uint32_t)len,
-                             eow && i + len == n ? table.find(std::string(w.substr(i, len)) + e.eow)
-                                                 : table.find(w.substr(i, len)) });
+            int32_t id = eow && i + len == n ? table.find(std::string(w.substr(i, len)) + e.eow)
+                                             : table.find(w.substr(i, len));
+            if (id >= 0 && e.types[id] != RAD_TT_NORMAL && e.types[id] != RAD_TT_USER_DEFINED &&
+                !(e.bytelevel && e.types[id] == RAD_TT_BYTE))
+                id = -1;
+            syms.push_back({ (uint32_t)i, (uint32_t)len, id });
             i += len;
         }
     }
     bpe_merge(syms, e.merges, sc.merge);
-    if (whole >= 0 && known == 0) {
+    if (whole_ok && known == 0) {
         const bool itself = syms.size() == 1 && syms[0].id == whole;
         e.self_merges[whole].store(itself ? 1 : 2, std::memory_order_relaxed);
     }
@@ -1347,9 +1352,12 @@ void bpe_word(const TokEncoder& e, std::string_view w, std::vector<int32_t>& out
         } else if (e.bytelevel) {
             for (size_t k = 0; k < str.size(); ) {
                 const size_t m = std::min(unicode_len_utf8(str[k]), str.size() - k);
-                const int32_t b = eow && last && k + m == str.size()
-                                      ? e.text.find(std::string(str.substr(k, m)) + e.eow)
-                                      : e.text.find(str.substr(k, m));
+                int32_t b = eow && last && k + m == str.size()
+                                ? e.text.find(std::string(str.substr(k, m)) + e.eow)
+                                : e.text.find(str.substr(k, m));
+                if (b >= 0 && e.types[b] != RAD_TT_NORMAL && e.types[b] != RAD_TT_USER_DEFINED &&
+                    e.types[b] != RAD_TT_BYTE)
+                    b = -1;
                 if (b >= 0) out.push_back(b);
                 else RAD_WARN("tokenizer: no token for byte-level piece '%s'",
                               std::string(str.substr(k, m)).c_str());
@@ -1416,8 +1424,10 @@ void unigram(const Vocab& v, const TokEncoder& e, const std::string& text,
         for (size_t l = 1; l <= max_len; ++l) {
             const int32_t id = e.text.find(std::string_view(text.data() + i, l));
             if (id < 0) continue;
+            const uint8_t ty = v.type(id);
+            if (ty != RAD_TT_NORMAL && ty != RAD_TT_USER_DEFINED) continue;
             if (l == cp_len) matched_whole_cp = true;
-            const double sc = v.type(id) == RAD_TT_USER_DEFINED ? 0.0 : (double)v.score(id);
+            const double sc = ty == RAD_TT_USER_DEFINED ? 0.0 : (double)v.score(id);
             const double cand = best[i].score + sc;
             if (cand > best[i + l].score) best[i + l] = { id, i, cand };
         }
@@ -1488,8 +1498,13 @@ void wordpiece(const Vocab& v, const TokEncoder& e, const Pieces& p, std::vector
             const size_t pre = i > 0 ? 2 : 0;
             size_t len = rest.size();
             int32_t id = -1;
-            for (; len > pre; --len)
-                if ((id = e.text.find(rest.substr(0, len))) >= 0) break;
+            for (; len > pre; --len) {
+                const int32_t cand = e.text.find(rest.substr(0, len));
+                if (cand >= 0 && (v.type(cand) == RAD_TT_NORMAL || v.type(cand) == RAD_TT_USER_DEFINED)) {
+                    id = cand;
+                    break;
+                }
+            }
             if (id < 0) { ok = false; break; }
             piece.push_back(id);
             i += len - pre;

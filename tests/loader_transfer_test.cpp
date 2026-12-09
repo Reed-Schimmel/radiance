@@ -33,7 +33,7 @@ int copy_async(void* dst, const void* src, int64_t bytes, RadStream stream) {
 #define rad_stream_sync stream_sync
 #define rad_memcpy_async copy_async
 #define RAD_LOADER_INTERNALS_TEST 1
-#include "../core/engine_bringup.cpp"
+#include "../core/engine_load.cpp"
 #undef RAD_LOADER_INTERNALS_TEST
 #undef rad_event_create
 #undef rad_event_record
@@ -65,6 +65,13 @@ TEST(failed_completion_events_drain_before_resolving_ring_ownership) {
     }
 }
 TEST(ambiguous_upload_or_failed_fallback_fence_cannot_recycle_the_ring) {
+#if defined(__SANITIZE_THREAD__)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    SKIP("multithreaded fork() is unsupported under TSan");
+#endif
+#endif
     if (!rad::device_is_host()) SKIP("host backend only");
     for (Fault mode : { CopyFence, Fence }) {
         const pid_t child = fork();

@@ -370,29 +370,35 @@ AVX_KERNEL(gdn_conv_prep) {
     }
 
     /* ---- phase 2: the L2 norm over each q and k head, reading the rounded conv output -------- */
-    AVX_PARALLEL_FOR_IF(T * Hg * 2 >= 32)
-    for (int64_t th = 0; th < T * Hg * 2; ++th) {
-        const int64_t which = th / (T * Hg);
-        const int64_t rest = th % (T * Hg);
-        const int64_t t = rest / Hg, h = rest % Hg;
+    /* Only touch active rows inside [cu[n], cu[n+1]) so a shifted cu[0] > 0 leaves prior rows
+     * untouched (e.g. mixed prefill+decode steps or pipelined pieces). */
+    AVX_PARALLEL_FOR_IF(N * Hg * 2 >= 8)
+    for (int64_t nh = 0; nh < N * Hg * 2; ++nh) {
+        const int64_t which = nh / (N * Hg);
+        const int64_t rest = nh % (N * Hg);
+        const int64_t n = rest / Hg, h = rest % Hg;
+        const int64_t bos = cu_at(cu, n), eos = cu_at(cu, n + 1);
+        if (eos <= bos) continue;
         const RadTensor* z = which ? k : q;
         const V3& zv = which ? kv : qv;
-        const int64_t b = at3(zv, t, h, 0);
         float* buf = scratch_f32((size_t)K);
-        const float* u = (zv.s2 == 1) ? row_f32_in(z->dtype, byte_at(z->data, z->dtype, b), buf, K)
-                                      : buf;
-        if (zv.s2 != 1) for (int64_t d = 0; d < K; ++d) buf[d] = ldt(z, b + d * zv.s2);
-        /* L2 norm, not RMS: no division by K. */
-        const float inv = 1.0f / std::sqrt(row_sumsq(u, K) + l2eps);
-        if (zv.s2 == 1) {
-            float* o2 = scratch_f32_b((size_t)K);
-            const vf vi = vf_set1(inv);
-            int64_t d = 0;
-            for (; d + VF_N <= K; d += VF_N) vf_storeu(o2 + d, vf_mul(vf_loadu(u + d), vi));
-            for (; d < K; ++d) o2[d] = u[d] * inv;
-            out_row(z, b, K, o2);
-        } else {
-            for (int64_t d = 0; d < K; ++d) stt(z, b + d * zv.s2, buf[d] * inv);
+        float* o2 = zv.s2 == 1 ? scratch_f32_b((size_t)K) : nullptr;
+        for (int64_t t = bos; t < eos; ++t) {
+            const int64_t b = at3(zv, t, h, 0);
+            const float* u = (zv.s2 == 1) ? row_f32_in(z->dtype, byte_at(z->data, z->dtype, b), buf, K)
+                                          : buf;
+            if (zv.s2 != 1) for (int64_t d = 0; d < K; ++d) buf[d] = ldt(z, b + d * zv.s2);
+            /* L2 norm, not RMS: no division by K. */
+            const float inv = 1.0f / std::sqrt(row_sumsq(u, K) + l2eps);
+            if (zv.s2 == 1) {
+                const vf vi = vf_set1(inv);
+                int64_t d = 0;
+                for (; d + VF_N <= K; d += VF_N) vf_storeu(o2 + d, vf_mul(vf_loadu(u + d), vi));
+                for (; d < K; ++d) o2[d] = u[d] * inv;
+                out_row(z, b, K, o2);
+            } else {
+                for (int64_t d = 0; d < K; ++d) stt(z, b + d * zv.s2, buf[d] * inv);
+            }
         }
     }
 

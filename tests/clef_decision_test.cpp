@@ -5,7 +5,7 @@
  * binary on the host backend. The
  * answers are checked against tests/data/golden/clef_tiny.json, the release's own head
  * (joint_schema_model.py) over transformers' forward pass in float32, made by
- * tests/mkclefgolden.py from the checkpoint this test writes (RAD_E2E_KEEP=1 keeps it). The
+ * tests/gen/mkclefgolden.py from the checkpoint this test writes (RAD_E2E_KEEP=1 keeps it). The
  * golden carries the weights' hashes, so a golden for other weights is refused by name.
  *
  * What one run covers: the prompt and spans from the request, the words to the plugin, the
@@ -117,7 +117,7 @@ TEST(a_clef_container_decides_every_question_on_the_card_and_matches_the_release
     const std::string ck = dir / "clef-tiny";
     REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
     REQUIRE(write_tiny_clef(ck, 7));
-    if (keep) fprintf(stderr, "    the tiny clef is kept at %s (tests/mkclefgolden.py)\n", ck.c_str());
+    if (keep) fprintf(stderr, "    the tiny clef is kept at %s (tests/gen/mkclefgolden.py)\n", ck.c_str());
 
     /* Converted with the head added; the head's geometry and scalars land in the header. */
     const std::string rad = dir / "clef-tiny.rad";
@@ -132,14 +132,14 @@ TEST(a_clef_container_decides_every_question_on_the_card_and_matches_the_release
     std::ifstream gf(RAD_CLEF_GOLDEN);
     if (!gf.is_open())
         fprintf(stderr, "    no golden at %s: run this test with RAD_E2E_KEEP=1, then "
-                        "tests/mkclefgolden.py on the kept directory\n", RAD_CLEF_GOLDEN);
+                        "tests/gen/mkclefgolden.py on the kept directory\n", RAD_CLEF_GOLDEN);
     REQUIRE(gf.is_open());
     const json gold = json::parse(gf);
     const std::string wf = hex16(fnv1a(ck + "/model.safetensors"));
     const std::string hf = hex16(fnv1a(ck + "/joint_head.safetensors"));
     if (gold["weights_fnv"] != wf || gold["head_fnv"] != hf)
         fprintf(stderr, "    the golden was made from other weights (%s / %s here): regenerate "
-                        "it with tests/mkclefgolden.py\n", wf.c_str(), hf.c_str());
+                        "it with tests/gen/mkclefgolden.py\n", wf.c_str(), hf.c_str());
     REQUIRE(gold["weights_fnv"] == wf && gold["head_fnv"] == hf);
 
     /* A small step, so the prompt prefills in more than one chunk and the head's cache is

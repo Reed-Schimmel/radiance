@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace lq::ggml {
@@ -161,6 +162,7 @@ __device__ __forceinline__ int find_best_iq(const uint16_t * neighbours, const G
             grid_index = neighbours[j];
         }
     }
+    if (grid_index < 0) grid_index = num_neighbors > 0 ? neighbours[1] : 0;
     const int8_t * pg = (const int8_t *)(grid + grid_index);
     for (int i = 0; i < N; ++i) L[i] = (int8_t)((pg[i] - 1) / 2);
     return grid_index;
@@ -488,14 +490,25 @@ struct PinnedBuf {
 };
 
 int card_for_thread() {
+    const int n = gpu_device_count();
+    if (n <= 0) return -1;
     static thread_local int card = -1;
-    if (card < 0) {
-        const int n = gpu_device_count();
-        if (n <= 0) return -1;
+    bool valid = false;
+    for (int i = 0; i < n; ++i)
+        if (gpu_device(i) == card) { valid = true; break; }
+    if (!valid) {
         static std::atomic<unsigned> turn{0};
         card = gpu_device((int)(turn.fetch_add(1, std::memory_order_relaxed) % (unsigned)n));
     }
     return card;
+}
+
+/* Serializes non-blocking HIP stream creation and kernel submission across cards so concurrent
+ * worker threads never trigger ROCm 7's internal hipStreamCreate vs hipLaunchKernel lazy-load
+ * lock-order deadlock; hipStreamSynchronize runs outside this lock so cards execute in parallel. */
+std::mutex& hip_submit_mu() {
+    static std::mutex m;
+    return m;
 }
 
 bool fail(std::string * why, const char * msg, hipError_t e = hipSuccess) {
@@ -548,54 +561,64 @@ int quantize_gpu(enum ggml_type type, const float * src, void * dst, int64_t nro
 
     std::memcpy(pin_in.p, src, in_bytes);
     hipStream_t stream = nullptr;
-    e = hipStreamCreate(&stream);
-    if (e != hipSuccess) { fail(why, "creating stream", e); return RAD_E_DEVICE; }
+    {
+        std::lock_guard<std::mutex> lk(hip_submit_mu());
+        e = hipSetDevice(card);
+        if (e != hipSuccess) { fail(why, "selecting card", e); return RAD_E_DEVICE; }
+        e = hipStreamCreate(&stream);
+        if (e != hipSuccess) { fail(why, "creating stream", e); return RAD_E_DEVICE; }
 
-    auto fail_stream = [&](const char * msg) {
-        fail(why, msg);
+        auto fail_stream = [&](const char * msg) {
+            fail(why, msg, e);
+            (void)hipStreamSynchronize(stream);
+            (void)hipStreamDestroy(stream);
+            return RAD_E_DEVICE;
+        };
+
+        e = hipMemcpyAsync(d_in.p, pin_in.p, in_bytes, hipMemcpyHostToDevice, stream);
+        if (e != hipSuccess) return fail_stream("copying rows to card");
+        if (imp) {
+            e = hipMemcpyAsync(d_imp.p, imp, imp_bytes, hipMemcpyHostToDevice, stream);
+            if (e != hipSuccess) return fail_stream("copying imatrix");
+        }
+        e = hipMemcpyAsync(d_grid.p, tb.grid, grid_bytes, hipMemcpyHostToDevice, stream);
+        if (e != hipSuccess) return fail_stream("copying grid");
+        e = hipMemcpyAsync(d_map.p, tb.map, map_bytes, hipMemcpyHostToDevice, stream);
+        if (e != hipSuccess) return fail_stream("copying grid map");
+        e = hipMemcpyAsync(d_neigh.p, tb.neighbours, neigh_bytes, hipMemcpyHostToDevice, stream);
+        if (e != hipSuccess) return fail_stream("copying neighbours");
+
+        GgmlArgs a{};
+        a.src = (const float *)d_in.p;
+        a.dst = d_out.p;
+        a.imp = imp ? (const float *)d_imp.p : nullptr;
+        a.grid = d_grid.p;
+        a.map = (const int *)d_map.p;
+        a.neighbours = (const uint16_t *)d_neigh.p;
+        a.nrow = nrow;
+        a.n_per_row = n_per_row;
+        a.nblocks_per_row = n_per_row / kBlock;
+        a.total_blocks = blocks;
+
+        const int64_t wg = (blocks + kBlocksPerWg - 1) / kBlocksPerWg;
+        if (type == GGML_TYPE_IQ2_XXS)
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<false>), dim3((unsigned)wg),
+                               dim3(kWgThreads), 0, stream, a);
+        else
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<true>), dim3((unsigned)wg),
+                               dim3(kWgThreads), 0, stream, a);
+        e = hipGetLastError();
+        if (e != hipSuccess) return fail_stream("launching kernel");
+
+        e = hipMemcpyAsync(pin_out.p, d_out.p, out_bytes, hipMemcpyDeviceToHost, stream);
+        if (e != hipSuccess) return fail_stream("copying blocks back");
+    }
+    e = hipStreamSynchronize(stream);
+    if (e != hipSuccess) {
+        fail(why, "waiting for card", e);
         (void)hipStreamDestroy(stream);
         return RAD_E_DEVICE;
-    };
-
-    e = hipMemcpyAsync(d_in.p, pin_in.p, in_bytes, hipMemcpyHostToDevice, stream);
-    if (e != hipSuccess) return fail_stream("copying rows to card");
-    if (imp) {
-        e = hipMemcpyAsync(d_imp.p, imp, imp_bytes, hipMemcpyHostToDevice, stream);
-        if (e != hipSuccess) return fail_stream("copying imatrix");
     }
-    e = hipMemcpyAsync(d_grid.p, tb.grid, grid_bytes, hipMemcpyHostToDevice, stream);
-    if (e != hipSuccess) return fail_stream("copying grid");
-    e = hipMemcpyAsync(d_map.p, tb.map, map_bytes, hipMemcpyHostToDevice, stream);
-    if (e != hipSuccess) return fail_stream("copying grid map");
-    e = hipMemcpyAsync(d_neigh.p, tb.neighbours, neigh_bytes, hipMemcpyHostToDevice, stream);
-    if (e != hipSuccess) return fail_stream("copying neighbours");
-
-    GgmlArgs a{};
-    a.src = (const float *)d_in.p;
-    a.dst = d_out.p;
-    a.imp = imp ? (const float *)d_imp.p : nullptr;
-    a.grid = d_grid.p;
-    a.map = (const int *)d_map.p;
-    a.neighbours = (const uint16_t *)d_neigh.p;
-    a.nrow = nrow;
-    a.n_per_row = n_per_row;
-    a.nblocks_per_row = n_per_row / kBlock;
-    a.total_blocks = blocks;
-
-    const int64_t wg = (blocks + kBlocksPerWg - 1) / kBlocksPerWg;
-    if (type == GGML_TYPE_IQ2_XXS)
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<false>), dim3((unsigned)wg),
-                           dim3(kWgThreads), 0, stream, a);
-    else
-        hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<true>), dim3((unsigned)wg),
-                           dim3(kWgThreads), 0, stream, a);
-    e = hipGetLastError();
-    if (e != hipSuccess) return fail_stream("launching kernel");
-
-    e = hipMemcpyAsync(pin_out.p, d_out.p, out_bytes, hipMemcpyDeviceToHost, stream);
-    if (e != hipSuccess) return fail_stream("copying blocks back");
-    e = hipStreamSynchronize(stream);
-    if (e != hipSuccess) return fail_stream("waiting for card");
     e = hipStreamDestroy(stream);
     if (e != hipSuccess) { fail(why, "destroying stream", e); return RAD_E_DEVICE; }
     std::memcpy(dst, pin_out.p, out_bytes);

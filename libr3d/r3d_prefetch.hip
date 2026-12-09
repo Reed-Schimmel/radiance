@@ -1,4 +1,3 @@
-/* Ported from libhalo/halo_prefetch.hip (MIT), itself derived from libr4d/r4d_prefetch.hip. */
 // r3d_prefetch.hip - r3d_rad_prefetch: read a weight's leading bytes into the on-die cache.
 //
 // A decode step at a few rows streams each weight once from memory, and the all-reduce between two

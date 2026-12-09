@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_ar_oneshot_2rank_wht6.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 #pragma once
 // halo_ar_oneshot_2rank_wht6.h: device code for halo_ar_oneshot_2rank_wht6, the rotated 6-bit payload of the
 // one-shot 2-rank P2P all-reduce on dual R9700 (gfx1201/RDNA4, PCIe). Reuses the IPC scratch,

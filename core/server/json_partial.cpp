@@ -1,4 +1,5 @@
 #include "json_partial.h"
+#include "rad_internal.h"
 #include "util/simd.h"
 
 namespace rad {
@@ -175,7 +176,6 @@ size_t json_stable_prefix(std::string_view s) {
 }
 
 bool json_quote_append(std::string& out, std::string_view s) {
-    static const char kHex[] = "0123456789abcdef";
     const size_t mark = out.size();
     out.reserve(mark + s.size() + 2);
     out.push_back('"');
@@ -225,7 +225,7 @@ bool json_quote_append(std::string& out, std::string_view s) {
             case '\f': out += "\\f"; break;
             case '\r': out += "\\r"; break;
             default: {
-                const char u[6] = { '\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 15] };
+                const char u[6] = { '\\', 'u', '0', '0', kHexDigits[c >> 4], kHexDigits[c & 15] };
                 out.append(u, 6);
             }
         }

@@ -316,7 +316,11 @@ __global__ __launch_bounds__(kT) void attn_na3d_kernel(
     const int h = blockIdx.y;
     const long long r = (long long)blockIdx.x * kT + threadIdx.x;
     const int T = geom[0], H = geom[1], W = geom[2];
-    if (T <= 0 || H <= 0 || W <= 0 || r >= min(rows, (long long)T * H * W)) return;
+    if (T <= 0 || H <= 0 || W <= 0 || T > rows || H > rows || W > rows) return;
+    const long long hw = (long long)H * W;
+    if (hw > rows || T > rows / hw) return;
+    const long long vol = (long long)T * hw;
+    if (r >= vol) return;
     const int nt = min(kt, T), nh = min(kh, H), nw = min(kw, W);
     const int t = (int)(r / ((long long)H * W)), i = (int)((r / W) % H), j = (int)(r % W);
     const int t0 = min(max(t - nt / 2, 0), T - nt), i0 = min(max(i - nh / 2, 0), H - nh);
@@ -371,7 +375,11 @@ __global__ __launch_bounds__(kT) void attn_na3d_bf16_kernel(
     const int h = blockIdx.y;
     const long long r = (long long)blockIdx.x * kT + threadIdx.x;
     const int T = geom[0], H = geom[1], W = geom[2];
-    if (T <= 0 || H <= 0 || W <= 0 || r >= min(rows, (long long)T * H * W)) return;
+    if (T <= 0 || H <= 0 || W <= 0 || T > rows || H > rows || W > rows) return;
+    const long long hw = (long long)H * W;
+    if (hw > rows || T > rows / hw) return;
+    const long long vol = (long long)T * hw;
+    if (r >= vol) return;
     const int nt = min(kt, T), nh = min(kh, H), nw = min(kw, W);
     const int t = (int)(r / ((long long)H * W)), i = (int)((r / W) % H), j = (int)(r % W);
     const int t0 = min(max(t - nt / 2, 0), T - nt), i0 = min(max(i - nh / 2, 0), H - nh);

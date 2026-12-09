@@ -84,6 +84,7 @@ struct Request {
     int32_t  sampler = 0, scheduler = 0;
     int32_t  n = 1;
     uint64_t seed = 0;                  /* image i draws its noise from seed + i */
+    int32_t  priority = 0;              /* higher is admitted first, as a chat request's */
     int32_t  previews = 0;              /* partial images per image, 0..3 */
     /* The reference pictures' encoder view, one per media item of `pos`, in order. */
     std::vector<Pixels> refs;

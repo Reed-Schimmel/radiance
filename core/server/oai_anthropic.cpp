@@ -56,6 +56,85 @@ int anthropic_image(const json& block, const std::string& at, json* out, ApiErro
     return RAD_OK;
 }
 
+/* A document block as chat parts appended to `parts`: a base64 or text source becomes the chat
+ * path's file part (documents.h), titled by `title`, after its `context` as text; a content
+ * source's own text and image blocks go in as they are. URL and Files-API sources would need a
+ * fetch, and citations a reply format this server does not write, so both are refused. */
+int anthropic_document(const json& block, const std::string& at, json* parts, ApiError* err) {
+    auto cit = block.find("citations");
+    if (cit != block.end() && !cit->is_null()) {
+        if (!cit->is_object()) {
+            *err = err_bad(at + ".citations", "expected an object");
+            return RAD_E_INVAL;
+        }
+        bool cit_on = false;
+        if (!get_bool(*cit, "enabled", &cit_on, err)) return RAD_E_INVAL;
+        if (cit_on) {
+            *err = err_unsupported(at + ".citations", "citations are not served");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    auto sit = block.find("source");
+    if (sit == block.end() || !sit->is_object()) {
+        *err = err_bad(at + ".source", "expected an object");
+        return RAD_E_INVAL;
+    }
+    const json& src = *sit;
+    std::string type;
+    if (!member_str(src, "type", (at + ".source.type").c_str(), &type, err)) return RAD_E_INVAL;
+    if (block.contains("context") && block.at("context").is_string())
+        parts->push_back(json{ { "type", "text" }, { "text", block.at("context") } });
+    json file = json::object();
+    if (block.contains("title") && block.at("title").is_string()) file["filename"] = block.at("title");
+    if (type == "base64") {
+        std::string media = "application/pdf", data;
+        if (!member_str(src, "media_type", (at + ".source.media_type").c_str(), &media, err) ||
+            !member_str(src, "data", (at + ".source.data").c_str(), &data, err))
+            return RAD_E_INVAL;
+        file["file_data"] = "data:" + media + ";base64," + data;
+    } else if (type == "text") {
+        std::string data;
+        if (!member_str(src, "data", (at + ".source.data").c_str(), &data, err)) return RAD_E_INVAL;
+        file["text"] = data;
+    } else if (type == "content") {
+        const json c = src.contains("content") ? src.at("content") : json();
+        if (c.is_string()) {
+            parts->push_back(json{ { "type", "text" }, { "text", c } });
+            return RAD_OK;
+        }
+        if (!c.is_array()) {
+            *err = err_bad(at + ".source.content", "expected a string or content blocks");
+            return RAD_E_INVAL;
+        }
+        for (const json& b : c) {
+            std::string bt;
+            if (!b.is_object() || !member_str(b, "type", (at + ".source.content[].type").c_str(), &bt, err))
+                return RAD_E_INVAL;
+            if (bt == "text") {
+                std::string t;
+                if (!member_str(b, "text", (at + ".source.content[].text").c_str(), &t, err))
+                    return RAD_E_INVAL;
+                parts->push_back(json{ { "type", "text" }, { "text", t } });
+            } else if (bt == "image") {
+                json part;
+                RAD_TRY(anthropic_image(b, at + ".source.content[]", &part, err));
+                parts->push_back(std::move(part));
+            } else {
+                *err = err_unsupported(at + ".source.content[].type",
+                                       "a block of type \"" + bt + "\" is not served");
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        return RAD_OK;
+    } else {
+        *err = err_unsupported(at + ".source.type", "a document source of type \"" + type +
+                                                        "\" is not served; send the file as base64");
+        return RAD_E_UNSUPPORTED;
+    }
+    parts->push_back(json{ { "type", "file" }, { "file", std::move(file) } });
+    return RAD_OK;
+}
+
 /* The top-level fields of a Messages request. Anthropic's API refuses a field it does not
  * define, and its clients send beta fields that change what the request means (a `thread`
  * continuation sends only the tail of the conversation), so a field outside these lists is
@@ -456,6 +535,8 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 json part;
                 RAD_TRY(anthropic_image(blk, "messages[].content[]", &part, err));
                 parts.push_back(std::move(part));
+            } else if (type == "document") {
+                RAD_TRY(anthropic_document(blk, "messages[].content[]", &parts, err));
             } else if (type == "thinking") {
                 std::string t;
                 if (!member_str(blk, "thinking", "messages[].content[].thinking", &t, err))
@@ -522,8 +603,8 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
                                         { "tool_call_id", use_id },
                                         { "content", tc } });
             } else {
-                /* Unservable blocks that would change the answer (documents, server tool
-                 * results) are refused by name, not dropped. */
+                /* Unservable blocks that would change the answer (server tool results) are
+                 * refused by name, not dropped. */
                 *err = err_unsupported("messages[].content[].type",
                                        "a content block of type \"" + type + "\" is not served");
                 return RAD_E_UNSUPPORTED;

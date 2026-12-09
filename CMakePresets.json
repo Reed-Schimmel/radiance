@@ -38,15 +38,27 @@
     },
     {
       "name": "fast",
-      "displayName": "The inner loop: no slow, gpu, oot or perf test",
+      "displayName": "The inner loop: no slow, gpu, oot, perf, e2e, kbench or parity test",
       "inherits": "base",
       "filter": { "include": { "label": "^fast$" } }
     },
     {
       "name": "host",
-      "displayName": "Everything that runs without a card, except the out-of-tree rebuild",
+      "displayName": "Everything that runs without a card, except out-of-tree rebuild and parity",
       "inherits": "base",
-      "filter": { "exclude": { "label": "^(gpu|oot)$" } }
+      "filter": { "exclude": { "label": "^(gpu|oot|parity)$" } }
+    },
+    {
+      "name": "e2e",
+      "displayName": "End-to-end subprocess engine and converter checks",
+      "inherits": "base",
+      "filter": { "include": { "label": "^e2e$" } }
+    },
+    {
+      "name": "kbench",
+      "displayName": "rad-kbench fixture replays",
+      "inherits": "base",
+      "filter": { "include": { "label": "^kbench$" } }
     },
     {
       "name": "full",

@@ -262,9 +262,9 @@ __device__ __forceinline__ void ru_conv_rewrite(unsigned short* sp, const unsign
   typename ru_state<SDT>::T* __restrict__ state, long st_slot, long st_head, unsigned         \
   short* __restrict__ o, unsigned char* __restrict__ oq, float* __restrict__ os, long         \
   oq_pitch, long os_ld, const int* __restrict__ cu, const int* __restrict__ sidx, long        \
-  sidx_stride, const int* __restrict__ naccept, const unsigned short* __restrict__ zg,        \
-  long zg_pitch, const float* __restrict__ nw, float neps, int nact, int H, int Hg, float     \
-  scale, float sp_thr, const RuConv cv
+  sidx_stride, int sidx_width, const int* __restrict__ naccept,                               \
+  const unsigned short* __restrict__ zg, long zg_pitch, const float* __restrict__ nw,         \
+  float neps, int nact, int H, int Hg, float scale, float sp_thr, const RuConv cv
 template <int ABF16, int NORM, int VS, int NT, int ANC, int STG = 0, int SDT = 0,
           int CV = 0, int TREE = 0>
 __device__ __forceinline__ void ru_update_body(RU_PARAMS)
@@ -465,7 +465,9 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       ? (const ST*)(state + (size_t)(mrk == 0 ? sf2 : (mrk == 1 ? sf : sf0)) * st_slot
                     + (size_t)hv * st_head)
       : (const ST*)fb;
-  const int si = sidx[(size_t)n * sidx_stride + (ANC ? acol : (nacc > 0 ? nacc - 1 : 0))];
+  const int rcol = nacc > 0 ? nacc - 1 : 0;
+  const int si = sidx[(size_t)n * sidx_stride +
+                      (ANC ? acol : (rcol < sidx_width ? rcol : sidx_width - 1))];
   // A negative slot is padding; 0 is a real slot.
   if (si < 0) return;
   /* Fixed 32-row group (see RU_FSTR), uniform per wave for any VS (a wave is 16 consecutive rows
@@ -1016,7 +1018,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     }
 
     if (!ANC) {
-      const int so = sidx[(size_t)n * sidx_stride + t];
+      const int so = sidx[(size_t)n * sidx_stride + (t < sidx_width ? t : sidx_width - 1)];
       // `>= 0`, not `> 0`: a negative slot is padding and 0 is a real slot (a single-sequence
       // decode's only slot), as for the read above.
       if (so >= 0) {
@@ -1115,8 +1117,8 @@ void r4d_gdn_recurrent_update_kernel(RU_PARAMS)
   if (CH::on) r4d_chain_wait();
   ru_update_body<ABF16, NORM, VS, NT, ANC, STG, SDT, CV, TREE>(
       q, k, v, av, bv, ab_stride, A_log, dt_bias, state, st_slot, st_head, o, oq, os, oq_pitch,
-      os_ld, cu, sidx, sidx_stride, naccept, zg, zg_pitch, nw, neps, nact, H, Hg, scale, sp_thr,
-      cv);
+      os_ld, cu, sidx, sidx_stride, sidx_width, naccept, zg, zg_pitch, nw, neps, nact, H, Hg,
+      scale, sp_thr, cv);
   if (CH::on) r4d_chain_done();
 }
 #undef RU_PARAMS
@@ -1157,13 +1159,14 @@ static int ru_update_launch(
     long ab_stride, int ab_is_bf16, const void* A_log, const void* dt_bias, void* state,
     long state_slot_stride, long state_head_stride, void* o, void* oq, void* os,
     long oq_pitch, long os_ld, const void* cu,
-    const void* ssm_state_indices, long indices_stride, const void* num_accepted,
+    const void* ssm_state_indices, long indices_stride, int indices_width, const void* num_accepted,
     const void* z_gate, long z_pitch, const void* norm_weight, float norm_eps, int norm_act,
     int N, int H, int Hg, int K, int V, float scale, float softplus_thr, int state_fp16,
     void* stream, int oq_i8, bool anc)
 {
   if (K != RU_K || V != RU_V) return -1;
   if (H % Hg) return -2;
+  if (indices_width < 1) return -4;
   const int nm0 = (z_gate && norm_weight) ? 1 : 0;
   // Fill the GPU: split a head's v rows until there are at least WGTARGET workgroups, at most
   // four ways (64 threads, two waves).
@@ -1186,7 +1189,7 @@ static int ru_update_launch(
                      (ru_state<SDTC>::T*)state, state_slot_stride, state_head_stride,         \
                      (unsigned short*)o, (unsigned char*)oq, (float*)os, oq_pitch, os_ld,    \
                      (const int*)cu, (const int*)ssm_state_indices,                          \
-                     indices_stride, (const int*)num_accepted,                                \
+                     indices_stride, indices_width, (const int*)num_accepted,                 \
                      (const unsigned short*)z_gate, z_pitch, (const float*)norm_weight, norm_eps,      \
                      norm_act, H, Hg, scale, softplus_thr, RuConv{})
 #define RU_PICKV(AB, NTC, ANCC, SDTC)                                                         \
@@ -1211,13 +1214,13 @@ static int ru_update_launch(
   const int sdt = state_fp16 ? 1 : 0;
   // Bytes of state this launch writes: one slot per sequence under the anchor, one per candidate
   // without it.
-  const long slots_written = anc ? 1 : (long)indices_stride;
+  const long slots_written = anc ? 1 : (long)indices_width;
   const long flood = (long)N * slots_written * state_slot_stride * (sdt ? 2 : 4);
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
   // Anchor bounds: six columns are addressed (three anchor, three factor), and the factor block
   // (indices_stride tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
-  if (anc && indices_stride < 6) return -4;
+  if (anc && (indices_stride < 6 || indices_width < 6)) return -4;
   if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > state_head_stride) return -3;
   if (ab_is_bf16 && !nm0 && vs == 1 && indices_stride <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \
@@ -1251,9 +1254,10 @@ extern "C" int r4d_gdn_recurrent_update_k128_v128_bf16_fp32state(
 {
   return ru_update_launch(q, k, v, a, b, ab_stride, ab_is_bf16, A_log, dt_bias, state,
                           state_slot_stride, state_head_stride, o, oq, os, oq_pitch, os_ld, cu,
-                          ssm_state_indices, indices_stride, num_accepted, z_gate, z_pitch,
-                          norm_weight, norm_eps, norm_act, N, H, Hg, K, V, scale, softplus_thr,
-                          state_fp16, stream, 0, ru_anchor());
+                          ssm_state_indices, indices_stride,
+                          indices_stride > 0 ? (int)indices_stride : 1, num_accepted, z_gate,
+                          z_pitch, norm_weight, norm_eps, norm_act, N, H, Hg, K, V, scale,
+                          softplus_thr, state_fp16, stream, 0, ru_anchor());
 }
 
 // ============================================================== the folded convolution
@@ -1279,15 +1283,16 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     const void* A_log, const void* dt_bias, void* state,
                                     long st_slot, long st_head, void* o, void* oq, void* os,
                                     long oq_pitch, long os_ld, const void* cu, const void* sidx,
-                                    long sidx_stride, const void* nacc, const void* z,
+                                    long sidx_stride, int sidx_width, const void* nacc, const void* z,
                                     long z_pitch, const void* nw, float neps, int nact, int N,
                                     int H, int Hg, float scale, float thr, int state_fp16,
                                     RadStream stream, int oq_i8, bool anc, bool w_f32,
                                     bool chain) {
-  if (anc && sidx_stride < 6) return RAD_E_SHAPE;
+  if (sidx_width < 1) return RAD_E_SHAPE;
+  if (anc && (sidx_stride < 6 || sidx_width < 6)) return RAD_E_SHAPE;
   if (anc && (long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
-  const long slots_written = anc ? 1 : sidx_stride;
+  const long slots_written = anc ? 1 : (long)sidx_width;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);
   const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
   const dim3 grid((unsigned)(N * H)), blk(RU_V * 2);
@@ -1305,7 +1310,7 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                      ab_stride, (const float*)A_log, (const float*)dt_bias,                    \
                      (ru_state<SDTC>::T*)state, st_slot, st_head, (unsigned short*)o,          \
                      (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,          \
-                     (const int*)sidx, sidx_stride, (const int*)nacc,                          \
+                     (const int*)sidx, sidx_stride, sidx_width, (const int*)nacc,              \
                      (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg,   \
                      scale, thr, cv)
 #define RC_PICKNT(ANCC, SDTC, CVC) \
@@ -1331,11 +1336,11 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                                          void* state, long st_slot, long st_head, void* o,
                                          void* oq, void* os, long oq_pitch, long os_ld,
                                          const void* cu, const void* sidx, long sidx_stride,
-                                         const void* nacc, const void* z, long z_pitch,
-                                         const void* nw, float neps, int nact, int N, int H,
-                                         int Hg, float scale, float thr, int state_fp16,
+                                         int sidx_width, const void* nacc, const void* z,
+                                         long z_pitch, const void* nw, float neps, int nact, int N,
+                                         int H, int Hg, float scale, float thr, int state_fp16,
                                          RadStream stream, int oq_i8, bool chain) {
-  if (sidx_stride < 6) return RAD_E_SHAPE;
+  if (sidx_stride < 6 || sidx_width < 6) return RAD_E_SHAPE;
   if ((long)RU_MARK_OFF + (RU_ANC_MARK ? 1 : 0) > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long flood = (long)N * st_slot * (sdt ? 2 : 4);
@@ -1347,7 +1352,7 @@ static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const 
                      ab_stride, (const float*)A_log, (const float*)dt_bias,                    \
                      (ru_state<SDTC>::T*)state, st_slot, st_head, (unsigned short*)o,          \
                      (unsigned char*)oq, (float*)os, oq_pitch, os_ld, (const int*)cu,          \
-                     (const int*)sidx, sidx_stride, (const int*)nacc,                          \
+                     (const int*)sidx, sidx_stride, sidx_width, (const int*)nacc,              \
                      (const unsigned short*)z, z_pitch, (const float*)nw, neps, nact, H, Hg,   \
                      scale, thr, cv)
 #define RT_LAUNCH(NM, NTC, SDTC)                                                              \
@@ -1412,6 +1417,10 @@ extern "C" int r4d_rad_gdn_recurrent_update(const RadArgs* a, RadStream s) {
     int rc = seqs_of(cu, &N);
     if (rc != RAD_OK) return rc;
     if (sidx->shape[0] != N) return R4D_NO(RAD_E_SHAPE);
+    R4D_DT(sidx, RAD_I32);
+    R4D_DT(nacc, RAD_I32);
+    const int sidx_w = sidx->rank >= 2 ? (int)sidx->shape[1] : 1;
+    if (sidx_w < 1) return R4D_NO(RAD_E_SHAPE);
 
     const long long ab_stride = r4d_row_pitch(ta);
     if (ab_stride < 0 || r4d_row_pitch(tb) != ab_stride) return R4D_NO(RAD_E_STRIDE);
@@ -1473,7 +1482,7 @@ extern "C" int r4d_rad_gdn_recurrent_update(const RadArgs* a, RadStream s) {
         (long)state->stride[0], (long)state->stride[1],
         o->data, oq ? oq->data : nullptr, os ? os->data : nullptr,
         oq ? (long)r4d_row_pitch(oq) : 0, os ? (long)r4d_row_pitch(os) : 0,
-        cu->data, sidx->data, (long)sidx->stride[0],
+        cu->data, sidx->data, (long)sidx->stride[0], sidx_w,
         nacc ? nacc->data : nullptr, z ? z->data : nullptr, (long)z_row,
         nw ? nw->data : nullptr,
         neps, nact, N, (int)H, (int)Hg, (int)K, (int)V, scale, thr, sfp16, s,
@@ -1526,7 +1535,13 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
     int rc = seqs_of(cu, &N);
     if (rc != RAD_OK) return rc;
     if (sidx->shape[0] != N) return R4D_NO(RAD_E_SHAPE);
+    R4D_DT(sidx, RAD_I32);
+    R4D_DT(nacc, RAD_I32);
+    const int sidx_w = sidx->rank >= 2 ? (int)sidx->shape[1] : 1;
+    if (sidx_w < 1) return R4D_NO(RAD_E_SHAPE);
 
+    if (cidx->shape[0] < N) return R4D_NO(RAD_E_SHAPE);
+    R4D_DT(cidx, RAD_I32);
     /* Head geometry from o ([tokens, H, V]) and x ([q | k | v] columns, 2 Hg K + H V wide). */
     const long long T  = o->shape[0];
     const long long H  = o->shape[1];
@@ -1619,7 +1634,7 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
             cv, ta->data, tb->data, (long)ab_stride, alog->data, dtb->data, state->data,
             (long)state->stride[0], (long)state->stride[1], o->data, oq ? oq->data : nullptr,
             os ? os->data : nullptr, oq ? (long)r4d_row_pitch(oq) : 0,
-            os ? (long)r4d_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0],
+            os ? (long)r4d_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0], sidx_w,
             nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
             (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
             wide ? 3 : had ? 2 : oq && oq->dtype == RAD_I8 ? 1 : 0,
@@ -1629,7 +1644,7 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
         cv, ta->data, tb->data, (long)ab_stride, alog->data, dtb->data, state->data,
         (long)state->stride[0], (long)state->stride[1], o->data, oq ? oq->data : nullptr,
         os ? os->data : nullptr, oq ? (long)r4d_row_pitch(oq) : 0,
-        os ? (long)r4d_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0],
+        os ? (long)r4d_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0], sidx_w,
         nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
         (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
         wide ? 3 : had ? 2 : oq && oq->dtype == RAD_I8 ? 1 : 0, anc != 0,

@@ -246,6 +246,7 @@ struct Dev {
     hsa_amd_memory_pool_t vram{};
     bool        has_vram = false;
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
+    uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
@@ -441,6 +442,8 @@ bool init_devices() {
                 g.dev[(size_t)i].isas = agent_isas(a);
                 hsa_agent_get_info(a, (hsa_agent_info_t)HSA_AMD_AGENT_INFO_DRIVER_UID,
                                    &g.dev[(size_t)i].kfd_id);
+                hsa_agent_get_info(a, (hsa_agent_info_t)HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT,
+                                   &g.dev[(size_t)i].n_cu);
                 hsa_amd_agent_iterate_memory_pools(a, find_vram, &g.dev[(size_t)i]);
                 found = true;
                 break;
@@ -659,11 +662,14 @@ struct Stream {
     int64_t         last_sys_acq = -(int64_t)kQueuePackets;
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
+    uint8_t         link_hold = 0;            /* rad_link_hold: 0=none, 1=owns card gate, 2=shared/secondary */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     bool            high = false;             /* created or last reused at high priority */
     bool            profiler = false;         /* HSA CP profiling enabled on `q` */
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
+    std::atomic<bool> in_spare{false};        /* sitting in g_spare (excluded from a_cards_claim) */
+    std::atomic<int> drain_refs{0};           /* live a_cards_claim() drains holding this Stream* */
     char*           bounce = nullptr;         /* pinned, for pageable copies */
     std::mutex      bounce_mu;
     /* Chained launches (RadKernelChainFn): the completion counter every block of a chained kernel
@@ -686,6 +692,9 @@ struct Stream {
      * packets before it may then still run while later packets launch. */
     bool            frontier_open = false;
     bool            prev_chained = false;
+    /* Consecutive packets published without the HSA barrier bit (chained or overlap): capped at
+     * kChainUnbarredMax so reserve() and tape_idle()'s kReserveMargin proof always holds. */
+    uint32_t        unbarred = 0;
     /* Whether a packet that adds nothing to the counter (a plain kernel) may still be running: one
      * launched since the last packet whose barrier bit held it behind everything before. A chained
      * kernel's wait covers only chained blocks, so while this is set the next one keeps its bit. */
@@ -757,11 +766,6 @@ std::atomic<uint64_t> g_stuck_at{0};
 std::atomic<uint64_t> g_stuck_progress{0};
 std::atomic<uint64_t> g_fault_at{0};
 
-inline uint64_t steady_ns() {
-    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
 void report_running(int card);
 
 /* A queue the runtime stopped stays stopped, and `faulted` ends every wait in the process, so
@@ -772,7 +776,7 @@ void on_queue_error(hsa_status_t st, hsa_queue_t*, void* data) {
     hsa_status_string(st, &m);
     s->fault.store((int)st, std::memory_order_release);
     uint64_t none = 0;
-    g_fault_at.compare_exchange_strong(none, steady_ns(), std::memory_order_acq_rel);
+    g_fault_at.compare_exchange_strong(none, rad_mono_ns(), std::memory_order_acq_rel);
     G().faulted.store(true, std::memory_order_release);
     hsa_signal_store_screlease(G().fault, 1);
     RAD_ERR("device %d: the AQL queue faulted: %s", s->ord, m ? m : "?");
@@ -867,12 +871,6 @@ std::deque<AllocRec>          g_freed;      /* the latest frees, oldest first */
 uint64_t                      g_alloc_seq = 0;
 constexpr size_t              kFreedKept = 1024;
 
-uint64_t mono_ns() {
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
-}
-
 const char* mem_kind(int kind) {
     switch (kind) {
         case RAD_MEM_DEVICE:      return "device";
@@ -896,7 +894,7 @@ void note_free(const void* p) {
     if (it == g_live.end()) return;
     AllocRec r = it->second;
     g_live.erase(it);
-    r.freed_ns = mono_ns();
+    r.freed_ns = rad_mono_ns();
     g_freed.push_back(r);
     if (g_freed.size() > kFreedKept) g_freed.pop_front();
 }
@@ -906,8 +904,9 @@ std::string rec_str(const AllocRec& r, uintptr_t a) {
                humanb(r.bytes).c_str(), r.base, humanb((int64_t)(a - r.base)).c_str());
 }
 
-/* Where address `a` lies: inside a live range, inside a freed one (newest first; a reallocated
- * range also holds it live), or in neither, with the live ranges on either side. Called with
+/* Where address `a` lies: inside a live range, inside a live paged reservation, inside a freed
+ * range (newest first), or in none of them, with the live ranges on either side. Live wins: the
+ * runtime hands a freed range's addresses to later allocations and reservations. Called with
  * g_alloc_mu held. */
 std::string where_is(uintptr_t a) {
     auto it = g_live.upper_bound(a);
@@ -915,13 +914,16 @@ std::string where_is(uintptr_t a) {
         const AllocRec& r = std::prev(it)->second;
         if (a < r.base + (uintptr_t)r.bytes) return "inside live " + rec_str(r, a);
     }
-    const uint64_t now = mono_ns();
+    const std::string paged = dev_fault_where((const void*)a);
+    const bool paging_locked = paged == "paging state locked";
+    if (!paged.empty() && !paging_locked) return "in " + paged;
+    const uint64_t now = rad_mono_ns();
     for (auto f = g_freed.rbegin(); f != g_freed.rend(); ++f)
         if (a >= f->base && a < f->base + (uintptr_t)f->bytes)
             return fmt("inside FREED %s, freed %.1f s ago", rec_str(*f, a).c_str(),
                        (double)(now - f->freed_ns) * 1e-9);
-    if (const std::string paged = dev_fault_where((const void*)a); !paged.empty()) return "in " + paged;
     std::string s = "in no range this process holds or recently freed";
+    if (paging_locked) s += " (paging state locked)";
     if (it != g_live.begin()) {
         const AllocRec& r = std::prev(it)->second;
         s += fmt("; %s past the end of #%" PRIu64 " %s %s at %#" PRIxPTR,
@@ -1079,7 +1081,7 @@ struct Stall {
             told = true;
             /* Nothing has advanced since the previous sample, a stall period ago. */
             g_stuck_progress.store(p, std::memory_order_relaxed);
-            g_stuck_at.store(steady_ns() - (uint64_t)kStallMs * 1000000u, std::memory_order_release);
+            g_stuck_at.store(rad_mono_ns() - (uint64_t)kStallMs * 1000000u, std::memory_order_release);
             dump_queues(where);
             /* The line says what follows the verdict. Before the first engine has finished
              * bring-up the exit is not armed: a stall standing during a load is taken for a slow
@@ -1107,7 +1109,7 @@ struct Stall {
 
 /* dev_stuck_ms. A standing verdict is dropped as soon as the read progress moves again. */
 int64_t stuck_ms() {
-    const uint64_t now = steady_ns();
+    const uint64_t now = rad_mono_ns();
     if (G().faulted.load(std::memory_order_acquire)) {
         const uint64_t f = g_fault_at.load(std::memory_order_acquire);
         return f && now > f ? (int64_t)((now - f) / 1000000u) : 0;
@@ -1123,9 +1125,11 @@ int64_t stuck_ms() {
 
 /* Reserves packet `idx` once the packet processor has consumed far enough that its slot is free.
  * A launched barrier-bit packet means every packet before it has completed, which a kernel
- * argument slot (read for the kernel's whole run) needs. A played tape clears the bit on at most
- * kTapeOverlapRun consecutive packets (TapeRec::overlap), so the margin is that run plus one. */
-constexpr uint64_t kReserveMargin = (uint64_t)kTapeOverlapRun + 2;
+ * argument slot (read for the kernel's whole run) needs. Consecutive unbarred dispatches (both
+ * tape overlaps and chained launches) are capped at kChainUnbarredMax, so the margin is that run
+ * plus two. */
+constexpr uint32_t kChainUnbarredMax = 64;
+constexpr uint64_t kReserveMargin = (uint64_t)kChainUnbarredMax + 2;
 
 /* The wait for room in a full ring sleeps rather than spins. A full queue holds thousands of
  * packets the card has yet to run, at least ~3 us each (the dispatch floor), so the card is many
@@ -1384,13 +1388,44 @@ inline uint64_t blocks_of(const hsa_kernel_dispatch_packet_t* p) {
 static_assert(RAD_CHAIN_KARG_OFF >= kKargMax && RAD_CHAIN_KARG_OFF + RAD_CHAIN_REC_BYTES <= kKargSlot,
               "the chain record sits in an argument slot's tail, past every kernel's arguments");
 
+/* CP profiling is off by default on AQL queues so normal inference pays zero timestamp overhead.
+ * Enabled when --profile (set_profiling_enabled), RADIANCE_AQL_STAMP, or RADIANCE_AQL_PROFILE is
+ * set. Applied lazily under Stream::lock() at packet submission time to avoid AB-BA lock inversion
+ * between G().streams_mu and Stream::lock(). */
+static std::atomic<bool> g_cp_profiler{false};
+
+static bool env_cp_profiler() {
+    static const bool on = [] {
+        const char* s = std::getenv("RADIANCE_AQL_STAMP");
+        if (s && std::atoi(s) > 0) return true;
+        const char* p = std::getenv("RADIANCE_AQL_PROFILE");
+        if (p && *p && std::strcmp(p, "0") != 0) return true;
+        return false;
+    }();
+    return on;
+}
+
+static bool want_cp_profiler() {
+    return g_cp_profiler.load(std::memory_order_acquire) || env_cp_profiler();
+}
+
+static inline void sync_profiler(Stream* s) {
+    const bool en = want_cp_profiler();
+    if (__builtin_expect(s->profiler != en, 0)) {
+        hsa_amd_profiling_set_profiler_enabled(s->q, en ? 1 : 0);
+        s->profiler = en;
+    }
+}
+
 int barrier(Stream* s, hsa_signal_t dep, hsa_signal_t done, int acq, int rel,
             uint64_t* out_idx = nullptr) {
     s->lock();
+    sync_profiler(s);
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
     if (rc < 0) { s->unlock(); return rc; }
     s->prev_chained = false;
+    s->unbarred = 0;
     s->plain_inflight = false;
     s->peer_inflight = false;
     s->chain_frontier = s->chain_issued;
@@ -1437,6 +1472,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     put(Hidden::DynamicLds, shm);
 
     s->lock();
+    sync_profiler(s);
     uint64_t idx = 0;
     const int rc = reserve(s, &idx);
     if (rc < 0) { s->unlock(); return rc; }
@@ -1479,9 +1515,10 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int rel = ((fence & kFenceReleaseSystem) || has_ride) ? HSA_FENCE_SCOPE_SYSTEM
                                                                 : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. */
+     * the bit, since its completion must cover everything before it. Also keep the bit once
+     * `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg slot. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && card_shared(s)));
+                        !(s->peer_inflight && card_shared(s)) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1492,6 +1529,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     s->frontier_open = !keep;
     if (chain) s->chain_issued += blocks_of(p);
     s->prev_chained = chain;
+    s->unbarred = keep ? 0u : s->unbarred + 1u;
     s->plain_inflight = keep ? !chain : s->plain_inflight || !chain;
     s->peer_inflight = keep ? t_peer : s->peer_inflight || t_peer;
     s->unlock();
@@ -1565,6 +1603,7 @@ struct PlayRun {
             end();
             s = r.s;
             s->lock();
+            sync_profiler(s);
             foreign = moved(s);
         }
         const uint64_t idx = s->wr;
@@ -1630,6 +1669,7 @@ struct PlayRun {
         /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
          * prologue waits for blocks that may be the collective's. */
         if (chain && s->peer_inflight && card_shared(s)) ordered = true;
+        if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
             stamp->chained = chain;
@@ -1649,6 +1689,7 @@ struct PlayRun {
         }
         if (chain) s->chain_issued += blocks_of(p);
         s->prev_chained = chain;
+        s->unbarred = ordered ? 0u : s->unbarred + 1u;
         s->plain_inflight = ordered ? !chain : s->plain_inflight || !chain;
         s->peer_inflight = ordered ? r.peer != 0 : s->peer_inflight || r.peer != 0;
         s->wr = idx + 1;
@@ -1760,10 +1801,33 @@ int stream_drain(Stream* s) {
     }
     hsa_signal_t sig = thread_signal();
     if (!sig.handle) return RAD_E_DEVICE;
+    hsa_signal_t ride{0};
+    {
+        std::lock_guard<Stream> qlk(*s);
+        ride = s->ride;
+        s->ride.handle = 0;
+    }
+    auto restore_ride = [&]() {
+        if (!ride.handle) return;
+        std::lock_guard<Stream> qlk(*s);
+        if (!s->ride.handle) s->ride = ride;
+    };
     hsa_signal_silent_store_relaxed(sig, 1);
     uint64_t idx = 0;
-    RAD_TRY(barrier(s, hsa_signal_t{0}, sig, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_SYSTEM, &idx));
-    return host_wait(sig);
+    if (const int rc = barrier(s, hsa_signal_t{0}, sig, HSA_FENCE_SCOPE_SYSTEM,
+                               HSA_FENCE_SCOPE_SYSTEM, &idx); rc < 0) {
+        restore_ride();
+        return rc;
+    }
+    if (const int rc = host_wait(sig); rc < 0) {
+        restore_ride();
+        return rc;
+    }
+    /* An unconsumed rad_ride signal cannot be left armed after the stream drains: everything before
+     * this drain is now globally visible, so releasing it unblocks any SDMA list or waiter instead
+     * of deadlocking or causing subsequent rad_ride() calls to fail with RAD_E_STATE. */
+    if (ride.handle) hsa_signal_store_screlease(ride, 0);
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ where a pointer lives */
@@ -1885,37 +1949,8 @@ Loc locate(const void* p, const Stream* s, const void** gpu) {
 
 }  // namespace
 
-/* CP profiling is off by default on AQL queues so normal inference pays zero timestamp overhead.
- * Enabled when --profile (set_profiling_enabled), RADIANCE_AQL_STAMP, or RADIANCE_AQL_PROFILE is set. */
-static std::atomic<bool> g_cp_profiler{false};
-
-static bool env_cp_profiler() {
-    static const bool on = [] {
-        const char* s = std::getenv("RADIANCE_AQL_STAMP");
-        if (s && std::atoi(s) > 0) return true;
-        const char* p = std::getenv("RADIANCE_AQL_PROFILE");
-        if (p && *p && std::strcmp(p, "0") != 0) return true;
-        return false;
-    }();
-    return on;
-}
-
-static bool want_cp_profiler() {
-    return g_cp_profiler.load(std::memory_order_acquire) || env_cp_profiler();
-}
-
 void set_profiling_enabled(bool on) {
     g_cp_profiler.store(on, std::memory_order_release);
-    std::lock_guard<std::mutex> lk(G().streams_mu);
-    const bool en = want_cp_profiler();
-    for (Stream* s : G().streams) {
-        if (!s || !s->q) continue;
-        std::lock_guard<Stream> qlk(*s);
-        if (s->profiler != en) {
-            hsa_amd_profiling_set_profiler_enabled(s->q, en ? 1 : 0);
-            s->profiler = en;
-        }
-    }
 }
 
 bool profiling_enabled() { return g_cp_profiler.load(std::memory_order_acquire); }
@@ -1933,6 +1968,8 @@ using namespace aql;
 /* Synchronizes with queue_of() readers (reusable under pool().mu and tape_idle under g_tape_mu)
  * after nulling g_queue_by_id[slot] and before hsa_queue_destroy(). */
 void queue_quiesce();
+void tape_reap();
+bool card_has_room(int ord, int64_t bytes, const char* what);
 
 /* A drained stream's queue, argument ring and bounce buffer back to the runtime. */
 void stream_close(Stream* s) {
@@ -1941,8 +1978,11 @@ void stream_close(Stream* s) {
         auto& v = G().streams;
         for (size_t i = 0; i < v.size(); ++i) if (v[i] == s) { v.erase(v.begin() + (long)i); break; }
     }
+    while (s->drain_refs.load(std::memory_order_acquire) > 0)
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
     g_queue_by_id[s->id % kMaxQueues].store(nullptr, std::memory_order_release);
     queue_quiesce();
+    tape_reap();
     hsa_queue_destroy(s->q);
     {
         std::lock_guard<std::mutex> lk(g_queue_slot_mu);
@@ -1972,6 +2012,8 @@ int a_stream_create(RadStream* out, int high_priority) {
             if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
         }
         if (r) {
+            while (r->drain_refs.load(std::memory_order_acquire) > 0)
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
             {
                 std::lock_guard<Stream> qlk(*r);
                 /* Every packet it held has completed (a_stream_destroy drained it), so its counters
@@ -1984,9 +2026,11 @@ int a_stream_create(RadStream* out, int high_priority) {
                 r->chain_frontier = 0;
                 r->frontier_open = false;
                 r->prev_chained = false;
+                r->unbarred = 0;
                 r->plain_inflight = false;
                 r->peer_inflight = false;
                 r->ride.handle = 0;
+                r->link_hold = 0;
                 *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
                 _mm_sfence();
                 {
@@ -1998,25 +2042,61 @@ int a_stream_create(RadStream* out, int high_priority) {
                 }
             }
             {
-                /* Maintain lock order G().streams_mu -> *r against set_profiling_enabled(). */
-                std::lock_guard<std::mutex> slk(G().streams_mu);
                 std::lock_guard<Stream> qlk(*r);
-                const bool prof = want_cp_profiler();
-                if (r->profiler != prof) {
-                    hsa_amd_profiling_set_profiler_enabled(r->q, prof ? 1 : 0);
-                    r->profiler = prof;
-                }
+                sync_profiler(r);
+                r->in_spare.store(false, std::memory_order_release);
             }
             *out = (RadStream)r;
             return RAD_OK;
         }
     }
+    /* Reserve the queue slot and host bounce buffer and check card VRAM headroom BEFORE creating
+     * the HSA queue so failure never calls hsa_queue_destroy() on an active card or triggers
+     * ROCm 7.2's GpuAgent::Trim UAF on VRAM refusal. */
+    uint32_t slot = kMaxQueues;
+    uint32_t stream_id = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_queue_slot_mu);
+        if (!g_queue_free.empty()) {
+            slot = g_queue_free.back();
+            g_queue_free.pop_back();
+        } else if (g_queue_next_slot < kMaxQueues) {
+            slot = g_queue_next_slot++;
+        }
+        if (slot < kMaxQueues) stream_id = g_queue_gen[slot]++ * kMaxQueues + slot;
+    }
+    if (slot >= kMaxQueues) {
+        device_set_error("rad_stream_create: more than %u streams live at once", kMaxQueues);
+        return RAD_E_NOMEM;
+    }
+    auto release_slot = [&]() {
+        std::lock_guard<std::mutex> lk(g_queue_slot_mu);
+        g_queue_free.push_back(slot);
+    };
+    void* bb = nullptr;
+    if (hsa_amd_memory_pool_allocate(G().host_fine, kBounceBytes, 0, &bb) != HSA_STATUS_SUCCESS ||
+        hsa_amd_agents_allow_access(1, &d.agent, nullptr, bb) != HSA_STATUS_SUCCESS) {
+        if (bb) hsa_amd_memory_pool_free(bb);
+        release_slot();
+        device_set_error("rad_stream_create: no pinned bounce buffer");
+        return RAD_E_NOMEM;
+    }
+    const int64_t est_vram = (41LL << 20) +
+                             (d.host_kargs ? 0 : (int64_t)(kQueuePackets + 1) * kKargSlot);
+    if (!card_has_room(ord, est_vram, "rad_stream_create")) {
+        hsa_amd_memory_pool_free(bb);
+        release_slot();
+        return RAD_E_NOMEM;
+    }
     auto s = std::make_unique<Stream>();
     s->ord = ord;
     s->high = high_priority != 0;
     s->agent = d.agent;
+    s->id = stream_id;
     if (hsa_queue_create(d.agent, kQueuePackets, HSA_QUEUE_TYPE_SINGLE, on_queue_error, s.get(),
                          UINT32_MAX, UINT32_MAX, &s->q) != HSA_STATUS_SUCCESS) {
+        hsa_amd_memory_pool_free(bb);
+        release_slot();
         device_set_error("rad_stream_create: hsa_queue_create failed on device %d", ord);
         return RAD_E_DEVICE;
     }
@@ -2034,14 +2114,35 @@ int a_stream_create(RadStream* out, int high_priority) {
     void* ka = nullptr;
     hsa_amd_memory_pool_t kpool = d.host_kargs ? G().host_fine : d.vram;
     hsa_agent_t kpeer = d.host_kargs ? d.agent : G().cpu;
-    if (hsa_amd_memory_pool_allocate(kpool, (size_t)(s->mask + 2) * kKargSlot, 0, &ka) !=
-            HSA_STATUS_SUCCESS ||
+    const size_t karg_bytes = (size_t)(s->mask + 2) * kKargSlot;
+    const bool karg_room_ok = d.host_kargs || card_has_room(ord, (int64_t)karg_bytes, "rad_stream_create");
+    if (!karg_room_ok ||
+        hsa_amd_memory_pool_allocate(kpool, karg_bytes, 0, &ka) != HSA_STATUS_SUCCESS ||
         hsa_amd_agents_allow_access(1, &kpeer, nullptr, ka) != HSA_STATUS_SUCCESS) {
         if (ka) hsa_amd_memory_pool_free(ka);   /* allocated, then refused access */
-        hsa_queue_destroy(s->q);
-        device_set_error("rad_stream_create: the kernel argument ring could not be placed in %s",
-                         d.host_kargs ? "pinned host memory" : "VRAM the host can write");
-        return RAD_E_DEVICE;
+        hsa_amd_memory_pool_free(bb);
+        /* Avoid hsa_queue_destroy (MES REMOVE_QUEUE) while another stream is active on `ord`. */
+        bool card_busy = false;
+        {
+            std::lock_guard<std::mutex> lk(G().streams_mu);
+            for (const Stream* other : G().streams)
+                if (other && other->ord == ord && !other->in_spare.load(std::memory_order_acquire)) {
+                    card_busy = true;
+                    break;
+                }
+        }
+        if (!card_busy) {
+            hsa_queue_destroy(s->q);
+        } else {
+            RAD_WARN("rad_stream_create: leaving unused queue on active device %d to avoid MES REMOVE_QUEUE", ord);
+            /* Keep *s alive alongside s->q because on_queue_error holds s.get() as user_data. */
+            (void)s.release();
+        }
+        release_slot();
+        if (karg_room_ok)
+            device_set_error("rad_stream_create: the kernel argument ring could not be placed in %s",
+                             d.host_kargs ? "pinned host memory" : "VRAM the host can write");
+        return karg_room_ok ? RAD_E_DEVICE : RAD_E_NOMEM;
     }
     s->karg = static_cast<char*>(ka);
     s->hdp = d.host_kargs ? nullptr : d.hdp_flush;
@@ -2049,40 +2150,16 @@ int a_stream_create(RadStream* out, int high_priority) {
     *reinterpret_cast<volatile uint64_t*>(s->chain_ctr) = 0;
     {
         const char* hc = std::getenv("RADIANCE_AQL_HOST_CHAIN");
-        s->chain_ok = !d.host_kargs || (hc && hc[0] == '1');
+        /* On low-CU parts (e.g. 2-CU iGPUs) a successor chained kernel spinning in its prologue
+         * can occupy every wave slot on the device before all blocks of its predecessor have been
+         * scheduled, causing a forward-progress GPU deadlock. Keep chaining off below 16 CUs
+         * unless forced. */
+        s->chain_ok = (!d.host_kargs && d.n_cu >= 16) || (hc && hc[0] == '1');
     }
     _mm_sfence();
-    void* bb = nullptr;
-    if (hsa_amd_memory_pool_allocate(G().host_fine, kBounceBytes, 0, &bb) != HSA_STATUS_SUCCESS ||
-        hsa_amd_agents_allow_access(1, &d.agent, nullptr, bb) != HSA_STATUS_SUCCESS) {
-        hsa_amd_memory_pool_free(ka);
-        hsa_queue_destroy(s->q);
-        device_set_error("rad_stream_create: no pinned bounce buffer");
-        return RAD_E_NOMEM;
-    }
     s->bounce = static_cast<char*>(bb);
-    note_alloc(ka, (int64_t)(s->mask + 2) * kKargSlot, -1);
+    note_alloc(ka, (int64_t)karg_bytes, -1);
     note_alloc(bb, kBounceBytes, -1);
-    uint32_t slot = kMaxQueues;
-    {
-        std::lock_guard<std::mutex> lk(g_queue_slot_mu);
-        if (!g_queue_free.empty()) {
-            slot = g_queue_free.back();
-            g_queue_free.pop_back();
-        } else if (g_queue_next_slot < kMaxQueues) {
-            slot = g_queue_next_slot++;
-        }
-        if (slot < kMaxQueues) s->id = g_queue_gen[slot]++ * kMaxQueues + slot;
-    }
-    if (slot >= kMaxQueues) {
-        note_free(bb);
-        note_free(ka);
-        hsa_amd_memory_pool_free(bb);
-        hsa_amd_memory_pool_free(ka);
-        hsa_queue_destroy(s->q);
-        device_set_error("rad_stream_create: more than %u streams live at once", kMaxQueues);
-        return RAD_E_NOMEM;
-    }
     g_queue_id_at[slot].store(s->id, std::memory_order_release);
     g_queue_by_id[slot].store(s->q, std::memory_order_release);
     {
@@ -2117,7 +2194,9 @@ void a_stream_destroy(RadStream rs) {
             s->ride.handle = 0;
         }
         g_queue_by_id[s->id % kMaxQueues].store(nullptr, std::memory_order_release);
+        tape_reap();
         std::lock_guard<std::mutex> lk(g_spare_mu);
+        s->in_spare.store(true, std::memory_order_release);
         g_spare[s->ord][s->high ? 1 : 0].push_back(s);
         return;
     }
@@ -2164,9 +2243,11 @@ int a_stream_trim(int ord, int keep) {
         size_t left = g_spare[ord][0].size() + g_spare[ord][1].size();
         for (int hi = 1; hi >= 0; --hi) {
             auto& v = g_spare[ord][hi];
-            while (!v.empty() && left > (size_t)std::max(keep, 0)) {
-                go.push_back(v.back());
-                v.pop_back();
+            for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
+                Stream* cand = v[i - 1];
+                if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+                go.push_back(cand);
+                v.erase(v.begin() + (long)(i - 1));
                 --left;
             }
         }
@@ -2435,6 +2516,7 @@ int a_event_wait(RadStream rs, RadEvent re) {
 int a_event_query(RadEvent re) {
     Event* e = ev_of(re);
     if (!e) return RAD_E_INVAL;
+    if (G().faulted.load(std::memory_order_acquire)) return RAD_E_DEVICE;
     std::lock_guard<std::mutex> lk(e->mu);
     if (!e->cur) return 1;
     return hsa_signal_load_scacquire(e->cur->h) == 0 ? 1 : 0;
@@ -2565,6 +2647,11 @@ RadTape a_tape_end(int keep) {
          * (RAD_CHAIN_KARG_OFF) past its own arguments. */
         hsa_amd_memory_pool_t pool = d.host_kargs ? G().host_fine : d.vram;
         hsa_agent_t peer = d.host_kargs ? d.agent : G().cpu;
+        if (!d.host_kargs &&
+            !card_has_room(ord, (int64_t)(t->karg_host.size() + kKargSlot), "rad tape")) {
+            tape_free(t);
+            return nullptr;
+        }
         if (hsa_amd_memory_pool_allocate(pool, t->karg_host.size() + kKargSlot, 0, &ka) !=
                 HSA_STATUS_SUCCESS ||
             hsa_amd_agents_allow_access(1, &peer, nullptr, ka) != HSA_STATUS_SUCCESS) {
@@ -2576,6 +2663,9 @@ RadTape a_tape_end(int keep) {
             return nullptr;
         }
         std::memcpy(ka, t->karg_host.data(), t->karg_host.size());
+        /* Zero the trailing kKargSlot padding so a non-chained r4dchain* kernel replayed near the
+         * end of the tape never reads a stale RadChainRec from recycled VRAM/host memory. */
+        std::memset(static_cast<char*>(ka) + t->karg_host.size(), 0, kKargSlot);
         _mm_sfence();
         /* ka may recycle recently freed VRAM still hot in GPU L2; flush HDP and bump host_epoch
          * so the first play of this tape invalidates L2 before any plain kernel reads t->karg. */
@@ -3590,6 +3680,10 @@ void a_ride_release(void* token, RadStream after, int64_t packets) {
         s->lock();
         g->waiters.emplace_back(s->id, s->wr + (uint64_t)std::max<int64_t>(packets, 0));
         s->unlock();
+    } else if (!after && packets < 0) {
+        /* Explicit disarm after streams/DMA have drained (e.g. xp_close): reset signal value to 0
+         * so reusable() can recycle it instead of leaking it permanently in pool().retiring. */
+        hsa_signal_silent_store_relaxed(g->h, 0);
     }
     sig_retire(g);
 }
@@ -3862,7 +3956,10 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         int rc = barrier(s, hsa_signal_t{0}, in->h, HSA_FENCE_SCOPE_NONE,
                          card ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_NONE);
         if (rc != RAD_OK) {
-            /* The queue has faulted and nothing was submitted: `in` will never complete. */
+            /* The queue has faulted and nothing was submitted: disarm both signals before retiring
+             * so reusable() can recycle them instead of leaking them permanently. */
+            hsa_signal_silent_store_relaxed(in->h, 0);
+            hsa_signal_silent_store_relaxed(out->h, 0);
             sig_retire(in);
             sig_retire(out);
             dma.clear();
@@ -3870,6 +3967,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         }
         {
             std::lock_guard<std::mutex> lk(dq->mu);
+            const uint64_t saved_w = dq->w;
             const uint64_t ia = sig_value_addr(in), oa = sig_value_addr(out);
             const uint32_t poll[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
                                        (uint32_t)ia, (uint32_t)(ia >> 32), 0u, 0xffffffffu,
@@ -3923,7 +4021,12 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
                     dq->lists = k;
                 }
             }
-            dma_kick(dq);
+            if (rc == RAD_OK) {
+                dma_kick(dq);
+            } else {
+                /* Roll back the write pointer so a truncated packet list is never kicked. */
+                dq->w = saved_w;
+            }
         }
         /* If the ring refused the list, release `out` so the stream does not wait on it forever. */
         if (rc != RAD_OK) hsa_signal_store_screlease(out->h, 0);
@@ -3977,19 +4080,43 @@ int a_link_hold(RadStream rs, int on) {
     if (capturing()) return RAD_OK;
     DmaQueue& q = g_dma[s->ord];
     std::lock_guard<std::mutex> lk(q.mu);
-    if (q.tried.load(std::memory_order_acquire) && !q.ok && !q.held) return RAD_OK;
+    if (q.tried.load(std::memory_order_acquire) && !q.ok && !s->link_hold) return RAD_OK;
     hsa_signal_t* g = gate_signal(s->ord);
     if (!g) return RAD_OK;
-    if (q.held == (on == 1)) {
-        device_set_error("rad_link_hold: card %d's link is %s held", s->ord,
-                         on == 1 ? "already" : "not");
+    if (on == 1) {
+        if (s->link_hold != 0) {
+            device_set_error("rad_link_hold: card %d's link is already held by this stream", s->ord);
+            return RAD_E_STATE;
+        }
+        /* The card's gate is a single parity word (odd while held) that collectives may also
+         * decrement conditionally on (word & 1). When multiple engines share the card or another
+         * stream already owns the gate, do not touch the parity word (which would flip it back to
+         * even or strand it odd forever); return > 0 so the caller skips passing link_gate to the
+         * launch and releases cleanly without a barrier. */
+        if (card_shared(s) || q.held) {
+            s->link_hold = 2;
+            return 1;
+        }
+        /* Update the state only after the barrier is accepted. */
+        RAD_TRY(barrier(s, hsa_signal_t{0}, *g, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
+        q.held = true;
+        s->link_hold = 1;
+        q.ever_held.store(true, std::memory_order_release);
+        return RAD_OK;
+    }
+    if (s->link_hold == 0) {
+        device_set_error("rad_link_hold: card %d's link is not held", s->ord);
         return RAD_E_STATE;
+    }
+    if (s->link_hold == 2) {
+        s->link_hold = 0;
+        return RAD_OK;
     }
     /* Update the state only after the barrier is accepted. */
     if (on != 2)
         RAD_TRY(barrier(s, hsa_signal_t{0}, *g, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
-    q.held = on == 1;
-    if (on == 1) q.ever_held.store(true, std::memory_order_release);
+    s->link_hold = 0;
+    q.held = false;
     return RAD_OK;
 }
 
@@ -4017,16 +4144,28 @@ int a_cards_claim(const int* cards, int n, int on) {
     {
         std::lock_guard<std::mutex> lk(G().streams_mu);
         for (Stream* s : G().streams) {
-            if (!card_shared(s) || s->fault.load(std::memory_order_acquire) != 0) continue;
+            if (!card_shared(s) || s->fault.load(std::memory_order_acquire) != 0 ||
+                s->in_spare.load(std::memory_order_acquire))
+                continue;
             for (int i = 0; i < n; ++i)
-                if (cards[i] == s->ord) { queues.push_back(s); break; }
+                if (cards[i] == s->ord) {
+                    s->drain_refs.fetch_add(1, std::memory_order_acq_rel);
+                    queues.push_back(s);
+                    break;
+                }
         }
     }
+    struct DrainGuard {
+        std::vector<Stream*>& qs;
+        ~DrainGuard() {
+            for (Stream* s : qs) s->drain_refs.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } drain_guard{ queues };
     for (Stream* s : queues) {
         /* A queue at a closed gate drains once its owner opens the gate, within a step. */
-        const uint64_t t0 = steady_ns();
+        const uint64_t t0 = rad_mono_ns();
         while (s->gates.load(std::memory_order_acquire) > 0) {
-            if (steady_ns() - t0 > 30ull * 1000000000ull) {
+            if (rad_mono_ns() - t0 > 30ull * 1000000000ull) {
                 device_set_error("rad_dev_cards_claim: a queue on card %d stayed at a closed gate "
                                  "for 30 s", s->ord);
                 return RAD_E_STATE;
@@ -4249,7 +4388,11 @@ bool card_has_room(int ord, int64_t bytes, const char* what) {
     constexpr int64_t kUnit = (int64_t)2 << 20;
     const int64_t need = (bytes + kUnit - 1) / kUnit * kUnit;
     if (need <= avail) return true;
+    tape_reap();
     if (ord >= 0 && ord < kMaxDevices && release_spares(ord) > 0) {
+        avail = card_available(ord);
+        if (avail < 0 || need <= avail) return true;
+    } else {
         avail = card_available(ord);
         if (avail < 0 || need <= avail) return true;
     }
@@ -4586,11 +4729,40 @@ int a_vmem_swap(void* a, void* b, int64_t bytes) {
         mb = ib->second;
     }
     loc_forget();
-    if (hsa_amd_vmem_unmap(a, (size_t)bytes) != HSA_STATUS_SUCCESS ||
-        hsa_amd_vmem_unmap(b, (size_t)bytes) != HSA_STATUS_SUCCESS ||
-        hsa_amd_vmem_map(a, (size_t)bytes, 0, mb.h, 0) != HSA_STATUS_SUCCESS ||
-        hsa_amd_vmem_map(b, (size_t)bytes, 0, ma.h, 0) != HSA_STATUS_SUCCESS ||
-        vmem_grant(a, bytes, da, mb.host) < 0 || vmem_grant(b, bytes, db, ma.host) < 0) {
+    bool u_a = false, u_b = false, m_a = false, m_b = false;
+    bool ok = true;
+    if (hsa_amd_vmem_unmap(a, (size_t)bytes) == HSA_STATUS_SUCCESS) u_a = true; else ok = false;
+    if (ok && hsa_amd_vmem_unmap(b, (size_t)bytes) == HSA_STATUS_SUCCESS) u_b = true; else ok = false;
+    if (ok && hsa_amd_vmem_map(a, (size_t)bytes, 0, mb.h, 0) == HSA_STATUS_SUCCESS) m_a = true; else ok = false;
+    if (ok && hsa_amd_vmem_map(b, (size_t)bytes, 0, ma.h, 0) == HSA_STATUS_SUCCESS) m_b = true; else ok = false;
+    if (ok && (vmem_grant(a, bytes, da, mb.host) < 0 || vmem_grant(b, bytes, db, ma.host) < 0)) ok = false;
+    if (!ok) {
+        /* Roll back any partial unmap/map so g_vmaps stays consistent and physical handles do not leak. */
+        if (m_a) (void)hsa_amd_vmem_unmap(a, (size_t)bytes);
+        if (m_b) (void)hsa_amd_vmem_unmap(b, (size_t)bytes);
+        bool ra_ok = !u_a, rb_ok = !u_b;
+        bool rm_a = false, rm_b = false;
+        if (u_a) {
+            rm_a = hsa_amd_vmem_map(a, (size_t)bytes, 0, ma.h, 0) == HSA_STATUS_SUCCESS;
+            ra_ok = rm_a && vmem_grant(a, bytes, da, ma.host) >= 0;
+        }
+        if (u_b) {
+            rm_b = hsa_amd_vmem_map(b, (size_t)bytes, 0, mb.h, 0) == HSA_STATUS_SUCCESS;
+            rb_ok = rm_b && vmem_grant(b, bytes, db, mb.host) >= 0;
+        }
+        if (!ra_ok || !rb_ok) {
+            if (rm_a && !ra_ok) (void)hsa_amd_vmem_unmap(a, (size_t)bytes);
+            if (rm_b && !rb_ok) (void)hsa_amd_vmem_unmap(b, (size_t)bytes);
+            std::lock_guard<std::mutex> lk(g_vres_mu);
+            if (!ra_ok) {
+                g_vmaps.erase((uintptr_t)a);
+                (void)hsa_amd_vmem_handle_release(ma.h);
+            }
+            if (!rb_ok) {
+                g_vmaps.erase((uintptr_t)b);
+                (void)hsa_amd_vmem_handle_release(mb.h);
+            }
+        }
         device_set_error("vmem: a swap of %lld bytes at %p and %p failed", (long long)bytes, a, b);
         return RAD_E_DEVICE;
     }
@@ -4611,11 +4783,11 @@ int a_vmem_decommit(void* addr, int64_t bytes) {
     loc_forget();
     /* The mappings that tile the range, front to back. A range they do not tile exactly is the
      * one mapping at its start, unmapped as it was mapped. */
+    std::vector<uintptr_t> keys;
     std::vector<VMap> hs;
     {
         std::lock_guard<std::mutex> lk(g_vres_mu);
         const uintptr_t a = (uintptr_t)addr, z = a + (uintptr_t)bytes;
-        std::vector<uintptr_t> keys;
         uintptr_t at = a;
         while (at < z) {
             const auto it = g_vmaps.find(at);
@@ -4632,11 +4804,14 @@ int a_vmem_decommit(void* addr, int64_t bytes) {
                 hs.push_back(it->second);
             }
         }
-        for (const uintptr_t k : keys) g_vmaps.erase(k);
     }
     if (hsa_amd_vmem_unmap(addr, (size_t)bytes) != HSA_STATUS_SUCCESS) {
         device_set_error("vmem: an unmap of %lld bytes at %p failed", (long long)bytes, addr);
         return RAD_E_DEVICE;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_vres_mu);
+        for (const uintptr_t k : keys) g_vmaps.erase(k);
     }
     /* Card memory is kept as spares (see "spare device memory"), except on a card that shares
      * the host's; host memory goes back. */
@@ -4650,6 +4825,7 @@ int a_vmem_decommit(void* addr, int64_t bytes) {
 
 /* Card `ord`'s spares back to the driver, or every card's for -1; the bytes. */
 int64_t a_vmem_trim(int ord) {
+    tape_reap();
     int64_t n = 0;
     for (int d = 0; d < kMaxDevices; ++d)
         if (ord < 0 || ord == d) n += release_spares(d);
@@ -5531,6 +5707,7 @@ bool ride_reusable(void*) { return false; }
 int64_t signals_made() { return 0; }
 int chain_probe(void*, unsigned*, unsigned*, unsigned, unsigned) { return RAD_E_UNSUPPORTED; }
 int chain_marks(void*, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
+int chains(void*) { return 0; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 }  // namespace aql
 }  // namespace rad

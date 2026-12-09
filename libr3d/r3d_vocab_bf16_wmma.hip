@@ -95,7 +95,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void vocab_bf16_wmma_ke
         for (int g = 0; g < 8; ++g) {
             const int m = m0 + rb * 16 + 2 * g + (lane >> 4);
             const int n = n0 + wv * 16 + r;
-            if (m < M && n < N) y[m * y_ld + n] = f32_to_bf16(acc[rb][g]);
+            if (m < M && n < N) y[(size_t)m * (size_t)y_ld + (size_t)n] = f32_to_bf16(acc[rb][g]);
         }
 }
 
@@ -118,7 +118,7 @@ int r3d_vocab_bf16_wmma(long av, long wv, long yv, int M, int N, int K, int a_ld
 
     dim3 grid((unsigned)(N + kTN - 1) / kTN, (unsigned)(M + kTM - 1) / kTM), blk(kThreads);
     vocab_bf16_wmma_kernel<<<grid, blk, 0, s>>>(a, w, y, M, N, K, a_ld, w_ld, y_ld);
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // namespace

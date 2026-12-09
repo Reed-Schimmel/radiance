@@ -285,6 +285,23 @@ int main(int argc, char** argv) {
     }
 
     /* ---- the sidecar */
+    {
+        struct stat so{};
+        if (::stat(out.c_str(), &so) == 0) {
+            auto refuse_same = [&](const std::string& p, const char* what) -> bool {
+                struct stat si{};
+                if (::stat(p.c_str(), &si) == 0 && si.st_dev == so.st_dev && si.st_ino == so.st_ino) {
+                    RAD_ERR("%s: output path resolves to %s '%s'; write the sidecar to a separate "
+                            "file", out.c_str(), what, p.c_str());
+                    return true;
+                }
+                return false;
+            };
+            if (refuse_same(in, "the input container")) return 2;
+            for (const std::string& p : add_files)
+                if (refuse_same(p, "--add file")) return 2;
+        }
+    }
     RadWriter w;
     RAD_TRY(w.begin(out.c_str()));
     w.set_arch(f.str(f.header().arch_id));

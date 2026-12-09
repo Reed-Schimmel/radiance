@@ -909,7 +909,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.n_dino = ci("num_hidden_layers", 40);
     /* DINOv2's SwiGLU width: 2/3 of mlp_ratio times the width, rounded up to 8. */
     m.Eff = ((int64_t)(m.E * ci("mlp_ratio", 4) * 2 / 3) + 7) / 8 * 8;
-    if (m.hd != 64 || m.E / std::max<int64_t>(m.EH, 1) != 64 ||
+    if (m.n_double < 1 || m.n_single < 1 || m.L < 1 || m.n_vae < 1 || m.n_dino < 1 ||
+        m.hd != 64 || m.E / std::max<int64_t>(m.EH, 1) != 64 ||
         rad_meta_geti(meta, "vae.params.width", m.D) != m.D ||
         rad_meta_geti(meta, "vae.params.heads", m.H) != m.H ||
         rad_meta_geti(meta, "vae.params.embed_dim", m.C) != m.C ||
@@ -1166,6 +1167,10 @@ static void step_latent(RadCtx* c, const RadShapeGenBatch* S, const Model& m) {
 
 static void step_query(RadCtx* c, const RadShapeGenBatch* S, const Model& m) {
     const int64_t n = S->n_query, D = m.D, L = m.L;
+    if (n <= 0 || n > kMaxQuery) {
+        rad_step_fail(c, "hunyuan3d2: query count out of declared range");
+        return;
+    }
     const int64_t base = (int64_t)S->lane * L;
     RAD_ISSUE_N(c, m.op_four, n, praw2(S->query, RAD_F32, n, 3), brows(m.b_feat, n));
     lin_issue(c, m.q_proj, n, brows(m.b_feat, n), brows(m.b_qx, n));
@@ -1190,6 +1195,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const RadShapeGenBatch* S = batch->sgen_b;
     if (!batch->gen || !S) {
         rad_step_fail(c, "hunyuan3d2 is a shape generator and runs generator passes only");
+        return;
+    }
+    if (S->lane < 0 || S->lane >= m.lanes) {
+        rad_step_fail(c, "hunyuan3d2: shape generator lane index out of range");
         return;
     }
     switch (batch->gen) {

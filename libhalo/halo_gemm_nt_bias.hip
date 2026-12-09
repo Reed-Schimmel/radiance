@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_bf16_nt_bias.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_nt_bias.hip - gemm_bf16_nt_bias_tiled: biased GEMM C = res + act(A @ W^T + bias)
 // over 64-deep K tiles, the K tail staged as zeros (halo_gemm_bf16_nt_tiled's tile, with the
 // epilogue libr4d's row promises):

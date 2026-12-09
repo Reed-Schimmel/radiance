@@ -3,7 +3,7 @@
  *   rmsnorm -> quant_act_fp8 -> gate_up gemm_nt_q -> silu_mul -> quant_act_fp8 -> down gemm_nt_q
  *   -> [all_reduce] -> residual add
  *
- * rad_block_mlp.h documents the architecture. Differences:
+ * rad_block_mlp_q.h documents the architecture. Differences:
  *
  *   - Both projections are LinearQ (rad_linear.h): an E4M3 weight with a bf16 [N/128][K/128]
  *     scale plane, through `gemm_nt_q` at dtype fp8a8.
@@ -186,7 +186,7 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
      * gate_up encodings, a clamped (swiglu_limit) product, and a capped SiTU product (bf16 plane
      * only) take the pair. */
     const bool fold_ok = swiglu_limit <= 0 && !gate_up.f32_scale && !situ;
-    if (fold_ok && !gate_up.bf16 && !gate_up.w4 && !gate_up.i8 && !gate_up.row_i8)
+    if (fold_ok && !gate_up.bf16 && !gate_up.ggml && !gate_up.w4 && !gate_up.i8 && !gate_up.row_i8)
         op_gated = decl_gated_fold(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w, gate_up.ws,
                                    { w.h.q, w.h.s },
                                    gq_ffn.want_x

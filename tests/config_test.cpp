@@ -761,6 +761,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--video-min-frames", { "2" } }, { "--video-max-frames", { "8" } },
         { "--video-max-frame-tokens", { "70" } }, { "--image-tokens", { "280" } },
         { "--max-source-pixels", { "1000000" } },
+        { "--document-layers", { "text" } }, { "--document-text-order", { "stream" } },
+        { "--document-max-pages", { "10" } },
+        { "--document-max-mib", { "8" } }, { "--document-page-tokens", { "512" } },
+        { "--document-timeout", { "5" } }, { "--document-cache-mib", { "0" } },
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
@@ -838,7 +842,7 @@ TEST(every_listed_option_parses_and_is_reported_as_given) {
 TEST(every_numeric_option_refuses_what_is_not_its_kind) {
     const std::vector<std::string> seconds = { "--prefix-cache-ttl", "--read-timeout",
                                                "--write-timeout", "--keep-alive-timeout",
-                                               "--retry-after" };
+                                               "--retry-after", "--document-timeout" };
     int n_int = 0, n_num = 0;
     for (const auto& [name, arg] : usage_options()) {
         const bool whole = arg == "N" ||

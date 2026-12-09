@@ -170,14 +170,33 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
                 "one. Send `prompt` with the text you want tokenised"), req.peer);
         if (!msgs->is_array() || msgs->empty())
             return error_response(err_bad("messages", "must be a non-empty array"), req.peer);
+        for (const auto& m : *msgs) {
+            if (!m.is_object()) continue;
+            std::string role;
+            auto rit = m.find("role");
+            if (rit != m.end() && rit->is_string()) role = rit->get<std::string>();
+            ApiError terr;
+            if (check_template_json(m, role, &terr) < 0)
+                return error_response(terr, req.peer);
+        }
 
         ChatRenderOptions opt;
         opt.add_generation_prompt = get_bool_or(b, "add_generation_prompt", true);
+        opt.split_media = false;
         apply_template_defaults(b, lim_, &opt);
         auto kw = b.find("chat_template_kwargs");
-        if (kw != b.end() && kw->is_object())
-            for (auto it = kw->begin(); it != kw->end(); ++it)
-                opt.template_kwargs[it.key()] = json_dump(it.value());
+        if (kw != b.end() && kw->is_object()) {
+            for (auto it = kw->begin(); it != kw->end(); ++it) {
+                const std::string& k = it.key();
+                if (k == "messages" || k == "tools" || k == "bos_token" || k == "eos_token" ||
+                    k == "strftime_now" || k == "raise_exception")
+                    return error_response(
+                        err_bad("chat_template_kwargs." + k,
+                                "reserved template variable cannot be overridden"),
+                        req.peer);
+                opt.template_kwargs[k] = json_dump(it.value());
+            }
+        }
         map_reasoning_effort(lim_, &opt);
 
         json tools = json::array();
@@ -417,6 +436,8 @@ json Server::capabilities() const {
     caps["video"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Video);
     caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
     caps["logprobs"]  = opt_.supports_logprobs;
+    /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
+    caps["loras"]     = opt_.gen_lora_acquire != nullptr;
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
@@ -426,6 +447,18 @@ json Server::capabilities() const {
         caps["image_max_ref_images"] = info.max_refs;
         caps["image_max_output_pixels"] = info.max_output_pixels();
         caps["image_size_multiple"] = info.size_multiple;
+        caps["image_transparent"] = info.pixel_channels >= 4;
+        /* A negative prompt counts only under guidance: true when the model runs guided by
+         * default (its card's scale past the off value). A request may still raise the scale. */
+        const bool guided = info.default_cfg > info.cfg_off();
+        caps["image_negative_prompt"] = guided;
+        if (guided) caps["image_default_guidance"] = info.default_cfg;
+        if (info.fixed_schedule) {
+            caps["image_fixed_steps"] = info.fixed_steps;
+        } else {
+            caps["image_default_steps"] = info.default_steps;
+            caps["image_max_steps"] = ImageGenInfo::max_steps;
+        }
     }
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;

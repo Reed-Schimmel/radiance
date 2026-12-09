@@ -1,4 +1,4 @@
-/* inkling2_proc_golden.h -- written by tests/mkinkling2procgolden.py; do not edit. */
+/* inkling2_proc_golden.h -- written by tests/gen/mkinkling2procgolden.py; do not edit. */
 #pragma once
 #include <cstdint>
 

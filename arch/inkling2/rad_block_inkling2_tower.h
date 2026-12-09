@@ -43,7 +43,7 @@
 #define RAD_BLOCK_INKLING2_TOWER_H
 
 #include <arch/rad_arch.h>
-#include <arch/rad_block_inkling2_vision.h>
+#include "rad_block_inkling2_vision.h"
 
 #include <cmath>
 #include <cstdio>

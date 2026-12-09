@@ -58,11 +58,15 @@ std::string data_url(const std::string& bytes) {
  * is queued: unknown fields, a missing or non-string prompt, n outside 1..lanes, url output (no
  * picture is stored), a transparent jpeg, previews without a stream, a step count on a model with
  * its own schedule, half a size (naming the half that is missing), a malformed or oversized size,
- * guidance without a negative prompt, and pictures sent to the endpoint that takes none. */
+ * guidance without a negative prompt, pictures sent to the endpoint that takes none, and a
+ * priority that is not a 32-bit integer. */
 TEST(an_images_request_that_cannot_be_served_names_its_field) {
     Images s;
     s.img.inf.fixed_schedule = true;
     s.img.inf.fixed_steps = 8;
+    const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK_EQ(caps.value("image_fixed_steps", -1), 8);
+    CHECK(!caps.contains("image_default_steps") && !caps.contains("image_max_steps"));
     struct Case { json body; const char* param; };
     const Case cases[] = {
         { { { "prompt", "x" }, { "wobble", 1 } }, "wobble" },
@@ -80,6 +84,8 @@ TEST(an_images_request_that_cannot_be_served_names_its_field) {
         { { { "prompt", "x" }, { "size", "2048x2048" } }, "size" },
         { { { "prompt", "x" }, { "true_cfg_scale", 4.0 } }, "true_cfg_scale" },
         { { { "prompt", "x" }, { "image", "data:image/png;base64,AAAA" } }, "image" },
+        { { { "prompt", "x" }, { "priority", 1.5 } }, "priority" },
+        { { { "prompt", "x" }, { "priority", 2147483648LL } }, "priority" },
     };
     for (const Case& c : cases) {
         const json e = s.gen(c.body, 400);
@@ -110,26 +116,49 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     CHECK_EQ(caps.value("image_max_ref_images", -1), 2);
     CHECK_EQ(caps.value("image_max_output_pixels", -1), 4096 * 16 * 16);
     CHECK_EQ(caps.value("image_size_multiple", -1), 32);
+    CHECK(!caps.value("image_negative_prompt", true));
+    CHECK(!caps.contains("image_default_guidance"));
+    CHECK_EQ(caps.value("image_default_steps", -1), 20);
+    CHECK_EQ(caps.value("image_max_steps", -1), 200);
+    CHECK(!caps.contains("image_fixed_steps"));
+    CHECK(caps.value("image_transparent", false));
+    s.img.inf.pixel_channels = 3;
+    CHECK(!json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"].value("image_transparent", true));
     CHECK(!caps.value("grammar", true));
     CHECK(!caps.value("video", true));
+    CHECK(!caps.value("loras", true));
+}
+
+/* A generator started with adapters says so on its card. */
+TEST(an_image_model_with_adapters_states_loras_on_its_card) {
+    FakeImageGen image;
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.images = &image;
+        o.image_model = true;
+        o.gen_lora_acquire = [](const auto&, int32_t*, std::shared_ptr<void>*, std::string*,
+                                std::string*) { return RAD_OK; };
+    }});
+    CHECK(json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("loras", false));
 }
 
 /* ================================================================== the request handed over */
 
 /* What reaches the generator: sides rounded down to the model's multiple, steps from `quality`
  * (half the default for low, three quarters for medium) unless named, the seed given or a fresh
- * one under 2^53 (returned for reuse, and JavaScript reads JSON numbers as doubles), and each
- * image's seed counting up from it. */
+ * one under 2^53 (returned for reuse, and JavaScript reads JSON numbers as doubles), each
+ * image's seed counting up from it, and the priority, 0 unless given. */
 TEST(the_generator_gets_rounded_sizes_quality_steps_and_a_readable_seed) {
     if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const json a = s.gen({ { "prompt", "x" }, { "size", "300x200" }, { "quality", "low" },
-                           { "seed", 5 }, { "n", 2 } });
+                           { "seed", 5 }, { "n", 2 }, { "priority", -1 } });
+    CHECK_EQ(s.last().priority, -1);
     CHECK_EQ(s.last().width, 288);
     CHECK_EQ(s.last().height, 192);
     CHECK_EQ(s.last().steps, 10);
     CHECK_EQ(s.last().seed, (uint64_t)5);
     CHECK_EQ(a.value("size", ""), std::string("288x192"));
+    CHECK_EQ(a.value("model", ""), std::string("test-model"));   /* the model that made them */
     REQUIRE(a["data"].size() == 2);
     CHECK_EQ(a["data"][1]["seed"].get<uint64_t>(), (uint64_t)6);
     std::vector<uint8_t> file;
@@ -137,6 +166,7 @@ TEST(the_generator_gets_rounded_sizes_quality_steps_and_a_readable_seed) {
     CHECK(file.size() > 8 && file[1] == 'P' && file[2] == 'N' && file[3] == 'G');
 
     s.gen({ { "prompt", "x" }, { "quality", "medium" } });
+    CHECK_EQ(s.last().priority, 0);
     CHECK_EQ(s.last().steps, 15);
     CHECK_EQ(s.last().width, 256);
     CHECK_EQ(s.last().height, 128);
@@ -334,6 +364,9 @@ TEST(guidance_follows_the_model_cards_terms_and_its_default_negative) {
     s.img.inf.has_default_negative = true;
     s.img.inf.default_negative = "";
     s.img.inf.pixel_channels = 3;
+    const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK(caps.value("image_negative_prompt", false));
+    CHECK_EQ(caps.value("image_default_guidance", -1.0), 4.5);
     s.gen({ { "prompt", "a fox" } });
     REQUIRE(!s.img.got.empty());
     CHECK(s.last().has_neg);
@@ -441,8 +474,8 @@ TEST(a_generators_failure_is_a_400_or_a_500_streamed_or_not) {
 
 /* ================================================================== the wire forms */
 
-/* An upload as multipart form-data: fields arrive as text (n as "2") and pictures as `image[]`
- * parts. */
+/* An upload as multipart form-data: fields arrive as text (n as "2", priority as "-1") and
+ * pictures as `image[]` parts. */
 TEST(a_multipart_edit_reads_text_fields_and_picture_parts) {
     if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
@@ -451,6 +484,7 @@ TEST(a_multipart_edit_reads_text_fields_and_picture_parts) {
     q.method = "POST";
     q.path = "/v1/images/edits";
     q.form = { FormPart{ "prompt", "", "", "a cat" }, FormPart{ "n", "", "", "2" },
+               FormPart{ "priority", "", "", "-1" },
                FormPart{ "image[]", "a.png", "image/png", pic },
                FormPart{ "image[]", "b.png", "image/png", pic } };
     HttpResponse r = s.f->srv->router().dispatch(q);
@@ -458,6 +492,7 @@ TEST(a_multipart_edit_reads_text_fields_and_picture_parts) {
     CHECK_EQ(json::parse(r.body)["data"].size(), (size_t)2);
     CHECK_EQ(s.last().n, 2);
     CHECK_EQ(s.last().refs.size(), (size_t)2);
+    CHECK_EQ(s.last().priority, -1);
     q.form[1].data = "two";
     CHECK_EQ(s.f->srv->router().dispatch(q).status, 400);
 }
@@ -1128,6 +1163,29 @@ TEST(multi_ref_multipart_size_auto_uses_last_ref_aspect) {
     REQUIRE_EQ(r3.status, 200);
     CHECK_EQ(s.last().refs.size(), (size_t)3);
     CHECK_EQ(s.img.frames.size(), (size_t)3);
+}
+
+TEST(null_compression_and_partial_images_do_not_leak_previous_int) {
+    Images s;
+    /* output_compression: 95 followed by partial_images: null must not leak 95 into previews, and
+     * n: 2 followed by output_compression: null, partial_images: null must not reject a
+     * non-streaming request or corrupt compression. */
+    const HttpResponse r1 = s.post("/v1/images/generations",
+                                   { { "prompt", "cat" },
+                                     { "output_compression", 95 },
+                                     { "partial_images", nullptr },
+                                     { "stream", true } });
+    REQUIRE_EQ(r1.status, 200);
+    CHECK_EQ(s.last().previews, 0);
+
+    const HttpResponse r2 = s.post("/v1/images/generations",
+                                   { { "prompt", "cat" },
+                                     { "n", 2 },
+                                     { "output_compression", nullptr },
+                                     { "partial_images", nullptr },
+                                     { "stream", false } });
+    REQUIRE_EQ(r2.status, 200);
+    CHECK_EQ(s.last().previews, 0);
 }
 
 RAD_TEST_MAIN()

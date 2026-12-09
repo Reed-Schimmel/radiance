@@ -216,6 +216,7 @@ private:
     const uint8_t* p_;
     uint64_t       n_;
     uint64_t       at_ = 0;
+    size_t         container_items_ = 0;
     std::vector<V> pool_;
     std::vector<size_t> stack_, marks_;
     std::unordered_map<uint32_t, size_t> memo_;
@@ -375,6 +376,10 @@ int Machine::run(size_t* result, std::string* why) {
                 for (int j = k - 1; j >= 0; --j)
                     if (!pop(&t.a[(size_t)j])) return fail(no("a short tuple"));
             }
+            constexpr size_t kMaxContainerItems = 1u << 20;
+            if (t.a.size() > kMaxContainerItems || container_items_ > kMaxContainerItems - t.a.size())
+                return fail(no("container item limit exceeded"));
+            container_items_ += t.a.size();
             st = push(add(std::move(t)));
             break;
         }
@@ -393,6 +398,10 @@ int Machine::run(size_t* result, std::string* why) {
             }
             if (stack_.empty() || pool_[stack_.back()].k != V::List)
                 return fail(no("APPEND to something that is not a list"));
+            constexpr size_t kMaxContainerItems = 1u << 20;
+            if (items.size() > kMaxContainerItems || container_items_ > kMaxContainerItems - items.size())
+                return fail(no("the pickle's container items exceed the server bound"));
+            container_items_ += items.size();
             V& l = pool_[stack_.back()];
             l.a.insert(l.a.end(), items.begin(), items.end());
             break;
@@ -406,6 +415,10 @@ int Machine::run(size_t* result, std::string* why) {
             }
             if (stack_.empty() || pool_[stack_.back()].k != V::Dict)
                 return fail(no("a SETITEM on something that is not a dict"));
+            constexpr size_t kMaxContainerItems = 1u << 20;
+            if (kv.size() > kMaxContainerItems || container_items_ > kMaxContainerItems - kv.size())
+                return fail(no("the pickle's container items exceed the server bound"));
+            container_items_ += kv.size();
             V& d = pool_[stack_.back()];
             d.a.insert(d.a.end(), kv.begin(), kv.end());
             break;
@@ -501,10 +514,13 @@ int Machine::run(size_t* result, std::string* why) {
  * or be shared by several parents; a state dict's dicts form a tree, so a dict reached a second
  * time is refused, which also bounds the walk by the pool. */
 constexpr int kMaxDictDepth = 64;
+constexpr size_t kMaxFlatKeyLen = 65536;
+constexpr size_t kMaxFlatKeyBytes = 64u << 20;
+constexpr size_t kMaxTensorsFound = 1u << 18;
 
 bool walk(const Machine& m, size_t d, const std::string& prefix, int depth,
           std::vector<char>* seen, std::vector<std::pair<std::string, size_t>>* out,
-          std::string* why) {
+          size_t* key_bytes, std::string* why) {
     if (depth > kMaxDictDepth) {
         *why = "dicts nested deeper than " + std::to_string(kMaxDictDepth) + " under '" + prefix +
                "'";
@@ -520,10 +536,22 @@ bool walk(const Machine& m, size_t d, const std::string& prefix, int depth,
         const V& k = m.at(v.a[j]);
         if (k.k != V::Str) continue;
         const V& x = m.at(v.a[j + 1]);
-        if (x.k == V::Tensor) out->emplace_back(prefix + k.s, v.a[j + 1]);
-        else if (x.k == V::Dict &&
-                 !walk(m, v.a[j + 1], prefix + k.s + ".", depth + 1, seen, out, why))
+        if (prefix.size() + k.s.size() + 1 > kMaxFlatKeyLen) {
+            *why = "a flattened tensor name exceeds 64 KiB";
             return false;
+        }
+        if (x.k == V::Tensor) {
+            if (out->size() >= kMaxTensorsFound ||
+                *key_bytes + prefix.size() + k.s.size() > kMaxFlatKeyBytes) {
+                *why = "the checkpoint's flattened tensor names exceed the server bound";
+                return false;
+            }
+            *key_bytes += prefix.size() + k.s.size();
+            out->emplace_back(prefix + k.s, v.a[j + 1]);
+        } else if (x.k == V::Dict &&
+                   !walk(m, v.a[j + 1], prefix + k.s + ".", depth + 1, seen, out, key_bytes, why)) {
+            return false;
+        }
     }
     return true;
 }
@@ -611,7 +639,8 @@ int TorchZipFile::parse(std::string* why) {
     }
     std::vector<std::pair<std::string, size_t>> found;
     std::vector<char> seen(m.size(), 0);
-    if (!walk(m, root, "", 0, &seen, &found, why)) return RAD_E_FORMAT;
+    size_t key_bytes = 0;
+    if (!walk(m, root, "", 0, &seen, &found, &key_bytes, why)) return RAD_E_FORMAT;
     for (const auto& [name, ti] : found) {
         const V& t = m.at(ti);
         const V& s = m.at(t.storage);

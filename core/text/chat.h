@@ -61,6 +61,8 @@ struct ChatOptions {
     bool        add_eos = false;
     std::map<std::string, std::string> template_kwargs;
     bool        quiet = false;                  /* a refusal is not logged: a startup probe */
+    /* Split Inkling 2 <__media__> blocks only when the request actually carries media. */
+    bool        split_media = true;
 };
 
 /* Everything the scheduler and the sampler need for one request, produced in one pass. */

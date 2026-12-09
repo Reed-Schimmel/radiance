@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_common.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 // Shared device-side machinery for Halo. The layout algebra here was verified on hardware with
 // targeted probes; do not "fix" it from a vendor doc.
 #pragma once

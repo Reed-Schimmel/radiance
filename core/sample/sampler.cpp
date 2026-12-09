@@ -500,7 +500,10 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
         return refuse("min_p is outside [0,1]", RAD_E_INVAL);
     if (!(sp.typical_p > 0.0f && sp.typical_p <= 1.0f))
         return refuse("typical_p is outside (0,1]", RAD_E_INVAL);
-    if (!(sp.temp >= 0.0f))                 return refuse("temperature must be >= 0", RAD_E_INVAL);
+    if (!(sp.temp >= 0.0f) || !std::isfinite(sp.temp) || (sp.temp > 0.0f && sp.temp < 1e-6f))
+        return refuse("temperature must be 0 or finite and >= 1e-6", RAD_E_INVAL);
+    if (!std::isfinite(sp.freq_penalty) || !std::isfinite(sp.pres_penalty))
+        return refuse("frequency_penalty and presence_penalty must be finite", RAD_E_INVAL);
     if (!(sp.xtc_probability >= 0.0f && sp.xtc_probability <= 1.0f))
         return refuse("xtc_probability is outside [0,1]", RAD_E_INVAL);
     if (!(sp.xtc_threshold >= 0.0f && sp.xtc_threshold <= 1.0f))
@@ -511,12 +514,19 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                    "width of " + std::to_string(cfg_.max_candidates) + " tokens";
         return RAD_E_INVAL;
     }
-    /* The penalty divides a positive logit by rep_penalty, so 0 would make it infinite. */
-    if (penalties_on(sp) && !(sp.rep_penalty > 0.0f))
-        return refuse("rep_penalty must be > 0", RAD_E_INVAL);
+    /* The penalty divides a positive logit by rep_penalty, so 0 or subnormal would make it infinite. */
+    if (penalties_on(sp) && (!(sp.rep_penalty >= 1e-6f && sp.rep_penalty <= 1e6f) ||
+                             !std::isfinite(sp.rep_penalty)))
+        return refuse("rep_penalty must be finite and in [1e-6, 1e6]", RAD_E_INVAL);
     /* The DRY kernels read an allowed length below 1 as 2; refused rather than rewritten. */
-    if (dry_on(sp) && sp.dry_allowed_length < 1)
-        return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
+    if (dry_on(sp)) {
+        if (!std::isfinite(sp.dry_multiplier) || !std::isfinite(sp.dry_base) ||
+            !(sp.dry_base >= 1.0f && sp.dry_base <= 1e6f))
+            return refuse("dry_multiplier and dry_base must be finite (dry_base in [1, 1e6])",
+                          RAD_E_INVAL);
+        if (sp.dry_allowed_length < 1)
+            return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
+    }
     /* The n-gram ban: an n-gram shorter than 2 is a single-token ban, which the reference defines
      * (an empty prefix) and this chain implements, so 1 is accepted. A negative n or window has no
      * meaning; window 0 is the whole staged history. */
@@ -570,7 +580,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
     if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_min_tokens > 0 ||
-                                 sp.thinking_budget >= 0, op_mask_, "sample_mask");
+                                 sp.thinking_budget >= 0 || !sp.suppress_tokens.empty(),
+                                 op_mask_, "sample_mask");
     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
     if (missing) {
         if (why) *why = std::string("no kernel resolved for '") + missing + "'";
@@ -814,7 +825,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         }
         const ReasoningCount think0 = think;
         /* --draft-verify block: the chain rows bound from round 1 on, consecutively, are one block
-         * (abi/rad_mtp_block.h); each carries the block's length in `blk` so the verify's round-1
+         * (abi/rad_spechub.h); each carries the block's length in `blk` so the verify's round-1
          * row decides them together. */
         int64_t blk_row0 = -1;
         int     blk_len = 0;
@@ -867,10 +878,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             if (couple_) {
                 couple_stage_[row] = RadMtpCoupleState{};
                 const auto sit = seqs_.find(r->id);
-                /* A suffix chain (Request::draft_suffix) was not drawn from the head's law: no row of
-                 * it binds a state, so each is the target's plain draw. */
+                /* A suffix or hybrid prompt-lookup chain (Request::draft_suffix / draft_ngram) was
+                 * not drawn from the head's law: no row of it binds a state, so each is the
+                 * target's plain draw. */
                 if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
-                    k + 1 < n_pos && k < sit->second.couple_n) {
+                    !r->draft_ngram && k + 1 < n_pos && k < sit->second.couple_n) {
                     const RadMtpCoupleState& c = sit->second.couple[k];
                     /* Same request and seed, this row's round, position and proposed token
                      * (rad_mtp_couple_binds); anything else is a stale state from another step. */

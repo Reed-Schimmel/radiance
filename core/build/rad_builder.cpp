@@ -88,7 +88,7 @@ static int64_t decl_numel(uint32_t rank, const int64_t* shape) {
     int64_t n = 1;
     for (uint32_t i = 0; i < rank; ++i) {
         if (shape[i] <= 0) return 0;
-        n *= shape[i];
+        if (__builtin_mul_overflow(n, shape[i], &n)) return 0;
     }
     return n;
 }
@@ -143,8 +143,11 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
 
     int64_t numel = decl_numel(d->rank, d->shape);
     if (numel == 0)
-        return err(RAD_E_SHAPE, "weight '%s': rank %u with a zero or negative extent",
+        return err(RAD_E_SHAPE, "weight '%s': rank %u with a zero, negative, or overflowing extent",
                    n.c_str(), d->rank);
+    if (d->n_row_parts < 0 || d->n_row_parts > RAD_MAX_ROW_PARTS)
+        return err(RAD_E_INVAL, "weight '%s': n_row_parts %d outside [0, %d]",
+                   n.c_str(), d->n_row_parts, RAD_MAX_ROW_PARTS);
 
     WeightInfo w;
     w.name = n;
@@ -847,6 +850,7 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     }
 
     const size_t misses_before = prog_.misses.size();
+    const size_t tune_before   = prog_.tune_requests.size();
     const int64_t scratch_before = prog_.scratch_bytes;
     if (ref_) {
         const size_t at = prog_.ops.size();
@@ -914,6 +918,12 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     }
     if (optional && !resolved) {
         prog_.misses.resize(misses_before);
+        for (size_t k = tune_before; k < prog_.tune_requests.size(); ++k) {
+            const Program::TuneRequest& tr = prog_.tune_requests[k];
+            tune_index_.erase(tr.kernel + std::string("\x1f") + tr.plugin + std::string("\x1f") +
+                              tr.geom_key);
+        }
+        prog_.tune_requests.resize(tune_before);
         prog_.scratch_bytes = scratch_before;
         for (Band& b : oi.bands)
             for (int d = 0; d < RAD_N_DOMAINS; ++d) b.dom[d] = Resolved{};
@@ -1046,7 +1056,8 @@ int Builder::weight_shard_span_parts(rad_weight h, const int64_t* lo, const int6
     if (h == 0 || h >= prog_.weights.size() || !lo || !hi || !total) return RAD_E_INVAL;
     WeightInfo& w = prog_.weights[h];
     const RadWeightDecl& d = w.decl;
-    if (d.shard != RAD_SHARD_ROW || d.n_row_parts < 2 || n != d.n_row_parts) {
+    if (d.shard != RAD_SHARD_ROW || d.n_row_parts < 2 || d.n_row_parts > RAD_MAX_ROW_PARTS ||
+        n != d.n_row_parts) {
         err(RAD_E_INVAL, "weight '%s': per-part spans need a row-sharded weight of %d stacked "
                          "parts, and %d span(s) were given", w.name.c_str(), d.n_row_parts, n);
         return RAD_E_INVAL;
@@ -2694,9 +2705,8 @@ void Builder::finish_layouts() {
                     if (L.bytes > 0) {
                         w.stored_bytes = L.bytes;
                     } else {
-                        int64_t nel = 1;
-                        for (uint32_t k = 0; k < L.rank && k < RAD_MAX_RANK; ++k) nel *= L.shape[k];
-                        const int64_t bs = rad_dtype_bytes(w.stored_dtype, nel);
+                        const int64_t nel = decl_numel(L.rank, L.shape);
+                        const int64_t bs = nel > 0 ? rad_dtype_bytes(w.stored_dtype, nel) : 0;
                         if (bs <= 0) {
                             err(RAD_E_SHAPE, "%s: kernel %s stores '%s' as dtype %u and gave no "
                                              "byte count, which the core cannot size",

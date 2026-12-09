@@ -5,8 +5,8 @@
 # serves with num-speculative-tokens: 0). The `ggml` quantiser runs llama.cpp's own searches, so the encodings are the
 # ones the GGUF gives; iq1_s and iq2_xxs need --imatrix. 251.07 GiB.
 #
-#   data/engram_tables.py <DeepSeek-V4.1-Flash-1017 dir> engram-tables.safetensors   (the release ships none)
-#   data/imatrix_merge.py imatrix_unsloth.gguf_file imatrix-merged.gguf
+#   scripts/engram_tables.py <DeepSeek-V4.1-Flash-1017 dir> engram-tables.safetensors   (the release ships none)
+#   scripts/imatrix_merge.py imatrix_unsloth.gguf_file imatrix-merged.gguf
 #   rad-convert <DeepSeek-V4.1-Flash-1017 dir> --add engram-tables.safetensors \
 #     --recipe data/recipes/deepseek41-ud-iq1s.recipe --imatrix imatrix-merged.gguf \
 #     --tokenizer <dir>/tokenizer.json --chat-template chat_template.jinja -o deepseek41-ud-iq1s.rad

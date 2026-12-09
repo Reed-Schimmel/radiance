@@ -151,13 +151,7 @@ inline Quantised quantise(const RadQuantizerInfo* q, Opts& o, const char* name, 
     return out;
 }
 
-/* An empty directory of its own under the test's temporary directory, which the harness removes. */
-struct TempDir {
-    std::string path;
-    explicit TempDir(const char* stem) : path(radtest::make_tmp_dir(stem)) {}
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-};
+using TempDir = radtest::TempDir;
 
 inline std::vector<float> decode(const Quantised& q, int64_t rows, int64_t cols) {
     std::vector<const void*> d;

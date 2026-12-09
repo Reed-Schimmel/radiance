@@ -1,4 +1,3 @@
-/* Ported from libhalo/halo_model_bf16.hip: the logits_gemm kernel (:1401-1446), its launcher (:1543-1557) and shim (:2560-2589), verbatim but for the halo_ -> r3dh_ rename. */
 #include "r3dh_args.h"
 #include "r3dh_common.h"
 #include <hip/hip_runtime.h>

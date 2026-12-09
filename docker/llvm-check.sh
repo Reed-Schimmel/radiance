@@ -18,14 +18,16 @@ fail() { echo "llvm-check: $*" >&2; exit 1; }
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 cd "$B"
-# A build for one card (`docker/build.sh -t gfx1151`) compiles no libr4d -- that library is
-# another family's -- so there is no compile command to rerun and nothing to check: the
-# pairing this script verifies lives in device code this build does not contain.
-cmds=$(ninja -t commands libr4d 2>/dev/null) || {
-    echo "llvm-check: this build has no libr4d (its GPU targets are filtered); skipped"
+# Prefer libr4d's r4d_hc_bf16.hip; on non-gfx12 builds (e.g. -t gfx1151 or -t gfx908), fall back
+# to libgeneric's first .hip.o so compiler repeatability is still verified.
+if cmds=$(ninja -t commands libr4d 2>/dev/null) && line=$(grep -m1 -F -- "-o $O " <<< "$cmds"); then
+    :
+elif cmds=$(ninja -t commands libgeneric 2>/dev/null) && line=$(grep -m1 -E -- '-o libgeneric/CMakeFiles/libgeneric\.dir/[^ ]+\.hip\.o ' <<< "$cmds"); then
+    O=$(sed -n 's/.*-o \([^ ]*\.hip\.o\) .*/\1/p' <<< "$line")
+else
+    echo "llvm-check: no libr4d or libgeneric HIP object in this build; skipped"
     exit 0
-}
-line=$(grep -m1 -F -- "-o $O " <<< "$cmds") || fail "no compile command for $O"
+fi
 eval "set -- $line"
 args=("$@")
 # The build compiles through ccache (Dockerfile); check the compiler behind it.

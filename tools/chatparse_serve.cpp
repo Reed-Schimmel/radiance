@@ -35,7 +35,7 @@
 #include "iface.h"
 #include "sample/gbnf.h"
 #include "sample/grammar.h"
-#include "server/adapters.h"
+#include "server/bridges.h"
 #include "server/oai.h"
 #include "text/chatfmt.h"
 #include "text/token_view.h"

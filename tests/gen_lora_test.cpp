@@ -568,6 +568,16 @@ TEST(requests_name_adapters_in_a_field_or_in_prompt_tags) {
     body = { { "loras", { 3 } } };
     CHECK_EQ(server::parse_loras(body, &prompt, &out, &field, &why), (int)RAD_E_INVAL);
     CHECK_EQ(field, std::string("loras"));
+
+    /* Regression: O(N) tag-gap tidying on huge runs of commas/spaces (no O(N^2) erase DoS). */
+    body = Json::object();
+    prompt = "a, , <lora:x>" + std::string(200000, ',') + " , , b";
+    out.clear();
+    const uint64_t t0 = rad_mono_ns();
+    REQUIRE_EQ(server::parse_loras(body, &prompt, &out, &field, &why), RAD_OK);
+    const uint64_t dt_ms = (rad_mono_ns() - t0) / 1000000ull;
+    CHECK_EQ(prompt, std::string("a, b"));
+    CHECK(dt_ms < 2000ull);
 }
 
 TEST(adapter_composition_compresses_a_known_spectrum_with_concurrent_callers) {

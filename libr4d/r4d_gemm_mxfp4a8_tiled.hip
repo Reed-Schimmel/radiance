@@ -140,7 +140,7 @@ __device__ __forceinline__ void r4d_gemm_mxfp4a8_tiled_body(
   for (int i = 0; i < TM; ++i) {
     int mt = (m0 >> 4) + wm * TM + i;
     mt = mt < Mt - 1 ? mt : Mt - 1;
-    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt * ksteps * 256);
+    abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt) * (size_t)ksteps * 256;
   }
   const unsigned int aoff = (unsigned int)lane * 8;
 

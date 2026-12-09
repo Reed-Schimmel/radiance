@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h128_gqa16.hip by the libhalo rename transform (2026-11-17);
- * see libhalo/README.md. */
 // Halo attention at sixteen queries per KV head, head_dim 128: Nemotron-H's attention layers (32
 // query heads over 2 KV heads) at one and two ranks. Geometry only; halo_attn_paged_gqa8.hip is the
 // body. The ratio changes two bounds, both stated in the row table:

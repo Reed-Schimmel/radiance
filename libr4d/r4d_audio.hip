@@ -99,7 +99,8 @@ __global__ __launch_bounds__(256) void conv1d_igemm_kernel(
     for (int i = 0; i < AL; ++i) {
         const int c = tid + 256 * i, r = c / CPR, e = (c % CPR) * 8;
         const int m = p0 + r;
-        a_ok[i] = m < r_end;
+        const int key = m * stride * cdiv;
+        a_ok[i] = m < r_end && key >= cu[0] && key < cu[n_seq];
         a_row[i] = a_ok[i] ? m : r_beg;
         const int sq = seq_of(cu, n_seq, a_row[i] * stride * cdiv);
         a_s0[i] = cu[sq] / cdiv;
@@ -186,7 +187,8 @@ __global__ __launch_bounds__(256) void conv1d_igemm_kernel(
         for (int i = 0; i < TP; ++i) {
             const int row = p0 + (wp * TP + i) * 16 + (lane & 15);
             const int co = c0 + (wc * TC + j) * 16 + 8 * (lane >> 4);
-            if (row >= r_end || co >= cout) continue;
+            const int key = row * stride * cdiv;
+            if (row >= r_end || co >= cout || key < cu[0] || key >= cu[n_seq]) continue;
             uint16_t* dst = y + (size_t)row * y_ld + co;
             float f[8];
             #pragma unroll
@@ -199,7 +201,7 @@ __global__ __launch_bounds__(256) void conv1d_igemm_kernel(
                 }
                 f[e] = v;
             }
-            if (co + 8 <= cout && (cout & 7) == 0) {
+            if (co + 8 <= cout && ((uintptr_t)dst & 15) == 0) {
                 st8(dst, f);
             } else {
                 #pragma unroll
@@ -223,7 +225,9 @@ __global__ __launch_bounds__(kT) void conv1d_direct_kernel(
     if (t >= total) return;
     const int co = (int)(t % cout);
     const int row = r_beg + (int)(t / cout);
-    const int sq = seq_of(cu, n_seq, row * stride * cdiv);
+    const int key = row * stride * cdiv;
+    if (key < cu[0] || key >= cu[n_seq]) return;
+    const int sq = seq_of(cu, n_seq, key);
     const int s0 = cu[sq] / cdiv, s1 = cu[sq + 1] / cdiv;
     float acc = 0.0f;
     for (int kk = 0; kk < k; ++kk) {
@@ -274,7 +278,7 @@ __global__ __launch_bounds__(256) void conv_t1d_kernel(
     for (int i = 0; i < AL; ++i) {
         const int c = tid + 256 * i, r = c / CPR, e = (c % CPR) * 8;
         const int m = p0 + r;
-        a_ok[i] = m < r_end;
+        a_ok[i] = m < r_end && m >= cu[0] && m < cu[n_seq];
         const int mm = a_ok[i] ? m : r_beg;
         const int sq = seq_of(cu, n_seq, mm);
         a_s0[i] = cu[sq];
@@ -362,7 +366,7 @@ __global__ __launch_bounds__(256) void conv_t1d_kernel(
         for (int i = 0; i < TP; ++i) {
             const int m = p0 + (wp * TP + i) * 16 + (lane & 15);
             const int co = c0 + (wc * TC + j) * 16 + 8 * (lane >> 4);
-            if (m >= r_end || co >= cout) continue;
+            if (m >= r_end || co >= cout || m < cu[0] || m >= cu[n_seq]) continue;
             const int sq = seq_of(cu, n_seq, m);
             const int q = m - cu[sq] + qoff;
             const int orow = cu[sq] * s + q * s + ph - P;
@@ -370,7 +374,7 @@ __global__ __launch_bounds__(256) void conv_t1d_kernel(
             float f[8];
             #pragma unroll
             for (int e = 0; e < 8; ++e) f[e] = acc[j][i][e] + (co + e < cout ? bf2f(bias[co + e]) : 0.f);
-            if (co + 8 <= cout && (cout & 7) == 0) {
+            if (co + 8 <= cout && ((uintptr_t)dst & 15) == 0) {
                 st8(dst, f);
             } else {
                 #pragma unroll

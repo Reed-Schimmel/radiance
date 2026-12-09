@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 namespace rad {
@@ -144,6 +145,12 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
     max_seqs_   = z.S;
     max_blocks_ = z.NB;
     neg_own_ = !prog.agen_str.neg_tmpl.empty();
+    if (neg_own_ && nb_ > 1 && !decl_.prompt_whole) {
+        RAD_ERR("audio generator: '%s' declares an independent negative prompt template without "
+                "prompt_whole (chunked prompt staging requires equal branch lengths)",
+                name_.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
     /* A FRAME pass carries both branches of every lane; a window's step at least one window, a
      * chunk's vocode its frames and their context, and a whole prompt both its branches. */
     const int64_t step_rows = chunked() ? decl_.voc_context + decl_.voc_chunk
@@ -206,12 +213,13 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
                   std::to_string(d.max_frames * d.frame_rate_den / d.frame_rate_num) +
                   " seconds)");
     if (r->steps < 0 || r->steps > 1000) return no("num_inference_steps must be 1..1000");
-    if (r->cfg != 0.0f && !(r->cfg >= 1.0f)) return no("guidance_scale must be >= 1");
+    if (r->cfg != 0.0f && (!std::isfinite(r->cfg) || !(r->cfg >= 1.0f))) return no("guidance_scale must be >= 1");
     /* References: the clips the declaration allows, each a whole number of frames, and a frame
      * for every row that names one. */
     if (!r->ref_cu.empty() || !r->ref_frame.empty() || !r->ref_audio.empty() ||
         !r->neg_ref_frame.empty()) {
-        if (nb_ == 2 && r->cfg != 0.0f && r->cfg != 1.0f && r->neg_ref_frame.empty())
+        const float eff_cfg = r->cfg > 0.0f ? r->cfg : (float)d.default_cfg;
+        if (nb_ == 2 && eff_cfg != 1.0f && r->neg_ref_frame.empty())
             return no("voice cloning requires guidance_scale 1; reference CFG is not served");
         const int64_t n_ref = (int64_t)r->ref_cu.size() - 1, hop = d.ref_hop;
         bool ok = d.ref_max > 0 && n_ref >= 1 && n_ref <= d.ref_max && r->ref_cu[0] == 0 &&
@@ -233,7 +241,8 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
                                           std::to_string(d.ref_max_samples) + " samples together"
                                     : std::string("this model takes no reference audio"));
     }
-    if (!kv_->can_ever_fit(std::max(T, Tn) + r->max_frames + 1))
+    const int64_t lead_frames = std::max<int64_t>(d.first_frame, 0);
+    if (!kv_->can_ever_fit(std::max(T, Tn) + r->max_frames + lead_frames + 1))
         return no("a piece of " + std::to_string(r->max_frames) + " frames after a " +
                   std::to_string(T) + "-token prompt does not fit the KV cache even when it is "
                   "empty; ask for a shorter piece");
@@ -276,8 +285,9 @@ int AudioDriver::admit_locked() {
         /* Every branch for the whole piece, so nothing in flight ever waits for KV. */
         bool ok = true;
         bool waiting_for_fleet = false;
+        const int64_t lead_frames = std::max<int64_t>(decl_.first_frame, 0);
         for (int b = 0; b < nb_ && ok; ++b) {
-            const int64_t rows = (b ? (int64_t)neg.size() : j.T) + r.max_frames + 1;
+            const int64_t rows = (b ? (int64_t)neg.size() : j.T) + r.max_frames + lead_frames + 1;
             j.seq[b] = ((uint64_t)1 << 61) | next_seq_++;
             if (kv_->add_sequence(j.seq[b]) < 0) {
                 ok = false;
@@ -300,8 +310,8 @@ int AudioDriver::admit_locked() {
             bool running = false;
             for (const auto& o : jobs_) running = running || o->admitted;
             if (running || waiting_for_fleet) break;
-            fail_locked(j, RAD_E_FULL, "the KV cache cannot hold this piece, and nothing is running "
-                                       "that would free it; ask for a shorter piece");
+            fail_locked(j, RAD_E_INVAL, "the KV cache cannot hold this piece, and nothing is running "
+                                        "that would free it; ask for a shorter piece");
             continue;
         }
         j.have_kv = true;

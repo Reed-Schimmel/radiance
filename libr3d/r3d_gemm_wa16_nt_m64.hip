@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 namespace {
 
@@ -100,7 +101,6 @@ __global__ __launch_bounds__(1024, 1) void r3d_wa16_m64_kernel(
     const int col_local = wave;
     const int ksplit = blockIdx.y % SK;
     const int nt0 = (blockIdx.x * WV + col_local) * NPW;
-    const int n0 = nt0 * 16;
     const int mt0 = (blockIdx.y / SK) * MT;
     const int Ks = K / SK;
     const int steps = Ks / kStep;
@@ -113,7 +113,9 @@ __global__ __launch_bounds__(1024, 1) void r3d_wa16_m64_kernel(
 #pragma unroll
         for (int i = 0; i < MT; i++) acc[j][i] = (v8float)(0.f);
 
-    if (n0 < N) {
+    /* Every wave participates in the K loop and its workgroup barriers; out-of-range
+     * column tiles clamp to ntlast and are suppressed at the store. */
+    {
         const int ntlast = N / 16 - 1;
         const unsigned char* pw[NPW];
         const unsigned short* ps[NPW];
@@ -250,9 +252,9 @@ __global__ __launch_bounds__(1024, 1) void r3d_wa16_m64_kernel(
                     if (m < M && n < N)
                         ((uint16_t*)C)[(size_t)m * y_ld + n] = f32_to_bf16(acc[j][i][e]);
                 } else {
-                    if (col_g < N / 16) {
+                    if (col_g < N / 16 && mt0 + i < MTb) {
                         const size_t o =
-                            (((size_t)col_g * SK + ksplit) * MTb + i) * 256 + (e * kWave32 + lane);
+                            (((size_t)col_g * SK + ksplit) * MTb + (mt0 + i)) * 256 + (e * kWave32 + lane);
                         Scr[o] = acc[j][i][e];
                     }
                 }
@@ -280,13 +282,15 @@ __global__ void r3d_wa16_split_reduce(const float* __restrict__ Scr,
     }
 }
 
+static std::mutex s_scratch_mu;
 static float* s_scratch_pool = nullptr;
 static size_t s_scratch_sz = 0;
 
 template <int Bits>
 int launch_wa16_m64(long a, long wq, long bsz, size_t off_scale, size_t off_zero, size_t off_hi,
                     long y, int M, int N, int K, int a_ld, int y_ld,
-                    int wv, int sk, int mb, int npw, int nt, int acc, long stream)
+                    int wv, int sk, int mb, int npw, int nt, int acc, long stream,
+                    void* scratch_buf = nullptr, size_t scratch_bytes = 0)
 {
     if (!a || !wq || !bsz || !y) return -1;
     if (M < 1 || M > kMaxM) return -2;
@@ -315,21 +319,36 @@ int launch_wa16_m64(long a, long wq, long bsz, size_t off_scale, size_t off_zero
                block(wv * kWave32);
 
     float* scr = nullptr;
+    std::unique_lock<std::mutex> scratch_lk(s_scratch_mu, std::defer_lock);
     if (sk > 1) {
-        const size_t bytes = (size_t)ntiles * sk * mb * 256 * sizeof(float);
-        if (bytes > s_scratch_sz) {
-            if (s_scratch_pool) hipFree(s_scratch_pool);
-            if (hipMalloc(&s_scratch_pool, bytes) != hipSuccess) return -4;
-            s_scratch_sz = bytes;
+        const size_t bytes = (size_t)ntiles * (size_t)sk * (size_t)mtiles * 256 * sizeof(float);
+        if (scratch_buf && scratch_bytes >= bytes) {
+            scr = (float*)scratch_buf;
+        } else {
+            scratch_lk.lock();
+            if (bytes > s_scratch_sz) {
+                if (s_scratch_pool) {
+                    (void)hipDeviceSynchronize();
+                    (void)hipFree(s_scratch_pool);
+                    s_scratch_pool = nullptr;
+                    s_scratch_sz = 0;
+                }
+                if (hipMalloc(&s_scratch_pool, bytes) != hipSuccess) {
+                    s_scratch_pool = nullptr;
+                    s_scratch_sz = 0;
+                    return -4;
+                }
+                s_scratch_sz = bytes;
+            }
+            scr = s_scratch_pool;
         }
-        scr = s_scratch_pool;
     }
 
 #define R3D_WAL(MT, NP, TT)                                                                     \
     R3D_KLAUNCH_S(R3D_KNAME((r3d_wa16_m64_kernel<Bits, MT, NP, TT>)), grid, block, 0,           \
                   (hipStream_t)stream, (const unsigned short*)a, (const unsigned char*)wq,      \
                   (const unsigned char*)bsz, off_scale, off_zero, off_hi, (__hip_bfloat16*)y,   \
-                  scr, M, K, N, a_ld, y_ld, wv, sk, mb)
+                  scr, M, K, N, a_ld, y_ld, wv, sk, mtiles)
 #define R3D_WAL_MB(NP, TT)                                                                      \
     do { switch (mb) {                                                                          \
         case 1:  R3D_WAL(1, NP, TT); break;                                                     \
@@ -343,11 +362,11 @@ int launch_wa16_m64(long a, long wq, long bsz, size_t off_scale, size_t off_zero
     if (hipGetLastError() != hipSuccess) return -4;
 
     if (sk > 1) {
-        const int total = ntiles * mb * 256;
+        const int total = ntiles * mtiles * 256;
         const int rblock = 256;
         const int rgrid = (total + rblock - 1) / rblock;
         R3D_KLAUNCH_S(R3D_KNAME((r3d_wa16_split_reduce)), dim3(rgrid), rblock, 0,
-                      (hipStream_t)stream, scr, (__hip_bfloat16*)y, M, N, y_ld, sk, mb, ntiles);
+                      (hipStream_t)stream, scr, (__hip_bfloat16*)y, M, N, y_ld, sk, mtiles, ntiles);
     }
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
@@ -435,7 +454,8 @@ int rad_gemm_nt_q_wa16_m64_impl(const RadArgs* a, RadStream s)
     const int e = launch_wa16_m64<Bits>(r3d_addr(A), r3d_addr(B), r3d_addr(BS),
                                         off_s, off_z, off_h,
                                         r3d_addr(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp,
-                                        wv, sk, mb, npw, nt, acc, (long)(uintptr_t)s);
+                                        wv, sk, mb, npw, nt, acc, (long)(uintptr_t)s,
+                                        a->scratch, (size_t)(a->scratch_bytes > 0 ? a->scratch_bytes : 0));
     if (e == 0) return RAD_OK;
     return R3D_NO(e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE : RAD_E_DEVICE);
 }
@@ -489,6 +509,22 @@ int layout_gemm_nt_q_wa16_impl(const RadParam* p, int n_p, int operand,
 }
 
 }  // namespace
+
+extern "C" int64_t r3d_scratch_gemm_nt_q_wa16_m64(const RadArgs* a)
+{
+    if (!a) return 0;
+    const long long N = rad_param_getdim(a->p, a->n_p, "N", 0);
+    const long long M = rad_param_getdim(a->p, a->n_p, "M", kMaxM);
+    const long long K = rad_param_getdim(a->p, a->n_p, "K", 0);
+    if (N < 16 || M < 1) return 0;
+    /* Sized for the widest legal split (tGemmM64 explores sk up to 32), because rad-tune and
+     * declare call scratch() once before sweeping sk candidates. */
+    const long long max_sk = K >= kGroup ? std::min<long long>(32, K / kGroup) : 32;
+    if (max_sk <= 1) return 0;
+    const long long ntiles = N / 16;
+    const long long mtiles = (std::min<long long>(M, kMaxM) + 15) / 16;
+    return ntiles * max_sk * mtiles * 256 * (int64_t)sizeof(float);
+}
 
 extern "C" int r3d_gemm_nt_q_w4a16_m64(long a, long wq, long bsz, size_t off_scale,
                                        size_t off_zero, long y, int M, int N, int K,

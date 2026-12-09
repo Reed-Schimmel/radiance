@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_moe.hip's moe_gemm_bf16 unit (2026-10-26), then ported to gfx1151;
- * see libhalo/README.md. */
 // halo_moe_gemm_bf16.hip -- moe_gemm_bf16: the grouped GEMM with unquantised experts.
 //
 //     y[i, n] = sum_k a[row(i), k] * w[expert(i), n, k]     bf16 in, f32 accumulate, bf16 out

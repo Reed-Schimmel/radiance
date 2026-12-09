@@ -284,9 +284,9 @@ __device__ __forceinline__ void ru_conv_rewrite(unsigned short* sp, const unsign
   typename ru_state<SDT>::T* __restrict__ state, long st_slot, long st_head, unsigned         \
   short* __restrict__ o, unsigned char* __restrict__ oq, float* __restrict__ os, long         \
   oq_pitch, long os_ld, const int* __restrict__ cu, const int* __restrict__ sidx, long        \
-  sidx_stride, const int* __restrict__ naccept, const unsigned short* __restrict__ zg,        \
-  long zg_pitch, const float* __restrict__ nw, float neps, int nact, int H, int Hg, float     \
-  scale, float sp_thr, const RuConv cv
+  sidx_stride, int sidx_width, const int* __restrict__ naccept,                               \
+  const unsigned short* __restrict__ zg, long zg_pitch, const float* __restrict__ nw,         \
+  float neps, int nact, int H, int Hg, float scale, float sp_thr, const RuConv cv
 template <int ABF16, int NORM, int VS, int NT, int ANC, int STG = 0, int SDT = 0,
           int CV = 0, bool TREE = false>
 __device__ __forceinline__ void ru_update_body(RU_PARAMS)
@@ -476,7 +476,9 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       ? (const ST*)(state + (size_t)(mrk == 0 ? sf2 : (mrk == 1 ? sf : sf0)) * st_slot
                     + (size_t)hv * st_head)
       : (const ST*)fb;
-  const int si = sidx[(size_t)n * sidx_stride + (ANC ? acol : (nacc - 1))];
+  const int rcol = nacc > 0 ? nacc - 1 : 0;
+  const int si = sidx[(size_t)n * sidx_stride +
+                      (ANC ? acol : (rcol < sidx_width ? rcol : sidx_width - 1))];
   // A negative slot is padding; 0 is a real slot.
   if (si < 0) return;
   /* Fixed 32-row group (see RU_FSTR), uniform per wave for any VS (a wave is 16 consecutive rows
@@ -1021,7 +1023,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
     }
 
     if (!ANC) {
-      const int so = sidx[(size_t)n * sidx_stride + t];
+      const int so = sidx[(size_t)n * sidx_stride + (t < sidx_width ? t : sidx_width - 1)];
       // `>= 0`, not `> 0`: a negative slot is padding and 0 is a real slot (a single-sequence
       // decode's only slot), as for the read above.
       if (so >= 0) {

@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_mxfp4a8_gemv.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_mxfp4a8_gemv.hip - gemm_mxfp4a8_gemv (M <= 8) and gemm_mxfp4a8_gemv_wide
 // (9..64 rows): the MXFP4 GEMM at decode heights.
 //

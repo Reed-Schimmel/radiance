@@ -36,7 +36,7 @@
  * tree's shape to be independent of the drawn tokens (a chain's is), and each child's own law:
  *   - Gumbel-top-k siblings (the default, Plackett-Luce without replacement): qn is the node's Q
  *     with the children already tried removed, renormalised;
- *   - RheoSampling siblings (state.scheme = m + 1, abi/rad_mtp_rrs.h): the
+ *   - RheoSampling siblings (state.scheme = m + 1, plugin/spechub/rad_mtp_rrs.h): the
  *     sampled tail child is tried FIRST with qn = Qt, the tail law, then the deterministic top-q
  *     children in their order, each with qn = a point mass on its token. A point mass accepts with
  *     p_v r(c) and leaves r without c; tried in this order the node's children take

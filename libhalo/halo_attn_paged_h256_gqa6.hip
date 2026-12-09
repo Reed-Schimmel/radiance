@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h256_gqa6.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo paged attention dispatch for head_dim 256, 6 queries per KV head, paged block 16. The
 // KV-dtype variants are template instantiations of one device code. The geometry is a hard gate:
 // anything else is rejected.

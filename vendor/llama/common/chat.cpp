@@ -891,18 +891,19 @@ static std::string common_chat_template_direct_apply_impl(
     auto set_json = [&](const std::string & k, const json & v, bool mark) {
         jinja::global_set_from_json(ctx, k, v, mark);
     };
-    set_json("messages", messages_override.has_value() ? *messages_override : inputs.messages, inputs.mark_input);
-    set_json("bos_token", json(tmpl.bos_token()), false);
-    set_json("eos_token", json(tmpl.eos_token()), false);
-    set_json("enable_thinking", json(inputs.enable_thinking), false);
-    if (tools_override.has_value() || !inputs.tools.empty()) {
-        set_json("tools", tools_override.has_value() ? *tools_override : inputs.tools, inputs.mark_input);
-    }
     if (inputs.extra_context.is_object()) {
-        // TODO: do we need to merge, or replacing is fine?
         for (const auto & [k, v] : inputs.extra_context.items()) {
             set_json(k, v, inputs.mark_input);
         }
+    }
+    set_json("messages", messages_override.has_value() ? *messages_override : inputs.messages, inputs.mark_input);
+    set_json("bos_token", json(tmpl.bos_token()), false);
+    set_json("eos_token", json(tmpl.eos_token()), false);
+    if (!inputs.extra_context.is_object() || !inputs.extra_context.contains("enable_thinking")) {
+        set_json("enable_thinking", json(inputs.enable_thinking), false);
+    }
+    if (tools_override.has_value() || !inputs.tools.empty()) {
+        set_json("tools", tools_override.has_value() ? *tools_override : inputs.tools, inputs.mark_input);
     }
     if (additional_context.has_value()) {
         // TODO: merge properly instead of overwriting (matching old behavior)
@@ -2266,10 +2267,13 @@ struct gemma4_model_turn_builder {
         if (curr.contains("content")) {
             const auto & content = curr.at("content");
             if (content.is_string()) {
-                // Try to parse the content as JSON; fall back to raw string
-                try {
-                    response = json::parse(content.get<std::string>());
-                } catch (...) {
+                // Try to parse the content as JSON (depth & value bounded); fall back to raw string
+                bool over = false, deep = false;
+                json parsed = json::parse_bounded(content.get_ref<const std::string &>(),
+                                                  1 << 20, 1024, &over, &deep);
+                if (!parsed.is_discarded() && !over && !deep) {
+                    response = std::move(parsed);
+                } else {
                     response = content;
                 }
             } else {
@@ -2419,7 +2423,17 @@ static void func_args_not_string(json & messages) {
                             continue;
                         }
                         try {
-                            json parsed = json::parse(text);
+                            bool over = false, deep = false;
+                            json parsed = json::parse_bounded(text, 1 << 20, 1024, &over, &deep);
+                            if (over) {
+                                throw std::runtime_error("tool call arguments exceed JSON value budget");
+                            }
+                            if (deep) {
+                                throw std::runtime_error("tool call arguments nest too deeply");
+                            }
+                            if (parsed.is_discarded()) {
+                                throw std::runtime_error("invalid JSON");
+                            }
                             {
                                 std::lock_guard<std::mutex> lock(cache.mu);
                                 if (cache.bytes + text.size() > 8 * 1024 * 1024 ||

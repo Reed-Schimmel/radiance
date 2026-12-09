@@ -1,6 +1,3 @@
-/* Ported from libhalo/halo_gemm_w2a8_nt.hip (the 2-bit-weight, 8-bit-activation skinny GEMM and its
- * plugin entry), verbatim but for the halo_ -> r3dh_ rename, so libr3d builds and loads on its own. The
- * raw libr4d-signature wrapper is not carried. */
 #include "r3dh.h"
 #include "r3dh_gemm_args.h"
 #include "r3dh_common.h"
@@ -212,20 +209,20 @@ void r3dh_gemm_w2a8_kernel(
 static void gemm_w2a8_impl(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
                            int WV, int SK, int MB, int NPW, long stream) {
   if (M < 1 || M > R3DH_GEMM_W2A8_MAX_M)
-    throw std::runtime_error("r4d gemm_w2a8_nt: M out of range");
-  if (N % 16) throw std::runtime_error("r4d gemm_w2a8_nt: N must be a multiple of 16");
+    throw std::runtime_error("r3d gemm_w2a8_nt: M out of range");
+  if (N % 16) throw std::runtime_error("r3d gemm_w2a8_nt: N must be a multiple of 16");
   if (K % (SK * R3DH_GEMM_W2A8_GROUP))
-    throw std::runtime_error("r4d gemm_w2a8_nt: K must be divisible by SK*group");
+    throw std::runtime_error("r3d gemm_w2a8_nt: K must be divisible by SK*group");
   if (WV * SK * WAVE32 > R3DH_W2A8_BOUNDS(MB, NPW))
-    throw std::runtime_error("r4d gemm_w2a8_nt: WV*SK*32 exceeds this tile's launch bound");
-  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w2a8_nt: MB must be 1..4");
+    throw std::runtime_error("r3d gemm_w2a8_nt: WV*SK*32 exceeds this tile's launch bound");
+  if (MB < 1 || MB > 4) throw std::runtime_error("r3d gemm_w2a8_nt: MB must be 1..4");
   if (NPW != 1 && NPW != 2 && NPW != 4 && NPW != 8)
-    throw std::runtime_error("r4d gemm_w2a8_nt: NPW must be 1, 2, 4 or 8");
+    throw std::runtime_error("r3d gemm_w2a8_nt: NPW must be 1, 2, 4 or 8");
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
   size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
-  if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w2a8_nt: WV*NPW*SK too large");
+  if (smem > 64 * 1024) throw std::runtime_error("r3d gemm_w2a8_nt: WV*NPW*SK too large");
   auto Ap = (const signed char*)a;
   auto Sp = (const float*)ascale;
   auto Wp = (const unsigned*)wq;
@@ -239,20 +236,20 @@ static void gemm_w2a8_impl(long a, long ascale, long wq, long ws, long c, int M,
     case 2: LAUNCH2(2, NP); break; \
     case 3: LAUNCH2(3, NP); break; \
     case 4: LAUNCH2(4, NP); break; \
-    default: throw std::runtime_error("r4d gemm_w2a8_nt: MB unsupported"); }
+    default: throw std::runtime_error("r3d gemm_w2a8_nt: MB unsupported"); }
 #define LAUNCH2_MB2(NP) switch (MB) { \
     case 1: LAUNCH2(1, NP); break; \
     case 2: LAUNCH2(2, NP); break; \
-    default: throw std::runtime_error("r4d gemm_w2a8_nt: MB*NPW > 8 would spill"); }
+    default: throw std::runtime_error("r3d gemm_w2a8_nt: MB*NPW > 8 would spill"); }
 #define LAUNCH2_MB1(NP) switch (MB) { \
     case 1: LAUNCH2(1, NP); break; \
-    default: throw std::runtime_error("r4d gemm_w2a8_nt: MB*NPW > 8 would spill"); }
+    default: throw std::runtime_error("r3d gemm_w2a8_nt: MB*NPW > 8 would spill"); }
 #define LAUNCH2_NPW switch (NPW) { \
     case 1: LAUNCH2_MB4(1); break; \
     case 2: LAUNCH2_MB4(2); break; \
     case 4: LAUNCH2_MB2(4); break; \
     case 8: LAUNCH2_MB1(8); break; \
-    default: throw std::runtime_error("r4d gemm_w2a8_nt: NPW must be 1, 2, 4 or 8"); }
+    default: throw std::runtime_error("r3d gemm_w2a8_nt: NPW must be 1, 2, 4 or 8"); }
   LAUNCH2_NPW;
 #undef LAUNCH2_NPW
 #undef LAUNCH2_MB1
@@ -266,7 +263,7 @@ static int r3dh_gemm_w2a8_nt_max_m(void) { return R3DH_GEMM_W2A8_MAX_M; }
 
 // ============================================================== the plugin ABI entry points
 extern "C" int r3dh_rad_gemm_w2a8(const RadArgs* a, RadStream s) {
-    HaloChainScope r3dh_chs_(r3dh_chain_small(a, 64));   /* r3dh_chain.h */
+    R3dhChainScope r3dh_chs_(r3dh_chain_small(a, 64));   /* r3dh_chain.h */
     GemmOps g;
     int rc = gemm_ops(a, &g, 1);
     if (rc != RAD_OK) return rc;
@@ -284,6 +281,6 @@ extern "C" int r3dh_rad_gemm_w2a8(const RadArgs* a, RadStream s) {
                        r3dh_addr(g.bscale), r3dh_addr(g.y),
                        (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb, c.npw,
                        (long)(uintptr_t)s));
-    return RAD_OK;
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }
 

@@ -2,8 +2,8 @@
 #include "arch_fakes.h"
 #include "plugin_loader.h"
 
-#include "../arch/common/rad_block_ernie_dsa.h"
-#include "../arch/common/rad_block_ernie_hca.h"
+#include "../arch/ernie55/rad_block_ernie_dsa.h"
+#include "../arch/ernie55/rad_block_ernie_hca.h"
 
 #include <cmath>
 #include <cstdlib>

@@ -405,20 +405,20 @@ void halo_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum, long 
                          int M, int K, int N, int WV, int SK, int MB, int NPW, int NT,
                          bool asym, long stream, bool chain = false) {
   if (M < 1 || M > HALO_GEMM_W4A8_MAX_M)
-    throw std::runtime_error("r4d gemm_w4a8_nt_m64: M out of range");
-  if (N % 16) throw std::runtime_error("r4d gemm_w4a8_nt_m64: N must be a multiple of 16");
+    throw std::runtime_error("halo gemm_w4a8_nt_m64: M out of range");
+  if (N % 16) throw std::runtime_error("halo gemm_w4a8_nt_m64: N must be a multiple of 16");
   if (K % (SK * HALO_GEMM_W4A8_GROUP))
-    throw std::runtime_error("r4d gemm_w4a8_nt_m64: K must be divisible by SK*group");
+    throw std::runtime_error("halo gemm_w4a8_nt_m64: K must be divisible by SK*group");
   if (WV * SK * WAVE32 > HALO_W4A8_BOUNDS(NPW))
-    throw std::runtime_error("r4d gemm_w4a8_nt_m64: WV*SK*32 exceeds this tile's launch bound");
-  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w4a8_nt_m64: MB must be 1..4");
+    throw std::runtime_error("halo gemm_w4a8_nt_m64: WV*SK*32 exceeds this tile's launch bound");
+  if (MB < 1 || MB > 4) throw std::runtime_error("halo gemm_w4a8_nt_m64: MB must be 1..4");
   if (NPW != 1 && NPW != 2 && NPW != 4 && NPW != 8)
-    throw std::runtime_error("r4d gemm_w4a8_nt_m64: NPW must be 1, 2, 4 or 8");
+    throw std::runtime_error("halo gemm_w4a8_nt_m64: NPW must be 1, 2, 4 or 8");
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
   size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
-  if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w4a8_nt_m64: WV*NPW*SK too large");
+  if (smem > 64 * 1024) throw std::runtime_error("halo gemm_w4a8_nt_m64: WV*NPW*SK too large");
   auto Ap = (const signed char*)a;
   auto Sp = (const float*)ascale;
   auto Wp = (const unsigned*)wq;
@@ -436,13 +436,13 @@ void halo_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum, long 
     case 2: LAUNCH(2, NP, TT, AS); break; \
     case 3: LAUNCH(3, NP, TT, AS); break; \
     case 4: LAUNCH(4, NP, TT, AS); break; \
-    default: throw std::runtime_error("r4d gemm_w4a8_nt_m64: MB unsupported"); }
+    default: throw std::runtime_error("halo gemm_w4a8_nt_m64: MB unsupported"); }
 #define LAUNCH_NPW(TT, AS) switch (NPW) { \
     case 1: LAUNCH_MB(1, TT, AS); break; \
     case 2: LAUNCH_MB(2, TT, AS); break; \
     case 4: LAUNCH_MB(4, TT, AS); break; \
     case 8: LAUNCH_MB(8, TT, AS); break; \
-    default: throw std::runtime_error("r4d gemm_w4a8_nt_m64: NPW must be 1, 2, 4 or 8"); }
+    default: throw std::runtime_error("halo gemm_w4a8_nt_m64: NPW must be 1, 2, 4 or 8"); }
   if (asym) {
     if (NT) { LAUNCH_NPW(true, true); } else { LAUNCH_NPW(false, true); }
   } else {
@@ -456,20 +456,20 @@ void halo_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum, long 
 void gemm_w8a8_m64_impl(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
                         int WV, int SK, int MB, int NPW, int NT, long stream, bool chain) {
   if (M < 1 || M > HALO_GEMM_W8A8_MAX_M)
-    throw std::runtime_error("r4d gemm_w8a8_nt_m64: M out of range");
-  if (N % 16) throw std::runtime_error("r4d gemm_w8a8_nt_m64: N must be a multiple of 16");
+    throw std::runtime_error("halo gemm_w8a8_nt_m64: M out of range");
+  if (N % 16) throw std::runtime_error("halo gemm_w8a8_nt_m64: N must be a multiple of 16");
   if (K % (SK * HALO_GEMM_W8A8_GROUP))
-    throw std::runtime_error("r4d gemm_w8a8_nt_m64: K must be divisible by SK*group");
+    throw std::runtime_error("halo gemm_w8a8_nt_m64: K must be divisible by SK*group");
   if (WV * SK * WAVE32 > HALO_W8A8_BOUNDS(MB, NPW))
-    throw std::runtime_error("r4d gemm_w8a8_nt_m64: WV*SK*32 exceeds this tile's launch bound");
-  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w8a8_nt_m64: MB must be 1..4");
+    throw std::runtime_error("halo gemm_w8a8_nt_m64: WV*SK*32 exceeds this tile's launch bound");
+  if (MB < 1 || MB > 4) throw std::runtime_error("halo gemm_w8a8_nt_m64: MB must be 1..4");
   if (NPW != 1 && NPW != 2 && NPW != 4 && NPW != 8)
-    throw std::runtime_error("r4d gemm_w8a8_nt_m64: NPW must be 1, 2, 4 or 8");
+    throw std::runtime_error("halo gemm_w8a8_nt_m64: NPW must be 1, 2, 4 or 8");
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
   size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
-  if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w8a8_nt_m64: WV*NPW*SK too large");
+  if (smem > 64 * 1024) throw std::runtime_error("halo gemm_w8a8_nt_m64: WV*NPW*SK too large");
   auto Ap = (const signed char*)a;
   auto Sp = (const float*)ascale;
   auto Wp = (const unsigned*)wq;
@@ -484,20 +484,20 @@ void gemm_w8a8_m64_impl(long a, long ascale, long wq, long ws, long c, int M, in
     case 2: LAUNCH8(2, NP, TT); break; \
     case 3: LAUNCH8(3, NP, TT); break; \
     case 4: LAUNCH8(4, NP, TT); break; \
-    default: throw std::runtime_error("r4d gemm_w8a8_nt_m64: MB unsupported"); }
+    default: throw std::runtime_error("halo gemm_w8a8_nt_m64: MB unsupported"); }
 #define LAUNCH8_MB2(NP, TT) switch (MB) { \
     case 1: LAUNCH8(1, NP, TT); break; \
     case 2: LAUNCH8(2, NP, TT); break; \
-    default: throw std::runtime_error("r4d gemm_w8a8_nt_m64: MB*NPW > 8 would spill"); }
+    default: throw std::runtime_error("halo gemm_w8a8_nt_m64: MB*NPW > 8 would spill"); }
 #define LAUNCH8_MB1(NP, TT) switch (MB) { \
     case 1: LAUNCH8(1, NP, TT); break; \
-    default: throw std::runtime_error("r4d gemm_w8a8_nt_m64: MB*NPW > 8 would spill"); }
+    default: throw std::runtime_error("halo gemm_w8a8_nt_m64: MB*NPW > 8 would spill"); }
 #define LAUNCH8_NPW(TT) switch (NPW) { \
     case 1: LAUNCH8_MB4(1, TT); break; \
     case 2: LAUNCH8_MB4(2, TT); break; \
     case 4: LAUNCH8_MB2(4, TT); break; \
     case 8: LAUNCH8_MB1(8, TT); break; \
-    default: throw std::runtime_error("r4d gemm_w8a8_nt_m64: NPW must be 1, 2, 4 or 8"); }
+    default: throw std::runtime_error("halo gemm_w8a8_nt_m64: NPW must be 1, 2, 4 or 8"); }
   if (NT) { LAUNCH8_NPW(true); } else { LAUNCH8_NPW(false); }
 #undef LAUNCH8_NPW
 #undef LAUNCH8_MB1
@@ -509,20 +509,20 @@ void gemm_w8a8_m64_impl(long a, long ascale, long wq, long ws, long c, int M, in
 void gemm_w2a8_impl(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
                     int WV, int SK, int MB, int NPW, long stream) {
   if (M < 1 || M > HALO_GEMM_W2A8_MAX_M)
-    throw std::runtime_error("r4d gemm_w2a8_nt: M out of range");
-  if (N % 16) throw std::runtime_error("r4d gemm_w2a8_nt: N must be a multiple of 16");
+    throw std::runtime_error("halo gemm_w2a8_nt: M out of range");
+  if (N % 16) throw std::runtime_error("halo gemm_w2a8_nt: N must be a multiple of 16");
   if (K % (SK * HALO_GEMM_W2A8_GROUP))
-    throw std::runtime_error("r4d gemm_w2a8_nt: K must be divisible by SK*group");
+    throw std::runtime_error("halo gemm_w2a8_nt: K must be divisible by SK*group");
   if (WV * SK * WAVE32 > HALO_W2A8_BOUNDS(MB, NPW))
-    throw std::runtime_error("r4d gemm_w2a8_nt: WV*SK*32 exceeds this tile's launch bound");
-  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w2a8_nt: MB must be 1..4");
+    throw std::runtime_error("halo gemm_w2a8_nt: WV*SK*32 exceeds this tile's launch bound");
+  if (MB < 1 || MB > 4) throw std::runtime_error("halo gemm_w2a8_nt: MB must be 1..4");
   if (NPW != 1 && NPW != 2 && NPW != 4 && NPW != 8)
-    throw std::runtime_error("r4d gemm_w2a8_nt: NPW must be 1, 2, 4 or 8");
+    throw std::runtime_error("halo gemm_w2a8_nt: NPW must be 1, 2, 4 or 8");
   const int ntiles = N / 16, mtiles = (M + 15) / 16;
   const int ncols = WV * NPW;
   dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
   size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
-  if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w2a8_nt: WV*NPW*SK too large");
+  if (smem > 64 * 1024) throw std::runtime_error("halo gemm_w2a8_nt: WV*NPW*SK too large");
   auto Ap = (const signed char*)a;
   auto Sp = (const float*)ascale;
   auto Wp = (const unsigned*)wq;
@@ -536,20 +536,20 @@ void gemm_w2a8_impl(long a, long ascale, long wq, long ws, long c, int M, int K,
     case 2: LAUNCH2(2, NP); break; \
     case 3: LAUNCH2(3, NP); break; \
     case 4: LAUNCH2(4, NP); break; \
-    default: throw std::runtime_error("r4d gemm_w2a8_nt: MB unsupported"); }
+    default: throw std::runtime_error("halo gemm_w2a8_nt: MB unsupported"); }
 #define LAUNCH2_MB2(NP) switch (MB) { \
     case 1: LAUNCH2(1, NP); break; \
     case 2: LAUNCH2(2, NP); break; \
-    default: throw std::runtime_error("r4d gemm_w2a8_nt: MB*NPW > 8 would spill"); }
+    default: throw std::runtime_error("halo gemm_w2a8_nt: MB*NPW > 8 would spill"); }
 #define LAUNCH2_MB1(NP) switch (MB) { \
     case 1: LAUNCH2(1, NP); break; \
-    default: throw std::runtime_error("r4d gemm_w2a8_nt: MB*NPW > 8 would spill"); }
+    default: throw std::runtime_error("halo gemm_w2a8_nt: MB*NPW > 8 would spill"); }
 #define LAUNCH2_NPW switch (NPW) { \
     case 1: LAUNCH2_MB4(1); break; \
     case 2: LAUNCH2_MB4(2); break; \
     case 4: LAUNCH2_MB2(4); break; \
     case 8: LAUNCH2_MB1(8); break; \
-    default: throw std::runtime_error("r4d gemm_w2a8_nt: NPW must be 1, 2, 4 or 8"); }
+    default: throw std::runtime_error("halo gemm_w2a8_nt: NPW must be 1, 2, 4 or 8"); }
   LAUNCH2_NPW;
 #undef LAUNCH2_NPW
 #undef LAUNCH2_MB1
@@ -584,7 +584,7 @@ void halo_gemm_w4a8_nt_m64(long a, long ascale, long wq, long ws, long c, int M,
 void halo_gemm_w4a8_asym_nt_m64(long a, long ascale, long wq, long ws, long asum, long c,
                                 int M, int K, int N, int WV, int SK, int MB, int NPW, int NT,
                                 long stream) {
-  if (!asum) throw std::runtime_error("r4d gemm_w4a8_asym_nt_m64: asum is required");
+  if (!asum) throw std::runtime_error("halo gemm_w4a8_asym_nt_m64: asum is required");
   halo_gemm_w4a8_impl(a, ascale, wq, ws, asum, c, M, K, N, WV, SK, MB, NPW, NT, true, stream);
 }
 

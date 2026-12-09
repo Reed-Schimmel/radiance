@@ -31,14 +31,17 @@ core/mm/          image and video decoding, and the processor that turns frames 
 core/gen/         image generation: the request and the pass driver
 core/format/      the .rad reader and writer, safetensors, recipes, the imatrix, the tune cache
 core/server/      HTTP: the OpenAI, Anthropic and llama-server endpoints, /metrics, the dashboard
+core/server/adapters/  model/product-specific API adapters (clef, laya, mica, nemotron35, readout, systemone)
 core/diag/        the startup report
 core/fleet/       the YAML file `radiance --config` reads: levels, defaults, the flag table's keys
 core/kld.*        the KL mode: the kld-record / kld-ref keys
-core/engine*      the engine that ties them together; core/main.cpp is the `radiance` binary
+core/engine*      the engine that ties them together (bringup, kv, server, draft, lora, mm, etc.); core/main.cpp is `radiance`
+kernelcommon/     shared GPU kernel headers (all-reduce shims, layouts, tiling, fusion, row macros)
 libref/           every op, naively and correctly, host domain: the oracle and last resort
 libgeneric/       hardware-neutral HIP kernels (^gfx) loaded behind every GPU kernel library
 libr4d/           the RDNA4 (gfx12xx) kernel library: kernels, rows, layouts, fusion claims
-libr3d/           the RDNA3/3.5 (gfx11xx) kernel library
+libr3d/           the RDNA3 (gfx11xx) kernel library (shares common wave32/gfx11 units with libhalo)
+libr2d/           the RDNA2 (gfx103x) wave32 VALU kernel library
 libhalo/          the RDNA3.5 / Strix Halo (^gfx115) WMMA kernel library
 libv20/           the Vega 20 / MI60 (^gfx906) kernel library (opt-in via RAD_GPU_TARGETS)
 libcdna/          the CDNA1 / MI100 (^gfx908) MFMA kernel library (opt-in via RAD_GPU_TARGETS)
@@ -52,9 +55,9 @@ plugin/spechub/   the draft-coupling ops (`mtp_couple_propose`, `mtp_couple_veri
 plugin/glm/       GLM-5.3-Flash's fused kernels, ops only glm5next issues
 arch/<id>/        one architecture plugin per directory
 tools/            rad-info, rad-convert, rad-sidecar, rad-export, rad-kbench, rad-tune,
-                  rad-schemas, rad-tokcheck, rad-yaml, rad-chatparse, rad-gbnf-check
+                  rad-schemas, rad-tokcheck, rad-yaml, rad-pdf, rad-chatparse, rad-gbnf-check
 cmake/            rad_add_plugin, and the package config an out-of-tree plugin find_package()s
-scripts/          harnesses for serving, tracing and profiling a running engine
+scripts/          general-purpose harnesses and utilities (`scripts/experiments/` holds model/rig harnesses)
 dashboard/        the page the engine serves at `/` (React, built by Vite into
                   core/server/dashboard_page.h)
 docker/           the image build (`docker/build.sh`) and its licence collection
@@ -67,7 +70,7 @@ data/             kernels.rkb and kernels_moe.rkb: recorded references rad-kbenc
 docs/KERNELS.md   shipped kernel libraries and how to run rad-kbench verification/benchmarks
 vendor/           llama.cpp and cpp-httplib lifts tracked in vendor/UPSTREAM (chat/jinja
                   maintained in place; remaining diffs in vendor/patches/)
-tests/            ctest
+tests/            ctest (`tests/gen/` holds manual offline golden generators)
 ```
 
 Each directory has its own `CMakeLists.txt` and builds only what is inside it. A new top-level
@@ -86,12 +89,10 @@ A change is done when its directory compiles and its tests pass.
 
 ## Conventions
 
-**No Python in the engine, its tools, its build or its test suite.** `spec.md` opens with this
-constraint. Tests are C++ and CTest. The Python files in the tree are run by hand and nothing in
-the build or the suite calls them: `tests/mkgolden.py` and `tests/mklfm2golden.py` regenerate the
-reference numbers in `tests/mm_golden.h` and `tests/lfm2_golden.h` from transformers;
-`tools/pad_tp.py` and `tools/pad_verify.py` pad a checkpoint for a tensor-parallel width and check
-the result; `scripts/cardclock.py` monitors card clocks.
+**No Python in the engine runtime or core C++ build.** The `radiance` server binary and C++ tools
+have no Python dependency (`spec.md`). Core tests are C++ and CTest; Python is restricted to
+offline helpers (`scripts/`, `tools/pad_tp.py`, `tools/rad-export`, `tests/gen/`) and a small set
+of opt-in CTest script checks (`tests/CMakeLists.txt`).
 
 **C ABI at plugin boundaries, C++20 inside.** `abi/` is C and must stay compilable as C.
 Everything under `core/` is C++20 and may use the standard library freely.

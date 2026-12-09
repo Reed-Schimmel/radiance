@@ -42,7 +42,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_block_sam.h>
+#include "rad_block_sam.h"
 
 #include <arch/rad_block_attn_q.h>
 
@@ -490,13 +490,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
               brows(m.b_x, batch->n_tok));
-    if (m.op_embed_ar)
-        RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
-                    brows(m.b_x, batch->n_tok), RAD_NONE);
+    /* Before the all-reduce: rank 0 stages real vision rows and ranks 1..world-1 stage zeros,
+     * so scattering before op_embed_ar broadcasts the image rows to every rank. */
     if (m.op_mm && batch->n_mm_rows > 0)
         RAD_ISSUE_N(c, m.op_mm, batch->n_mm_rows,
                     praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.g.n_embd),
                     praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_x, batch->n_tok));
+    if (m.op_embed_ar)
+        RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
+                    brows(m.b_x, batch->n_tok), RAD_NONE);
 
     for (const Layer& l : m.layers) {
         l.attn.step(c, batch);

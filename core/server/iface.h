@@ -5,7 +5,7 @@
  * fake scheduler in-process (cancellation and the streaming wire format, with no port or model).
  *
  * The cost is one virtual call per operation, on the admission path and the HTTP thread, never
- * inside rad_arch_step or per token on the step path. adapters.h binds the concrete types
+ * inside rad_arch_step or per token on the step path. bridges.h binds the concrete types
  * (rad::Scheduler, rad::Tokenizer, ...) to these.
  */
 #pragma once
@@ -340,6 +340,8 @@ struct ChatRenderOptions {
     std::map<std::string, std::string> template_kwargs;
     /* Startup probes, where a refusal is an answer, not an error: do not log it. */
     bool        quiet = false;
+    /* Split Inkling 2 <__media__> blocks only when the request carries media. */
+    bool        split_media = true;
 };
 
 /* A render's result. A tool-calling template produces more than a prompt: the grammar that keeps
@@ -684,6 +686,10 @@ struct ImageGenInfo {
 
     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
     int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
+    /* The guidance scale that turns guidance off, in the card's terms. */
+    double cfg_off() const { return cfg_original ? 0.0 : 1.0; }
+    /* The most steps a request may name. */
+    static constexpr int64_t max_steps = 200;
 };
 
 class IImageGen {

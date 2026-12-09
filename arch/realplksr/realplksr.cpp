@@ -33,6 +33,7 @@
  * tile's.
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_sr_conv.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -47,11 +48,7 @@ using namespace rad::arch;
 enum { kTile = 256, kHalo = 24, kGroups = 4 };
 enum { kGnStats = kGroups * (2 + 3 * 1024) };
 
-struct Conv {
-    rad_weight w = 0, b = 0;
-    rad_op     col = 0, gemm = 0;
-    int64_t    cin = 0, cout = 0, k = 3;
-};
+using Conv = SrConv;
 
 struct Block {
     Conv   mix0, mix2, lk, attn, refine;
@@ -79,36 +76,7 @@ static Model g_model[RAD_MAX_SLOTS];
  * over its cin k^2 columns, `act` in the epilogue. */
 static int conv(RadBuilder* b, Model& m, Conv& c, const char* src, int64_t cin, int64_t cout,
                 int64_t k, rad_buf x, rad_buf col, const char* act, rad_buf y) {
-    Names& nm = m.nm;
-    const char* wn = nm.f("%s.weight", src);
-    const char* bn = nm.f("%s.bias", src);
-    if (map_copy(b, wn, nm.ckpt("%s.weight", src)) < 0) return RAD_E_INVAL;
-    if (map_copy(b, bn, nm.ckpt("%s.bias", src)) < 0) return RAD_E_INVAL;
-    c.cin = cin;
-    c.cout = cout;
-    c.k = k;
-    c.w = decl_w(b, wn, RAD_BF16, { cout, cin * k * k }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                 grp_layer(0));
-    c.b = decl_w(b, bn, RAD_BF16, { cout }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
-    if (!c.w || !c.b) return RAD_E_INVAL;
-    if (k > 1) {
-        c.col = RAD_OP(b, "im2col_nhwc",
-                       RAD_PARAMS(RAD_RANGE("M", 1, m.P), RAD_INT("cin", cin), RAD_INT("k", k),
-                                  RAD_INT("stride", 1), RAD_STR("pad", "same"), RAD_INT("up", 1),
-                                  RAD_STR("dtype", "bf16")),
-                       RAD_NOWEIGHTS);
-        if (!c.col) return RAD_E_INVAL;
-        if (x) rw(b, c.col, { x }, { col });
-        else   rw(b, c.col, {}, { col });
-    }
-    c.gemm = RAD_OP(b, "gemm_nt_bias",
-                    RAD_PARAMS(RAD_RANGE("M", 1, m.P), RAD_INT("N", cout),
-                               RAD_INT("K", cin * k * k), RAD_STR("dtype", "bf16"),
-                               RAD_STR("act", act)),
-                    RAD_WEIGHTS(c.w, c.b));
-    if (!c.gemm) return RAD_E_INVAL;
-    rw(b, c.gemm, { k > 1 ? col : x }, { y });
-    return RAD_OK;
+    return sr_decl_conv(b, m.nm, c, src, cin, cout, k, kTile, 1, x, col, act, y);
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {

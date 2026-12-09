@@ -254,3 +254,72 @@ inline bool readout_step_ok(RadCtx* c, const RadBatch* batch, const Geom& g) {
 
 }  /* namespace arch */
 }  /* namespace rad */
+
+/* Shared probe/declare/step body for Qwen3.5-trunk readout plugins (readout_bf16, readout_w8a8). */
+#define RAD_READOUT_QWEN35_BODY(NS, TRUNK_NS, LABEL)                                               \
+namespace NS {                                                                                     \
+using namespace rad::arch;                                                                         \
+namespace trunk = TRUNK_NS;                                                                        \
+static ReadoutHead    g_head[MAX_SLOTS];                                                           \
+static ReadoutMidloop g_loop[MAX_SLOTS];                                                           \
+static int probe(const RadModelMeta* meta, RadArchProbe* out) {                                    \
+    RAD_ARCH_TRY(trunk::probe(meta, out));                                                         \
+    out->draft_depth = 0;                                                                          \
+    out->draft_depth_fixed = 0;                                                                    \
+    out->tree_pays = 0;                                                                            \
+    out->control_vector_ok = 0;                                                                    \
+    return RAD_OK;                                                                                 \
+}                                                                                                  \
+static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {              \
+    if (!b || !meta || !ctx) return RAD_E_INVAL;                                                   \
+    const int slot = rad_build_slot(ctx);                                                          \
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || slot < 0 || slot >= MAX_SLOTS)                  \
+        return RAD_E_INVAL;                                                                        \
+    if (!ReadoutHead::present(meta)) {                                                             \
+        std::fprintf(stderr, "radiance: " LABEL " serves a container converted with --arch "       \
+                             "readout --set decision.type=readout; this one declares no "          \
+                             "decision readout\n");                                                \
+        return RAD_E_INVAL;                                                                        \
+    }                                                                                              \
+    ReadoutMidloop& loop = g_loop[slot];                                                           \
+    loop = ReadoutMidloop{};                                                                       \
+    RAD_ARCH_TRY(loop.parse(meta, meta->n_layers));                                                \
+    trunk::TrunkOptions opt;                                                                       \
+    opt.whole_prompts = true;                                                                      \
+    opt.lm_head = false;                                                                           \
+    opt.vision_gated = true;                                                                       \
+    opt.n_whole_x = loop.whole_x(opt.whole_x, (int)(sizeof opt.whole_x / sizeof opt.whole_x[0]));  \
+    if (opt.n_whole_x < 0) return RAD_E_INVAL;                                                     \
+    RAD_ARCH_TRY(trunk::declare_trunk(b, meta, ctx, opt));                                         \
+    trunk::Model& m = trunk::g_model[slot];                                                        \
+    ReadoutHead& h = g_head[slot];                                                                 \
+    h = ReadoutHead{};                                                                             \
+    RAD_ARCH_TRY(h.declare(b, meta, m.nm, m.g, m.w_out_norm, 1.0));                                \
+    RAD_ARCH_TRY(loop.declare(b, m.nm, m.g, m.b_x));                                               \
+    RAD_ARCH_TRY(h.declare_ops(b, m.nm, m.g, m.b_x));                                              \
+    if (loop.on())                                                                                 \
+        rad_note(b, "recurrent depth: %d block(s) from layer %d, %d passes each", loop.n_blocks,   \
+                 loop.first[0], loop.passes);                                                      \
+    return RAD_OK;                                                                                 \
+}                                                                                                  \
+static void step(RadCtx* c, const RadBatch* batch) {                                               \
+    trunk::Model& m = trunk::g_model[rad_slot(c)];                                                 \
+    if (batch->enc) { m.vit.step(c, batch); return; }                                              \
+    if (!readout_step_ok(c, batch, m.g)) return;                                                   \
+    const int64_t T = batch->n_tok;                                                                \
+    RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T)); \
+    m.mrows.step(c, batch, m.b_x, T);                                                              \
+    if (m.op_embed_ar && !ar_wire_is_exact(m.g, T))                                                \
+        RAD_ISSUE_N(c, m.op_embed_ar, T * m.g.n_embd, brows(m.b_x, T), RAD_NONE);                  \
+    if (m.op_rope_cs && T <= qk_fuse_rows(m.g) && !rope_mixed(batch))                              \
+        RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));                  \
+    g_loop[rad_slot(c)].run(c, (int64_t)m.layers.size(), T, m.b_x, [&](int64_t li) {               \
+        const trunk::Layer& l = m.layers[(size_t)li];                                              \
+        if (l.full) l.attn.step(c, batch);                                                         \
+        else        l.gdn.step(c, batch);                                                          \
+        l.mlp.step(c, batch);                                                                      \
+        l.proj.step(c, batch, 0, T);                                                               \
+    });                                                                                            \
+    g_head[rad_slot(c)].step(c, batch, m.b_x);                                                     \
+}                                                                                                  \
+}  /* namespace NS */

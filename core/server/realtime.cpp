@@ -37,6 +37,7 @@
  * and its events go out in the order they happen.
  */
 #include "server.h"
+#include "ws_pump.h"
 #include "server_priv.h"
 #include "oai.h"
 
@@ -73,7 +74,7 @@ constexpr double kSettleAfterSeconds = 1.0;
 /* The most one pass may decode. Thirty seconds of the fastest speech is a few hundred tokens. */
 constexpr int32_t kMaxTokensPerPass = 512;
 /* The client messages a session may have queued and not yet taken in. */
-constexpr size_t kMaxQueuedBytes = 16u << 20;
+/* Frame queue caps are shared in ws_pump.h (kWsMaxQueuedMessages, kWsMaxQueuedBytes). */
 /* Committed turns not yet transcribed: past either bound the session has fallen behind its
  * audio for good, and is closed with an error rather than left to grow. */
 constexpr double kMaxBehindSeconds = 120.0;
@@ -239,44 +240,13 @@ void Server::handle_realtime(const HttpRequest& req, WsConn& ws) {
     if (admit(1, req.peer))
         return refuse("server_error", "rate_limit_exceeded",
                       "the admission queue is full; try again later", 1013);
-    struct Place {
-        Server& srv;
-        ~Place() { srv.release(1); }
-    } place{ *this };
-
     RealtimeSession s;
     s.id = random_id("sess_");
     s.peer = req.peer;
     s.model = opt_.model_id;
     s.model_rate = deps_.mm->audio_rate();
-    std::thread worker([this, &s, &ws] { realtime_run(s, ws); });
-    /* The session's thread ends once the peer is gone, however this one leaves. */
-    struct Join {
-        RealtimeSession& s;
-        std::thread& t;
-        ~Join() {
-            {
-                std::lock_guard<std::mutex> lk(s.m);
-                s.peer_gone = true;
-            }
-            s.cv.notify_one();
-            if (t.joinable()) t.join();
-        }
-    } join{ s, worker };
-
-    std::string msg;
-    bool binary = false;
-    while (ws.read(&msg, &binary)) {
-        std::lock_guard<std::mutex> lk(s.m);
-        if (s.inbox_bytes + msg.size() > kMaxQueuedBytes) {
-            s.overflow = true;
-            s.cv.notify_one();
-            break;
-        }
-        s.inbox_bytes += msg.size();
-        s.inbox.emplace_back(std::move(msg), binary);
-        s.cv.notify_one();
-    }
+    ws_pump_session(s, ws, [this] { release(1); },
+                    [this](RealtimeSession& sess, WsConn& conn) { realtime_run(sess, conn); });
 }
 
 /* ------------------------------------------------------------------ the session's thread */
@@ -540,11 +510,16 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
                         return bad("session.audio.input.format.type",
                                    "the audio is \"audio/pcm\": 16-bit little-endian mono");
                     if (fo.contains("rate")) {
-                        if (!fo["rate"].is_number_integer() ||
-                            !mm::Resampler::takes(fo["rate"].get<int32_t>()))
+                        const ojson& rv = fo["rate"];
+                        const bool in_i32 = rv.is_number_integer() &&
+                                            (rv.is_number_unsigned()
+                                                 ? rv.get<uint64_t>() <= (uint64_t)INT32_MAX
+                                                 : (rv.get<int64_t>() >= 0 &&
+                                                    rv.get<int64_t>() <= INT32_MAX));
+                        if (!in_i32 || !mm::Resampler::takes((int32_t)rv.get<int64_t>()))
                             return bad("session.audio.input.format.rate",
                                        "the rate is one of " + mm::Resampler::rates() + " Hz");
-                        rate = fo["rate"].get<int32_t>();
+                        rate = (int32_t)rv.get<int64_t>();
                     }
                 }
                 if (in.contains("transcription") && in["transcription"].is_object())
@@ -619,11 +594,17 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
                     if (!(threshold >= 0.0 && threshold <= 1.0))
                         return bad("turn_detection.threshold", "threshold is between 0 and 1");
                 }
+                auto clamp_ms = [](const ojson& j, int lo, int hi) -> int {
+                    if (j.is_number_unsigned())
+                        return j.get<uint64_t>() >= (uint64_t)hi ? hi : std::max(lo, (int)j.get<uint64_t>());
+                    const int64_t v = j.get<int64_t>();
+                    return (int)std::clamp<int64_t>(v, lo, hi);
+                };
                 if (t.contains("prefix_padding_ms") && t["prefix_padding_ms"].is_number_integer())
-                    prefix = std::clamp(t["prefix_padding_ms"].get<int>(), 0, 2000);
+                    prefix = clamp_ms(t["prefix_padding_ms"], 0, 2000);
                 if (t.contains("silence_duration_ms") &&
                     t["silence_duration_ms"].is_number_integer())
-                    silence = std::clamp(t["silence_duration_ms"].get<int>(), 100, 5000);
+                    silence = clamp_ms(t["silence_duration_ms"], 100, 5000);
             } else {
                 return bad("turn_detection", "turn detection is an object or null");
             }
@@ -843,8 +824,10 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
         t->n_gen += g.sink->n_produced();
         std::vector<int32_t> ids = t->settled;
         ids.insert(ids.end(), g.tokens.begin(), g.tokens.end());
-        /* The end of the turn, which the decoder renders as nothing, is no part of the reply. */
-        while (!ids.empty() && deps_.tok->reply_bytes(ids.back()).empty()) ids.pop_back();
+        /* The end of the turn, which the decoder renders as nothing, is no part of the reply.
+         * Never pop past t->settled.size(), or the settled prefix shrinks below its own length. */
+        while (ids.size() > t->settled.size() && deps_.tok->reply_bytes(ids.back()).empty())
+            ids.pop_back();
         record(s.pass.r, s.pass.gens, fin, /*quiet=*/true);
         retire(s.pass.gens);
         s.pass.running = false;
@@ -882,10 +865,10 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
          * bound, which is a model looping. */
         if ((double)s.pass.heard >= kSettleAfterSeconds * s.model_rate && fin != Finish::Length &&
             (max_clip <= 0 || (int64_t)s.pass.heard <= max_clip - cut_zone) &&
-            ids.size() > (size_t)s.unsettled)
+            ids.size() > (size_t)s.unsettled &&
+            ids.size() - (size_t)s.unsettled > t->settled.size())
             t->settled.assign(ids.begin(),
-                              ids.begin() + (std::ptrdiff_t)std::max(t->settled.size(),
-                                                                     ids.size() - s.unsettled));
+                              ids.begin() + (std::ptrdiff_t)(ids.size() - (size_t)s.unsettled));
         const std::string settled_text = detok(t->settled, /*flush=*/false);
         const size_t a = speech_transcript_start(f, settled_text, forced, /*closed=*/false);
         const std::string settled = a == std::string::npos ? std::string()
@@ -934,7 +917,7 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
              * dropped with the session. */
             error("invalid_request_error", "buffer_overflow",
                   fmt("the session fell more than %zu MiB of messages behind",
-                      kMaxQueuedBytes >> 20), "", nullptr);
+                      kWsMaxQueuedBytes >> 20), "", nullptr);
             ws.close(1008, "buffer overflow");
             return true;
         }

@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_bf16_nt_m64.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_bf16_nt_m64.hip - halo_gemm_bf16_nt_m64: skinny bf16 GEMM at any M, gfx1151.
 //
 // C[M,N] = A[M,K] @ W[N,K]^T, bf16 in and out, fp32 accumulate.
@@ -200,11 +198,11 @@ void halo_gemm_bf16_nt_m64(long a, long w, long c, int M, int K, int N, int WV, 
 /* `chain`: the chained form (halo_rad_gemm_bf16_m64 passes the row's parameter; M <= 64 always). */
 static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
                                  int MB, long stream, bool chain) {
-  if (M < 1 || M > HALO_GEMM64_MAX_M) throw std::runtime_error("r4d gemm_bf16_nt_m64: M out of range");
-  if (K % (SK * 16)) throw std::runtime_error("r4d gemm_bf16_nt_m64: K must be divisible by SK*16");
-  if (WV * SK * WAVE32 > 1024) throw std::runtime_error("r4d gemm_bf16_nt_m64: threads/block > 1024");
+  if (M < 1 || M > HALO_GEMM64_MAX_M) throw std::runtime_error("halo gemm_bf16_nt_m64: M out of range");
+  if (K % (SK * 16)) throw std::runtime_error("halo gemm_bf16_nt_m64: K must be divisible by SK*16");
+  if (WV * SK * WAVE32 > 1024) throw std::runtime_error("halo gemm_bf16_nt_m64: threads/block > 1024");
   const int ntiles = (N + 15) / 16, mtiles = (M + 15) / 16;
-  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_bf16_nt_m64: MB must be 1..4");
+  if (MB < 1 || MB > 4) throw std::runtime_error("halo gemm_bf16_nt_m64: MB must be 1..4");
   dim3 grid((ntiles + WV - 1) / WV, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
   size_t smem = (size_t)WV * SK * 256 * sizeof(float);
   auto Ap = (const unsigned short*)a; auto Wp = (const unsigned short*)w;
@@ -218,7 +216,7 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
     case 2: LAUNCH(2); break;
     case 3: LAUNCH(3); break;
     case 4: LAUNCH(4); break;
-    default: throw std::runtime_error("r4d gemm_bf16_nt_m64: MB unsupported");
+    default: throw std::runtime_error("halo gemm_bf16_nt_m64: MB unsupported");
   }
 #undef LAUNCH
 }
@@ -247,6 +245,6 @@ extern "C" int halo_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
         gemm_bf16_m64_launch(halo_addr(g.a), halo_addr(g.b), halo_addr(g.y),
                              (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb,
                              (long)(uintptr_t)s, halo_geti_or(a, "chain", 0) != 0));
-    return RAD_OK;
+    return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }
 

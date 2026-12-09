@@ -24,7 +24,7 @@ namespace diag {
 namespace {
 
 constexpr int64_t kGiB = (int64_t)1 << 30;
-constexpr int64_t kMiB = (int64_t)1 << 20;
+/* kMiB is shared in core/rad_internal.h. */
 
 void add(std::vector<Finding>* out, Finding::Level lv, const char* id, std::string what,
          std::string why, std::string fix) {

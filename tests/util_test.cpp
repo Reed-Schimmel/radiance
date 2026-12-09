@@ -625,4 +625,31 @@ TEST(read_text_file_enforces_cap_and_log_sanitize_strips_control_bytes) {
     CHECK_EQ(log_sanitize(raw), std::string("ok\tcaf\xc3\xa9?????"));
 }
 
+/* Regression for 25d8dac6: write_file_atomic must write atomically on success, preserve a real
+ * non-zero errno on failure, and leak zero file descriptors. */
+TEST(write_file_atomic_preserves_errno_and_leaks_zero_fds_on_failure) {
+    auto count_open_fds = []() -> int {
+        int n = 0;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+            (void)e;
+            ++n;
+        }
+        return n;
+    };
+
+    const int fds_before = count_open_fds();
+    const std::string good = radtest::tmp_path("atomic_ok.txt");
+    const std::string payload = "radiance-atomic-payload";
+    CHECK_EQ(write_file_atomic(good, payload.data(), payload.size(), 0644), RAD_OK);
+    CHECK_EQ(read_file(good), payload);
+
+    /* Failure path: missing parent directory -> must fail, keep errno == ENOENT, leak 0 fds. */
+    errno = 0;
+    const std::string bad = radtest::tmp_path("no_such_subdir_xyz/atomic_fail.txt");
+    CHECK_EQ(write_file_atomic(bad, payload.data(), payload.size(), 0644), RAD_E_IO);
+    CHECK_EQ(errno, ENOENT);
+    CHECK_EQ(count_open_fds(), fds_before);
+}
+
 RAD_TEST_MAIN()

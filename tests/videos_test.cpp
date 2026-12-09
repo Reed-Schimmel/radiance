@@ -219,6 +219,8 @@ TEST(a_video_request_that_cannot_be_served_names_its_field) {
         { Videos::body({ { "seconds", "-1" } }), "seconds" },
         { Videos::body({ { "num_inference_steps", 1 } }), "num_inference_steps" },
         { Videos::body({ { "num_inference_steps", 66 } }), "num_inference_steps" },
+        { Videos::body({ { "priority", 1.5 } }), "priority" },
+        { Videos::body({ { "priority", 2147483648LL } }), "priority" },
         { Videos::body({ { "input_reference", "file-1" } }), "input_reference" },
         /* The output is always an MP4: `format` is not a field, so it is refused as an unknown one. */
         { Videos::body({ { "format", "avi" } }), "format" },
@@ -242,11 +244,11 @@ TEST(a_video_request_that_cannot_be_served_names_its_field) {
 
 /* The request the generator gets: the prompt in the template (the template's text read with
  * special tokens, the prompt without), the size, the length in whole chunks rounded up from the
- * seconds asked, the steps and the seed. */
+ * seconds asked, the steps, the seed and the priority. */
 TEST(the_generator_gets_the_size_the_chunks_and_the_steps) {
     Videos v;
     HttpResponse r = v.create(Videos::body({ { "seconds", "8" }, { "num_inference_steps", 20 },
-                                             { "seed", 11 } }));
+                                             { "seed", 11 }, { "priority", -1 } }));
     REQUIRE_EQ(r.status, 200);
     const gen::VideoRequest& q = v.gen.last();
     std::string prompt;
@@ -257,6 +259,7 @@ TEST(the_generator_gets_the_size_the_chunks_and_the_steps) {
     CHECK_EQ(q.chunks, 11);                /* 8 s is 192 frames, 17 * 11 + 5 */
     CHECK_EQ(q.steps, 20);
     CHECK_EQ(q.seed, (uint64_t)11);
+    CHECK_EQ(q.priority, -1);
     json o = json::parse(r.body, nullptr, false);
     CHECK_EQ(str_at(o, "object"), std::string("video"));
     CHECK_EQ(str_at(o, "seconds"), std::string("8.00"));

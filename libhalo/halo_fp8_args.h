@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_fp8_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* halo_fp8_args.h -- operand list of the block-scaled fp8 GEMM family.
  *
  * Every kernel that reads `<linear>.weight` as the checkpoint stores it (F8_E4M3 [N][K] with a

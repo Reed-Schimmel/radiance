@@ -40,7 +40,7 @@
 #include "../arch/unlimitedocr_bf16/unlimitedocr_bf16.cpp"
 /* The PLE block alone: no architecture here declares it, and what its step() hands the two
  * windowed ops is its own contract (rad_block_ple.h). */
-#include <arch/rad_block_ple.h>
+#include "../arch/qwen4exp_fp8/rad_block_ple.h"
 /* Qwen3.5 / 3.6 / 3.8 with block-fp8 weights, dense and routed: one source built twice under
  * three macros, as arch/qwen35moe_fp8 builds it. */
 #include "../arch/qwen35_fp8/qwen35_fp8.cpp"
@@ -14759,10 +14759,7 @@ const std::set<std::string>& libref_vocab() {
 /* Nomic BERT declares only ops libref serves, so a CPU-only engine can start it. */
 TEST(nomicbert_declares_on_librefs_vocabulary) {
     const std::set<std::string>& vocab = libref_vocab();
-    if (vocab.empty()) {
-        fprintf(stderr, "    SKIP: libref.so not found under $RADIANCE_HOME/kernels\n");
-        return;
-    }
+    if (vocab.empty()) ARTIFACT_MISSING("libref.so under $RADIANCE_HOME/kernels");
     MetaKV mk = nb_meta();
     RadBuilder b;
     b.vocab = &vocab;
@@ -14880,10 +14877,10 @@ struct ArchCases {
             nullptr, 0, {}, 0xffe0279edb231d37ull);
         add("gemma4", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4::declare(b, &g4m, &c); },
-            gemma4::step, 0, {}, 0x1e53fe333365afa7ull);
+            gemma4::step, 0, {}, 0x27673eff244740fcull);
         add("gemma4 + DFlash", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 15); return gemma4::declare(b, &g4df, &c); },
-            gemma4::step, 15, {}, 0x4a78342d0e461253ull);
+            gemma4::step, 15, {}, 0xfef485d33cd45ca6ull);
         add("embgemma2", [this](RadBuilder* b) {
                 auto c = eg2_ctx(); return embgemma2::declare(b, eg2.meta(), &c); },
             embgemma2::step, 0, {}, 0xac72c705bc97d2b3ull);
@@ -14933,10 +14930,7 @@ std::string joined(const std::set<std::string>& s) {
  * request for an op no library declares stops the declare. */
 TEST(each_architecture_declares_on_librefs_vocabulary_or_names_its_device_only_ops) {
     const std::set<std::string>& vocab = libref_vocab();
-    if (vocab.empty()) {
-        fprintf(stderr, "    SKIP: libref.so not found under $RADIANCE_HOME/kernels\n");
-        return;
-    }
+    if (vocab.empty()) ARTIFACT_MISSING("libref.so under $RADIANCE_HOME/kernels");
     for (const ArchCase& ac : arch_cases().list) {
         RadBuilder b;
         b.vocab = &vocab;

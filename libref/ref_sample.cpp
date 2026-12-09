@@ -93,11 +93,17 @@ static inline float cand_max(const RadTensor* ci, const RadTensor* cv, int64_t i
     return mx;
 }
 
+static inline float cand_exp(float v, float mx) {
+    if (std::isnan(v) || !(v > -INFINITY)) return 0.0f;
+    if (std::isinf(mx)) return v == mx ? 1.0f : 0.0f;
+    return ref_exp(v - mx);
+}
+
 static inline float cand_softmax_inv(const RadTensor* ci, const RadTensor* cv, int64_t ib,
                                      int64_t is, int64_t vb, int64_t vs, int64_t n_cand, float mx) {
     float sum = 0.0f;
     for (int64_t i = 0; i < n_cand; ++i)
-        if (ld_int(ci->dtype, ci->data, ib + i * is) >= 0) sum += ref_exp(ldt(cv, vb + i * vs) - mx);
+        if (ld_int(ci->dtype, ci->data, ib + i * is) >= 0) sum += cand_exp(ldt(cv, vb + i * vs), mx);
     return sum > 0.0f ? 1.0f / sum : 0.0f;
 }
 
@@ -472,7 +478,7 @@ static int narrow(const RadArgs* a, Narrow which) {
                 if (!live(i)) continue;
                 const float v = ldt(cv, vb + i * vs);
                 if (v == mx) continue;                       /* the max always survives */
-                if (ref_exp(v - mx) < p) drop(i);
+                if (cand_exp(v, mx) < p) drop(i);
             }
             continue;
         }
@@ -490,7 +496,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i)) continue;
                 if (done) { drop(i); continue; }
-                cum += ref_exp(ldt(cv, vb + i * vs) - mx) * inv;
+                cum += cand_exp(ldt(cv, vb + i * vs), mx) * inv;
                 if (cum >= p) done = true;
             }
             continue;
@@ -509,7 +515,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             float H = 0.0f;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i)) continue;
-                q[(size_t)i] = ref_exp(ldt(cv, vb + i * vs) - mx) * inv;
+                q[(size_t)i] = cand_exp(ldt(cv, vb + i * vs), mx) * inv;
                 if (q[(size_t)i] > 0.0f) H -= q[(size_t)i] * ref_log(q[(size_t)i]);
             }
             for (int64_t i = 0; i < n_cand; ++i)
@@ -543,7 +549,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             int64_t last_above = -1, n_above = 0;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i)) continue;
-                if (ref_exp(ldt(cv, vb + i * vs) - mx) * inv >= sp.xtc_threshold) {
+                if (cand_exp(ldt(cv, vb + i * vs), mx) * inv >= sp.xtc_threshold) {
                     last_above = i;
                     ++n_above;
                 }
@@ -552,7 +558,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             if (n_above < 2) continue;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i) || i == last_above) continue;
-                if (ref_exp(ldt(cv, vb + i * vs) - mx) * inv >= sp.xtc_threshold) drop(i);
+                if (cand_exp(ldt(cv, vb + i * vs), mx) * inv >= sp.xtc_threshold) drop(i);
             }
         }
     }
@@ -630,8 +636,10 @@ int ref_sample_pick(const RadArgs* a, RadStream) {
             const int64_t id = ld_int(ci->dtype, ci->data, ib + i * is);
             if (id < 0) continue;
             const float v = ldt(cv, vb + i * vs);
-            if (v > -INFINITY) last = id;
-            cum += ref_exp(v - mx) * inv;
+            const float e = cand_exp(v, mx);
+            if (!(e >= 0.0f)) continue;
+            if (v > -INFINITY && (!std::isinf(mx) || e > 0.0f)) last = id;
+            cum += e * inv;
             if (u < cum) { chosen = id; break; }
         }
         st_int(tok->dtype, tok->data, offlin(tok, m), chosen >= 0 ? chosen : last);
@@ -655,6 +663,7 @@ int ref_sample_argmax(const RadArgs* a, RadStream) {
         int64_t bi = -1;
         for (int64_t i = 0; i < n_vocab; ++i) {
             const float v = ldt(lg, lb + i * ls);
+            if (std::isnan(v)) continue;
             if (bi < 0 || v > best) { best = v; bi = i; }
         }
         st_int(tok->dtype, tok->data, offlin(tok, m), bi);

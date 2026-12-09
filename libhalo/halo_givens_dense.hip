@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_givens_dense.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_givens_dense.hip -- ParoQuant's rotation as a dense per-group matrix on the matrix
 // cores: out[m][j] = sum_i T[j][i] * (x[m][i] / D[i]) per 128-column group, then the
 // sequential producer's quantiser (int8 at amax / 127, E4M3 at amax / 448).

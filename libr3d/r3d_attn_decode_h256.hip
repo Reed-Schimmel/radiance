@@ -894,6 +894,7 @@ void splitkv_combine_vec_body(const HaloArgs& a, int splits, int tile, const Hal
     const int job  = blockIdx.x * JPB + (int)(threadIdx.x >> 5);
     if (job >= r3dh_q_total(a) * a.q_heads) return;
     const int tok = job / a.q_heads;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r3dh_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
     uint16_t* outp = (uint16_t*)a.out + (size_t)job * HEAD_DIM + lane * DPL;
@@ -1090,6 +1091,7 @@ void splitkv_combine_body(const HaloArgs& a, int splits, int tile, const HaloGat
     __shared__ float red[HEAD_DIM];
     const int job = blockIdx.x, d = threadIdx.x;
     const int tok = job / a.q_heads;
+    if (a.cu_q && (tok < a.cu_q[0] || tok >= a.cu_q[a.num_seqs])) return;
     const int seq = r3dh_q_seq(a.cu_q, a.num_seqs, a.q_len, tok);
     const int ctx = a.seqused_k[seq];
 

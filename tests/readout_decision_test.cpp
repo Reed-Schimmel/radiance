@@ -5,7 +5,7 @@
  * binary on the host backend; once plain, once with GLiDE's recurrent depth (a `midloop` block of
  * two layers run twice). The answers are checked against tests/data/golden/readout_tiny.json,
  * GLiDE's own code (glide/model.py's network and readout, glide/recurrent.py, glide/prompt.py)
- * over transformers' forward pass in float32, made by tests/mkreadoutgolden.py from the
+ * over transformers' forward pass in float32, made by tests/gen/mkreadoutgolden.py from the
  * directories this test writes (RAD_E2E_KEEP=1 keeps them). The golden carries the weights'
  * hashes, so a golden for other weights is refused by name.
  *
@@ -77,7 +77,7 @@ void check_variant(const std::string& name, bool midloop) {
     const std::string ck = dir / ("readout-" + name);
     REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
     REQUIRE(write_tiny_readout(ck, 11, midloop));
-    if (keep) fprintf(stderr, "    the tiny %s readout is kept at %s (tests/mkreadoutgolden.py)\n",
+    if (keep) fprintf(stderr, "    the tiny %s readout is kept at %s (tests/gen/mkreadoutgolden.py)\n",
                       name.c_str(), ck.c_str());
 
     const std::string rad = dir / ("readout-" + name + ".rad");
@@ -93,14 +93,14 @@ void check_variant(const std::string& name, bool midloop) {
     std::ifstream gf(RAD_READOUT_GOLDEN);
     if (!gf.is_open())
         fprintf(stderr, "    no golden at %s: run this test with RAD_E2E_KEEP=1, then "
-                        "tests/mkreadoutgolden.py on the kept directories\n", RAD_READOUT_GOLDEN);
+                        "tests/gen/mkreadoutgolden.py on the kept directories\n", RAD_READOUT_GOLDEN);
     REQUIRE(gf.is_open());
     const json gold = json::parse(gf).at(name);
     const std::string wf = hex16(fnv1a(ck + "/model.safetensors"));
     const std::string rf = hex16(fnv1a(ck + "/readout.safetensors"));
     if (gold["weights_fnv"] != wf || gold["readout_fnv"] != rf)
         fprintf(stderr, "    the golden was made from other weights (%s / %s here): regenerate "
-                        "it with tests/mkreadoutgolden.py\n", wf.c_str(), rf.c_str());
+                        "it with tests/gen/mkreadoutgolden.py\n", wf.c_str(), rf.c_str());
     REQUIRE(gold["weights_fnv"] == wf && gold["readout_fnv"] == rf);
 
     Server s;

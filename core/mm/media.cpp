@@ -153,8 +153,9 @@ int64_t mem_seek(void* opaque, int64_t off, int whence) {
         case SEEK_END: base = (int64_t)m->n; break;
         default: return AVERROR(EINVAL);
     }
-    const int64_t to = base + off;
-    if (to < 0 || to > (int64_t)m->n) return AVERROR(EINVAL);
+    int64_t to = 0;
+    if (__builtin_add_overflow(base, off, &to) || to < 0 || to > (int64_t)m->n)
+        return AVERROR(EINVAL);
     m->at = (size_t)to;
     return to;
 }
@@ -212,7 +213,21 @@ struct Input {
         }
         still = want_decoder && still_size(fmt->iformat, data, n, &still_w, &still_h);
         if (!still) {
-            e = avformat_find_stream_info(fmt, nullptr);
+            /* Bound the internal decoder avformat_find_stream_info opens so decompression bombs
+             * in non-PNG/JPEG formats (APNG, GIF, WebP, TIFF, MP4, WebM) cannot allocate GiBs
+             * before max_pixels is enforced, and keep probing single-threaded (avoiding
+             * FF_THREAD_FRAME teardown races on short or fuzzed streams). */
+            std::vector<AVDictionary*> sopts;
+            if (fmt->nb_streams > 0) {
+                sopts.assign(fmt->nb_streams, nullptr);
+                const std::string mp = max_pixels > 0 ? std::to_string(max_pixels) : std::string();
+                for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                    if (!mp.empty()) av_dict_set(&sopts[i], "max_pixels", mp.c_str(), 0);
+                    av_dict_set(&sopts[i], "threads", "1", 0);
+                }
+            }
+            e = avformat_find_stream_info(fmt, sopts.empty() ? nullptr : sopts.data());
+            for (AVDictionary* d : sopts) av_dict_free(&d);
             if (e < 0) { *why = "could not read the stream headers (" + averr(e) + ")"; return RAD_E_INVAL; }
         }
         const AVCodec* codec = nullptr;
@@ -223,10 +238,14 @@ struct Input {
         if (!dec) { *why = "out of memory"; return RAD_E_NOMEM; }
         e = avcodec_parameters_to_context(dec, fmt->streams[stream]->codecpar);
         if (e < 0) { *why = "decoder setup failed (" + averr(e) + ")"; return RAD_E_INVAL; }
-        /* Decodes run on server workers, one per request in flight; a few threads each avoids
-         * oversubscribing the machine. One picture gains nothing from frame threads, whose start
-         * and exit are all they would add. */
-        dec->thread_count = still ? 1 : 4;
+        /* Decodes run on server workers, one per request in flight. Never enable FF_THREAD_FRAME
+         * here: frame-level worker teardown in avcodec_free_context (ff_frame_thread_free) can
+         * deadlock on early-stopped or short H.264 streams under concurrent load, pinning an HTTP
+         * worker and model lease indefinitely. Slice threading avoids the frame-thread pool while
+         * still accelerating large multi-slice video frames. */
+        dec->thread_type = FF_THREAD_SLICE;
+        const int64_t fpix = (int64_t)dec->width * dec->height;
+        dec->thread_count = (still || fpix < 512LL * 512LL) ? 1 : 4;
         if (max_pixels > 0) dec->max_pixels = max_pixels;
         e = avcodec_open2(dec, codec, nullptr);
         if (e < 0) { *why = std::string("no decoder for ") + codec->name + " (" + averr(e) + ")"; return RAD_E_UNSUPPORTED; }
@@ -318,19 +337,28 @@ int decode_frames(Input& in, Keep&& keep, std::string* why) {
     int64_t idx = 0;
     int st = RAD_OK;
     bool done = false, flushing = false;
+    bool pending_pkt = false;
     while (!done && st >= 0) {
         if (!flushing) {
-            const int r = av_read_frame(in.fmt, pkt);
-            if (r == AVERROR_EOF) {
-                flushing = true;
-                avcodec_send_packet(in.dec, nullptr);
-            } else if (r < 0) {
+            int r = 0;
+            if (!pending_pkt) r = av_read_frame(in.fmt, pkt);
+            if (!pending_pkt && r == AVERROR_EOF) {
+                const int s = avcodec_send_packet(in.dec, nullptr);
+                if (s != AVERROR(EAGAIN)) {
+                    flushing = true;
+                    if (s < 0 && s != AVERROR_EOF) {
+                        *why = "decoding failed (" + averr(s) + ")";
+                        st = RAD_E_INVAL;
+                        break;
+                    }
+                }
+            } else if (!pending_pkt && r < 0) {
                 *why = "demuxing failed (" + averr(r) + ")";
                 st = RAD_E_INVAL;
                 break;
             } else {
-                if (pkt->stream_index != in.stream) { av_packet_unref(pkt); continue; }
-                if (pkt->size == 0) {
+                if (!pending_pkt && pkt->stream_index != in.stream) { av_packet_unref(pkt); continue; }
+                if (!pending_pkt && pkt->size == 0) {
                     av_packet_unref(pkt);
                     if (!last->buf[0]) continue;
                     const int k = keep(idx++, last);
@@ -339,17 +367,26 @@ int decode_frames(Input& in, Keep&& keep, std::string* why) {
                     continue;
                 }
                 const int s = avcodec_send_packet(in.dec, pkt);
-                av_packet_unref(pkt);
-                if (s < 0 && s != AVERROR(EAGAIN)) {
-                    *why = "decoding failed (" + averr(s) + ")";
-                    st = RAD_E_INVAL;
-                    break;
+                if (s == AVERROR(EAGAIN)) {
+                    /* Decoder output buffer is full: drain frames below and retry this packet. */
+                    pending_pkt = true;
+                } else {
+                    pending_pkt = false;
+                    av_packet_unref(pkt);
+                    if (s < 0) {
+                        *why = "decoding failed (" + averr(s) + ")";
+                        st = RAD_E_INVAL;
+                        break;
+                    }
                 }
             }
         }
         for (;;) {
             const int r = avcodec_receive_frame(in.dec, frm);
-            if (r == AVERROR(EAGAIN)) break;
+            if (r == AVERROR(EAGAIN)) {
+                if (flushing) done = true;
+                break;
+            }
             if (r == AVERROR_EOF) { done = true; break; }
             if (r < 0) {
                 *why = "decoding failed (" + averr(r) + ")";
@@ -369,6 +406,8 @@ int decode_frames(Input& in, Keep&& keep, std::string* why) {
     return st;
 }
 
+constexpr int kMaxSourceSide = 32768;
+
 template <class Out, class ConvertFn>
 int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* out,
                       std::string* why, ConvertFn&& convert) {
@@ -380,6 +419,11 @@ int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* ou
     const AVCodecParameters* cp = in.fmt->streams[in.stream]->codecpar;
     const int hw = in.still ? in.still_w : cp->width, hh = in.still ? in.still_h : cp->height;
     if (hw <= 0 || hh <= 0) { *why = "the image has no size"; return RAD_E_INVAL; }
+    if (hw > kMaxSourceSide || hh > kMaxSourceSide) {
+        *why = "the image is " + std::to_string(hw) + "x" + std::to_string(hh) +
+               ", over the server's " + std::to_string(kMaxSourceSide) + "-pixel side limit";
+        return RAD_E_INVAL;
+    }
     if ((int64_t)hw * hh > max_pixels) {
         *why = "the image is " + std::to_string(hw) + "x" + std::to_string(hh) +
                ", over the server's " + std::to_string(max_pixels) + "-pixel limit for a source";
@@ -390,7 +434,8 @@ int decode_image_impl(const uint8_t* data, size_t n, int64_t max_pixels, Out* ou
     const int s = decode_frames(in, [&](int64_t, const AVFrame* f) -> int {
         /* Re-check the decoded frame against the cap: the bitstream, not the header, decides
          * what the converter allocates. */
-        if ((int64_t)f->width * f->height > max_pixels) {
+        if (f->width <= 0 || f->height <= 0 || f->width > kMaxSourceSide ||
+            f->height > kMaxSourceSide || (int64_t)f->width * f->height > max_pixels) {
             *why = "the decoded image is larger than the server's pixel limit";
             return RAD_E_INVAL;
         }
@@ -539,7 +584,7 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
     VideoInfo info;
     {
         Input probe;
-        RAD_TRY(probe.open(data, n, false, why));
+        RAD_TRY(probe.open(data, n, false, why, max_pixels));
         const AVStream* st = probe.fmt->streams[probe.stream];
         info.w = st->codecpar->width;
         info.h = st->codecpar->height;
@@ -560,6 +605,11 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
         }
     }
     if (info.w <= 0 || info.h <= 0) { *why = "the video has no size"; return RAD_E_INVAL; }
+    if (info.w > kMaxSourceSide || info.h > kMaxSourceSide) {
+        *why = "the video is " + std::to_string(info.w) + "x" + std::to_string(info.h) +
+               ", over the server's " + std::to_string(kMaxSourceSide) + "-pixel side limit";
+        return RAD_E_INVAL;
+    }
     if ((int64_t)info.w * info.h > max_pixels) {
         *why = "the video is " + std::to_string(info.w) + "x" + std::to_string(info.h) +
                ", over the server's " + std::to_string(max_pixels) + "-pixel limit for a frame";
@@ -570,6 +620,16 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
     out->info = info;
     out->index = sample(info, user);
     if (out->index.empty()) { *why = "no frames were sampled"; return RAD_E_INVAL; }
+    /* Bound cumulative decoded RGB24 memory across all sampled frames so a high-resolution video
+     * (or a short stream with a forged nb_frames header) cannot amplify into tens of GiB. */
+    constexpr int64_t kMaxVideoTotalBytes = 2LL << 30;
+    const int64_t est_frame_bytes = (int64_t)info.w * info.h * 3;
+    if (est_frame_bytes > 0 && (int64_t)out->index.size() > kMaxVideoTotalBytes / est_frame_bytes) {
+        *why = "the video's " + std::to_string(out->index.size()) + " sampled " +
+               std::to_string(info.w) + "x" + std::to_string(info.h) +
+               " frames exceed the server's 2 GiB decoded video memory limit";
+        return RAD_E_INVAL;
+    }
     out->frames.assign(out->index.size(), Frame{});
 
     Input in;
@@ -577,15 +637,22 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
     SwsContext* sws = nullptr;
     size_t next = 0;
     int64_t last_kept = -1;
+    int64_t total_rgb_bytes = 0;
     const int s = decode_frames(in, [&](int64_t i, const AVFrame* f) -> int {
-        if ((int64_t)f->width * f->height > max_pixels) {
+        if (f->width <= 0 || f->height <= 0 || f->width > kMaxSourceSide ||
+            f->height > kMaxSourceSide || (int64_t)f->width * f->height > max_pixels) {
             *why = "a frame is larger than the server's pixel limit";
             return RAD_E_INVAL;
         }
         /* A frame may be sampled twice when the stream is shorter than its header says; each
          * slot naming this index takes a copy. */
         bool converted = false;
+        const int64_t fbytes = (int64_t)f->width * f->height * 3;
         while (next < out->index.size() && out->index[next] == i) {
+            if (total_rgb_bytes + fbytes > kMaxVideoTotalBytes) {
+                *why = "decoded video frames exceed the server's 2 GiB memory limit";
+                return RAD_E_INVAL;
+            }
             if (!converted) {
                 const int c = to_rgb(f, &sws, &out->frames[next], why);
                 if (c < 0) return c;
@@ -593,6 +660,7 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
             } else {
                 out->frames[next] = out->frames[next - 1];
             }
+            total_rgb_bytes += fbytes;
             last_kept = (int64_t)next;
             ++next;
         }
@@ -603,7 +671,15 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
     if (last_kept < 0) { *why = "the video decoded to no frame"; return RAD_E_INVAL; }
     /* A stream shorter than its header leaves the last sampled indices unreached. They take the
      * last decoded frame, as a reader that clamps an index past the end would. */
-    for (size_t k = next; k < out->index.size(); ++k) out->frames[k] = out->frames[(size_t)last_kept];
+    const int64_t tail_fbytes = (int64_t)out->frames[(size_t)last_kept].rgb.size();
+    for (size_t k = next; k < out->index.size(); ++k) {
+        if (total_rgb_bytes + tail_fbytes > kMaxVideoTotalBytes) {
+            *why = "decoded video frames exceed the server's 2 GiB memory limit";
+            return RAD_E_INVAL;
+        }
+        out->frames[k] = out->frames[(size_t)last_kept];
+        total_rgb_bytes += tail_fbytes;
+    }
     return RAD_OK;
 }
 
@@ -654,7 +730,23 @@ struct AudioIn {
             *why = "not a recognised audio format (" + averr(e) + ")";
             return RAD_E_INVAL;
         }
-        e = avformat_find_stream_info(fmt, nullptr);
+        /* Discard non-audio tracks and keep stream probing single-threaded with a minimal pixel
+         * cap so a multimedia container (MP4/MKV/WebM) carrying a huge or fuzzed video track
+         * cannot trigger an OOM bomb or FF_THREAD_FRAME teardown deadlock on audio endpoints. */
+        std::vector<AVDictionary*> sopts;
+        if (fmt->nb_streams > 0) {
+            sopts.assign(fmt->nb_streams, nullptr);
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                if (!fmt->streams[i]->codecpar ||
+                    fmt->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+                    fmt->streams[i]->discard = AVDISCARD_ALL;
+                    av_dict_set(&sopts[i], "max_pixels", "1", 0);
+                }
+                av_dict_set(&sopts[i], "threads", "1", 0);
+            }
+        }
+        e = avformat_find_stream_info(fmt, sopts.empty() ? nullptr : sopts.data());
+        for (AVDictionary* d : sopts) av_dict_free(&d);
         if (e < 0) { *why = "could not read the stream headers (" + averr(e) + ")"; return RAD_E_INVAL; }
         const AVCodec* codec = nullptr;
         stream = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
@@ -682,7 +774,16 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
     RAD_TRY(in.open(data, n, why));
     AVCodecContext* dec = in.dec;
     const int channels = dec->ch_layout.nb_channels > 0 ? dec->ch_layout.nb_channels : 1;
-    if (dec->sample_rate <= 0) { *why = "the audio stream states no sample rate"; return RAD_E_INVAL; }
+    if (channels < 1 || channels > 64) {
+        *why = "the audio stream states an unsupported channel count (" +
+               std::to_string(channels) + ")";
+        return RAD_E_INVAL;
+    }
+    if (dec->sample_rate < 100 || dec->sample_rate > 384000) {
+        *why = "the audio stream states an unsupported sample rate (" +
+               std::to_string(dec->sample_rate) + " Hz)";
+        return RAD_E_INVAL;
+    }
     /* Kept channels are gathered interleaved and laid channel-major at the end. */
     const bool keep = out_channels > 1 && channels == out_channels;
     std::vector<float> il;
@@ -702,21 +803,33 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
     }
 
     std::vector<float> buf;
+    constexpr int kResampleChunk = 65536;
+    const int chunk_frames = std::max(1, kResampleChunk / channels);
     auto take = [&](const uint8_t** src, int n_in) -> int {
-        const int cap = swr_get_out_samples(in.swr, n_in);
-        if (cap <= 0) return 0;
-        buf.resize((size_t)cap * (size_t)channels);
-        uint8_t* dst = reinterpret_cast<uint8_t*>(buf.data());
-        const int got = swr_convert(in.swr, &dst, cap, src, n_in);
-        if (got < 0) { *why = "resampling failed (" + averr(got) + ")"; return RAD_E_INVAL; }
-        for (int i = 0; i < got && frames() < max_samples; ++i) {
-            if (keep) {
-                il.insert(il.end(), buf.begin() + (size_t)i * channels, buf.begin() + (size_t)(i + 1) * channels);
-                continue;
+        const uint8_t** cur_src = src;
+        int cur_in = n_in;
+        while (frames() < max_samples) {
+            const int64_t remain = max_samples - frames();
+            const int want = (int)std::min<int64_t>(remain, chunk_frames);
+            if (want <= 0) break;
+            buf.resize((size_t)want * (size_t)channels);
+            uint8_t* dst = reinterpret_cast<uint8_t*>(buf.data());
+            const int got = swr_convert(in.swr, &dst, want, cur_src, cur_in);
+            if (got < 0) { *why = "resampling failed (" + averr(got) + ")"; return RAD_E_INVAL; }
+            cur_src = nullptr;
+            cur_in = 0;
+            if (got == 0) break;
+            for (int i = 0; i < got && frames() < max_samples; ++i) {
+                if (keep) {
+                    il.insert(il.end(), buf.begin() + (size_t)i * channels,
+                              buf.begin() + (size_t)(i + 1) * channels);
+                    continue;
+                }
+                float s = 0.0f;
+                for (int c = 0; c < channels; ++c) s += buf[(size_t)i * channels + c];
+                out->push_back(channels == 1 ? s : s / (float)channels);
             }
-            float s = 0.0f;
-            for (int c = 0; c < channels; ++c) s += buf[(size_t)i * channels + c];
-            out->push_back(channels == 1 ? s : s / (float)channels);
+            if (got < want) break;
         }
         return 0;
     };
@@ -730,19 +843,43 @@ int decode_audio(const uint8_t* data, size_t n, int32_t rate, int64_t max_sample
         return RAD_E_NOMEM;
     }
     int st = RAD_OK;
-    bool done = false;
+    bool done = false, pending_pkt = false;
     while (!done && frames() < max_samples) {
-        e = av_read_frame(in.fmt, pkt);
-        if (e < 0) {
-            avcodec_send_packet(dec, nullptr);   /* drain */
-            done = true;
-        } else {
-            if (pkt->stream_index == in.stream) e = avcodec_send_packet(dec, pkt);
-            av_packet_unref(pkt);
-            if (e < 0 && e != AVERROR(EAGAIN)) { *why = "the audio would not decode (" + averr(e) + ")"; st = RAD_E_INVAL; break; }
+        if (!pending_pkt) {
+            e = av_read_frame(in.fmt, pkt);
+            if (e < 0) {
+                avcodec_send_packet(dec, nullptr);   /* drain */
+                done = true;
+            }
+        }
+        if (!done) {
+            if (pkt->stream_index != in.stream) {
+                av_packet_unref(pkt);
+                pending_pkt = false;
+                continue;
+            }
+            e = avcodec_send_packet(dec, pkt);
+            if (e == AVERROR(EAGAIN)) {
+                pending_pkt = true;
+            } else {
+                pending_pkt = false;
+                av_packet_unref(pkt);
+                if (e < 0) { *why = "the audio would not decode (" + averr(e) + ")"; st = RAD_E_INVAL; break; }
+            }
         }
         while ((e = avcodec_receive_frame(dec, f)) >= 0) {
-            if ((st = take(const_cast<const uint8_t**>(f->extended_data), f->nb_samples)) < 0) break;
+            const int f_ch = f->ch_layout.nb_channels > 0 ? f->ch_layout.nb_channels : 1;
+            if (f->format != dec->sample_fmt || f_ch != channels ||
+                (f->sample_rate > 0 && f->sample_rate != dec->sample_rate)) {
+                *why = "audio stream changed format, channels, or sample rate mid-stream";
+                st = RAD_E_INVAL;
+                av_frame_unref(f);
+                break;
+            }
+            if ((st = take(const_cast<const uint8_t**>(f->extended_data), f->nb_samples)) < 0) {
+                av_frame_unref(f);
+                break;
+            }
             av_frame_unref(f);
         }
         if (st < 0) break;

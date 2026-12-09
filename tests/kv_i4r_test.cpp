@@ -90,11 +90,6 @@ TEST(row_is_head_dim_plus_four_bytes_and_the_dtype_is_a_byte_row) {
     CHECK_EQ(rad_dtype_bytes(RAD_I4R, 260), (int64_t)260);
     CHECK(std::strcmp(rad_dtype_name(RAD_I4R), "i4r") == 0);
     CHECK_EQ(rad_dtype_parse("i4r"), (uint32_t)RAD_I4R);
-    /* Flash-Next at four ranks: 13 attention layers of one KV head at head_dim 256. A token costs
-     * 13 * 260 bytes against the int8 cache's 13 * 516, 1.98x; with the QSA indexer's bf16 keys
-     * (0.81 KiB a token, unchanged) the whole token is 7.36 -> 4.11 KiB, 1.79x. */
-    const double i8_tok = 13.0 * 516, i4r_tok = 13.0 * 260, idx = 0.8125 * 1024;
-    CHECK_NEAR((i8_tok + idx) / (i4r_tok + idx), 1.79, 0.01);
     CHECK(rad_kv_i4r_hd_ok(256) && rad_kv_i4r_hd_ok(64) && rad_kv_i4r_hd_ok(32));
     CHECK(!rad_kv_i4r_hd_ok(96) && !rad_kv_i4r_hd_ok(512) && !rad_kv_i4r_hd_ok(16));
 }
@@ -414,12 +409,6 @@ TEST(i6r_row_is_one_and_a_half_head_dims_plus_four_bytes) {
     CHECK_EQ(rad_kvr_scale_off(256, 6, 0), (int64_t)384);
     CHECK_EQ(rad_kvr_scale_off(256, 6, 1), (int64_t)386);
     CHECK_EQ(rad_kvr_scale_off(256, 4, 1), (int64_t)258);
-    /* Flash-Next at four ranks (13 attention layers of one KV head at 256, the indexer's bf16 keys
-     * 0.81 KiB a token): 7.36 KiB a token at i8, 5.74 at i6r, 4.11 at i4r: i6r holds 1.28x i8's
-     * tokens, i4r 1.79x. */
-    const double idx = 0.8125 * 1024, i8_tok = 13.0 * 516 + idx, i6r_tok = 13.0 * 388 + idx;
-    CHECK_NEAR(i8_tok / i6r_tok, 1.28, 0.01);
-    CHECK_NEAR(i6r_tok / 1024.0, 5.74, 0.01);
 }
 
 /* A 6-bit code is its nibble in the low plane and its top two bits in its chunk's high-pair word:

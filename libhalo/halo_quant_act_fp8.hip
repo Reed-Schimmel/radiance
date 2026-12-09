@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_quant_act_fp8.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Per-(row, 128-column) symmetric E4M3 quantisation of a bf16 activation, the input to the fp8a8
 // GEMMs. The checkpoint's activation_scheme is "dynamic" (no stored activation scale), and a GEMM
 // cannot compute one without a reduction across every M block.
@@ -68,7 +66,12 @@ __device__ __forceinline__ void quant_act_fp8_body(
     const size_t xrow = (size_t)row * x_ld;
     const size_t qrow = (size_t)row * q_ld;
 
+#ifdef HALO_QUANT_SINGLE_PASS
+    /* libr3d: one pass, the launcher gives grid.y the whole row; a DPP exchange in a loop body miscompiles on gfx1102 (r3dh_gated_quant.hip). */
+    if (const uint32_t kb = blockIdx.y * kWaves + wave; kb < nkb) {
+#else
     for (uint32_t kb = blockIdx.y * kWaves + wave; kb < nkb; kb += gridDim.y * kWaves) {
+#endif
         float v[SUB][4];
         float m = 0.0f;
 #pragma unroll
@@ -163,6 +166,9 @@ static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
     int chunks = (320 + M - 1) / M;
     if (chunks > max_chunks) chunks = max_chunks;
     if (chunks < 1) chunks = 1;
+#ifdef HALO_QUANT_SINGLE_PASS
+    chunks = max_chunks < 1 ? 1 : max_chunks;   /* libr3d: every group of a row has its own wave, so the kernel needs no loop */
+#endif
     const dim3 grid((uint32_t)M, (uint32_t)chunks);
 #define HALO_QA(ROT_, I8_, SUB_)                                                               \
     (ch ? HALO_EMIT(stream, (halo_r4dchain_quant_act_fp8<ROT_, I8_, SUB_>), grid,              \

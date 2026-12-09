@@ -552,13 +552,14 @@ struct value_object_t : public value_t {
         if (is_immutable()) {
             throw std::runtime_error("Attempting to modify immutable type");
         }
+        if (unordered_built_) {
+            insert(mk_val<value_string>(key), val);
+            return;
+        }
         for (auto & pair : val_obj) {
             const auto * ks = dynamic_cast<const value_string_t *>(pair.first.get());
             if (ks && ks->val_str.parts.size() == 1 && ks->val_str.parts[0].val == key) {
                 pair.second = val;
-                if (unordered_built_) {
-                    unordered[pair.first] = val;
-                }
                 return;
             }
         }

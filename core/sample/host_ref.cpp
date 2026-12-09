@@ -29,14 +29,18 @@ void CandidateSet::from_logits(const float* logits, int64_t n_vocab) {
     selected = -1;
 }
 
+static bool candidate_better(const Candidate& a, const Candidate& b) {
+    const bool na = std::isnan(a.logit), nb = std::isnan(b.logit);
+    if (na != nb) return !na;
+    if (!na && a.logit != b.logit) return a.logit > b.logit;
+    return a.id < b.id;
+}
+
 /* Upstream sorts on the logit alone, leaving ties in arbitrary order; on the device that order
  * depends on the block size. The id tie-break makes it a total order both sides share. */
 void CandidateSet::sort_desc() {
     if (sorted) return;
-    std::stable_sort(c.begin(), c.end(), [](const Candidate& a, const Candidate& b) {
-        if (a.logit != b.logit) return a.logit > b.logit;
-        return a.id < b.id;
-    });
+    std::stable_sort(c.begin(), c.end(), candidate_better);
     sorted = true;
 }
 
@@ -64,13 +68,24 @@ void host_softmax(CandidateSet& s, bool do_sort) {
     if (s.c.empty()) return;
     if (do_sort) s.sort_desc();
 
-    float max_l = s.c[0].logit;
-    if (!s.sorted)
-        for (size_t i = 1; i < s.c.size(); ++i) max_l = std::max(max_l, s.c[i].logit);
+    float max_l = -INFINITY;
+    if (s.sorted) {
+        if (!std::isnan(s.c[0].logit)) max_l = s.c[0].logit;
+    } else {
+        for (const auto& e : s.c)
+            if (!std::isnan(e.logit) && e.logit > max_l) max_l = e.logit;
+    }
+    if (!(max_l > -INFINITY)) {
+        for (auto& e : s.c) e.p = 0.0f;
+        return;
+    }
 
     double cum = 0.0;
+    const bool inf_max = std::isinf(max_l);
     for (auto& e : s.c) {
-        const float p = std::exp(e.logit - max_l);
+        const float p = std::isnan(e.logit) ? 0.0f
+                      : inf_max             ? (e.logit == max_l ? 1.0f : 0.0f)
+                                            : std::exp(e.logit - max_l);
         e.p = p;
         cum += p;
     }
@@ -82,10 +97,8 @@ void host_softmax(CandidateSet& s, bool do_sort) {
  * kernel breaks them. The set must not be empty. */
 static size_t best_index(const CandidateSet& s) {
     size_t best = 0;
-    for (size_t i = 1; i < s.c.size(); ++i) {
-        if (s.c[i].logit > s.c[best].logit) best = i;
-        else if (s.c[i].logit == s.c[best].logit && s.c[i].id < s.c[best].id) best = i;
-    }
+    for (size_t i = 1; i < s.c.size(); ++i)
+        if (candidate_better(s.c[i], s.c[best])) best = i;
     return best;
 }
 
@@ -472,7 +485,8 @@ int32_t host_pick(CandidateSet& s, uint64_t seed, uint64_t pos) {
     if (s.c.empty()) { s.selected = -1; return -1; }
 
     float max_l = -INFINITY;
-    for (const auto& e : s.c) max_l = std::max(max_l, e.logit);
+    for (const auto& e : s.c)
+        if (!std::isnan(e.logit) && e.logit > max_l) max_l = e.logit;
     if (!(max_l > -INFINITY)) {
         /* Fully masked: the grammar admits nothing. The caller fails the request. */
         s.selected = -1;
@@ -485,29 +499,35 @@ int32_t host_pick(CandidateSet& s, uint64_t seed, uint64_t pos) {
     std::vector<size_t> order(s.c.size());
     std::iota(order.begin(), order.end(), (size_t)0);
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        if (s.c[a].logit != s.c[b].logit) return s.c[a].logit > s.c[b].logit;
-        return s.c[a].id < s.c[b].id;
+        return candidate_better(s.c[a], s.c[b]);
     });
 
+    const bool inf_max = std::isinf(max_l);
+    auto weight = [&](float logit) -> double {
+        if (std::isnan(logit) || !(logit > -INFINITY)) return 0.0;
+        if (inf_max) return logit == max_l ? 1.0 : 0.0;
+        return std::exp((double)logit - (double)max_l);
+    };
     double total = 0.0;
-    for (size_t i : order) total += std::exp((double)s.c[i].logit - (double)max_l);
+    for (size_t i : order) total += weight(s.c[i].logit);
     if (!(total > 0.0)) { s.selected = -1; return -1; }
 
     const double want = (double)rng_uniform(seed, pos, RAD_RNG_PICK) * total;
 
-    /* A -inf candidate is never chosen. A draw at the top of the range can pass every
+    /* A -inf or NaN candidate is never chosen. A draw at the top of the range can pass every
      * comparison in floating point, so the fall-through is the last finite candidate. */
     double  acc = 0.0;
     size_t  chosen = order.front();
     for (size_t i : order) {
-        if (!(s.c[i].logit > -INFINITY)) continue;
+        const double w = weight(s.c[i].logit);
+        if (!(s.c[i].logit > -INFINITY) || (inf_max && w == 0.0)) continue;
         chosen = i;
-        acc += std::exp((double)s.c[i].logit - (double)max_l);
+        acc += w;
         if (acc >= want) break;
     }
 
     for (size_t i = 0; i < s.c.size(); ++i)
-        s.c[i].p = (float)(std::exp((double)s.c[i].logit - (double)max_l) / total);
+        s.c[i].p = (float)(weight(s.c[i].logit) / total);
 
     s.selected = (int)chosen;
     return s.c[chosen].id;
@@ -515,10 +535,12 @@ int32_t host_pick(CandidateSet& s, uint64_t seed, uint64_t pos) {
 
 int32_t host_argmax(const float* logits, int64_t n_vocab) {
     if (!logits || n_vocab <= 0) return -1;
-    int64_t best = 0;
-    for (int64_t i = 1; i < n_vocab; ++i)
-        if (logits[i] > logits[best]) best = i;      /* strict >, so a tie keeps the lowest id */
-    return (int32_t)best;
+    int64_t best = -1;
+    for (int64_t i = 0; i < n_vocab; ++i) {
+        if (std::isnan(logits[i])) continue;
+        if (best < 0 || logits[i] > logits[best]) best = i; /* strict >, so a tie keeps the lowest id */
+    }
+    return best < 0 ? 0 : (int32_t)best;
 }
 
 void host_ngram_ban(CandidateSet& s, const int32_t* history, int64_t n_history, int32_t n,

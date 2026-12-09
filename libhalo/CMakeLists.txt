@@ -1,6 +1,6 @@
 # libhalo serves RDNA 3.5 (gfx115x: Strix Halo gfx1151 and, by community report, gfx1152), declared
-# here and nowhere else. RDNA 3 (gfx110x) is libr3d's: it carries libhalo's kernels and runs the
-# local models end to end at libhalo's speed on gfx1100, so the two libraries no longer overlap there.
+# here and nowhere else. RDNA 3 (gfx110x) is libr3d's; libr3d also compiles for ^gfx11 as fallback
+# behind libhalo on gfx115x (selected in plugin load order; see root CMakeLists.txt).
 # The kernels rely on wave32 and the gfx11 WMMA fragment layouts (the wave32 A/B fragment is the whole
 # 16-wide k run; see halo_wmma.h); built for other generations they would compute garbage.
 # RAD_GPU_TARGETS must name the card: a code object is picked by exact target, and gfx11-generic
@@ -16,8 +16,7 @@
 # the tree); see cmake/RadAddPlugin.cmake.
 #
 # Declaration (schemas, rows, layouts) is shared with libr4d by design -- see libhalo/README.md.
-# Kernel units land family by family in HALO_UNITS; until one does, halo_stubs.cpp answers its rows
-# with RAD_E_UNSUPPORTED so the library loads and the gap is reported by name.
+# Kernel units live in HALO_UNITS; every row in halo_rows.cpp is backed by a strong definition.
 if(NOT COMMAND rad_add_plugin)
   cmake_minimum_required(VERSION 3.21)
   project(libhalo LANGUAGES CXX HIP)
@@ -32,10 +31,9 @@ if(NOT HALO_GPU_TARGETS)
   return()
 endif()
 
-# HALO_UNITS is generated: libhalo/gen_stubs.py writes the list below from the halo_*.hip files
-# present (each "unit|extra flags", mirroring libr4d's R4D_UNITS), so add a unit by adding its
-# .hip, not by editing the list. Every unit compiles -ffp-contract=off (rad_hipify): the
-# quantised all-reduce requires it, for the reason libr4d/CMakeLists.txt gives.
+# Kernel units (each "unit|extra flags", mirroring libr4d's R4D_UNITS). Every unit compiles
+# -ffp-contract=off (rad_hipify): the quantised all-reduce requires it, for the reason
+# libr4d/CMakeLists.txt gives.
 set(HALO_UNITS
   "halo_ar_entry|"
   "halo_ar_gather_2rank|"
@@ -47,7 +45,6 @@ set(HALO_UNITS
   "halo_ar_twoshot_Nrank_exact|"
   "halo_ar_twoshot_Nrank_ti8|"
   "halo_attn_dense_bf16|"
-  "halo_attn_dense_f32|"
   "halo_attn_gen|"
   "halo_attn_paged_gqa8|"
   "halo_attn_paged_h128_gqa1|"
@@ -145,7 +142,7 @@ endforeach()
 # host C++ that includes neither halo.h nor hip_runtime.h, so these tables compile and can be
 # inspected without ROCm.
 set(HALO_DECLARATION halo_rows.cpp halo_layout.cpp halo_fp8_layout.cpp halo_iqr_layout.cpp
-                     halo_shapes.cpp halo_fuse.cpp halo_stubs.cpp)
+                     halo_shapes.cpp halo_fuse.cpp)
 
 rad_add_plugin(libhalo kernels
   SOURCES     ${HALO_DECLARATION}
@@ -160,11 +157,18 @@ target_include_directories(libhalo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernel
 string(REPLACE ";" " " HALO_BUILD_TARGET "${HALO_GPU_TARGETS}")
 target_compile_definitions(libhalo PRIVATE HALO_BUILD_TARGET="${HALO_BUILD_TARGET}")
 
-# Catalogue dump: builds from libr4d/r4d_selftest.cpp with RAD_SELFTEST_HALO=1 (both binaries are
-# standalone host tools that dlopen the target plugin .so + libgeneric.so).
-if(EXISTS "${CMAKE_SOURCE_DIR}/libr4d/r4d_selftest.cpp")
+# Catalogue dump: r4d_selftest auto-detects libhalo (via argv[0] or plugin path / --halo).
+# Avoid compiling the 41k-LOC selftest TU twice when libr4d already built r4d_selftest.
+if(TARGET r4d_selftest)
+  add_custom_command(
+    OUTPUT ${CMAKE_BINARY_DIR}/bin/halo_selftest
+    COMMAND ${CMAKE_COMMAND} -E create_symlink r4d_selftest ${CMAKE_BINARY_DIR}/bin/halo_selftest
+    DEPENDS r4d_selftest
+    COMMENT "Linking halo_selftest -> r4d_selftest")
+  add_custom_target(halo_selftest ALL DEPENDS ${CMAKE_BINARY_DIR}/bin/halo_selftest)
+  install(PROGRAMS ${CMAKE_BINARY_DIR}/bin/halo_selftest DESTINATION ${CMAKE_INSTALL_BINDIR})
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/libr4d/r4d_selftest.cpp")
   add_executable(halo_selftest ${CMAKE_SOURCE_DIR}/libr4d/r4d_selftest.cpp)
-  target_compile_definitions(halo_selftest PRIVATE RAD_SELFTEST_HALO=1)
   # Links the HIP runtime to allocate the device buffers it feeds the kernels.
   target_link_libraries(halo_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
   target_include_directories(halo_selftest PRIVATE ${CMAKE_SOURCE_DIR}/libr4d)

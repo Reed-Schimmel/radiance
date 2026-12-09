@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_gemm_mxfp4a8_decode.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_gemm_mxfp4a8_decode.hip - gemm_mxfp4a8_decode and gemm_mxfp4a8_decode_shortk (the
 // same entry point): the MXFP4 GEMM at M up to 128 with K split across workgroups.
 //

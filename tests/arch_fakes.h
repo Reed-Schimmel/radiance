@@ -1360,6 +1360,7 @@ namespace rad_fake {
  * the logits / pooled / drafter / generator declarations and the concurrent list. Two declares
  * give one value only if the core would build the same program from them. */
 struct Fnv {
+    /* Keep legacy 19-digit offset basis matching pinned graph hashes in arch_test.cpp. */
     uint64_t h = 1469598103934665603ull;
     Fnv& raw(const void* p, size_t n) {
         const auto* c = (const unsigned char*)p;

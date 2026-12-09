@@ -95,8 +95,7 @@ TEST(discovered_replacements_and_explicit_reload_keep_in_flight_combinations) {
     int held = 0;
     REQUIRE_EQ(engine.lora_unload("local", &why, &held), RAD_OK);
     CHECK_EQ(held, 2);
-    auto names = engine.gen_lora_names();
-    CHECK(std::find(names.begin(), names.end(), "local") == names.end());
+    CHECK(!engine.gen_loras().count("local"));
     std::shared_ptr<void> rejected;
     int32_t rejected_slot = -1;
     CHECK_EQ(engine.gen_lora_acquire(uses, &rejected_slot, &rejected, &note, &why), RAD_E_NOTFOUND);
@@ -104,8 +103,7 @@ TEST(discovered_replacements_and_explicit_reload_keep_in_flight_combinations) {
     REQUIRE_EQ(engine.gen_lora_acquire(uses, &reloaded_slot, &reloaded_hold, &note, &why), RAD_OK);
     CHECK(reloaded_slot != first_slot);
     CHECK(reloaded_slot != second_slot);
-    names = engine.gen_lora_names();
-    CHECK(std::find(names.begin(), names.end(), "local") != names.end());
+    CHECK(engine.gen_loras().count("local"));
     CHECK(first_hold.use_count() > 0);
     CHECK(second_hold.use_count() > 0);
 }

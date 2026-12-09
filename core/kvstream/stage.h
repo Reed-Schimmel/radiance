@@ -102,7 +102,11 @@ void kvstream_bound_live(Ctx* c, const std::vector<std::vector<KVStageRun>>& run
  * layer's attention (rad_kv_stage_next) rather than before its store. */
 int kvstage_run(Ctx* c, int group, int layer, bool after);
 
-/* Drain and tear down thread-local staging pipe resources owned by `c` during Ctx::shutdown(). */
+/* Drain any in-flight pipelined stage list onto `c`'s compute stream at the end of a step. */
+void kvstage_drain(Ctx* c);
+
+/* Drain (waiting on host for DMA completion) and tear down staging pipe resources owned by `c`
+ * during Ctx::shutdown(). Safe to call from any thread after rank threads have stopped. */
 void kvstage_shutdown(Ctx* c);
 
 }  /* namespace rad */

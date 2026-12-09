@@ -4285,12 +4285,12 @@ struct TwoLayers {
     Fixture f;
     Plan plan;
     HeatEngine h;
-    int build(int res0, int res1) {
+    int build(int res0, int res1, HeatParams hp = HeatParams{}) {
         build_moe_grid(f, 2, 8, 1 * MiB);
         Config c = make_config("expert_tiered", 12, 64);
         PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
         RAD_TRY(Planner(in).plan(&plan));
-        RAD_TRY(h.init(plan, HeatParams{}));
+        RAD_TRY(h.init(plan, hp));
         /* Residency as asked: the first `res` experts of each layer. */
         for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
             const MoveUnit& mu = plan.units[(size_t)u];
@@ -5315,10 +5315,8 @@ TEST(layer_stager_streams_ssd_and_pinned_layers_through_two_slot_ring) {
     }
     {
         DirectFile probe;
-        if (probe.open(path.c_str(), RAD_DIO_READ) < 0) {
-            std::printf("  SKIP the working directory has no O_DIRECT\n");
-            return;
-        }
+        if (probe.open(path.c_str(), RAD_DIO_READ) < 0)
+            SKIP("the working directory has no O_DIRECT");
     }
 
     Config c = base_config();
@@ -5820,6 +5818,29 @@ TEST(heat_layer_floor_protects_thin_layer_from_demotion) {
     REQUIRE(!sw.empty());
     CHECK_EQ(sw[0].promote, s.promote);
     CHECK_EQ(sw[0].demote, s.demote);
+}
+
+TEST(heat_layer_floor_tracks_intra_step_and_inflight_demotions) {
+    /* Both layers start at 4 residents (mean 4.0, floor_frac 0.50 -> floor 2).
+     * Even with moves_per_step=8 and all 4 residents of layer 0 at heat 0.0 against 4 hot off-device
+     * units in layer 1, step() must demote at most 2 from layer 0 (leaving 2 >= floor), and a
+     * second step() while those 2 are still busy/in-flight must demote 0 more from layer 0. */
+    TwoLayers t;
+    HeatParams hp;
+    hp.layer_floor_frac = 0.50f;
+    hp.moves_per_step = 8;
+    REQUIRE_EQ(t.build(4, 4, hp), RAD_OK);
+    for (int e = 0; e < 4; ++e) {
+        t.heat(0, e, 0.0f);
+        t.heat(1, e, 10.0f);
+        t.heat(1, 4 + e, 10.0f);
+    }
+    std::vector<Swap> sw1;
+    CHECK_OK(t.h.step(&sw1));
+    CHECK_EQ(sw1.size(), (size_t)2);
+    std::vector<Swap> sw2;
+    CHECK_OK(t.h.step(&sw2));
+    CHECK_EQ(sw2.size(), (size_t)0);
 }
 
 RAD_TEST_MAIN()

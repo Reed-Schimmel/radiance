@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_vsa.hip by the libhalo rename transform (2026-10-26), then ported to
- * gfx1151; see libhalo/README.md. */
 // Halo video sparse attention (docs/OPS.md, "Video generation"): `vsa_select`, the per-head tile
 // selection of a distilled video transformer, and `attn_vsa`, the block-sparse attention that reads
 // it, both at head_dim 128 over 4 x 4 x 4 tiles.

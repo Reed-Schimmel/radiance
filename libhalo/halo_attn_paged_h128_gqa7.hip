@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h128_gqa7.hip by the libhalo rename transform (2026-11-17);
- * see libhalo/README.md. */
 // Halo attention at seven queries per KV head, head_dim 128: Nanbeige4.3-33B (56 query heads over
 // 8 KV heads). Geometry only; halo_attn_paged_gqa8.hip is the body. The ratio changes two bounds,
 // both stated in the row table:

@@ -5,6 +5,9 @@
 
 #include "util/json.h"
 
+#include <cerrno>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -118,10 +121,15 @@ bool gen_sampling_parse(const std::string& json_text, const char* src, GenSampli
     if (it != j.end() && it->is_number()) take("min_p", src, it->get<double>(), 0.0, 1.0, false, &out->min_p);
     it = j.find("top_k");
     if (it != j.end() && it->is_number_integer()) {
-        const int64_t v = it->get<int64_t>();
-        /* -1 is transformers' "no top_k", this sampler's 0; below -1 is invalid. */
-        if (v >= -1) out->top_k = (int)(v < 0 ? 0 : v);
-        else RAD_WARN("%s states top_k %lld, which is not a count; ignoring it", src, (long long)v);
+        if (it->is_number_unsigned() && it->get<uint64_t>() > (uint64_t)INT32_MAX) {
+            RAD_WARN("%s states top_k %llu, which exceeds the supported range; ignoring it",
+                     src, (unsigned long long)it->get<uint64_t>());
+        } else {
+            const int64_t v = it->get<int64_t>();
+            /* -1 is transformers' "no top_k", this sampler's 0; below -1 is invalid. */
+            if (v >= -1 && v <= (int64_t)INT32_MAX) out->top_k = (int)(v < 0 ? 0 : v);
+            else RAD_WARN("%s states top_k %lld, which is not a count; ignoring it", src, (long long)v);
+        }
     }
 
     /* The windowed no-repeat-n-gram ban. Its checkpoint name in transformers is
@@ -241,15 +249,27 @@ bool gen_sampling_from_kv(const std::function<const char*(const char*)>& get, Ge
             continue;
         }
         char* end = nullptr;
-        const double d = std::strtod(v, &end);
-        if (end == v) {
-            RAD_WARN("the container states generation.%s as \"%s\", which is not a number; "
-                     "ignoring it", k, v);
-            continue;
+        const bool is_int = std::strcmp(k, "top_k") == 0 ||
+                            std::strncmp(k, "no_repeat_ngram", 15) == 0;
+        if (is_int) {
+            errno = 0;
+            const long long iv = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || errno == ERANGE) {
+                RAD_WARN("the container states generation.%s as \"%s\", which is not an integer; "
+                         "ignoring it", k, v);
+                continue;
+            }
+            j[k] = (int64_t)iv;
+        } else {
+            errno = 0;
+            const double d = std::strtod(v, &end);
+            if (end == v || *end != '\0' || errno == ERANGE || !std::isfinite(d)) {
+                RAD_WARN("the container states generation.%s as \"%s\", which is not a number; "
+                         "ignoring it", k, v);
+                continue;
+            }
+            j[k] = d;
         }
-        if (std::strcmp(k, "top_k") == 0) j[k] = (int64_t)d;
-        else if (std::strncmp(k, "no_repeat_ngram", 15) == 0) j[k] = (int64_t)d;
-        else                              j[k] = d;
     }
     if (j.empty()) return false;
     return gen_sampling_parse(j.dump(), "the container's generation metadata", out);

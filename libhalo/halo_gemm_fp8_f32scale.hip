@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_fp8_f32scale.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Canonical E4M3 weights with exact F32 block scales: C[M,N] = A[M,K] @ (W[N,K] * ws)^T, one f32
 // scale per (row, 128 of K) on the activation and one per (128 of N, 128 of K) on the weight.
 //

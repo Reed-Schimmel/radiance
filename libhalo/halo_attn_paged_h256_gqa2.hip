@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h256_gqa2.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo paged attention dispatch for Gemma 4 dense's sliding-window layers: head_dim 256, 2 queries
 // per KV head, paged block 16, window 1024 (50 of 60 layers). Instantiations of the h256 prefill
 // kernel template with WIN = 1, as the DFlash2 drafter leg does at head_dim 128.

@@ -39,6 +39,13 @@ std::vector<int>& devices() {
     return d;
 }
 
+/* Serialize HIP runtime setup and async launch submission across multi-card threads to avoid
+ * ROCm 7 hipStreamCreate vs hipLaunchKernel lazy-load lock-order deadlocks (mirrors lq_ggml_gpu). */
+std::mutex& hip_submit_mu() {
+    static std::mutex m;
+    return m;
+}
+
 /* tcq_viterbi's cost of a state no path may start in. */
 constexpr float kUnreached = 3.0e38f;
 
@@ -469,19 +476,25 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
         LQ_HIP(derr.alloc((size_t)(2 * nl * 128)));
         LQ_HIP(du.alloc((size_t)(K * K)));
     }
-    Streams st;
-    LQ_HIP(hipStreamCreateWithFlags(&st.s0, hipStreamNonBlocking));
-    LQ_HIP(hipStreamCreateWithFlags(&st.s1, hipStreamNonBlocking));
-    LQ_HIP(hipEventCreateWithFlags(&st.next, hipEventDisableTiming));
-    LQ_HIP(hipEventCreateWithFlags(&st.down, hipEventDisableTiming));
-    LQ_HIP(hipEventCreateWithFlags(&st.rest, hipEventDisableTiming));
-
+    /* Declare HostBufs BEFORE Streams so ~Streams() synchronizes s0/s1 before ~HostBuf() frees
+     * pinned memory on any early HIP error return. */
     HostBuf<uint8_t> bounce;
     HostBuf<float> hs, hrt, hblk;
     LQ_HIP(bounce.alloc(kBounce));
     LQ_HIP(hs.alloc((size_t)(nl * nb)));
     if (g.tcq_rb) LQ_HIP(hrt.alloc((size_t)(nl * nb)));
     if (dynamic) LQ_HIP(hblk.alloc((size_t)nl * 128));
+
+    Streams st;
+    {
+        std::lock_guard<std::mutex> hlk(hip_submit_mu());
+        LQ_HIP(hipSetDevice(dev));
+        LQ_HIP(hipStreamCreateWithFlags(&st.s0, hipStreamNonBlocking));
+        LQ_HIP(hipStreamCreateWithFlags(&st.s1, hipStreamNonBlocking));
+        LQ_HIP(hipEventCreateWithFlags(&st.next, hipEventDisableTiming));
+        LQ_HIP(hipEventCreateWithFlags(&st.down, hipEventDisableTiming));
+        LQ_HIP(hipEventCreateWithFlags(&st.rest, hipEventDisableTiming));
+    }
     LQ_HIP(bounce_copy(dw.p, w + ra * K, (size_t)(nl * K) * sizeof(float), false, bounce.p, st.s0));
     LQ_HIP(bounce_copy(dlut.p, g.tcq_lut.data(), g.tcq_lut.size() * sizeof(float), false,
                        bounce.p, st.s0));
@@ -511,60 +524,64 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
             gptq_tcq_col_scales(g, scales, r, n, b0, hsb + (r - ra),
                                 hrb ? hrb + (r - ra) : dummy.data());
         }
-        LQ_HIP(hipMemcpyAsync(ds.p + bi * nl, hsb, (size_t)nl * sizeof(float),
-                              hipMemcpyHostToDevice, st.s0));
-        if (hrb)
-            LQ_HIP(hipMemcpyAsync(drt.p + bi * nl, hrb, (size_t)nl * sizeof(float),
+        {
+            std::lock_guard<std::mutex> hlk(hip_submit_mu());
+            LQ_HIP(hipSetDevice(dev));
+            LQ_HIP(hipMemcpyAsync(ds.p + bi * nl, hsb, (size_t)nl * sizeof(float),
                                   hipMemcpyHostToDevice, st.s0));
+            if (hrb)
+                LQ_HIP(hipMemcpyAsync(drt.p + bi * nl, hrb, (size_t)nl * sizeof(float),
+                                      hipMemcpyHostToDevice, st.s0));
 
-        TcqArgs a{};
-        a.w = dw.p;
-        a.codes = dcodes.p;
-        a.err = u ? derr.p + (bi & 1) * nl * 128 : nullptr;
-        a.u = u ? du.p : nullptr;
-        a.lut = dlut.p;
-        a.s = ds.p + bi * nl;
-        a.rt = hrb ? drt.p + bi * nl : nullptr;
-        a.back = dback.p;
-        a.K = K;
-        a.nl = nl;
-        a.b0 = b0;
-        a.b1 = b1;
-        a.T = T;
-        a.fused = g.tcq_mad;
-        void* args[] = { &a };
-        LQ_HIP(hipLaunchKernel((const void*)(hrb ? f.rb : f.plain), dim3((unsigned)runs),
-                               dim3((unsigned)TH), args, lds, st.s0));
-        if (!u || b1 >= K) continue;
+            TcqArgs a{};
+            a.w = dw.p;
+            a.codes = dcodes.p;
+            a.err = u ? derr.p + (bi & 1) * nl * 128 : nullptr;
+            a.u = u ? du.p : nullptr;
+            a.lut = dlut.p;
+            a.s = ds.p + bi * nl;
+            a.rt = hrb ? drt.p + bi * nl : nullptr;
+            a.back = dback.p;
+            a.K = K;
+            a.nl = nl;
+            a.b0 = b0;
+            a.b1 = b1;
+            a.T = T;
+            a.fused = g.tcq_mad;
+            void* args[] = { &a };
+            LQ_HIP(hipLaunchKernel((const void*)(hrb ? f.rb : f.plain), dim3((unsigned)runs),
+                                   dim3((unsigned)TH), args, lds, st.s0));
+            if (!u || b1 >= K) continue;
 
-        /* The tail: the next block's columns first, so the host can take them while the card
-         * applies the rest. The rest of block bi and the next block's run touch different
-         * columns; the next block's first part waits for it. */
-        const int64_t c1 = std::min(K, b1 + 128);
-        const dim3 tb((unsigned)((c1 - b1 + kTailCols - 1) / kTailCols),
-                      (unsigned)((nl + kTailRows - 1) / kTailRows));
-        if (rest_pending) LQ_HIP(hipStreamWaitEvent(st.s0, st.rest, 0));
-        hipLaunchKernelGGL(tcq_tail, tb, dim3(kTailCols), 0, st.s0, dw.p, a.err, du.p, K, nl, b1,
-                           c1, b0, (int)(b1 - b0));
-        LQ_HIP(hipGetLastError());
-        LQ_HIP(hipEventRecord(st.next, st.s0));
-        LQ_HIP(hipStreamWaitEvent(st.s1, st.next, 0));
-        if (dynamic) {
-            LQ_HIP(hipMemcpy2DAsync(hblk.p, 128 * sizeof(float), dw.p + b1,
-                                    (size_t)K * sizeof(float), (size_t)(c1 - b1) * sizeof(float),
-                                    (size_t)nl, hipMemcpyDeviceToHost, st.s1));
-            LQ_HIP(hipEventRecord(st.down, st.s1));
-            down_c0 = b1;
-            down_c1 = c1;
-        }
-        if (c1 < K) {
-            const dim3 rbk((unsigned)((K - c1 + kTailCols - 1) / kTailCols),
-                           (unsigned)((nl + kTailRows - 1) / kTailRows));
-            hipLaunchKernelGGL(tcq_tail, rbk, dim3(kTailCols), 0, st.s1, dw.p, a.err, du.p, K, nl,
-                               c1, K, b0, (int)(b1 - b0));
+            /* The tail: the next block's columns first, so the host can take them while the card
+             * applies the rest. The rest of block bi and the next block's run touch different
+             * columns; the next block's first part waits for it. */
+            const int64_t c1 = std::min(K, b1 + 128);
+            const dim3 tb((unsigned)((c1 - b1 + kTailCols - 1) / kTailCols),
+                          (unsigned)((nl + kTailRows - 1) / kTailRows));
+            if (rest_pending) LQ_HIP(hipStreamWaitEvent(st.s0, st.rest, 0));
+            hipLaunchKernelGGL(tcq_tail, tb, dim3(kTailCols), 0, st.s0, dw.p, a.err, du.p, K, nl, b1,
+                               c1, b0, (int)(b1 - b0));
             LQ_HIP(hipGetLastError());
+            LQ_HIP(hipEventRecord(st.next, st.s0));
+            LQ_HIP(hipStreamWaitEvent(st.s1, st.next, 0));
+            if (dynamic) {
+                LQ_HIP(hipMemcpy2DAsync(hblk.p, 128 * sizeof(float), dw.p + b1,
+                                        (size_t)K * sizeof(float), (size_t)(c1 - b1) * sizeof(float),
+                                        (size_t)nl, hipMemcpyDeviceToHost, st.s1));
+                LQ_HIP(hipEventRecord(st.down, st.s1));
+                down_c0 = b1;
+                down_c1 = c1;
+            }
+            if (c1 < K) {
+                const dim3 rbk((unsigned)((K - c1 + kTailCols - 1) / kTailCols),
+                               (unsigned)((nl + kTailRows - 1) / kTailRows));
+                hipLaunchKernelGGL(tcq_tail, rbk, dim3(kTailCols), 0, st.s1, dw.p, a.err, du.p, K, nl,
+                                   c1, K, b0, (int)(b1 - b0));
+                LQ_HIP(hipGetLastError());
+            }
+            LQ_HIP(hipEventRecord(st.rest, st.s1));
         }
-        LQ_HIP(hipEventRecord(st.rest, st.s1));
         rest_pending = true;
     }
     LQ_HIP(hipStreamSynchronize(st.s1));
@@ -607,6 +624,7 @@ static Scales slice_scales(const Grid& g, const Scales& s, int64_t ra, int64_t n
     o.nc = s.nc;
     o.r0 = ra;
     const int64_t b0 = s.br > 0 ? ra / s.br : 0;
+    o.b0 = b0;
     const int64_t b1 = s.br > 0 ? (ra + nl + s.br - 1) / s.br : 1;
     o.nr = b1 - b0;
     o.b.assign(s.b.begin() + (size_t)(b0 * s.nc), s.b.begin() + (size_t)(b1 * s.nc));
@@ -703,9 +721,12 @@ int gptq_tcq_gpu(const Grid& g, float* w, int32_t* codes, Scales& scales, int64_
         int64_t avail = (int64_t)freev - kReserve - du_bytes;
         if (avail <= 0) return T;
         int64_t n = avail / std::max<int64_t>(per_row, 1);
+        const int64_t max_grid_rows = (65535LL * kTailRows) / T * T;
+        if (max_grid_rows >= T) n = std::min(n, max_grid_rows);
         n = std::max<int64_t>(n / T * T, T);
         return std::min<int64_t>(rows, n);
     };
+    std::mutex merge_mu;
     auto run_part = [&](size_t d) {
         const int64_t chunk = chunk_for(on[d], part[d].second - part[d].first, T);
         if (chunk != T) {
@@ -723,7 +744,10 @@ int gptq_tcq_gpu(const Grid& g, float* w, int32_t* codes, Scales& scales, int64_
             Scales sc = slice_scales(g, scales, a, b - a);
             const int rc = run_rows(g, *f, w, codes, sc, a, b, K, u, dynamic, on[d], &wy[d]);
             if (rc != RAD_OK) { st[d] = rc; return; }
-            merge_scales(scales, sc, a);
+            if (dynamic) {
+                std::lock_guard<std::mutex> lk(merge_mu);
+                merge_scales(scales, sc, a);
+            }
         }
     };
     if (part.size() == 1) {

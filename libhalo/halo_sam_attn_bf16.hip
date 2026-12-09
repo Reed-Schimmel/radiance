@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_sam_attn_bf16.hip by the libhalo rename transform (2026-10-26).
- * Ported to gfx1151: no change was needed. This body is scalar/SIMT -- each thread owns one query
- * row in f32 registers and the dots are elementwise -- so it touches no WMMA fragment layout, no
- * 16-bit operand width and no (lane & 15) mapping. It ports as it stands; see libhalo/README.md. */
 // halo_sam_attn_bf16 -- Unlimited-OCR's DeepEncoder (SAM ViT-B/16) attention with decomposed relative
 // position (`sam_attn`; arch/common/rad_block_sam.h, libref/ref_sam_attn.cpp is the oracle).
 //

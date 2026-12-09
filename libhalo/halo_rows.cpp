@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_rows.cpp by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* halo_rows.cpp -- the libhalo row table, and the op schemas that go with it.
  *
  * This is the single declaration of what libhalo can serve: a kernel missing from this table is

@@ -53,6 +53,7 @@
 #include "front.h"
 #include "server.h"
 #include "loras.h"
+#include "text/tokenizer.h"
 #include "media_req.h"
 #include "oai.h"
 
@@ -352,6 +353,8 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
                 refs.push_back(std::move(m));
                 continue;
             }
+            if (utf8_valid_prefix(p.data) != p.data.size())
+                return error_response(err_bad(p.name, "expected valid UTF-8"), req.peer);
             json v = p.data;
             if (p.name == "target" || p.name == "conditions" ||
                 ((p.name == "loras" || p.name == "lora") && !p.data.empty() &&
@@ -373,7 +376,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             "negative_prompt", "decoder", "loras", "lora", "guide_frame",
             "guidance_scale", "stg_scale", "modality_scale", "guidance_rescale",
             "audio_guidance_scale", "audio_stg_scale", "audio_modality_scale",
-            "audio_guidance_rescale" }, "/v1/videos", &verr))
+            "audio_guidance_rescale", "priority" }, "/v1/videos", &verr))
         return error_response(verr, req.peer);
     auto bad = [&](const char* k, const std::string& why) { return error_response(err_bad(k, why), req.peer); };
     auto has = [](const json& o, const char* k) { return has_nonnull(o, k); };
@@ -760,6 +763,12 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         std::random_device rd;
         r->seed = (((uint64_t)rd() << 32) ^ rd()) & (((uint64_t)1 << 53) - 1);
     }
+    if (has(body, "priority")) {
+        double v = 0;
+        if (!number(body["priority"], &v) || v != std::floor(v) || v < INT32_MIN || v > INT32_MAX)
+            return bad("priority", "expected a 32-bit signed integer");
+        r->priority = (int32_t)v;
+    }
     r->refs = std::move(refs);
     /* The keyframes after the references, the first before the last. */
     std::stable_sort(keys.begin(), keys.end(), [](const gen::VideoRefMedia& a,
@@ -975,11 +984,12 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
             int st = 0;
             if (m.kind == gen::VideoRefMedia::FIRST_FRAME || m.kind == gen::VideoRefMedia::LAST_FRAME)
                 continue;
+            const int32_t enc_align = (int32_t)std::max(info.enc_ratio, info.size_multiple);
             if (m.kind == gen::VideoRefMedia::IMAGE)
-                st = deps_.mm->encoder_image(p, n, (int32_t)info.enc_ratio,
+                st = deps_.mm->encoder_image(p, n, enc_align,
                                              (int32_t)info.max_enc_side, &fr[0], &why);
             else if (m.kind == gen::VideoRefMedia::VIDEO)
-                st = deps_.mm->encoder_video(p, n, (int32_t)info.enc_ratio,
+                st = deps_.mm->encoder_video(p, n, enc_align,
                                              (int32_t)info.max_enc_side,
                                              (int32_t)info.max_enc_frames, &fr, &why);
             else {
@@ -1055,19 +1065,23 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
         }
     }
     const gen::VideoTicket& tk = *j->ticket;
-    if (tk.refine > 0) {
+    const int32_t tk_refine = tk.refine.load(std::memory_order_acquire);
+    const int32_t tk_sw     = tk.small_width.load(std::memory_order_acquire);
+    const int32_t tk_sh     = tk.small_height.load(std::memory_order_acquire);
+    const int32_t tk_steps  = tk.steps.load(std::memory_order_acquire);
+    if (tk_refine > 0) {
         j->upscale = upscale;
-        j->refine = tk.refine;
-        j->upscale_from = std::to_string(tk.small_width) + "x" + std::to_string(tk.small_height);
+        j->refine = tk_refine;
+        j->upscale_from = std::to_string(tk_sw) + "x" + std::to_string(tk_sh);
     }
     RAD_INFO("video %s: %s, %s, %lld prompt tokens, %d steps%s%s, seed=%llu",
              j->id.c_str(), j->size.c_str(),
              auto_len ? "the length the model chooses"
                       : rad::fmt("%lld frames (%s s)", (long long)frames, j->seconds.c_str()).c_str(),
-             (long long)n_tok, steps > 0 ? steps : (int)tk.steps,
-             tk.refine > 0 ? rad::fmt(" (the first %d at %dx%d, upscaled for the last %d)",
-                                      (int)(tk.steps - tk.refine), (int)tk.small_width,
-                                      (int)tk.small_height, (int)tk.refine).c_str()
+             (long long)n_tok, steps > 0 ? steps : (int)tk_steps,
+             tk_refine > 0 ? rad::fmt(" (the first %d at %dx%d, upscaled for the last %d)",
+                                      (int)(tk_steps - tk_refine), (int)tk_sw,
+                                      (int)tk_sh, (int)tk_refine).c_str()
                            : "",
              j->refs.empty() ? "" : rad::fmt(", %zu reference parts", j->refs.size()).c_str(),
              (unsigned long long)j->seed);
@@ -1118,11 +1132,12 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
         if (e.kind == gen::VideoEvent::STEP) {
             const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
+            const int32_t steps_total = t.steps.load(std::memory_order_acquire);
             std::lock_guard<std::mutex> lk(videos_m_);
             j->status = "in_progress";
-            j->progress = t.steps > 0 ? (int)(90LL * e.steps_done / t.steps) : 0;
+            j->progress = steps_total > 0 ? (int)(90LL * e.steps_done / steps_total) : 0;
             j->steps_done = e.steps_done;
-            j->steps_total = t.steps;
+            j->steps_total = steps_total;
             if (!j->step_ns0) j->step_ns0 = now;
             /* A line a step, its rate the mean since the first step, so the eta of an upscaled
              * video, whose small steps are faster, is an estimate. */
@@ -1130,10 +1145,10 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
             const double per = e.steps_done > 1 ? el / (e.steps_done - 1) : 0.0;
             if (per > 0)
                 RAD_INFO("video %s: step %d/%d, %.2f s/step, eta %.0f s",
-                         j->id.c_str(), e.steps_done, t.steps, per,
-                         per * (double)(t.steps - e.steps_done));
+                         j->id.c_str(), e.steps_done, steps_total, per,
+                         per * (double)(steps_total - e.steps_done));
             else
-                RAD_INFO("video %s: step %d/%d", j->id.c_str(), e.steps_done, t.steps);
+                RAD_INFO("video %s: step %d/%d", j->id.c_str(), e.steps_done, steps_total);
         } else if (e.kind == gen::VideoEvent::LENGTH) {
             std::lock_guard<std::mutex> lk(videos_m_);
             j->seconds = rad::fmt("%.2f", (double)e.n * info.fps_den / info.fps_num);
@@ -1210,7 +1225,7 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
                 return HttpResponse::json_body(e.status, error_body(q.path, e.status, e.type.c_str(), e.message));
             }
             return HttpResponse::json_body(200, json_dump(video_json(*j)));
-        });
+        }, "/v1/videos/");
 }
 
 void Server::sweep_videos_locked(int64_t now) {
@@ -1335,6 +1350,13 @@ HttpResponse Server::handle_video_get(const HttpRequest& req) {
                           req.peer);
 }
 
+bool Server::holds_video(const std::string& id) {
+    std::lock_guard<std::mutex> lk(videos_m_);
+    for (const auto& j : videos_)
+        if (j->id == id && !j->deleted.load()) return true;
+    return false;
+}
+
 HttpResponse Server::handle_video_list(const HttpRequest& req) {
     if (!deps_.videos)
         return error_response(err_not_implemented("/v1/videos requires a video generation model"),
@@ -1382,7 +1404,7 @@ HttpResponse Server::handle_video_delete(const HttpRequest& req) {
     std::lock_guard<std::mutex> lk(videos_m_);
     std::shared_ptr<VideoJob> j;
     for (size_t i = 0; i < videos_.size(); ++i)
-        if (videos_[i]->id == id) {
+        if (videos_[i]->id == id && !videos_[i]->deleted.load()) {
             j = videos_[i];
             videos_.erase(videos_.begin() + (std::ptrdiff_t)i);
             break;

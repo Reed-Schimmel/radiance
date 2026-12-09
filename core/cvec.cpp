@@ -21,17 +21,13 @@
 namespace rad {
 namespace {
 
-/* FNV-1a, continued from `h`. */
-uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const uint8_t* b = (const uint8_t*) p;
-    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
-    return h;
-}
-
-/* FNV-1a over the table, so two different vectors never share a cache partition. */
+/* FNV-1a over the table, so two different vectors never share a cache partition.
+ * Uses the legacy 19-digit offset basis so existing control-vector salts stay stable
+ * (see tests/cvec_test.cpp: the_single_vector_salt_is_unchanged). */
+inline constexpr uint64_t kCvecFnvBasis = 1469598103934665603ull;
 uint64_t hash_table(const ControlVector& cv) {
-    uint64_t h = fnv(cv.dir.data(), cv.dir.size() * sizeof(float));
-    h = fnv(cv.scales.data(), cv.scales.size() * sizeof(float), h);
+    uint64_t h = fnv1a64(cv.dir.data(), cv.dir.size() * sizeof(float), kCvecFnvBasis);
+    h = fnv1a64(cv.scales.data(), cv.scales.size() * sizeof(float), h);
     return h ? h : 1ull;
 }
 
@@ -128,12 +124,40 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
         stem = stem.substr(0, dot);
     const std::string path = stem + ".json";
-    std::ifstream f(path);
-    if (!f) return RAD_OK;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? RAD_OK : RAD_E_IO;
+    struct stat st{};
+    constexpr int64_t kMaxPackageJsonBytes = 256 * 1024;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        st.st_size > kMaxPackageJsonBytes) {
+        ::close(fd);
+        *why = "control vector " + path + ": companion JSON must be a regular file <= 256 KiB";
+        return RAD_E_INVAL;
+    }
+    std::string raw((size_t)st.st_size, '\0');
+    size_t at = 0;
+    while (at < raw.size()) {
+        const ssize_t n = ::read(fd, raw.data() + at, raw.size() - at);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            *why = "control vector " + path + ": read failed";
+            return RAD_E_IO;
+        }
+        if (n == 0) break;
+        at += (size_t)n;
+    }
+    ::close(fd);
+    raw.resize(at);
     try {
-        const Json j = Json::parse(f);
+        const Json j = Json::parse_container(raw);
+        if (j.is_discarded() || !j.is_object()) {
+            *why = "control vector " + path + ": invalid JSON";
+            return RAD_E_FORMAT;
+        }
         if (const auto m = j.find("mode"); m != j.end()) {
-            if (!m->is_string() || !control_vector_mode_parse(m->get<std::string>(), &out->mode)) {
+            if (!m->is_string() || !control_vector_mode_parse(m->get<std::string>(), &out->mode) ||
+                out->mode == CvecMode::Cast) {
                 *why = "control vector " + path + ": mode '" +
                        (m->is_string() ? m->get<std::string>() : m->dump()) +
                        "'; only 'project' and 'add' are implemented";
@@ -267,6 +291,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         return fail("control vector " + path + ": the layer range " + std::to_string(first) + ":" +
                     std::to_string(last) + " runs past this model's " +
                     std::to_string(n_model_layers) + " layers");
+    if (mode == CvecMode::Cast)
+        return fail("control vector " + path + ": mode 'cast' is not supported for direction files");
     if (mode == CvecMode::Project) {
         if (!(scale > 0.0f) || !std::isfinite(scale))
             return fail("control vector " + path + ": its scale is not a positive number");
@@ -307,12 +333,13 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
 
         float* dst = &out->dir[(size_t) (l * n_embd)];
         const float inv = (float) (1.0 / norm);
-        bool finite = std::isfinite((float) norm) && std::isfinite((float) norm * scale);
+        bool finite = std::isfinite(inv) && std::isfinite((float) norm) &&
+                      std::isfinite((float) norm * scale);
         for (int64_t i = 0; i < n_embd; ++i) {
             dst[i] = row[(size_t) i] * inv;
             finite = finite && std::isfinite(dst[i]);
         }
-        if (upload && !finite)
+        if (!finite)
             return fail("control vector " + path + ": " + t->name +
                         " has a length this format's f32 cannot normalise");
         out->norms[(size_t) l] = (float) norm;
@@ -469,10 +496,37 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
         stem = stem.substr(0, dot);
     const std::string path = stem + ".json";
-    std::ifstream f(path);
-    if (!f) return RAD_OK;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? RAD_OK : RAD_E_IO;
+    struct stat st{};
+    constexpr int64_t kMaxPackageJsonBytes = 256 * 1024;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        st.st_size > kMaxPackageJsonBytes) {
+        ::close(fd);
+        *why = "control vector " + path + ": companion JSON must be a regular file <= 256 KiB";
+        return RAD_E_INVAL;
+    }
+    std::string raw((size_t)st.st_size, '\0');
+    size_t at = 0;
+    while (at < raw.size()) {
+        const ssize_t n = ::read(fd, raw.data() + at, raw.size() - at);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            *why = "control vector " + path + ": read failed";
+            return RAD_E_IO;
+        }
+        if (n == 0) break;
+        at += (size_t)n;
+    }
+    ::close(fd);
+    raw.resize(at);
     try {
-        const Json j = Json::parse(f);
+        const Json j = Json::parse_container(raw);
+        if (j.is_discarded() || !j.is_object()) {
+            *why = "control vector " + path + ": invalid JSON";
+            return RAD_E_FORMAT;
+        }
         if (const auto m = j.find("mode"); m != j.end()) {
             if (!m->is_string()) {
                 *why = "control vector " + path + ": 'mode' must be a string ('project', 'add', or 'cast')";
@@ -485,14 +539,33 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                 return RAD_E_UNSUPPORTED;
             }
         }
-        if (const auto r = j.find("layer_range"); r != j.end() && r->is_array() && r->size() == 2 &&
-                                                  (*r)[0].is_number_integer() &&
-                                                  (*r)[1].is_number_integer()) {
-            out->first = (*r)[0].get<int>();
-            out->last  = (*r)[1].get<int>();
+        if (const auto r = j.find("layer_range"); r != j.end()) {
+            if (!r->is_array() || r->size() != 2 ||
+                !(*r)[0].is_number_integer() || !(*r)[1].is_number_integer()) {
+                *why = "control vector " + path + ": 'layer_range' must be a 2-element integer array";
+                return RAD_E_FORMAT;
+            }
+            const int64_t r0 = (*r)[0].get<int64_t>();
+            const int64_t r1 = (*r)[1].get<int64_t>();
+            if (r0 < INT_MIN || r0 > INT_MAX || r1 < INT_MIN || r1 > INT_MAX) {
+                *why = "control vector " + path + ": 'layer_range' values out of range";
+                return RAD_E_FORMAT;
+            }
+            out->first = (int) r0;
+            out->last  = (int) r1;
         }
-        if (const auto s = j.find("scale"); s != j.end() && s->is_number())
-            out->scale = (float) s->get<double>();
+        if (const auto s = j.find("scale"); s != j.end()) {
+            if (!s->is_number()) {
+                *why = "control vector " + path + ": 'scale' must be a finite number";
+                return RAD_E_FORMAT;
+            }
+            const double sv = s->get<double>();
+            if (!std::isfinite(sv)) {
+                *why = "control vector " + path + ": 'scale' must be a finite number";
+                return RAD_E_FORMAT;
+            }
+            out->scale = (float) sv;
+        }
 
         if (const auto tgj = j.find("token_gates"); tgj != j.end()) {
             if (!tgj->is_object()) {
@@ -770,8 +843,7 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                     RAD_TRY(parse_think_exit_obj(*te, "cast.think_exit", &out->cast_think_exit));
                 if (const auto tebe = cj->find("think_exit_by_effort"); tebe != cj->end() && tebe->is_object()) {
                     for (auto it = tebe->begin(); it != tebe->end(); ++it) {
-                        std::string ek = it.key();
-                        for (char& c : ek) c = (char) std::tolower((unsigned char) c);
+                        const std::string ek = ascii_lower(it.key());
                         CastThinkExitConfig ec = out->cast_think_exit;
                         RAD_TRY(parse_think_exit_obj(it.value(), "cast.think_exit_by_effort." + ek, &ec));
                         out->cast_think_exit_by_effort[ek] = ec;
@@ -1288,7 +1360,14 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
 
                 float* dst = &out->dir[(size_t) ((l * file_rank + k) * n_embd)];
                 const float inv = (float) (1.0 / norm);
-                for (int64_t i = 0; i < n_embd; ++i) dst[i] = src[i] * inv;
+                bool finite = std::isfinite(inv) && std::isfinite((float) norm);
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    dst[i] = src[i] * inv;
+                    finite = finite && std::isfinite(dst[i]);
+                }
+                if (!finite)
+                    return fail("control vector " + path + ": " + t->name + " direction " +
+                                std::to_string(k) + " has a length f32 cannot normalise");
                 if (l >= first && l <= last) worst = std::max(worst, std::fabs(norm - 1.0));
                 const int64_t step = per_stream ? 4 : 1;
                 for (int64_t j = k - step; j >= 0; j -= step) {
@@ -1298,10 +1377,15 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
                     if (l >= first && l <= last) worst_dot = std::max(worst_dot, std::fabs(dot));
                 }
             }
-            out->scales[(size_t) l] =
-                (l >= first && l <= last)
-                    ? (file_rank == 1 ? (float) (first_norm * scale) : scale)
-                    : 0.0f;
+            if (l >= first && l <= last) {
+                const float sc = file_rank == 1 ? (float) (first_norm * scale) : scale;
+                if (!std::isfinite(sc))
+                    return fail("control vector " + path + ": layer " + std::to_string(l) +
+                                " scale overflows f32");
+                out->scales[(size_t) l] = sc;
+            } else {
+                out->scales[(size_t) l] = 0.0f;
+            }
         }
         for (int64_t l = first; l <= last; ++l)
             if (!has_dir[(size_t) l] || out->scales[(size_t) l] == 0.0f)
@@ -1408,7 +1492,14 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
             worst_c_norm = std::max(worst_c_norm, diff);
             if (diff > 1e-6) {
                 const float inv = (float) (1.0 / norm);
-                for (int64_t i = 0; i < hn; ++i) dst_c[i] = src_c[i] * inv;
+                bool finite = std::isfinite(inv);
+                for (int64_t i = 0; i < hn; ++i) {
+                    dst_c[i] = src_c[i] * inv;
+                    finite = finite && std::isfinite(dst_c[i]);
+                }
+                if (!finite)
+                    return fail("control vector " + path + ": tgate.c gate " + std::to_string(g) +
+                                " has a length f32 cannot normalise");
             } else {
                 std::memcpy(dst_c, src_c, (size_t) hn * sizeof(float));
             }
@@ -1687,19 +1778,10 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
     }
     ::close(fd);
     if (at != bytes.size()) return fail("it could not be read whole");
-    /* A JSON beside it that is no regular file would block the read as well. */
-    std::string stem = path;
-    const size_t dot = stem.find_last_of('.'), slash = stem.find_last_of("/\\");
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
-        stem = stem.substr(0, dot);
-    struct stat js{};
-    if (::stat((stem + ".json").c_str(), &js) == 0 &&
-        (!S_ISREG(js.st_mode) || js.st_size > kCvecUploadMaxBytes))
-        return fail("the JSON beside it is not a small regular file");
     PackageJson pj;
     std::string why;
     if (read_package_json(path, &pj, &why) != RAD_OK) {
-        if (err) *err = why;
+        if (err) *err = why.empty() ? "the JSON beside it could not be read" : why;
         return RAD_E_INVAL;
     }
     return load_buffer(std::move(bytes), path, pj, arch, n_embd, n_model_layers, tune, out, err);
@@ -1708,45 +1790,45 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
 namespace {
 
 uint64_t hash_table_cast(const ControlVector& cv) {
-    uint64_t h = fnv(cv.dir.data(), cv.dir.size() * sizeof(float));
-    h = fnv(cv.scales.data(), cv.scales.size() * sizeof(float), h);
+    uint64_t h = fnv1a64(cv.dir.data(), cv.dir.size() * sizeof(float), kCvecFnvBasis);
+    h = fnv1a64(cv.scales.data(), cv.scales.size() * sizeof(float), h);
     const int64_t shape[4] = { cv.rank, cv.per_stream, cv.hc_streams, (int64_t) cv.mode };
-    h = fnv(shape, sizeof(shape), h);
+    h = fnv1a64(shape, sizeof(shape), h);
     if (cv.is_cast()) {
-        h = fnv(cv.cast_router.data(), cv.cast_router.size() * sizeof(float), h);
-        h = fnv(cv.cast_rmap.data(), cv.cast_rmap.size() * sizeof(int32_t), h);
+        h = fnv1a64(cv.cast_router.data(), cv.cast_router.size() * sizeof(float), h);
+        h = fnv1a64(cv.cast_rmap.data(), cv.cast_rmap.size() * sizeof(int32_t), h);
         const int64_t cmeta[4] = { cv.cast_router_layer, cv.cast_n_routes, cv.cast_n_experts, cv.cast_think_after };
-        h = fnv(cmeta, sizeof(cmeta), h);
-        h = fnv(&cv.cast_min_margin, sizeof(cv.cast_min_margin), h);
+        h = fnv1a64(cmeta, sizeof(cmeta), h);
+        h = fnv1a64(&cv.cast_min_margin, sizeof(cv.cast_min_margin), h);
         if (!cv.cast_expert_mode.empty()) {
-            h = fnv(cv.cast_expert_mode.data(), cv.cast_expert_mode.size() * sizeof(int32_t), h);
-            h = fnv(cv.cast_expert_target.data(), cv.cast_expert_target.size() * sizeof(float), h);
+            h = fnv1a64(cv.cast_expert_mode.data(), cv.cast_expert_mode.size() * sizeof(int32_t), h);
+            h = fnv1a64(cv.cast_expert_target.data(), cv.cast_expert_target.size() * sizeof(float), h);
         }
         if (cv.cast_ood_rank > 0 || !cv.cast_ood_whiten.empty() || cv.cast_ood_max_dist > 0.0f) {
             const int64_t ometa[2] = { cv.cast_ood_rank, cv.cast_ood_whiten_mode };
-            h = fnv(ometa, sizeof(ometa), h);
-            h = fnv(&cv.cast_ood_max_dist, sizeof(cv.cast_ood_max_dist), h);
-            h = fnv(cv.cast_ood_basis.data(), cv.cast_ood_basis.size() * sizeof(float), h);
-            h = fnv(cv.cast_ood_whiten.data(), cv.cast_ood_whiten.size() * sizeof(float), h);
+            h = fnv1a64(ometa, sizeof(ometa), h);
+            h = fnv1a64(&cv.cast_ood_max_dist, sizeof(cv.cast_ood_max_dist), h);
+            h = fnv1a64(cv.cast_ood_basis.data(), cv.cast_ood_basis.size() * sizeof(float), h);
+            h = fnv1a64(cv.cast_ood_whiten.data(), cv.cast_ood_whiten.size() * sizeof(float), h);
         }
     }
     if (cv.has_token_gates()) {
-        h = fnv(cv.tgate_tbl.data(), cv.tgate_tbl.size() * sizeof(float), h);
-        h = fnv(cv.tgate_cfg.data(), cv.tgate_cfg.size() * sizeof(float), h);
-        h = fnv(cv.tgate_dir.data(), cv.tgate_dir.size() * sizeof(float), h);
+        h = fnv1a64(cv.tgate_tbl.data(), cv.tgate_tbl.size() * sizeof(float), h);
+        h = fnv1a64(cv.tgate_cfg.data(), cv.tgate_cfg.size() * sizeof(float), h);
+        h = fnv1a64(cv.tgate_dir.data(), cv.tgate_dir.size() * sizeof(float), h);
         const int64_t tgmeta[5] = {
             cv.tgate_gate_layer, (int64_t) cv.tgate_first, (int64_t) cv.tgate_last,
             cv.tgate_n_gates, cv.cast_think_after
         };
-        h = fnv(tgmeta, sizeof(tgmeta), h);
-        h = fnv(&cv.tgate_scale, sizeof(cv.tgate_scale), h);
+        h = fnv1a64(tgmeta, sizeof(tgmeta), h);
+        h = fnv1a64(&cv.tgate_scale, sizeof(cv.tgate_scale), h);
         if (!cv.tgate_steer_mode.empty()) {
-            h = fnv(cv.tgate_steer_mode.data(), cv.tgate_steer_mode.size() * sizeof(int32_t), h);
-            h = fnv(cv.tgate_target.data(), cv.tgate_target.size() * sizeof(float), h);
+            h = fnv1a64(cv.tgate_steer_mode.data(), cv.tgate_steer_mode.size() * sizeof(int32_t), h);
+            h = fnv1a64(cv.tgate_target.data(), cv.tgate_target.size() * sizeof(float), h);
         }
         if (cv.tgate_has_pid != 0) {
-            h = fnv(&cv.tgate_has_pid, sizeof(cv.tgate_has_pid), h);
-            h = fnv(cv.tgate_pid_cfg.data(), cv.tgate_pid_cfg.size() * sizeof(float), h);
+            h = fnv1a64(&cv.tgate_has_pid, sizeof(cv.tgate_has_pid), h);
+            h = fnv1a64(cv.tgate_pid_cfg.data(), cv.tgate_pid_cfg.size() * sizeof(float), h);
         }
         bool heterog_ranges = false;
         for (size_t g = 0; g < cv.tgate_gate_layers.size(); ++g) {
@@ -1758,9 +1840,9 @@ uint64_t hash_table_cast(const ControlVector& cv) {
             }
         }
         if (heterog_ranges) {
-            h = fnv(cv.tgate_gate_layers.data(), cv.tgate_gate_layers.size() * sizeof(int32_t), h);
-            h = fnv(cv.tgate_gate_first.data(), cv.tgate_gate_first.size() * sizeof(int32_t), h);
-            h = fnv(cv.tgate_gate_last.data(), cv.tgate_gate_last.size() * sizeof(int32_t), h);
+            h = fnv1a64(cv.tgate_gate_layers.data(), cv.tgate_gate_layers.size() * sizeof(int32_t), h);
+            h = fnv1a64(cv.tgate_gate_first.data(), cv.tgate_gate_first.size() * sizeof(int32_t), h);
+            h = fnv1a64(cv.tgate_gate_last.data(), cv.tgate_gate_last.size() * sizeof(int32_t), h);
         }
     }
     return h ? h : 1ull;
@@ -2009,15 +2091,15 @@ uint64_t control_vector_salt(const ControlVector& cv) {
     if (cv.is_cast() || cv.has_token_gates() || cv.rank > 1 || cv.per_stream)
         return hash_table_cast(cv) | 1ull;
     uint64_t h = hash_table(cv);
-    if (cv.mode == CvecMode::Add) h = fnv("add", 3, h);
+    if (cv.mode == CvecMode::Add) h = fnv1a64("add", 3, h);
     return h | 1ull;
 }
 
 uint64_t control_vector_combine_salt(uint64_t first, uint64_t second) {
     if (second == 0) return first;
-    uint64_t h = fnv(&first, sizeof(first));
-    h = fnv(&second, sizeof(second), h);
-    h = fnv("stack2", 6, h);
+    uint64_t h = fnv1a64(&first, sizeof(first));
+    h = fnv1a64(&second, sizeof(second), h);
+    h = fnv1a64("stack2", 6, h);
     return h | 1ull;
 }
 
@@ -2065,6 +2147,8 @@ int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::
         (int64_t) cv.dir.size() != cv.n_layers * cv.n_embd ||
         (base && (int64_t) base->size() != cv.n_layers))
         return fail("control vector: no directions to fold");
+    if (cv.mode == CvecMode::Cast)
+        return fail("control vector: mode 'cast' is not supported in control-vector slots");
     const float strength = cv.user_scale;
     if (cv.mode == CvecMode::Project) {
         if (!(strength > 0.0f) || !std::isfinite(strength))
@@ -2149,9 +2233,9 @@ struct CvecSlots::State {
         uint64_t salt = 0;
         if (rc == RAD_OK) {
             keep = next;
-            salt = fnv(base.data(), base.size() * sizeof(float),
-                       fnv(rows.data(), rows.size() * sizeof(float)));
-            if (next.mode == CvecMode::Add) salt = fnv("add", 3, salt);
+            salt = fnv1a64(base.data(), base.size() * sizeof(float),
+                       fnv1a64(rows.data(), rows.size() * sizeof(float)));
+            if (next.mode == CvecMode::Add) salt = fnv1a64("add", 3, salt);
             salt |= 1ull;
         }
         lk.lock();
@@ -2295,6 +2379,10 @@ int CvecSlots::install(const std::string& name, const ControlVector& cv, const W
         if (err) *err = "control vector: its shape is not this model's";
         return RAD_E_INVAL;
     }
+    if (cv.mode == CvecMode::Cast) {
+        if (err) *err = "mode must be 'project' or 'add'";
+        return RAD_E_UNSUPPORTED;
+    }
     if (cv.mode == CvecMode::Add && !allow_add()) {
         if (err) *err = "additive control-vector steering is not supported by the loaded kernel "
                         "libraries; rebuild the kernel plugins with this engine";
@@ -2338,6 +2426,10 @@ int CvecSlots::retune(const std::string& name, const CvecTune& tune, const Write
     if (tune.last) next.last = *tune.last;
     if (tune.mode) next.mode = *tune.mode;
     if (tune.strength) next.user_scale = *tune.strength;
+    if (next.mode == CvecMode::Cast) {
+        if (err) *err = "mode must be 'project' or 'add'";
+        return RAD_E_UNSUPPORTED;
+    }
     if (next.mode == CvecMode::Add && !s_->allow_add) {
         if (err) *err = "additive control-vector steering is not supported by the loaded kernel "
                         "libraries; rebuild the kernel plugins with this engine";

@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_emit.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 // halo_emit.h -- the one launch path every libhalo kernel goes through.
 //
 // `hipLaunchKernel` takes the arguments as an array of pointers (kernelParams) and copies each
@@ -55,7 +51,7 @@ inline int halo_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 blo
         static constexpr size_t kSize[] = { sizeof(P)..., 0 };
         char line[1024];
         int  o = snprintf(line, sizeof line,
-                          "[r4d] emit %p grid=%ux%ux%u block=%ux%ux%u lds=%u np=%u",
+                          "[halo] emit %p grid=%ux%ux%u block=%ux%ux%u lds=%u np=%u",
                           func, grid.x, grid.y, grid.z, block.x, block.y, block.z,
                           shared_bytes, (unsigned)sizeof...(P));
         for (size_t k = 0; k < sizeof...(P) && o > 0 && o < (int)sizeof line - 32; ++k) {
@@ -68,7 +64,7 @@ inline int halo_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 blo
     }
     const int rc = hipLaunchKernel(func, grid, block, params, shared_bytes,
                                    (hipStream_t)stream) == hipSuccess ? RAD_OK : RAD_E_DEVICE;
-    if (halo_trace_on()) { std::fprintf(stderr, "[r4d] ret %p %d\n", func, rc); std::fflush(stderr); }
+    if (halo_trace_on()) { std::fprintf(stderr, "[halo] ret %p %d\n", func, rc); std::fflush(stderr); }
     return rc;
 }
 

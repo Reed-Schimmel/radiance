@@ -665,7 +665,8 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
 
     out->prompt            = std::move(p.prompt);
     out->input_spans       = std::move(p.input_spans);
-    if (impl_->src.find("<|message_user|>") != std::string::npos &&
+    if (opt.split_media &&
+        impl_->src.find("<|message_user|>") != std::string::npos &&
         impl_->src.find("<|content_image|>") != std::string::npos)
         split_inkling_media(&out->prompt, &out->input_spans);
     out->generation_prompt = std::move(p.generation_prompt);

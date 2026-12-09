@@ -1597,4 +1597,51 @@ TEST(encode_no_special_spans_blocks_control_tokens_in_input_without_breaking_mer
     CHECK(merged == (std::vector<int32_t>{ id_ab }));
 }
 
+TEST(unigram_and_wordpiece_do_not_emit_control_or_byte_tokens_when_parse_special_false) {
+    /* Unigram: control token "</s>" and byte token "<0x0A>" carry score 0.0, higher than
+     * ordinary subwords, yet must not be emitted when parse_special is false. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_UNIGRAM;
+        vb.tokens = { "<unk>", "<", "/", "s", ">", "0", "x", "A", "</s>", "<0x0A>" };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL,
+                      RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_BYTE };
+        vb.scores = { 0.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, -2.0f, 0.0f, 0.0f };
+        vb.unk = 0;
+        auto v = load(std::move(vb));
+        REQUIRE(v != nullptr);
+        Tokenizer t;
+        CHECK_OK(t.init(v));
+
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode("</s>", ids, false, false));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 8), 0);
+        CHECK_EQ(ids.size(), (size_t)4);
+
+        ids.clear();
+        CHECK_OK(t.encode("<0x0A>", ids, false, true));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 9), 0);
+        CHECK_EQ(ids.size(), (size_t)6);
+    }
+
+    /* WordPiece: a control token in the vocab must not be emitted when parse_special is false. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_WORDPIECE;
+        vb.tokens = { "[UNK]", "a", "##b", "ab" };
+        vb.types  = { RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_CONTROL };
+        vb.unk = 0;
+        vb.steps = { simple_step(RAD_PRE_WHITESPACE) };
+        auto v = load(std::move(vb));
+        REQUIRE(v != nullptr);
+        Tokenizer t;
+        CHECK_OK(t.init(v));
+
+        std::vector<int32_t> ids;
+        CHECK_OK(t.encode("ab", ids, false, false));
+        CHECK_EQ(std::count(ids.begin(), ids.end(), 3), 0);
+        CHECK(ids == (std::vector<int32_t>{ 1, 2 }));
+    }
+}
+
 RAD_TEST_MAIN()

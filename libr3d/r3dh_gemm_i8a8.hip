@@ -1,6 +1,3 @@
-/* Ported from libhalo/r3dh_gemm_fp8a8.hip (the int8 twins: gemm_i8a8_nt_m16, gemm_i8a8_tiled at group
- * 128 or IQ8R's 256), verbatim but for the halo -> r3dh rename, so libr3d builds and loads on its own.
- * Only the pieces the int8 path calls are taken from that file; the fp8 kernels are not. */
 int r3dh_gemm_fp8a8_block(void);   /* defined below (the scale block r3dh_fp8_args.h checks) */
 #include "r3dh_chain.h"
 #include "r3dh.h"
@@ -300,12 +297,7 @@ __global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_kernel(
 #define I8V_BLOCK_WAVES 4     /* a block's waves before the staging rule widens it */
 
 __device__ __forceinline__ int i8v_dot4(int a, int b, int c) {
-#if defined(__HIP__)
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#else
-    for (int i = 0; i < 4; ++i) c += (int)(int8_t)(a >> (8 * i)) * (int)(int8_t)(b >> (8 * i));
-    return c;
-#endif
 }
 
 template <int MR, int D, int SB>
@@ -365,13 +357,9 @@ __device__ __forceinline__ void r3dh_gemm_i8v_body(
         i = i < total ? i : total - 1;
         lds4[i] = stg[j];
     }
-#if defined(__HIP__)
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-#else
-    __syncthreads();
-#endif
 
     float acc[MR];
     int part[MR];

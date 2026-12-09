@@ -8,7 +8,7 @@
 #include "r3d.h"
 #include "r3d_args.h"
 #include "r3d_plugin.h"
-extern "C" int r3dh_rad_had_quant_act_i8g(const RadArgs*, RadStream);
+extern "C" int halo_rad_had_quant_act_i8g(const RadArgs*, RadStream);
 
 namespace {
 
@@ -103,7 +103,7 @@ int gdn_conv_had_impl(const RadArgs* a, RadStream s)
     q.world_size = a->world_size;
     q.kv_used_max_h = -1;
     q.wgp_count = a->wgp_count;
-    return r3dh_rad_had_quant_act_i8g(&q, s);
+    return halo_rad_had_quant_act_i8g(&q, s);
 }
 
 }  // namespace

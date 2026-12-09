@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_prefetch.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_prefetch.hip - halo_rad_prefetch: read a weight's leading bytes into the on-die cache.
 //
 // A decode step at a few rows streams each weight once from memory, and the all-reduce between two

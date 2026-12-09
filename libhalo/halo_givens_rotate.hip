@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_givens_rotate.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // ParoQuant's rotation to f16: the channel scale and Givens stages applied to a bf16 activation,
 // for the 16-bit-activation GEMMs (w5a16 / w4a16_asym, rows up to 64, i.e. decode). The weight is
 // stored as v = w . D . G_1 ... G_S (abi/rad_encoding.h, "givens"), so with

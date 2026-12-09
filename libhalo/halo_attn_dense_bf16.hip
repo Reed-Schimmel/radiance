@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_dense_bf16.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo dense attention, varlen over cu_seqlens segments, grouped-query: an encoder's, non-causal with
 // an optional two-sided window, i - j < window behind and j - i < wright ahead (wright is
 // `window_right`, or `window` for the symmetric |i - j| < window), or causal with an optional

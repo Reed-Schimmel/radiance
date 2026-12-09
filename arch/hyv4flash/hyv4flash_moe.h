@@ -265,7 +265,7 @@ struct MoeWire {
             /* tried to drop this E4M3 pair for an int8 arm: the fused SwiGLU writes the
              * rotated int8 pair the down projection reads, so no op of the declared plan names it,
              * and the plan dump counts it as arena. It stays: MoeQ's own rule asks for it
-             * (`down_codebook_fp8` / `down_supported`, arch/common/rad_block_moe_fp8.h), which also
+             * (`down_codebook_fp8` / `down_supported`, arch/common/rad_block_moe_q.h), which also
              * carries the mixed recipe of an IQR gate_up behind a w6 down. Same finding as the
              * latent's pair a few lines above -- the block is asked, the plan is not. */
             RAD_ARCH_TRY(w.eff.declare_qs(b, nm, gq, nm.f("moe.expert_ff"), F, T * k, i8, true));

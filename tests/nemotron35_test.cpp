@@ -6,7 +6,7 @@
 #include "../arch/nemotron35_embed/nemotron35_embed.cpp"
 #include "rad_plugin.h"
 #include "mm/processor.h"
-#include "server/nemotron35.h"
+#include "server/adapters/nemotron35.h"
 #include "server/oai.h"
 #include "text/tokenizer.h"
 #include "util/json.h"

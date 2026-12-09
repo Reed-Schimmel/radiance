@@ -9,7 +9,7 @@
  *     a recipe's `gptq calib=DIR` looks for `gram.r<rank>.<the weight's own stem>.bin`
  *     (RADGRAM2, libquant/lq_hess.cpp), so `tools/calib_st2gram.py` turns each site file into one
  *     such file for every stem in its `linears`.
- *   MoeQ's own tap (rad_block_moe_fp8.h) the latent experts: the pooled gate_up Gram
+ *   MoeQ's own tap (rad_block_moe_q.h) the latent experts: the pooled gate_up Gram
  *     `gram.r0.blk.L.ffn_gate_up_exps.bin` and the pooled and per-expert down Grams
  *     `gram.r0.blk.L.ffn_down_exps[.E].bin`, RADGRAM2 as written, read by libquant as they are. It
  *     is driven by the environment (RADIANCE_CALIB_DIR / _TOKENS / _LAYERS, rad_arch.h);

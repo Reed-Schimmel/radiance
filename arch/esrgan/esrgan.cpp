@@ -37,6 +37,7 @@
  * full-resolution convolutions, (1024^2) x nf 9 bf16 (1.2 GB at nf 64).
  */
 #include <arch/rad_arch.h>
+#include <arch/rad_sr_conv.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -50,11 +51,7 @@ using namespace rad::arch;
 
 enum { kHalo = 16, kOutSide = 1024 };
 
-struct Conv {
-    rad_weight w = 0, b = 0;
-    rad_op     col = 0, gemm = 0;
-    int64_t    cin = 0, cout = 0;
-};
+using Conv = SrConv;
 
 struct Dense {
     Conv   c[5];
@@ -85,39 +82,10 @@ static Model g_model[RAD_MAX_SLOTS];
  * `up`): its im2col into `col` at column `col0` (pitch `col_w`), and a GEMM over the first
  * `k_cols` columns of that buffer. */
 static int conv(RadBuilder* b, Model& m, Conv& c, const char* src, int64_t cin, int64_t cout,
-                int64_t side, bool up, rad_buf x, rad_buf col, int64_t col_w, const char* act,
+                int64_t side, bool up, rad_buf x, rad_buf col, int64_t /*col_w*/, const char* act,
                 rad_buf y, rad_buf res = 0, bool im2col = true) {
-    Names& nm = m.nm;
-    const char* wn = nm.f("%s.weight", src);
-    const char* bn = nm.f("%s.bias", src);
-    if (map_copy(b, wn, nm.ckpt("%s.weight", src)) < 0) return RAD_E_INVAL;
-    if (map_copy(b, bn, nm.ckpt("%s.bias", src)) < 0) return RAD_E_INVAL;
-    c.cin = cin;
-    c.cout = cout;
-    c.w = decl_w(b, wn, RAD_BF16, { cout, cin * 9 }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
-                 grp_layer(0));
-    c.b = decl_w(b, bn, RAD_BF16, { cout }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(0));
-    if (!c.w || !c.b) return RAD_E_INVAL;
-    const int64_t P = side * side;
-    if (im2col) {
-        c.col = RAD_OP(b, "im2col_nhwc",
-                       RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("cin", cin), RAD_INT("k", 3),
-                                  RAD_INT("stride", 1), RAD_STR("pad", "same"),
-                                  RAD_INT("up", up ? 2 : 1), RAD_STR("dtype", "bf16")),
-                       RAD_NOWEIGHTS);
-        if (!c.col) return RAD_E_INVAL;
-        if (x) rw(b, c.col, { x }, { col });
-        else   rw(b, c.col, {}, { col });
-    }
-    (void)col_w;
-    c.gemm = RAD_OP(b, "gemm_nt_bias",
-                    RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("N", cout), RAD_INT("K", cin * 9),
-                               RAD_STR("dtype", "bf16"), RAD_STR("act", act)),
-                    RAD_WEIGHTS(c.w, c.b));
-    if (!c.gemm) return RAD_E_INVAL;
-    if (res) rw(b, c.gemm, { col, res }, { y });
-    else     rw(b, c.gemm, { col }, { y });
-    return RAD_OK;
+    return sr_decl_conv(b, m.nm, c, src, cin, cout, 3, side, up ? 2 : 1, x, col, act, y, res,
+                        im2col);
 }
 
 static rad_op add_scaled(RadBuilder* b, int64_t rows, int64_t n, double alpha, rad_buf a,

@@ -1,4 +1,4 @@
-/* laya_test.cpp -- Laya's sequences, words and answers (core/server/laya.h).
+/* laya_test.cpp -- Laya's sequences, words and answers (core/server/adapters/laya.h).
  *
  * A byte tokenizer makes every piece of a sequence decode back to its exact text, so the layout
  * build_head and build_sequence produce is checked as text: [CLS], "<type> question: ...", [SEP],
@@ -8,11 +8,11 @@
  * the package's Agent.predict.
  */
 #include "rad_test.h"
-#include "server/laya.h"
+#include "server/adapters/laya.h"
 #include "text/tokenizer.h"
 
 #include "rad_laya.h"
-#include "server/systemone.h"
+#include "server/adapters/systemone.h"
 
 #include "util/json.h"
 

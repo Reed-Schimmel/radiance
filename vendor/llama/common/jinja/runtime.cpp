@@ -274,14 +274,14 @@ value binary_expression::execute_impl(context & ctx) {
         const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
         const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
         auto res = mk_val<value_string>();
-        if (repeat <= 0) {
+        if (repeat <= 0 || str.length() == 0) {
             return res;
         }
         // RADIANCE: sibling of the range() cap in value.cpp -- repetition is the same
         // attacker-template OOM, one append per step. "x" * 4000000000, and chained
         // repetitions that pass a 64 MiB product at any step, are refused the way range()
         // is: the same exception class, so errors-as-values carries it across the seam.
-        if (str.length() != 0 && repeat > (64ll << 20) / (int64_t)str.length()) {
+        if (repeat > (64ll << 20) / (int64_t)str.length()) {
             throw raised_exception("string repetition would produce more than 67108864 bytes");
         }
         for (int64_t i = 0; i < repeat; ++i) {
@@ -712,12 +712,17 @@ value macro_statement::execute_impl(context & ctx) {
     }
     std::string name = cast_stmt<identifier>(this->name)->val;
 
-    const func_handler func = [this, name, &ctx](const func_args & args) -> value {
+    std::weak_ptr<value_object_t> def_env_weak = ctx.shared_env();
+    const func_handler func = [this, name, def_env_weak](const func_args & args) -> value {
+        if (args.ctx.call_depth >= 64) {
+            throw raised_exception("macro '" + name + "' exceeded maximum recursion depth (64)");
+        }
         size_t expected_count = this->args.size();
         size_t input_count = args.count();
 
         JJ_DEBUG("Invoking macro '%s' with %zu input arguments (expected %zu)", name.c_str(), input_count, expected_count);
-        context macro_ctx(ctx); // new scope for macro execution
+        value_object def_env = def_env_weak.lock();
+        context macro_ctx(args.ctx, def_env ? def_env : args.ctx.shared_env()); // new scope for macro execution
 
         // bind parameters
         for (size_t i = 0; i < expected_count; ++i) {
@@ -750,13 +755,10 @@ value macro_statement::execute_impl(context & ctx) {
                     }
                     std::string param_name = cast_stmt<identifier>(kwarg->key)->val;
                     JJ_DEBUG("  Binding parameter '%s' to default argument of type %s", param_name.c_str(), kwarg->val->type().c_str());
-                    macro_ctx.set_val(param_name, kwarg->val->execute(ctx));
+                    macro_ctx.set_val(param_name, kwarg->val->execute(macro_ctx));
                 } else {
                     throw std::runtime_error("Not enough arguments provided to macro '" + name + "'");
                 }
-                //std::string param_name = cast_stmt<identifier>(default_args[i])->val;
-                //JJ_DEBUG("  Binding parameter '%s' to default", param_name.c_str());
-                //macro_ctx.var[param_name] = default_args[i]->execute(ctx);
             }
         }
 
@@ -885,7 +887,9 @@ value member_expression::execute_impl(context & ctx) {
             } else { // value_string
                 auto str = object->as_string().str();
                 if (index >= 0 && index < static_cast<int64_t>(str.size())) {
-                    val = mk_val<value_string>(std::string(1, str[index]));
+                    auto s = mk_val<value_string>(std::string(1, str[index]));
+                    s->val_str.mark_input_based_on(object->val_str);
+                    val = std::move(s);
                 }
             }
 

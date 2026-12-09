@@ -118,7 +118,7 @@ __attribute__((amdgpu_num_vgpr(MFS_VGPR))) void MFS_KNAME(                      
         s_tok[tid] = (f < 0) ? -1 : (a_sorted ? (int32_t)i : f / top_k);           \
     }                                                                               \
     if (tid == 0) {                                                                 \
-        int nruns = 0, i = (int)r0;                                                 \
+        int nruns = 0, i = (int)r0 < off[0] ? off[0] : (int)r0;                     \
         while (i < (int)r1) {                                                       \
             int32_t ee = -1;                                                         \
             for (int32_t x = 0; x < n_expert; ++x) if (off[x] <= i && i < off[x + 1]) ee = x; \
@@ -280,5 +280,5 @@ extern "C" int r3d_moe_gemm_fp8_f32scale_run(const RadArgs* a, RadStream s, int 
         else     R3D_MFS_LAUNCH(moe_fp8_f32scale_kernel16);
     }
 #undef R3D_MFS_LAUNCH
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }

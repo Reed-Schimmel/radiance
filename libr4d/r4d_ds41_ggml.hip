@@ -1146,11 +1146,7 @@ template <int T, int RPW, bool MOE, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
     using Q = Gg<T>;
     if (CH::on) r4d_chain_wait();
-#ifdef R4D_EMU_HOST   /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
-    uint8_t* const gg_smem = (uint8_t*)emu_dyn_lds();
-#else
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
-#endif
     __shared__ int s_nlive;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     gg_load_table<T>(gg_smem);

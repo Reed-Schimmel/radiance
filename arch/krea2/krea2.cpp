@@ -249,17 +249,13 @@ struct Model {
     rad_buf b_state = 0, b_prev = 0, b_store = 0;
 
     /* ---- the VAE */
-    Vae     enc{}, dec{};
+    Vae     enc{};
     VImg    enc_out{};
     rad_buf b_enc_cu = 0, b_enc_norm = 0, b_enc_pack = 0, b_enc_embed = 0;
     rad_op  op_enc_cu = 0, op_enc_norm = 0, op_enc_zero = 0, op_enc_pack = 0;
     rad_op  op_enc_project = 0, op_enc_store = 0;
     std::string enc_mean, enc_std;
-    VImg    dec_out{};
-    rad_buf b_dl = 0, b_dl2 = 0, b_decin = 0, b_cu4 = 0, b_img = 0, b_rgbf = 0;
-    rad_op  op_dinv = 0, op_dadd = 0, op_dzero = 0, op_unpack = 0, op_cu4 = 0, op_rgb = 0;
-    rad_op  op_bands = 0, op_rgb_bands = 0;
-    std::string inv_std, mean, ones, zeros;
+    Wan21Dec dec{};
 };
 
 static Model g_model[MAX_SLOTS];
@@ -847,43 +843,7 @@ static int declare_reference_encoder(RadBuilder* b, const RadModelMeta* meta, Mo
     v.first_group = kGrpVaeEnc;
     v.base_px = m.max_image_tokens * 256;
     v.form = VAE_CONV_CAUSAL;
-    const int64_t base = rad_meta_geti(meta, "vae.base_dim", 96);
-    const int64_t channels = rad_meta_geti(meta, "vae.z_dim", 16);
-    const int64_t blocks = rad_meta_geti(meta, "vae.num_res_blocks", 2);
-    const auto mult = meta_list(meta, "vae.dim_mult");
-    if (mult.size() != 4 || blocks != 2 || channels * 4 != m.C) {
-        fprintf(stderr, "radiance: krea2: reference encoding requires the Qwen-Image VAE\n");
-        return RAD_E_UNSUPPORTED;
-    }
-
-    m.b_enc_cu = decl_b(b, nm.f("venc.cu"), RAD_I32, {2});
-    if (!m.b_enc_cu) return RAD_E_INVAL;
-    m.op_enc_cu = dit_cu_repeat(b, 4, m.b_enc_cu);
-    if (!m.op_enc_cu) return RAD_E_INVAL;
-
-    const VImg input{0, rad_meta_geti(meta, "vae.input_channels", 3), 0};
-    VImg x = v.conv(input, base, 3, 1, 1, "same", "vae.encoder.conv_in");
-    int index = 0;
-    for (size_t level = 0; level < mult.size(); ++level) {
-        const int64_t width = base * (int64_t)mult[level];
-        for (int64_t block = 0; block < blocks; ++block)
-            x = v.resblock(x, width, nm.ckpt("vae.encoder.down_blocks.%d", index++));
-        if (level + 1 == mult.size()) break;
-        v.form = VAE_CONV_2D;
-        x = v.conv(x, width, 3, 2, 1, "down",
-                   nm.ckpt("vae.encoder.down_blocks.%d.resample.1", index++));
-        v.form = VAE_CONV_CAUSAL;
-    }
-    x = v.resblock(x, x.ch, "vae.encoder.mid_block.resnets.0");
-    v.form = VAE_CONV_2D;
-    x = v.attention(x, "vae.encoder.mid_block.attentions.0");
-    v.form = VAE_CONV_CAUSAL;
-    x = v.resblock(x, x.ch, "vae.encoder.mid_block.resnets.1");
-    x = v.norm(x, true, "vae.encoder.norm_out", 4);
-    x = v.conv(x, 2 * channels, 3, 1, 1, "same", "vae.encoder.conv_out");
-    m.enc_out = v.conv(x, 2 * channels, 1, 1, 1, "same", "vae.quant_conv");
-    if (!m.enc_out.buf) return RAD_E_INVAL;
-    return v.attn_reads(m.b_enc_cu);
+    return declare_wan21_encoder(v, meta, m.C, "krea2", &m.b_enc_cu, &m.op_enc_cu, &m.enc_out);
 }
 
 static int declare_reference_tokens(RadBuilder* b, const RadModelMeta* meta, Model& m) {
@@ -918,120 +878,8 @@ static int declare_reference_tokens(RadBuilder* b, const RadModelMeta* meta, Mod
  * Wan 2.1's decoder on one frame. Its resblock, conv_in, conv_out and post_quant_conv convolutions
  * are causal 3-D ones read at their last tap; the attention's and the upsamplers' are 2-D. */
 static int declare_decoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
-    Vae& v = m.dec;
-    Names& nm = m.nm;
-    v.nm = &nm;
-    v.b = b;
-    v.scope = "vdec";
-    v.down = false;
-    v.first_group = kGrpVaeDec;
-    v.base_px = (int64_t)m.max_image_tokens * 4;
-    v.form = VAE_CONV_CAUSAL;
-    const int64_t base = rad_meta_geti(meta, "vae.base_dim", 96);
-    const int64_t zd = rad_meta_geti(meta, "vae.z_dim", 16);
-    const int64_t nres = rad_meta_geti(meta, "vae.num_res_blocks", 2);
-    std::vector<double> mult = meta_list(meta, "vae.dim_mult");
-    std::vector<double> td = meta_list(meta, "vae.temperal_downsample");
-    if (mult.empty()) mult = { 1, 2, 4, 4 };
-    if (td.empty()) td = { 0, 1, 1 };
-    const std::vector<double> mean = meta_list(meta, "vae.latents_mean");
-    const std::vector<double> sd = meta_list(meta, "vae.latents_std");
-    if ((int64_t)mean.size() != zd || (int64_t)sd.size() != zd || mult.size() != 4) {
-        fprintf(stderr, "radiance: krea2: the VAE's latents_mean / latents_std / dim_mult are not "
-                        "Wan 2.1's\n");
-        return RAD_E_INVAL;
-    }
-    /* The packed channel c 4 + k reads latent channel c: the statistics repeated four times. The
-     * reference divides by bf16(1 / std) and adds the mean, each rounded. */
-    for (int64_t k = 0; k < 4 * zd; ++k) {
-        char t[64];
-        std::snprintf(t, sizeof t, "%s%.9g", k ? " " : "", 1.0 / sd[(size_t)(k / 4)]);
-        m.inv_std += t;
-        std::snprintf(t, sizeof t, "%s%.9g", k ? " " : "", mean[(size_t)(k / 4)]);
-        m.mean += t;
-        m.ones += k ? " 1" : "1";
-        m.zeros += k ? " 0" : "0";
-    }
-    const int64_t NT = m.max_image_tokens;
-    m.b_dl  = decl_b(b, nm.f("vdec.lat"), RAD_BF16, { NT, 4 * zd });
-    m.b_dl2 = decl_b(b, nm.f("vdec.lat2"), RAD_BF16, { NT, 4 * zd });
-    m.b_decin = decl_b(b, nm.f("vdec.in"), RAD_BF16, { 4 * NT, zd });
-    m.b_cu4 = decl_b(b, nm.f("vdec.cu"), RAD_I32, { 2 });
-    m.op_dinv = rw(b, RAD_OP(b, "chan_affine",
-                             RAD_PARAMS(RAD_RANGE("M", 1, NT), RAD_INT("n", 4 * zd),
-                                        RAD_STR("mul", m.inv_std.c_str()),
-                                        RAD_STR("add", m.zeros.c_str()), RAD_STR("mode", "inv"),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   { m.b_state, m.b_prev }, { m.b_dl });
-    m.op_dadd = rw(b, RAD_OP(b, "chan_affine",
-                             RAD_PARAMS(RAD_RANGE("M", 1, NT), RAD_INT("n", 4 * zd),
-                                        RAD_STR("mul", m.ones.c_str()),
-                                        RAD_STR("add", m.mean.c_str()), RAD_STR("mode", "fma"),
-                                        RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   { m.b_dl }, { m.b_dl2 });
-    m.op_dzero  = dit_fill(b, 4 * NT, zd, 0.0, m.b_decin);
-    m.op_unpack = dit_d2s_unpack(b, 4 * NT, 4 * zd, zd, m.b_dl2, m.b_decin);
-    m.op_cu4    = dit_cu_repeat(b, 4, m.b_cu4);
-    if (!m.op_dinv || !m.op_dadd || !m.op_dzero || !m.op_unpack || !m.op_cu4) return RAD_E_INVAL;
-
-    /* dims = base * [mult[-1]] + mult reversed; up block i reads dims[i] (halved after an
-     * upsampler) and writes dims[i + 1]. */
-    std::vector<int64_t> dims{ base * (int64_t)mult.back() };
-    for (int i = 3; i >= 0; --i) dims.push_back(base * (int64_t)mult[(size_t)i]);
-    VImg x{ m.b_decin, zd, 0 };
-    x = v.conv(x, zd, 1, 1, 1, "same", "vae.post_quant_conv");
-    x = v.conv(x, dims[0], 3, 1, 1, "same", "vae.decoder.conv_in");
-    x = v.resblock(x, dims[0], "vae.decoder.mid_block.resnets.0");
-    v.form = VAE_CONV_2D;
-    x = v.attention(x, "vae.decoder.mid_block.attentions.0");
-    v.form = VAE_CONV_CAUSAL;
-    x = v.resblock(x, dims[0], "vae.decoder.mid_block.resnets.1");
-    v.band_from = (int)v.ops.size();
-    v.whole.push_back(m.b_decin);
-    for (const VOp& o : v.ops) v.whole.push_back(o.y.buf);
-    for (int i = 0; i < 4; ++i) {
-        for (int r = 0; r < nres + 1; ++r)
-            x = v.resblock(x, dims[(size_t)i + 1], nm.ckpt("vae.decoder.up_blocks.%d.resnets.%d", i, r));
-        if (i != 3) {
-            v.form = VAE_CONV_2D;
-            x = v.conv(x, dims[(size_t)i + 1] / 2, 3, 1, 2, "same",
-                       nm.ckpt("vae.decoder.up_blocks.%d.upsamplers.0.resample.1", i));
-            v.form = VAE_CONV_CAUSAL;
-        }
-    }
-    x = v.norm(x, true, "vae.decoder.norm_out", 4);
-    m.dec_out = v.conv(x, 3, 3, 1, 1, "same", "vae.decoder.conv_out");
-    if (!m.dec_out.buf) return RAD_E_INVAL;
-    RAD_ARCH_TRY(v.attn_reads(m.b_cu4));
-    const int64_t px = (int64_t)m.max_image_tokens * 256;
-    m.b_img = decl_b(b, nm.f("image_out"), RAD_U8, { px * 3 }, RAD_BUF_PERSIST);
-    m.op_rgb = dit_to_rgba8(b, px, 3, m.dec_out.buf, m.b_img);
-    if (!m.op_rgb) return RAD_E_INVAL;
-    v.halo = v.band_halo();
-    if (v.halo <= 0) {
-        fprintf(stderr, "radiance: krea2: the decoder after its mid-block is not row-local\n");
-        return RAD_E_INVAL;
-    }
-    /* More than one rank: each runs a band of the tail and the bands are gathered (qwenimage21's
-     * scheme: a band is ceil(H / world) latent rows plus a halo each side). Level 0 is the
-     * unpacked latent, two rows a token row, eight pixels a latent row. */
-    const int world = m.gt.world;
-    if (world > 1) {
-        const int64_t H0 = 4 * (int64_t)m.max_image_tokens;
-        const int64_t bpx = (H0 / world + H0 / (2 * v.halo) + 1) * 64;
-        m.b_rgbf = decl_b(b, nm.f("vdec.bands"), RAD_BF16, { world * bpx, 3 });
-        m.op_bands = rw(b, RAD_OP(b, "all_gather",
-                                  RAD_PARAMS(RAD_INT("world_size", world),
-                                             RAD_RANGE("numel", 1, bpx * 3),
-                                             RAD_STR("dtype", "bf16")),
-                                  RAD_NOWEIGHTS),
-                        { m.dec_out.buf }, { m.b_rgbf });
-        m.op_rgb_bands = dit_to_rgba8(b, px, 3, m.b_rgbf, m.b_img);
-        if (!m.op_bands || !m.op_rgb_bands) return RAD_E_INVAL;
-    }
-    return RAD_OK;
+    return declare_wan21_decoder(b, meta, m.nm, m.dec, m.max_image_tokens, kGrpVaeDec,
+                                 m.gt.world, m.b_state, m.b_prev, "krea2");
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -1172,7 +1020,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.default_cfg = m.turbo ? 0.0 : 4.5;
         d.default_negative = "";
         d.max_lanes = m.lanes;
-        d.image_out = m.b_img;
+        d.image_out = m.dec.b_img;
         d.cond_rows = m.store_rows;
         d.rope_hw_scale = 1.0;
         d.rope_text_l = 0;
@@ -1429,39 +1277,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
 /* One image's latent to RGB: denormalised, unpacked to the VAE's grid, decoded (in row bands
  * with more than one rank). */
 static void step_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
-    const RadGenBatch* G = batch->gen_b;
-    const int64_t H = G->dec_height / 16, W = G->dec_width / 16, n = H * W, C = m.C;
-    const rad_buf src = G->dec_preview ? m.b_prev : m.b_state;
-    RAD_ISSUE_N(c, m.op_dinv, n, brow_slice(src, (int64_t)G->dec_lane * m.max_image_tokens, n, C),
-                brows(m.b_dl, n));
-    RAD_ISSUE_N(c, m.op_dadd, n, brows(m.b_dl, n), brows(m.b_dl2, n));
-    const int64_t zd = C / 4, H0 = 2 * H, W0 = 2 * W;
-    RAD_ISSUE_N(c, m.op_dzero, H0 * W0, brows(m.b_decin, H0 * W0));
-    RAD_ISSUE_N(c, m.op_unpack, H0 * W0,
-                RAD_P_T2(rad_buf_ptr(c, m.b_dl2), RAD_BF16, H, W * C),
-                RAD_P_T2(rad_buf_ptr(c, m.b_decin), RAD_BF16, H0, W0 * zd));
-    RAD_ISSUE_N(c, m.op_cu4, 2, praw(batch->cu_seqlens + 1, RAD_I32, 1), brows(m.b_cu4, 2));
-    const RadOperand cu = brows(m.b_cu4, 2);
-    const int64_t npx = (int64_t)G->dec_height * G->dec_width;
-    const int world = m.gt.world, rank = m.gt.rank;
-    const int64_t band = (H0 + world - 1) / world, halo = m.dec.halo;
-    if (!m.op_bands || band + 2 * halo >= H0) {
-        m.dec.issue(c, H0, W0, cu, nullptr);
-        RAD_ISSUE_N(c, m.op_rgb, npx, RAD_P_T2(rad_buf_ptr(c, m.dec_out.buf), RAD_BF16, npx, 3),
-                    RAD_P_T2(rad_buf_ptr(c, m.b_img), RAD_U8, npx, 3));
-        return;
-    }
-    m.dec.issue(c, H0, W0, cu, nullptr, 0, (size_t)m.dec.band_from);
-    const int64_t a = rank * band;
-    const int64_t lo = std::max<int64_t>(0, a - halo), hi = std::min<int64_t>(H0, a + band + halo);
-    m.dec.issue(c, hi - lo, W0, cu, nullptr, (size_t)m.dec.band_from, (size_t)-1, lo);
-    const int64_t bpx = band * 8 * W0 * 8;
-    const char* out = (const char*)rad_buf_ptr(c, m.dec_out.buf) +
-                      (a - lo) * 8 * W0 * 8 * 3 * (int64_t)sizeof(uint16_t);
-    RAD_ISSUE_N(c, m.op_bands, bpx * 3, RAD_P_T2(out, RAD_BF16, bpx, 3),
-                RAD_P_T2(rad_buf_ptr(c, m.b_rgbf), RAD_BF16, world * bpx, 3));
-    RAD_ISSUE_N(c, m.op_rgb_bands, npx, RAD_P_T2(rad_buf_ptr(c, m.b_rgbf), RAD_BF16, npx, 3),
-                RAD_P_T2(rad_buf_ptr(c, m.b_img), RAD_U8, npx, 3));
+    step_wan21_decode(c, batch, m.dec, m.C, m.max_image_tokens, m.b_state, m.b_prev,
+                      m.gt.world, m.gt.rank);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {

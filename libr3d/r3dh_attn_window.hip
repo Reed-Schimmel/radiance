@@ -1,6 +1,3 @@
-/* Ported from libhalo/r3dh_attn_paged_window.hip (lines 1-1367, the header and the r3dh_win namespace), verbatim but for the r3dh_ -> r3dh_ rename and the dropped halo.h include; the entry points below instantiate only the geometries Gemma 4 asks (head_dim 256 / gqa 2 and head_dim 512 / gqa 8, bf16 and int8 caches). */
-/* Derived from libr4d/r4d_attn_paged_window.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo paged attention at head_dim 128, 256 and 512, 1/2/4/8 queries per KV head, any sliding
 // window, causal or not, bf16 or fp8-e4m3 cache, q at any row pitch.
 //

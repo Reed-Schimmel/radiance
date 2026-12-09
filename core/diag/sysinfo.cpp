@@ -35,19 +35,13 @@ std::string slurp(const std::string& path) {
     return s;
 }
 
-std::string trim(std::string s) {
-    while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\t' || s.back() == '\r'))
-        s.pop_back();
-    size_t i = 0;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
-    return s.substr(i);
-}
+std::string trim(std::string_view s) { return std::string(trim_ws(s)); }
 
 /* The first line of a sysfs attribute, trimmed; "" when it cannot be read. */
 std::string line(const std::string& path) {
     const std::string s = slurp(path);
     const size_t nl = s.find('\n');
-    return trim(nl == std::string::npos ? s : s.substr(0, nl));
+    return trim(nl == std::string::npos ? std::string_view(s) : std::string_view(s).substr(0, nl));
 }
 
 int64_t num(const std::string& path, int64_t dflt = -1) {

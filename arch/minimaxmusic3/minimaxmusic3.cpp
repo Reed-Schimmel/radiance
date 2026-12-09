@@ -194,20 +194,7 @@ static Model g_model[MAX_SLOTS];
 /* ================================================================== declare helpers */
 static rad_op norm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w, rad_buf x,
                       rad_buf y) {
-    return rw(b, RAD_OP(b, "rmsnorm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
-                                   RAD_STR("dtype", "bf16")),
-                        RAD_WEIGHTS(w)),
-              { x }, { y });
-}
-
-/* A plain weight copied from the checkpoint, declared at `dtype`. */
-static rad_weight wcopy(RadBuilder* b, Names& nm, const char* dn, const char* src, uint32_t dtype,
-                        std::initializer_list<int64_t> shape, int group, int shard = RAD_SHARD_NONE,
-                        std::initializer_list<int64_t> row_parts = {}) {
-    if (map_copy(b, dn, src) < 0) return 0;
-    (void)nm;
-    return decl_w(b, dn, dtype, shape, RAD_ACCESS_PER_TOKEN, shard, grp_layer(group), 0, row_parts);
+    return rmsnorm_op(b, rows, n, eps, w, x, y);
 }
 
 /* ================================================================== the language model */
@@ -852,10 +839,7 @@ static int declare_window(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 /* ================================================================== the vocoder */
 /* A weight-normalised conv's weight (folded at convert) and bias. */
 static rad_op cu_op(RadBuilder* b, int64_t mult, rad_buf y) {
-    return rw(b, RAD_OP(b, "cu_repeat",
-                        RAD_PARAMS(RAD_RANGE("M", 1, 3), RAD_INT("mult", mult)),
-                        RAD_NOWEIGHTS),
-              {}, { y });
+    return cu_repeat_op(b, mult, y, {}, 3);
 }
 
 static int declare_vocoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
@@ -1271,8 +1255,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
  * emphasis and rules are dropped, and runs of blank lines collapse. */
 static std::string clean_caption(const std::string& in) {
     std::string t;
+    t.reserve(in.size());
+    bool no_close = false;
     for (size_t i = 0; i < in.size();) {
-        if (in.compare(i, 2, "<|") == 0) {
+        if (!no_close && in.compare(i, 2, "<|") == 0) {
             const size_t e = in.find("|>", i + 2);
             if (e != std::string::npos) {
                 std::string inner = in.substr(i + 2, e - i - 2);
@@ -1288,6 +1274,7 @@ static std::string clean_caption(const std::string& in) {
                 i = e + 2;
                 continue;
             }
+            no_close = true;
         }
         t += in[i++];
     }
@@ -1319,23 +1306,50 @@ static std::string clean_caption(const std::string& in) {
                 line = line.substr(h);
             }
         }
-        /* **bold** then *italic* */
-        for (;;) {
-            const size_t a = line.find("**");
-            if (a == std::string::npos) break;
-            const size_t z = line.find("**", a + 2);
-            if (z == std::string::npos || z == a + 2) break;
-            if (line.substr(a + 2, z - a - 2).find('*') != std::string::npos) break;
-            line = line.substr(0, a) + line.substr(a + 2, z - a - 2) + line.substr(z + 2);
+        /* **bold** then *italic*, in linear single-pass scans */
+        {
+            std::string tmp;
+            tmp.reserve(line.size());
+            size_t cur = 0;
+            while (cur < line.size()) {
+                const size_t a = line.find("**", cur);
+                if (a == std::string::npos) { tmp.append(line, cur, line.size() - cur); break; }
+                const size_t z = line.find("**", a + 2);
+                if (z == std::string::npos || z == a + 2 || line.find('*', a + 2) < z) {
+                    tmp.append(line, cur, line.size() - cur);
+                    break;
+                }
+                tmp.append(line, cur, a - cur);
+                tmp.append(line, a + 2, z - a - 2);
+                cur = z + 2;
+            }
+            line = std::move(tmp);
         }
-        for (size_t a = 0; (a = line.find('*', a)) != std::string::npos;) {
-            if ((a > 0 && line[a - 1] == '*') || (a + 1 < line.size() && line[a + 1] == '*')) { ++a; continue; }
-            const size_t z = line.find('*', a + 1);
-            if (z == std::string::npos || z == a + 1 || line.substr(a + 1, z - a - 1).find('\n') != std::string::npos ||
-                (z + 1 < line.size() && line[z + 1] == '*'))
-                break;
-            line = line.substr(0, a) + line.substr(a + 1, z - a - 1) + line.substr(z + 1);
-            a = z - 1;
+        {
+            std::string tmp;
+            tmp.reserve(line.size());
+            size_t cur = 0, scan = 0;
+            while (scan < line.size()) {
+                const size_t a = line.find('*', scan);
+                if (a == std::string::npos) { tmp.append(line, cur, line.size() - cur); cur = line.size(); break; }
+                if ((a > 0 && line[a - 1] == '*') || (a + 1 < line.size() && line[a + 1] == '*')) {
+                    scan = a + 1;
+                    continue;
+                }
+                const size_t z = line.find('*', a + 1);
+                if (z == std::string::npos || z == a + 1 ||
+                    (z + 1 < line.size() && line[z + 1] == '*')) {
+                    tmp.append(line, cur, line.size() - cur);
+                    cur = line.size();
+                    break;
+                }
+                tmp.append(line, cur, a - cur);
+                tmp.append(line, a + 1, z - a - 1);
+                cur = z + 1;
+                scan = cur;
+            }
+            if (cur < line.size()) tmp.append(line, cur, line.size() - cur);
+            line = std::move(tmp);
         }
         while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r'))
             line.pop_back();
@@ -1399,17 +1413,28 @@ static std::string normalize_lyrics(const std::string& in) {
         if (nl == std::string::npos) break;
         pos = nl + 1;
     }
-    auto replace = [](std::string s, const std::string& a, const std::string& b) {
-        for (size_t p = s.find(a); p != std::string::npos; p = s.find(a, p + b.size())) s.replace(p, a.size(), b);
-        return s;
+    auto replace = [](const std::string& s, const std::string& a, const std::string& b) {
+        size_t p = s.find(a);
+        if (p == std::string::npos) return s;
+        std::string res;
+        res.reserve(s.size());
+        size_t cur = 0;
+        for (; p != std::string::npos; p = s.find(a, cur)) {
+            res.append(s, cur, p - cur);
+            res.append(b);
+            cur = p + a.size();
+        }
+        res.append(s, cur, s.size() - cur);
+        return res;
     };
     t = replace(t, "] ", "]\n");
     t = replace(t, " [", "\n[");
     t = replace(t, " ^ ", "\n");
-    for (size_t a = t.find('['); a != std::string::npos; a = t.find('[', a + 1)) {
+    for (size_t a = t.find('['); a != std::string::npos;) {
         const size_t z = t.find(']', a + 1);
         if (z == std::string::npos) break;
         for (size_t i = a + 1; i < z; ++i) t[i] = (char)std::tolower((unsigned char)t[i]);
+        a = t.find('[', z + 1);
     }
     return "[start]\n" + t;
 }

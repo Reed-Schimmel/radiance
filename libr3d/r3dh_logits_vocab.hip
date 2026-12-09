@@ -1,4 +1,3 @@
-/* Ported from libhalo/halo_logits_vocab.hip, verbatim but for the halo_ -> r3dh_ rename. */
 // logits_gemm_vocab: the lm_head stored as width classes of the vocabulary's rows, each an IQR
 // computed trellis (r3dh_iqr.h: tcq_code=mad, one f32 scale a row under a factor a 128-K block,
 // fwht128) decoded where it is read.

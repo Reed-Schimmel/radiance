@@ -144,9 +144,10 @@ int ref_head_gate(const RadArgs* a, RadStream) {
  * [4] (gs, stg, ms, r) and `sched` f32 [2] (sigma, sigma_next), both read on the device; `stats` is
  * the implementation's scratch (libref leaves it untouched). */
 int ref_ltx_guide(const RadArgs* a, RadStream) {
-    if (a->n_t < 8) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 8) return RAD_E_INVAL;
     const RadTensor *Vc = &a->t[0], *Vu = t_in(a, 1), *Vs = t_in(a, 2), *Vm = t_in(a, 3);
     const RadTensor *Sc = &a->t[4], *Sh = &a->t[5], *X = &a->t[7];
+    if (!Vc->data || !Sc->data || !Sh->data || !X->data) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
     if (n <= 0 || numel(Sc) < 4 || numel(Sh) < 2) return RAD_E_SHAPE;
     const int64_t rows = rows_of(X, n);

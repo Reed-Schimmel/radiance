@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_prefill_h256_gqa6.hip by the libhalo rename transform
- * (2026-10-26), then ported to gfx1151; see libhalo/README.md and libhalo/halo_dt16.h. */
 // Halo prefill. Transposed core: S^T = K.Q^T, one lane owns one query row, ROWS = 16*NWARPS,
 // 128-VGPR accumulator. The query is bf16 and the KV cache is fp8 or bf16; the 16-bit operand
 // format for both matmuls is f16 (see halo_dt16.h for why).

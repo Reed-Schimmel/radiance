@@ -107,6 +107,13 @@ int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store, 
     std::unordered_set<BlockHash, BlockHashHash> want;
     int64_t slot_bytes = 0;
 
+    std::unordered_map<uint64_t, uint64_t> sid_map;
+    uint64_t next_sid = 1;
+    auto remap_sid = [&](uint64_t id) -> uint64_t {
+        auto [it, inserted] = sid_map.emplace(id, kRestoredId | next_sid);
+        if (inserted) ++next_sid;
+        return it->second;
+    };
     {
         std::lock_guard lk(T.mu_);
         /* Rows, minus the adapter ones: an adapter's load uid is in every block's key, and the next
@@ -153,7 +160,7 @@ int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store, 
         for (const RowRef& r : rows) {
             const IdleTiers::Session& s = *r.s;
             SaveSnapshot::Row row;
-            row.id = kRestoredId | r.id;
+            row.id = remap_sid(r.id);
             row.n_tokens = s.n_tokens;
             row.first_age_ns = age_of(now, s.first_seen_ns);
             row.last_age_ns = age_of(now, s.last_used_ns);
@@ -189,7 +196,7 @@ int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store, 
             if (!ptr) continue;
             SaveSnapshot::Ck ck;
             ck.prefix = c.prefix;
-            ck.session = kRestoredId | c.session;
+            ck.session = remap_sid(c.session);
             ck.pos = c.pos;
             ck.age_ns = age_of(now, c.used_ns);
             ck.ck_slot = c.slot;
@@ -213,10 +220,15 @@ void PrefixCache::finish_save(SaveSnapshot* snap, HostArena* ck_store) const {
     if (tiers_) {
         IdleTiers& T = *tiers_;
         std::lock_guard lk(T.mu_);
-        bool freed_any = false;
+        bool unpinned_any = false;
         for (const SaveSnapshot::Ent& e : snap->ents)
-            if (e.host_slot >= 0 && T.arena_.unpin(e.host_slot)) freed_any = true;
-        if (freed_any) T.wb_stuck_ = false;
+            if (e.host_slot >= 0) {
+                (void)T.arena_.unpin(e.host_slot);
+                unpinned_any = true;
+            }
+        /* Unpinning restores host_lru_ eviction eligibility even when no slot had a deferred free,
+         * so always clear wb_stuck_ to let deferred writebacks resume. */
+        if (unpinned_any) T.wb_stuck_ = false;
     }
     if (ck_store) {
         for (const SaveSnapshot::Ck& c : snap->cks)
@@ -348,6 +360,13 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
         e.data = ptr;
         snap.ents.push_back(std::move(e));
     }
+    std::unordered_map<uint64_t, uint64_t> sid_map;
+    uint64_t next_sid = 1;
+    auto remap_sid = [&](uint64_t id) -> uint64_t {
+        auto [it, inserted] = sid_map.emplace(id, kRestoredId | next_sid);
+        if (inserted) ++next_sid;
+        return it->second;
+    };
     if (ck_bytes > 0 && ck_store) {
         for (const auto& [h, c] : ck_by_prefix_) {
             if (!c.valid || c.slot < 0 || !want.count(h)) continue;
@@ -355,7 +374,7 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
             if (!ptr) continue;
             SaveSnapshot::Ck ck;
             ck.prefix = c.prefix;
-            ck.session = kRestoredId | c.session;
+            ck.session = remap_sid(c.session);
             ck.pos = c.pos;
             ck.age_ns = age_of(now, c.used_ns);
             ck.ck_slot = c.slot;
@@ -367,7 +386,7 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
     for (const RowRef& r : rows) {
         const IdleTiers::Session& s = *r.s;
         SaveSnapshot::Row row;
-        row.id = kRestoredId | r.id;
+        row.id = remap_sid(r.id);
         row.n_tokens = s.n_tokens;
         row.first_age_ns = age_of(now, s.first_seen_ns);
         row.last_age_ns = age_of(now, s.last_used_ns);

@@ -43,7 +43,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_hc.h>
 #include "rad_block_inkling2_tower.h"
-#include <arch/rad_inkling2_chat.h>
+#include "rad_inkling2_chat.h"
 #include <rad_prefill_split.h>
 
 #include "inkling2_dflash2.h"
@@ -205,7 +205,8 @@ struct Model {
      * of its rows over the placeholders: after the embedding norm, so a picture's rows go in raw
      * (the reference norms token rows only). */
     Inkling2Tower vit;
-    rad_op op_media_rows = 0;
+    rad_buf b_mm = 0;
+    rad_op  op_mm_copy = 0, op_mm_ar = 0, op_media_rows = 0;
 
     /* The DFlash2 drafter (inkling2_dflash2.h), declared when the container carries it and the
      * serve speculates; it reads four of the trunk's streams, copied into a buffer of its own. */
@@ -400,7 +401,7 @@ static bool expert_slice(int64_t F, int world, int rank, bool quant, int64_t lo[
 /* ============================== CALIBRATION ==============================
  *
  * --calib-corpus with --calib-dir: the Hessians H = sum x x^T of the inputs a GPTQ rule's `calib=`
- * reads, as RADGRAM2 files (arch/rad_arch.h, calib_write_host_to) named by the container's weights,
+ * reads, as RADGRAM2 files (arch/common/rad_arch.h, calib_write_host_to) named by the container's weights,
  * in the model's own domain (domain 0, from the bf16 planes beside the codes; libquant rotates a
  * file into a rotated grid's domain):
  *   - the routed experts' gate_up input, `blk.<l>.gu`, pooled over the layer's experts and its
@@ -1649,12 +1650,31 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * buffer above; its groups follow the 24 physical layers. */
     RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, m.H, kLayers));
     if (m.vit.on) {
-        m.op_media_rows = rw(b, RAD_OP(b, "scatter_rows",
-                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", m.H),
-                                                  RAD_STR("dtype", "bf16")),
-                                       RAD_NOWEIGHTS),
-                             {m.b_s}, {m.b_s});
-        if (!m.op_media_rows) return RAD_E_INVAL;
+        if (g.world > 1) {
+            /* batch->mm_embd is populated on rank 0 and zeroed on ranks 1..world-1; copy into a
+             * device buffer and all-reduce before scattering raw rows after op_embed_norm. */
+            m.b_mm = decl_b(b, nm.f("mm_rows"), RAD_BF16, { g.max_tok, m.H });
+            if (!m.b_mm) return RAD_E_INVAL;
+            m.op_mm_copy = rw(b, RAD_OP(b, "cast",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", m.H),
+                                                   RAD_STR("from", "bf16"), RAD_STR("to", "bf16")),
+                                        RAD_NOWEIGHTS),
+                              {}, {m.b_mm});
+            m.op_mm_ar = decl_all_reduce_exact(b, g, m.b_mm, m.H, g.max_tok, "bf16");
+            m.op_media_rows = rw(b, RAD_OP(b, "scatter_rows",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", m.H),
+                                                      RAD_STR("dtype", "bf16")),
+                                           RAD_NOWEIGHTS),
+                                 {m.b_mm, m.b_s}, {m.b_s});
+            if (!m.op_mm_copy || !m.op_mm_ar || !m.op_media_rows) return RAD_E_INVAL;
+        } else {
+            m.op_media_rows = rw(b, RAD_OP(b, "scatter_rows",
+                                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", m.H),
+                                                      RAD_STR("dtype", "bf16")),
+                                           RAD_NOWEIGHTS),
+                                 {m.b_s}, {m.b_s});
+            if (!m.op_media_rows) return RAD_E_INVAL;
+        }
     }
 
     /* The drafter last: its passes run after the whole trunk, and the planner lays lifetimes out in
@@ -2182,7 +2202,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         return;
     }
     if (batch->draft_pass || batch->spec_parent || batch->enc ||
-        (batch->n_mm_rows > 0 && !m.op_media_rows)) {
+        (batch->n_mm_rows > 0 && (!m.op_media_rows || batch->n_mm_rows > m.g.max_tok))) {
         rad_step_fail(c, "inkling2: this step asks for an encoder, a draft pass, a tree verify or "
                          "media rows, and the program declares none of them");
         return;
@@ -2196,10 +2216,22 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (m.op_embed_ar) RAD_ISSUE_N(c, m.op_embed_ar, T * m.H, brows(m.b_s, T), RAD_NONE);
     RAD_ISSUE(c, m.op_embed_norm, brows(m.b_s, T), RAD_W(m.w_embed_norm), brows(m.b_s, T));
     /* A picture's rows replace its placeholders' after the norm: image rows enter raw. */
-    if (batch->n_mm_rows > 0)
-        RAD_ISSUE_N(c, m.op_media_rows, batch->n_mm_rows,
-                    praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.H),
-                    praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_s, T));
+    if (batch->n_mm_rows > 0) {
+        if (m.op_mm_ar) {
+            RAD_ISSUE_N(c, m.op_mm_copy, batch->n_mm_rows,
+                        praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.H),
+                        brows(m.b_mm, batch->n_mm_rows));
+            RAD_ISSUE_N(c, m.op_mm_ar, (int64_t)batch->n_mm_rows * m.H,
+                        brows(m.b_mm, batch->n_mm_rows), RAD_NONE);
+            RAD_ISSUE_N(c, m.op_media_rows, batch->n_mm_rows,
+                        brows(m.b_mm, batch->n_mm_rows),
+                        praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_s, T));
+        } else {
+            RAD_ISSUE_N(c, m.op_media_rows, batch->n_mm_rows,
+                        praw2(batch->mm_embd, RAD_BF16, batch->n_mm_rows, m.H),
+                        praw(batch->mm_rows, RAD_I32, batch->n_mm_rows), brows(m.b_s, T));
+        }
+    }
 
     for (int a = 0; a < kApps; ++a) {
         /* the prelude's output is kept for every pass to restart from; a pass boundary banks the
@@ -2253,7 +2285,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 /* ============================================================== the reply format
  * The model's, as its template writes it: reasoning, the answer and tool calls, each a message
- * opening with <|message_model|> (arch/rad_inkling2_chat.h). */
+ * opening with <|message_model|> (arch/common/rad_inkling2_chat.h). */
 static const RadChatFormat* chat_format(const RadModelMeta*) { return inkling2_chat_format(); }
 
 /* rad_arch_pass_key. attn_paged_rel's rows declare RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT: off its

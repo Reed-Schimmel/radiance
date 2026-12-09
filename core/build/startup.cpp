@@ -268,9 +268,10 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
      * reads the homes, a later one finds the set loaded and only picks its architecture. The home
      * and the hierarchy are server-level settings, so every engine asks for the same set; a
      * different one is refused rather than served from the wrong libraries. */
+    static bool loaded_ok = false;
     static std::string loaded_home;
     static std::vector<std::string> loaded_hierarchy;
-    if (!r.plugins().empty()) {
+    if (loaded_ok && !r.plugins().empty()) {
         if (home != loaded_home || hierarchy != loaded_hierarchy) {
             RAD_ERR("the plugin set is already loaded from %s; every model in a process uses the "
                     "same radiance-home and kernels", loaded_home.c_str());
@@ -278,8 +279,14 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
         }
         return pick_arch(r, home, arch_id, quant, out, imported);
     }
-    loaded_home = home;
-    loaded_hierarchy = hierarchy;
+    auto reset_on_fail = [&](int rc) {
+        r.close();
+        loaded_ok = false;
+        loaded_home.clear();
+        loaded_hierarchy.clear();
+        return rc;
+    };
+    if (!r.plugins().empty()) r.close();
 
     /* Kernels first, in hierarchy order, then architectures (unordered: no two may claim the same
      * id). A home need not have every directory, but kernels/ and architectures/ must each exist
@@ -288,22 +295,23 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
     std::vector<std::string> kdirs = home_subdirs(home, "kernels");
     if (kdirs.empty()) kdirs.push_back(first + "/kernels");
     int s = r.load_dirs(kdirs, hierarchy);
-    if (s < 0) return s;
+    if (s < 0) return reset_on_fail(s);
 
     std::vector<std::string> adirs = home_subdirs(home, "architectures");
     if (adirs.empty()) adirs.push_back(first + "/architectures");
     s = r.load_dirs(adirs, {});
-    if (s < 0) return s;
+    if (s < 0) return reset_on_fail(s);
 
     /* Quantisers: rad-convert drives them, and the oracle decodes through them for schemes the
      * core does not define. Optional. */
     const std::vector<std::string> qdirs = home_subdirs(home, "quantizers");
     if (!qdirs.empty()) {
         s = r.load_dirs(qdirs, {});
-        if (s < 0) return s;
+        if (s < 0) return reset_on_fail(s);
     }
 
-    RAD_TRY(r.check_complete());
+    s = r.check_complete();
+    if (s < 0) return reset_on_fail(s);
 
     /* The tuning cache, once the kernel set is known. A missing file leaves every shape on its
      * plugin's first variant. Logged when it has rows; --debug-graph shows the per-shape
@@ -317,6 +325,9 @@ int rad_tools_load_plugins(const std::string& home, const std::vector<std::strin
         if (n_tuned > 0) RAD_INFO("tune cache: %d row(s) from %s", n_tuned, tune.c_str());
     }
 
+    loaded_home = home;
+    loaded_hierarchy = hierarchy;
+    loaded_ok = true;
     return pick_arch(r, home, arch_id, quant, out, imported);
 }
 

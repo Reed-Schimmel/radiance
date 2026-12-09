@@ -314,6 +314,7 @@ struct IPrefixCache {
     /* The reserved state is now in its slot. Reservation happens at planning, before the step
      * computes the state, so lookup does not offer the slot until this is called. */
     virtual void commit_checkpoint(const Request& r, int64_t pos) = 0;
+    virtual void abort_checkpoint(const Request&, int64_t) {}
 };
 
 /* ------------------------------------------------------------------ block geometry */
@@ -739,6 +740,10 @@ struct PCBinding final : IPrefixCache {
 
     void commit_checkpoint(const Request& r, int64_t pos) override {
         m->commit_checkpoint(prefix_hash(r, pos));
+    }
+
+    void abort_checkpoint(const Request& r, int64_t pos) override {
+        m->abort_checkpoint(prefix_hash(r, pos));
     }
 
 private:

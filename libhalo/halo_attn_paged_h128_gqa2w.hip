@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_attn_paged_h128_gqa2w.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // Halo attention dispatch for Gemma 3's sliding-window layers (arch/gemma3, TranslateGemma 27B):
 // head_dim 128, 2 queries per KV head (32 over 16, 16 over 8 at TP2), paged block 16, window 1024
 // (52 of 62 layers). Instantiations of the h128 prefill kernel template with WIN = 1, as

@@ -377,13 +377,15 @@ static inline int rad_enc_valid(const RadEncoding* e) {
         if (e->plane[ip].kind != RAD_PLANE_TABLE || e->plane[ia].kind != RAD_PLANE_TABLE) return 0;
         if (e->plane[ip].extent[0] % np || e->plane[ia].extent[0] != e->plane[ip].extent[0])
             return 0;
-        if (e->plane[ia].extent[1] * 2 != e->plane[ip].extent[1]) return 0;
+        if (e->plane[ia].extent[1] > INT64_MAX / 2 ||
+            e->plane[ia].extent[1] * 2 != e->plane[ip].extent[1]) return 0;
         if (is > 0 && (e->plane[is].kind != RAD_PLANE_TABLE || e->plane[is].extent[0] != np ||
                        e->plane[is].extent[1] != e->plane[ip].extent[1])) return 0;
         {
             const int id = rad_enc_find(e, "t.dense");
             if (id > 0 && (e->plane[id].kind != RAD_PLANE_TABLE || e->plane[id].dtype != RAD_F16 ||
                            e->plane[ip].extent[1] % 128 ||
+                           (e->plane[ip].extent[1] / 128) > INT64_MAX / np ||
                            e->plane[id].extent[0] != np * (e->plane[ip].extent[1] / 128) ||
                            e->plane[id].extent[1] != 128 * 128)) return 0;
         }

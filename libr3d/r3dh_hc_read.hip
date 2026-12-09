@@ -1,4 +1,3 @@
-/* Ported from libhalo/halo_hc_read.hip for gfx11 (r3dh_ renamed). */
 // r3dh_hc_read.hip -- hc_read_bf16 / hc_read_e4m3: the gated residual's read.
 //
 //     N   = grouped_rmsnorm(h)        per sub-stream: bf16(h * rsqrt(ss/n + eps) * (gain + wadd))
@@ -42,7 +41,7 @@ __global__ __launch_bounds__(256) void hc_norm_kernel(const uint16_t* __restrict
                                                       uint16_t* __restrict__ N,
                                                       long n, long HN, float eps, float wadd) {
     __shared__ float red[8];
-    const long m = blockIdx.y, c = blockIdx.x;
+    const long m = blockIdx.x, c = blockIdx.y;
     const uint16_t* hr = h + m * HN + c * n;
     const int tid = threadIdx.x;
     float ss = 0.0f;
@@ -94,8 +93,8 @@ __global__ __launch_bounds__(128) void hc_inj_kernel(const uint16_t* __restrict_
                                                      const uint16_t* __restrict__ injw,
                                                      uint16_t* __restrict__ inj,
                                                      long HN, int hc, long irow) {
-    const long m = blockIdx.y;
-    const int c = blockIdx.x;
+    const long m = blockIdx.x;
+    const int c = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const uint16_t* wr = injw + (long)c * HN;
     const uint16_t* Nr = N + m * HN;
@@ -117,8 +116,8 @@ __global__ __launch_bounds__(128) void hc_mix_kernel(const uint16_t* __restrict_
                                                      long n, long HN, int hc, long xrow, long qrow,
                                                      long srow, int i8) {
     __shared__ float lds[128];
-    const long m = blockIdx.y;
-    const long base = (long)blockIdx.x * 128;
+    const long m = blockIdx.x;
+    const long base = (long)blockIdx.y * 128;
     const int j = threadIdx.x;
     float acc = 0.0f;
     for (int c = 0; c < hc; ++c) {
@@ -141,13 +140,13 @@ __global__ __launch_bounds__(128) void hc_mix_kernel(const uint16_t* __restrict_
     if (q) {
         if (i8) {
             const float sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 1.0f;
-            if (j == 0) qs[m * srow + blockIdx.x] = sc;
+            if (j == 0) qs[m * srow + blockIdx.y] = sc;
             const float inv = 1.0f / sc;
             q[m * qrow + base + j] =
                 (uint8_t)(int8_t)(int)rintf(fminf(fmaxf(xf * inv, -127.0f), 127.0f));
         } else {
             const float sc = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
-            if (j == 0) qs[m * srow + blockIdx.x] = sc;
+            if (j == 0) qs[m * srow + blockIdx.y] = sc;
             const float inv = 1.0f / sc;
             q[m * qrow + base + j] = (uint8_t)r3dh_fp8::f32_to_e4m3(
                 fminf(fmaxf(xf * inv, -448.0f), 448.0f));
@@ -178,7 +177,7 @@ __global__ __launch_bounds__(128) void hc_mix_kernel(const uint16_t* __restrict_
         /* The rotated twin takes the plain twin's code: int8 (libr4d's hc_rot_group<true>, for an
          * int8 trunk stored rotated) or E4M3. */
         const float rsc = ramax > 0.0f ? ramax * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
-        if (j == 0) rs[m * srow + blockIdx.x] = rsc;
+        if (j == 0) rs[m * srow + blockIdx.y] = rsc;
         const float inv = 1.0f / rsc;
         rq[m * qrow + base + j] =
             i8 ? (uint8_t)(int8_t)(int)rintf(fminf(fmaxf(rv * inv, -127.0f), 127.0f))
@@ -361,7 +360,7 @@ __device__ __forceinline__ uint32_t hcf_pk(float a, float b) {
 __global__ __launch_bounds__(256) void hcf_stats_kernel(const uint16_t* __restrict__ h, long hrow,
                                                         float* __restrict__ sc, int n, float eps) {
     __shared__ float red[8];
-    const int m = blockIdx.y, c = blockIdx.x, tid = threadIdx.x;
+    const int m = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
     const uint4* hr = (const uint4*)(h + (long)m * hrow + (long)c * n);
     float ss = 0.0f;
     for (int i = tid; i < n / 8; i += 256) {
@@ -1857,14 +1856,14 @@ void hcf_write_kernel(const uint16_t* __restrict__ y, const uint16_t* __restrict
                       uint16_t* __restrict__ h, long rows, long n, int hc, long yrow, long irow,
                       long hrow) {
     if (CH::on) r3dh_chain_wait();
-    const long r = blockIdx.y;
+    const long r = blockIdx.x;
     if (r < rows) {
         __shared__ float s_g[8];
         if ((int)threadIdx.x < hc) s_g[threadIdx.x] = bf2f(inj[r * irow + threadIdx.x]);
         __syncthreads();
         const uint16_t* yp = y + r * yrow;
         uint16_t*       hp = h + r * hrow;
-        for (long i = (long)blockIdx.x * 256 + threadIdx.x; i < n; i += (long)gridDim.x * 256) {
+        for (long i = (long)blockIdx.y * 256 + threadIdx.x; i < n; i += (long)gridDim.y * 256) {
             const float v = bf2f(yp[i]);
             for (int c = 0; c < hc; ++c) {
                 uint16_t* q = hp + (long)c * n + i;
@@ -1881,7 +1880,7 @@ static int hcf_write_front(RadStream s, uint16_t* h, long long rows, long long n
     HcfWrite* w = g_hcf_wr;
     if (!w || w->done) return RAD_OK;
     w->done = true;
-    const dim3 grid((unsigned)((n + 255) / 256), (unsigned)rows);
+    const dim3 grid((unsigned)rows, (unsigned)((n + 255) / 256));
     if (chain)
         hcf_write_kernel<r4dchain><<<grid, 256, 0, (hipStream_t)s>>>(w->y, w->g, h, rows, n, (int)hc,
                                                                     w->yrow, w->grow, hrow);
@@ -2034,7 +2033,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
         for (long long r0 = 0; r0 < rows; r0 += kHcfSlice) {
             const int sr = (int)std::min(kHcfSlice, rows - r0);
             const uint16_t* hs = hp + r0 * hrow;
-            hcf_stats_kernel<<<dim3((unsigned)hc, (unsigned)sr), 256, 0, st>>>(hs, hrow, scs, (int)n, eps);
+            hcf_stats_kernel<<<dim3((unsigned)sr, (unsigned)hc), 256, 0, st>>>(hs, hrow, scs, (int)n, eps);
             hcf_down_pf_kernel<LR, BF><<<dim3((unsigned)((sr + 63) / 64), (unsigned)hc), 256, 0, st>>>(
                 hs, hrow, wp, wadd, scs, dp, dld, ip, P, pslice, pw, sr, (int)n, (int)hc, (int)HN,
                 (int)lr);
@@ -2102,7 +2101,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
 #undef HCF_DEC1
         }
     } else {
-    hcf_stats_kernel<<<dim3((unsigned)hc, (unsigned)rows), 256, 0, st>>>(hp, hrow, scs, (int)n, eps);
+    hcf_stats_kernel<<<dim3((unsigned)rows, (unsigned)hc), 256, 0, st>>>(hp, hrow, scs, (int)n, eps);
     {
         const dim3 grid((unsigned)(lr / 16), (unsigned)S);
 #define HCF_DEC(RT) hcf_down_dec_kernel<RT, BF><<<grid, 256, 0, st>>>(hp, hrow, wp, wadd, scs, dp, dld, \
@@ -2274,7 +2273,7 @@ extern "C" int r3d_rad_hc_read(const RadArgs* a, RadStream s) {
         Wu = Wub;
     }
 
-    hc_norm_kernel<<<dim3((unsigned)hc, (unsigned)rows), 256, 0, st>>>(
+    hc_norm_kernel<<<dim3((unsigned)rows, (unsigned)hc), 256, 0, st>>>(
         (const uint16_t*)r3dh_p(h), (const float*)r3dh_p(w), Nbuf, n, HN, eps, wadd);
     if (hipGetLastError() != hipSuccess) return R3DH_NO(RAD_E_DEVICE);
 
@@ -2290,7 +2289,7 @@ extern "C" int r3d_rad_hc_read(const RadArgs* a, RadStream s) {
         long long irows_ = 0;
         const long long irow = r3dh_rows_pitch(inj, hc, &irows_);
         if (irow < 0) return R3DH_NO(RAD_E_STRIDE);
-        hc_inj_kernel<<<dim3((unsigned)hc, (unsigned)rows), 128, 0, st>>>(
+        hc_inj_kernel<<<dim3((unsigned)rows, (unsigned)hc), 128, 0, st>>>(
             Nbuf, (const uint16_t*)r3dh_p(injw), (uint16_t*)r3dh_p(inj), HN, (int)hc, irow);
         if (hipGetLastError() != hipSuccess) return R3DH_NO(RAD_E_DEVICE);
     }
@@ -2301,7 +2300,7 @@ extern "C" int r3d_rad_hc_read(const RadArgs* a, RadStream s) {
     const long long qrow = q ? r3dh_rows_pitch(q, n, &qrows_) : n;
     const long long srow = q ? r3dh_rows_pitch(qs, n / 128, &srows_) : n / 128;
     if (q && (qrow < 0 || srow < 0 || qrows_ < rows || srows_ < rows)) return R3DH_NO(RAD_E_STRIDE);
-    hc_mix_kernel<<<dim3((unsigned)(n / 128), (unsigned)rows), 128, 0, st>>>(
+    hc_mix_kernel<<<dim3((unsigned)rows, (unsigned)(n / 128)), 128, 0, st>>>(
         Nbuf, ubuf, (uint16_t*)r3dh_p(x),
         q ? (uint8_t*)r3dh_p(q) : nullptr, q ? (float*)r3dh_p(qs) : nullptr,
         rq ? (uint8_t*)r3dh_p(rq) : nullptr, rs ? (float*)r3dh_p(rs) : nullptr,

@@ -5,8 +5,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdio>
 #include <limits>
 #include <map>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -43,9 +46,19 @@ static std::string build_repetition(const std::string & item_rule, int min_items
     return result;
 }
 
-static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
-    auto has_min = min_value != std::numeric_limits<int64_t>::min();
-    auto has_max = max_value != std::numeric_limits<int64_t>::max();
+static void build_min_max_int(std::optional<int64_t> min_opt, std::optional<int64_t> max_opt, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
+    const bool has_min = min_opt.has_value();
+    const bool has_max = max_opt.has_value();
+    int64_t min_value = min_opt.value_or(0);
+    int64_t max_value = max_opt.value_or(0);
+    if (has_min && min_value > 0) {
+        const int min_len = (int)std::to_string(min_value).length();
+        if (decimals_left <= min_len) decimals_left = min_len + 1;
+    }
+    if (has_max && max_value < 0) {
+        const int max_len = (int)std::to_string(max_value).length() - 1;
+        if (decimals_left <= max_len) decimals_left = max_len + 1;
+    }
 
     auto digit_range = [&](char from, char to) {
         out << "[";
@@ -137,7 +150,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
 
         if (min_value < 0) {
             out << "\"-\" (";
-            build_min_max_int(0, -min_value, out, decimals_left, /* top_level= */ true);
+            build_min_max_int(int64_t(0), -min_value, out, decimals_left, /* top_level= */ true);
             out << ") | ";
             min_value = 0;
         }
@@ -161,7 +174,7 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
     if (has_min) {
         if (min_value < 0) {
             out << "\"-\" (";
-            build_min_max_int(std::numeric_limits<int64_t>::min(), -min_value, out, decimals_left, /* top_level= */ false);
+            build_min_max_int(std::nullopt, -min_value, out, decimals_left, /* top_level= */ false);
             out << ") | [0] | [1-9] ";
             more_digits(0, decimals_left - 1);
         } else if (min_value == 0) {
@@ -191,18 +204,18 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
             if (c > '1') {
                 digit_range(top_level ? '1' : '0', c - 1);
                 out << " ";
-                more_digits(len, less_decimals);
+                more_digits((int)len, std::max((int)len, less_decimals));
                 out << " | ";
             }
             digit_range(c, c);
             out << " (";
-            build_min_max_int(std::stoll(min_s.substr(1)), std::numeric_limits<int64_t>::max(), out, less_decimals, /* top_level= */ false);
+            build_min_max_int(std::stoll(min_s.substr(1)), std::nullopt, out, less_decimals, /* top_level= */ false);
             out << ")";
             if (c < '9') {
                 out << " | ";
                 digit_range(c + 1, '9');
                 out << " ";
-                more_digits(len - 1, less_decimals);
+                more_digits((int)len - 1, std::max((int)len - 1, less_decimals));
             }
         }
         return;
@@ -215,10 +228,10 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
                 more_digits(0, less_decimals);
                 out << " | ";
             }
-            build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
+            build_min_max_int(int64_t(0), max_value, out, decimals_left, /* top_level= */ true);
         } else {
             out << "\"-\" (";
-            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ false);
+            build_min_max_int(-max_value, std::nullopt, out, decimals_left, /* top_level= */ false);
             out << ")";
         }
         return;
@@ -538,10 +551,33 @@ private:
     std::unordered_set<std::string> _refs_being_resolved;
     std::vector<std::string> _errors;
     std::vector<std::string> _warnings;
+    // RADIANCE: hard conversion budgets to stop exponential blowup (e.g., nested type arrays).
+    static constexpr size_t kMaxVisits    = 65536;
+    static constexpr size_t kMaxRules     = 16384;
+    static constexpr size_t kMaxRuleBytes = 16 * 1024 * 1024;
+    size_t _visit_count = 0;
+    size_t _rule_bytes  = 0;
+    bool   _budget_exceeded = false;
+
+    void _fail_budget(const char * what) {
+        if (!_budget_exceeded) {
+            _budget_exceeded = true;
+            _errors.push_back(std::string("Schema grammar too complex: ") + what);
+        }
+    }
 
     std::string _add_rule(const std::string & name, const std::string & rule) {
         std::string esc_name = regex_replace(name, INVALID_RULE_CHARS_RE, "-");
-        if (_rules.find(esc_name) == _rules.end() || _rules[esc_name] == rule) {
+        auto it = _rules.find(esc_name);
+        if (it != _rules.end() && it->second == rule) {
+            return esc_name;
+        }
+        if (it == _rules.end()) {
+            if (_rules.size() >= kMaxRules || _rule_bytes + rule.size() > kMaxRuleBytes) {
+                _fail_budget("exceeded grammar rule or size limit");
+                return esc_name;
+            }
+            _rule_bytes += rule.size();
             _rules[esc_name] = rule;
             return esc_name;
         }
@@ -550,7 +586,14 @@ private:
             i++;
         }
         std::string key = esc_name + std::to_string(i);
-        _rules[key] = rule;
+        if (_rules.find(key) == _rules.end()) {
+            if (_rules.size() >= kMaxRules || _rule_bytes + rule.size() > kMaxRuleBytes) {
+                _fail_budget("exceeded grammar rule or size limit");
+                return key;
+            }
+            _rule_bytes += rule.size();
+            _rules[key] = rule;
+        }
         return key;
     }
 
@@ -558,6 +601,7 @@ private:
         std::vector<std::string> rules;
         rules.reserve(alt_schemas.size());
         for (size_t i = 0; i < alt_schemas.size(); i++) {
+            if (_budget_exceeded) break;
             rules.push_back(visit(alt_schemas[i], name + (name.empty() ? "alternative-" : "-") + std::to_string(i)));
         }
         return string_join(rules, " | ");
@@ -845,64 +889,162 @@ private:
             -> ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*) | [^"s] char*) | [n] ([d] char+ | [^"d] char*) | [^"ln] char*) | [^"a] char* )? ["] space
     */
     std::string _not_strings(const std::vector<std::string> & strings) {
-
         struct TrieNode {
-            std::map<char, TrieNode> children;
-            bool is_end_of_string;
+            std::map<uint32_t, size_t> children;
+            bool is_end_of_string = false;
+        };
 
-            TrieNode() : is_end_of_string(false) {}
-
-            void insert(const std::string & string) {
-                auto *node = this;
-                for (char c : string) {
-                    node = &node->children[c];
+        auto decode_utf8_cps = [&](const std::string & s, std::vector<uint32_t> & cps) -> bool {
+            cps.clear();
+            size_t i = 0;
+            while (i < s.size()) {
+                const uint8_t b0 = (uint8_t)s[i];
+                uint32_t cp = 0;
+                size_t len = 1;
+                if (b0 < 0x80) {
+                    cp = b0;
+                } else if ((b0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+                    const uint8_t b1 = (uint8_t)s[i + 1];
+                    if ((b1 & 0xC0) != 0x80) return false;
+                    cp = ((uint32_t)(b0 & 0x1F) << 6) | (b1 & 0x3F);
+                    if (cp < 0x80) return false;
+                    len = 2;
+                } else if ((b0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+                    const uint8_t b1 = (uint8_t)s[i + 1], b2 = (uint8_t)s[i + 2];
+                    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+                    cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) | (b2 & 0x3F);
+                    if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+                    len = 3;
+                } else if ((b0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+                    const uint8_t b1 = (uint8_t)s[i + 1], b2 = (uint8_t)s[i + 2], b3 = (uint8_t)s[i + 3];
+                    if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+                    cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) |
+                         ((uint32_t)(b2 & 0x3F) << 6) | (b3 & 0x3F);
+                    if (cp < 0x10000 || cp > 0x10FFFF) return false;
+                    len = 4;
+                } else {
+                    return false;
                 }
-                node->is_end_of_string = true;
+                cps.push_back(cp);
+                i += len;
+            }
+            return true;
+        };
+
+        auto append_class_cp = [](std::string & dst, uint32_t cp) {
+            if (cp == '\\') dst += "\\\\";
+            else if (cp == ']') dst += "\\]";
+            else if (cp == '[') dst += "\\[";
+            else if (cp == '-') dst += "\\x2D";
+            else if (cp == '^') dst += "\\x5E";
+            else if (cp == '"') dst += "\\\"";
+            else if (cp == '\n') dst += "\\n";
+            else if (cp == '\r') dst += "\\r";
+            else if (cp == '\t') dst += "\\t";
+            else if (cp < 0x20 || cp == 0x7F) {
+                char buf[8];
+                snprintf(buf, sizeof buf, "\\x%02X", (unsigned)cp);
+                dst += buf;
+            } else if (cp < 0x80) {
+                dst.push_back((char)cp);
+            } else if (cp <= 0x7FF) {
+                dst.push_back((char)(0xC0 | (cp >> 6)));
+                dst.push_back((char)(0x80 | (cp & 0x3F)));
+            } else if (cp <= 0xFFFF) {
+                dst.push_back((char)(0xE0 | (cp >> 12)));
+                dst.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                dst.push_back((char)(0x80 | (cp & 0x3F)));
+            } else {
+                dst.push_back((char)(0xF0 | (cp >> 18)));
+                dst.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+                dst.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+                dst.push_back((char)(0x80 | (cp & 0x3F)));
             }
         };
 
-        TrieNode trie;
+        std::vector<TrieNode> nodes(1);
+        std::vector<uint32_t> cps;
+        constexpr size_t kMaxNotStringTrieNodes = 65536;
         for (const auto & s : strings) {
-            trie.insert(s);
+            if (!decode_utf8_cps(s, cps)) {
+                _errors.push_back("Invalid UTF-8 in property name");
+                return "";
+            }
+            size_t cur = 0;
+            for (uint32_t cp : cps) {
+                auto it = nodes[cur].children.find(cp);
+                if (it == nodes[cur].children.end()) {
+                    if (nodes.size() >= kMaxNotStringTrieNodes) {
+                        _errors.push_back("Property names exceed grammar trie limit");
+                        return "";
+                    }
+                    const size_t nxt = nodes.size();
+                    nodes.emplace_back();
+                    nodes[cur].children.emplace(cp, nxt);
+                    cur = nxt;
+                } else {
+                    cur = it->second;
+                }
+            }
+            nodes[cur].is_end_of_string = true;
         }
 
         std::string char_rule = _add_primitive("char", PRIMITIVE_RULES.at("char"));
-        std::ostringstream out;
-        out << "[\"] ( ";
-        std::function<void(const TrieNode &)> visit = [&](const TrieNode & node) {
-            std::ostringstream rejects;
-            auto first = true;
-            for (const auto & kv : node.children) {
-                rejects << kv.first;
-                if (first) {
-                    first = false;
-                } else {
-                    out << " | ";
-                }
-                out << "[" << kv.first << "]";
-                if (!kv.second.children.empty()) {
-                    out << " (";
-                    visit(kv.second);
-                    out << ")";
-                } else if (kv.second.is_end_of_string) {
-                    out << " " << char_rule << "+";
-                }
-            }
-            if (!node.children.empty()) {
-                if (!first) {
-                    out << " | ";
-                }
-                out << "[^\"" << rejects.str() << "] " << char_rule << "*";
-            }
-        };
-        visit(trie);
+        std::string out = "[\"] ( ";
 
-        out << " )";
-        if (!trie.is_end_of_string) {
-            out << "?";
+        struct Frame {
+            size_t node_idx;
+            std::map<uint32_t, size_t>::const_iterator it;
+            std::string rejects;
+            bool first = true;
+            bool close_paren = false;
+        };
+        std::vector<Frame> stack;
+        stack.push_back({ 0, nodes[0].children.begin(), {}, true, false });
+        while (!stack.empty()) {
+            Frame & f = stack.back();
+            const TrieNode & node = nodes[f.node_idx];
+            if (f.close_paren) {
+                out += ")";
+                f.close_paren = false;
+            }
+            if (f.it != node.children.end()) {
+                const uint32_t cp = f.it->first;
+                const size_t child_idx = f.it->second;
+                ++f.it;
+                append_class_cp(f.rejects, cp);
+                if (f.first) {
+                    f.first = false;
+                } else {
+                    out += " | ";
+                }
+                out += "[";
+                append_class_cp(out, cp);
+                out += "]";
+                if (!nodes[child_idx].children.empty()) {
+                    out += " (";
+                    f.close_paren = true;
+                    stack.push_back({ child_idx, nodes[child_idx].children.begin(), {}, true, false });
+                } else if (nodes[child_idx].is_end_of_string) {
+                    out += " " + char_rule + "+";
+                }
+            } else {
+                if (!node.children.empty()) {
+                    if (!f.first) {
+                        out += " | ";
+                    }
+                    out += "[^\"" + f.rejects + "] " + char_rule + "*";
+                }
+                stack.pop_back();
+            }
         }
-        out << " [\"] space";
-        return out.str();
+
+        out += " )";
+        if (!nodes[0].is_end_of_string) {
+            out += "?";
+        }
+        out += " [\"] space";
+        return out;
     }
 
     std::string _resolve_ref(const std::string & ref) {
@@ -986,33 +1128,34 @@ private:
                 rule += " \",\" space ( ";
             }
 
-            std::function<std::string(const std::vector<std::string> &, bool)> get_recursive_refs = [&](const std::vector<std::string> & ks, bool first_is_optional) {
-                std::string res;
-                if (ks.empty()) {
-                    return res;
+            const size_t n_opt = optional_props.size();
+            std::vector<std::string> rest_rule_names(n_opt);
+            for (size_t i = n_opt - 1; i > 0; --i) {
+                const std::string & next_k = optional_props[i];
+                const std::string & next_kv = prop_kv_rule_names[next_k];
+                std::string comma_ref = "( \",\" space " + next_kv + " )";
+                std::string opt_body = comma_ref + (next_k == "*" ? "*" : "?");
+                if (!rest_rule_names[i].empty()) {
+                    opt_body += " " + rest_rule_names[i];
                 }
-                const std::string& k = ks[0];
-                std::string kv_rule_name = prop_kv_rule_names[k];
-                std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
-                if (first_is_optional) {
-                    res = comma_ref + (k == "*" ? "*" : "?");
-                } else {
-                    res = kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
-                }
-                if (ks.size() > 1) {
-                    res += " " + _add_rule(
-                        name + (name.empty() ? "" : "-") + k + "-rest",
-                        get_recursive_refs(std::vector<std::string>(ks.begin() + 1, ks.end()), true)
-                    );
-                }
-                return res;
-            };
+                const std::string & prev_k = optional_props[i - 1];
+                rest_rule_names[i - 1] = _add_rule(
+                    name + (name.empty() ? "" : "-") + prev_k + "-rest",
+                    opt_body
+                );
+            }
 
-            for (size_t i = 0; i < optional_props.size(); i++) {
+            for (size_t i = 0; i < n_opt; i++) {
                 if (i > 0) {
                     rule += " | ";
                 }
-                rule += get_recursive_refs(std::vector<std::string>(optional_props.begin() + i, optional_props.end()), false);
+                const std::string & k = optional_props[i];
+                const std::string & kv_rule_name = prop_kv_rule_names[k];
+                std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
+                rule += kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
+                if (!rest_rule_names[i].empty()) {
+                    rule += " " + rest_rule_names[i];
+                }
             }
             if (!required_props.empty()) {
                 rule += " )";
@@ -1077,23 +1220,23 @@ public:
                             "schema; this converter does not fetch over the network.");
                     }
                     if (_refs.find(ref) == _refs.end()) {
-                        json target;
+                        const json * target = nullptr;
                         if (ref.find("https://") == 0) {
                             std::string base_url = ref.substr(0, ref.find('#'));
                             auto it = _refs.find(base_url);
                             if (it != _refs.end()) {
-                                target = it->second;
+                                target = &it->second;
                             } else {
                                 // Fetch the referenced schema and resolve its refs
                                 auto referenced = _fetch_json(ref);
                                 resolve_refs(referenced, base_url);
-                                _refs[base_url] = referenced;
+                                target = &(_refs[base_url] = std::move(referenced));
                             }
                             if (ref.find('#') == std::string::npos || ref.substr(ref.find('#') + 1).empty()) {
                                 return;
                             }
                         } else if (ref.find("#/") == 0) {
-                            target = schema;
+                            target = &schema;
                             n["$ref"] = url + ref;
                             ref = url + ref;
                         } else {
@@ -1104,26 +1247,28 @@ public:
                         std::vector<std::string> tokens = string_split(pointer, "/");
                         for (size_t i = 1; i < tokens.size(); ++i) {
                             const std::string& sel = tokens[i];
-                            if (target.is_object() && target.contains(sel)) {
-                                target = target[sel];
-                            } else if (target.is_array()) {
+                            if (target->is_object() && target->contains(sel)) {
+                                target = &(*target)[sel];
+                            } else if (target->is_array()) {
                                 size_t sel_index;
                                 try {
                                     sel_index = std::stoull(sel);
                                 } catch (const std::invalid_argument & e) {
-                                    sel_index = target.size();
+                                    sel_index = target->size();
+                                } catch (const std::out_of_range & e) {
+                                    sel_index = target->size();
                                 }
-                                if (sel_index >= target.size()) {
-                                    _errors.push_back("Error resolving ref " + ref + ": " + sel + " not in " + target.dump());
+                                if (sel_index >= target->size()) {
+                                    _errors.push_back("Error resolving ref " + ref + ": " + sel + " not in " + target->dump());
                                     return;
                                 }
-                                target = target[sel_index];
+                                target = &(*target)[sel_index];
                             } else {
-                                _errors.push_back("Error resolving ref " + ref + ": " + sel + " not in " + target.dump());
+                                _errors.push_back("Error resolving ref " + ref + ": " + sel + " not in " + target->dump());
                                 return;
                             }
                         }
-                        _refs[ref] = target;
+                        _refs[ref] = *target;
                     }
                 } else {
                     for (const auto & kv : n.items()) {
@@ -1231,6 +1376,10 @@ public:
     }
 
     std::string visit(const json & schema, const std::string & name) {
+        if (_budget_exceeded || ++_visit_count > kMaxVisits) {
+            _fail_budget("exceeded schema visit limit");
+            return "";
+        }
         json schema_type = schema.contains("type") ? schema["type"] : json();
         std::string schema_format = schema.contains("format") ? schema["format"].get<std::string>() : "";
         std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
@@ -1272,10 +1421,13 @@ public:
         }
         if (schema_type.is_array()) {
             std::vector<json> schema_types;
+            std::unordered_set<std::string> seen_types;
             for (const auto & t : schema_type) {
+                std::string tk = t.dump();
+                if (!seen_types.insert(tk).second) continue;
                 json schema_copy(schema);
                 schema_copy["type"] = t;
-                schema_types.push_back(schema_copy);
+                schema_types.push_back(std::move(schema_copy));
             }
             return _add_rule(rule_name, _generate_union_rule(name, schema_types));
         }
@@ -1316,9 +1468,25 @@ public:
             std::vector<std::pair<std::string, json>> properties;
             std::map<std::string, size_t> enum_values;
             const std::string& hybrid_name = name;
+            std::unordered_set<std::string> active_refs;
             std::function<void(const json &, bool)> add_component = [&](const json & comp_schema, bool is_required) {
                 if (comp_schema.contains("$ref")) {
-                    add_component(_refs[comp_schema["$ref"]], is_required);
+                    if (!comp_schema["$ref"].is_string()) {
+                        _errors.push_back("allOf $ref must be a string");
+                        return;
+                    }
+                    const std::string ref_key = comp_schema["$ref"].get<std::string>();
+                    if (!active_refs.insert(ref_key).second) {
+                        _errors.push_back("Cyclic $ref in allOf: " + ref_key);
+                        return;
+                    }
+                    auto it = _refs.find(ref_key);
+                    if (it != _refs.end()) {
+                        add_component(it->second, is_required);
+                    } else {
+                        _errors.push_back("Unresolved $ref in allOf: " + ref_key);
+                    }
+                    active_refs.erase(ref_key);
                 } else if (comp_schema.contains("properties")) {
                     for (const auto & prop : comp_schema["properties"].items()) {
                         properties.emplace_back(prop.key(), prop.value());
@@ -1396,21 +1564,67 @@ public:
             return _add_rule(rule_name, "\"\\\"\" " + build_repetition(char_rule, min_len, max_len) + " \"\\\"\" space");
         }
         if (schema_type == "integer" && (schema.contains("minimum") || schema.contains("exclusiveMinimum") || schema.contains("maximum") || schema.contains("exclusiveMaximum"))) {
-            int64_t min_value = std::numeric_limits<int64_t>::min();
-            int64_t max_value = std::numeric_limits<int64_t>::max();
+            std::optional<int64_t> min_opt;
+            std::optional<int64_t> max_opt;
+            constexpr int64_t kSafeMin = std::numeric_limits<int64_t>::min() + 1;
+            constexpr int64_t kSafeMax = std::numeric_limits<int64_t>::max();
+            auto parse_bound = [&](const json & j, bool is_min, bool exclusive, std::optional<int64_t> & dst) -> bool {
+                if (!j.is_number()) {
+                    _errors.push_back("Integer schema bound must be a number");
+                    return false;
+                }
+                int64_t v = 0;
+                if (j.is_number_integer()) {
+                    v = j.get<int64_t>();
+                    if (exclusive) {
+                        if (is_min) {
+                            if (v >= kSafeMax) { _errors.push_back("exclusiveMinimum overflows int64"); return false; }
+                            v += 1;
+                        } else {
+                            if (v <= kSafeMin) { _errors.push_back("exclusiveMaximum overflows int64"); return false; }
+                            v -= 1;
+                        }
+                    }
+                } else {
+                    const double d = j.get<double>();
+                    if (!std::isfinite(d)) {
+                        _errors.push_back("Integer schema bound must be finite");
+                        return false;
+                    }
+                    const double b = is_min ? (exclusive ? std::floor(d) + 1.0 : std::ceil(d))
+                                            : (exclusive ? std::ceil(d) - 1.0 : std::floor(d));
+                    if (b < (double)kSafeMin || b >= 9223372036854775808.0) {
+                        _errors.push_back("Integer schema bound out of int64 range");
+                        return false;
+                    }
+                    v = (int64_t)b;
+                }
+                if (v < kSafeMin) {
+                    _errors.push_back("Integer schema bound out of supported int64 range");
+                    return false;
+                }
+                dst = v;
+                return true;
+            };
+            bool ok = true;
             if (schema.contains("minimum")) {
-                min_value = schema["minimum"].get<int64_t>();
+                ok = ok && parse_bound(schema["minimum"], true, false, min_opt);
             } else if (schema.contains("exclusiveMinimum")) {
-                min_value = schema["exclusiveMinimum"].get<int64_t>() + 1;
+                ok = ok && parse_bound(schema["exclusiveMinimum"], true, true, min_opt);
             }
             if (schema.contains("maximum")) {
-                max_value = schema["maximum"].get<int64_t>();
+                ok = ok && parse_bound(schema["maximum"], false, false, max_opt);
             } else if (schema.contains("exclusiveMaximum")) {
-                max_value = schema["exclusiveMaximum"].get<int64_t>() - 1;
+                ok = ok && parse_bound(schema["exclusiveMaximum"], false, true, max_opt);
+            }
+            if (!ok) return "";
+            if (min_opt && max_opt && *min_opt > *max_opt) {
+                _errors.push_back("Integer schema has minimum > maximum");
+                return "";
             }
             std::stringstream out;
             out << "(";
-            build_min_max_int(min_value, max_value, out);
+            build_min_max_int(min_opt, max_opt, out);
             out << ") space";
             return _add_rule(rule_name, out.str());
         }

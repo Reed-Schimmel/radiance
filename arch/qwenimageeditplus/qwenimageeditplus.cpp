@@ -14,7 +14,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_dit_common.h>
 #include <arch/rad_linear.h>
-#include <arch/rad_block_vit_qwen25.h>
+#include "rad_block_vit_qwen25.h"
 #include <arch/rad_vae2d.h>
 #include <arch/rad_calib_full.h>
 
@@ -27,11 +27,7 @@
 #include <utility>
 #include <vector>
 
-#ifndef QWENIMAGEEDITPLUS_NS
-#define QWENIMAGEEDITPLUS_NS qwenimageeditplus
-#endif
-
-namespace QWENIMAGEEDITPLUS_NS {
+namespace qwenimageeditplus {
 
 using namespace rad::arch;
 
@@ -88,19 +84,6 @@ static const char* kDropPrefixEdit =
     "<|im_start|>user\n";
 
 /* ================================================================== helpers */
-static std::vector<double> meta_list(const RadModelMeta* m, const char* key) {
-    std::vector<double> v;
-    const char* s = rad_meta_gets(m, key, nullptr);
-    while (s && *s) {
-        char* e = nullptr;
-        const double x = std::strtod(s, &e);
-        if (e == s) { ++s; continue; }
-        v.push_back(x);
-        s = e;
-    }
-    return v;
-}
-
 static rad_weight wcopy_s(RadBuilder* b, const char* dn, const char* src, uint32_t dtype,
                           std::initializer_list<int64_t> shape, int access, int shard, int group) {
     if (map_copy(b, dn, src) < 0) return 0;
@@ -257,12 +240,7 @@ struct Model {
     int        cs_tembs = -1;
 
     /* ---- Wan 2.1 VAE decoder */
-    Vae         dec{};
-    VImg        dec_out{};
-    std::string dec_inv_std, dec_mean, dec_ones, dec_zeros;
-    rad_buf     b_dl = 0, b_dl2 = 0, b_decin = 0, b_cu4 = 0, b_img = 0, b_rgbf = 0;
-    rad_op      op_dinv = 0, op_dadd = 0, op_dzero = 0, op_unpack = 0, op_cu4 = 0;
-    rad_op      op_rgb = 0, op_bands = 0, op_rgb_bands = 0;
+    Wan21Dec    dec{};
 };
 
 static Model g_model[MAX_SLOTS];
@@ -451,43 +429,9 @@ static int declare_reference_encoder(RadBuilder* b, const RadModelMeta* meta, Mo
     v.base_px = enc_tok_cap * 256;
     v.form = VAE_CONV_CAUSAL;
 
-    const int64_t base = rad_meta_geti(meta, "vae.base_dim", 96);
-    const int64_t channels = rad_meta_geti(meta, "vae.z_dim", 16);
-    const int64_t blocks = rad_meta_geti(meta, "vae.num_res_blocks", 2);
-    std::vector<double> mult = meta_list(meta, "vae.dim_mult");
-    if (mult.empty()) mult = { 1, 2, 4, 4 };
-    if (mult.size() != 4 || blocks != 2 || channels * 4 != m.C) {
-        std::fprintf(stderr, "radiance: qwenimageeditplus: encoder requires Wan 2.1 16ch VAE\n");
-        return RAD_E_UNSUPPORTED;
-    }
-
-    m.b_enc_cu  = decl_b(b, nm.f("venc.cu"), RAD_I32, { 2 });
-    m.op_enc_cu = dit_cu_repeat(b, 4, m.b_enc_cu);
-    if (!m.b_enc_cu || !m.op_enc_cu) return RAD_E_INVAL;
-
-    const VImg input{ 0, rad_meta_geti(meta, "vae.input_channels", 3), 0 };
-    VImg x = v.conv(input, base, 3, 1, 1, "same", "vae.encoder.conv_in");
-    int index = 0;
-    for (size_t level = 0; level < mult.size(); ++level) {
-        const int64_t width = base * (int64_t)mult[level];
-        for (int64_t block = 0; block < blocks; ++block)
-            x = v.resblock(x, width, nm.ckpt("vae.encoder.down_blocks.%d", index++));
-        if (level + 1 == mult.size()) break;
-        v.form = VAE_CONV_2D;
-        x = v.conv(x, width, 3, 2, 1, "down",
-                   nm.ckpt("vae.encoder.down_blocks.%d.resample.1", index++));
-        v.form = VAE_CONV_CAUSAL;
-    }
-    x = v.resblock(x, x.ch, "vae.encoder.mid_block.resnets.0");
-    v.form = VAE_CONV_2D;
-    x = v.attention(x, "vae.encoder.mid_block.attentions.0");
-    v.form = VAE_CONV_CAUSAL;
-    x = v.resblock(x, x.ch, "vae.encoder.mid_block.resnets.1");
-    x = v.norm(x, true, "vae.encoder.norm_out", 4);
-    x = v.conv(x, 2 * channels, 3, 1, 1, "same", "vae.encoder.conv_out");
-    m.enc_out = v.conv(x, 2 * channels, 1, 1, 1, "same", "vae.quant_conv");
-    if (!m.enc_out.buf) return RAD_E_INVAL;
-    RAD_ARCH_TRY(v.attn_reads(m.b_enc_cu));
+    RAD_ARCH_TRY(declare_wan21_encoder(v, meta, m.C, "qwenimageeditplus",
+                                       &m.b_enc_cu, &m.op_enc_cu, &m.enc_out,
+                                       /*default_mult=*/true));
 
     const int64_t D = m.gd.n_embd, C = m.C, Z = C / 4;
     const auto mean = meta_list(meta, "vae.latents_mean");
@@ -888,111 +832,8 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m, const 
 
 /* ================================================================== declare: Wan 2.1 VAE decoder */
 static int declare_decoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
-    Vae& v = m.dec;
-    Names& nm = m.nm;
-    v.nm = &nm; v.b = b; v.scope = "vdec"; v.down = false;
-    v.first_group = kGrpVaeDec;
-    v.base_px = (int64_t)m.max_image_tokens * 4;
-    v.form = VAE_CONV_CAUSAL;
-
-    const int64_t base = rad_meta_geti(meta, "vae.base_dim", 96);
-    const int64_t zd   = rad_meta_geti(meta, "vae.z_dim", 16);
-    const int64_t nres = rad_meta_geti(meta, "vae.num_res_blocks", 2);
-    std::vector<double> mult = meta_list(meta, "vae.dim_mult");
-    if (mult.empty()) mult = { 1, 2, 4, 4 };
-    const std::vector<double> mean = meta_list(meta, "vae.latents_mean");
-    const std::vector<double> sd   = meta_list(meta, "vae.latents_std");
-    if ((int64_t)mean.size() != zd || (int64_t)sd.size() != zd || mult.size() != 4 || 4 * zd != m.C) {
-        std::fprintf(stderr, "radiance: qwenimageeditplus: decoder requires Wan 2.1 16ch VAE\n");
-        return RAD_E_INVAL;
-    }
-
-    for (int64_t k = 0; k < 4 * zd; ++k) {
-        char t[64];
-        std::snprintf(t, sizeof t, "%s%.9g", k ? " " : "", 1.0 / sd[(size_t)(k / 4)]);
-        m.dec_inv_std += t;
-        std::snprintf(t, sizeof t, "%s%.9g", k ? " " : "", mean[(size_t)(k / 4)]);
-        m.dec_mean  += t;
-        m.dec_ones  += k ? " 1" : "1";
-        m.dec_zeros += k ? " 0" : "0";
-    }
-    const int64_t NT = m.max_image_tokens;
-    m.b_dl    = decl_b(b, nm.f("vdec.lat"), RAD_BF16, { NT, 4 * zd });
-    m.b_dl2   = decl_b(b, nm.f("vdec.lat2"), RAD_BF16, { NT, 4 * zd });
-    m.b_decin = decl_b(b, nm.f("vdec.in"), RAD_BF16, { 4 * NT, zd });
-    m.b_cu4   = decl_b(b, nm.f("vdec.cu"), RAD_I32, { 2 });
-    m.op_dinv = rw(b, RAD_OP(b, "chan_affine",
-                             RAD_PARAMS(RAD_RANGE("M", 1, NT), RAD_INT("n", 4 * zd),
-                                        RAD_STR("mul", m.dec_inv_std.c_str()),
-                                        RAD_STR("add", m.dec_zeros.c_str()),
-                                        RAD_STR("mode", "inv"), RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   { m.b_state, m.b_prev }, { m.b_dl });
-    m.op_dadd = rw(b, RAD_OP(b, "chan_affine",
-                             RAD_PARAMS(RAD_RANGE("M", 1, NT), RAD_INT("n", 4 * zd),
-                                        RAD_STR("mul", m.dec_ones.c_str()),
-                                        RAD_STR("add", m.dec_mean.c_str()),
-                                        RAD_STR("mode", "fma"), RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   { m.b_dl }, { m.b_dl2 });
-    m.op_dzero  = dit_fill(b, 4 * NT, zd, 0.0, m.b_decin);
-    m.op_unpack = dit_d2s_unpack(b, 4 * NT, 4 * zd, zd, m.b_dl2, m.b_decin);
-    m.op_cu4    = dit_cu_repeat(b, 4, m.b_cu4);
-    if (!m.op_dinv || !m.op_dadd || !m.op_dzero || !m.op_unpack || !m.op_cu4) return RAD_E_INVAL;
-
-    std::vector<int64_t> dims{ base * (int64_t)mult.back() };
-    for (int i = 3; i >= 0; --i) dims.push_back(base * (int64_t)mult[(size_t)i]);
-    VImg x{ m.b_decin, zd, 0 };
-    x = v.conv(x, zd, 1, 1, 1, "same", "vae.post_quant_conv");
-    x = v.conv(x, dims[0], 3, 1, 1, "same", "vae.decoder.conv_in");
-    x = v.resblock(x, dims[0], "vae.decoder.mid_block.resnets.0");
-    v.form = VAE_CONV_2D;
-    x = v.attention(x, "vae.decoder.mid_block.attentions.0");
-    v.form = VAE_CONV_CAUSAL;
-    x = v.resblock(x, dims[0], "vae.decoder.mid_block.resnets.1");
-    v.band_from = (int)v.ops.size();
-    v.whole.push_back(m.b_decin);
-    for (const VOp& o : v.ops) v.whole.push_back(o.y.buf);
-    for (int i = 0; i < 4; ++i) {
-        for (int r = 0; r < nres + 1; ++r)
-            x = v.resblock(x, dims[(size_t)i + 1],
-                           nm.ckpt("vae.decoder.up_blocks.%d.resnets.%d", i, r));
-        if (i != 3) {
-            v.form = VAE_CONV_2D;
-            x = v.conv(x, dims[(size_t)i + 1] / 2, 3, 1, 2, "same",
-                       nm.ckpt("vae.decoder.up_blocks.%d.upsamplers.0.resample.1", i));
-            v.form = VAE_CONV_CAUSAL;
-        }
-    }
-    x = v.norm(x, true, "vae.decoder.norm_out", 4);
-    m.dec_out = v.conv(x, 3, 3, 1, 1, "same", "vae.decoder.conv_out");
-    if (!m.dec_out.buf) return RAD_E_INVAL;
-    RAD_ARCH_TRY(v.attn_reads(m.b_cu4));
-
-    const int64_t px = (int64_t)m.max_image_tokens * 256;
-    m.b_img  = decl_b(b, nm.f("image_out"), RAD_U8, { px * 3 }, RAD_BUF_PERSIST);
-    m.op_rgb = dit_to_rgba8(b, px, 3, m.dec_out.buf, m.b_img);
-    if (!m.op_rgb) return RAD_E_INVAL;
-    v.halo = v.band_halo();
-    if (v.halo <= 0) {
-        std::fprintf(stderr, "radiance: qwenimageeditplus: decoder tail is not row-local\n");
-        return RAD_E_INVAL;
-    }
-    const int world = m.gt.world;
-    if (world > 1) {
-        const int64_t H0 = 4 * (int64_t)m.max_image_tokens;
-        const int64_t bpx = (H0 / world + H0 / (2 * v.halo) + 1) * 64;
-        m.b_rgbf   = decl_b(b, nm.f("vdec.bands"), RAD_BF16, { world * bpx, 3 });
-        m.op_bands = rw(b, RAD_OP(b, "all_gather",
-                                  RAD_PARAMS(RAD_INT("world_size", world),
-                                             RAD_RANGE("numel", 1, bpx * 3),
-                                             RAD_STR("dtype", "bf16")),
-                                  RAD_NOWEIGHTS),
-                        { m.dec_out.buf }, { m.b_rgbf });
-        m.op_rgb_bands = dit_to_rgba8(b, px, 3, m.b_rgbf, m.b_img);
-        if (!m.op_bands || !m.op_rgb_bands) return RAD_E_INVAL;
-    }
-    return RAD_OK;
+    return declare_wan21_decoder(b, meta, m.nm, m.dec, m.max_image_tokens, kGrpVaeDec,
+                                 m.gt.world, m.b_state, m.b_prev, "qwenimageeditplus", m.C);
 }
 
 /* ================================================================== declare */
@@ -1111,7 +952,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.default_cfg = rad_meta_getf(meta, "pipeline.default_cfg", 4.0);
         d.default_negative = " ";
         d.max_lanes = m.lanes;
-        d.image_out = m.b_img;
+        d.image_out = m.dec.b_img;
         d.cond_rows = m.store_rows;
         d.rope_hw_scale = 1.0;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
@@ -1338,6 +1179,7 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, Model& m) {
         !up_i32(m.b_tgt_from_imgh, tgt_from_imgh.data(), NI) ||
         !up_i32(m.b_pos[0], img_pos.data(), 3 * NI_all) ||
         !up_i32(m.b_pos[1], txt_pos.data(), 3 * NT)) {
+        (void)rad_stream_sync(st);
         rad_step_fail(c, "qwenimageeditplus: failed uploading denoise routing tables");
         return;
     }
@@ -1473,39 +1315,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, Model& m) {
 
 /* ================================================================== step: DECODE */
 static void step_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
-    const RadGenBatch* G = batch->gen_b;
-    const int64_t H = G->dec_height / 16, W = G->dec_width / 16, n = H * W, C = m.C;
-    const rad_buf src = G->dec_preview ? m.b_prev : m.b_state;
-    RAD_ISSUE_N(c, m.op_dinv, n, brow_slice(src, (int64_t)G->dec_lane * m.max_image_tokens, n, C),
-                brows(m.b_dl, n));
-    RAD_ISSUE_N(c, m.op_dadd, n, brows(m.b_dl, n), brows(m.b_dl2, n));
-    const int64_t zd = C / 4, H0 = 2 * H, W0 = 2 * W;
-    RAD_ISSUE_N(c, m.op_dzero, H0 * W0, brows(m.b_decin, H0 * W0));
-    RAD_ISSUE_N(c, m.op_unpack, H0 * W0,
-                RAD_P_T2(rad_buf_ptr(c, m.b_dl2), RAD_BF16, H, W * C),
-                RAD_P_T2(rad_buf_ptr(c, m.b_decin), RAD_BF16, H0, W0 * zd));
-    RAD_ISSUE_N(c, m.op_cu4, 2, praw(batch->cu_seqlens + 1, RAD_I32, 1), brows(m.b_cu4, 2));
-    const RadOperand cu = brows(m.b_cu4, 2);
-    const int64_t npx = (int64_t)G->dec_height * G->dec_width;
-    const int world = m.gt.world, rank = m.gt.rank;
-    const int64_t band = (H0 + world - 1) / world, halo = m.dec.halo;
-    if (!m.op_bands || band + 2 * halo >= H0) {
-        m.dec.issue(c, H0, W0, cu, nullptr);
-        RAD_ISSUE_N(c, m.op_rgb, npx, RAD_P_T2(rad_buf_ptr(c, m.dec_out.buf), RAD_BF16, npx, 3),
-                    RAD_P_T2(rad_buf_ptr(c, m.b_img), RAD_U8, npx, 3));
-        return;
-    }
-    m.dec.issue(c, H0, W0, cu, nullptr, 0, (size_t)m.dec.band_from);
-    const int64_t a = rank * band;
-    const int64_t lo = std::max<int64_t>(0, a - halo), hi = std::min<int64_t>(H0, a + band + halo);
-    m.dec.issue(c, hi - lo, W0, cu, nullptr, (size_t)m.dec.band_from, (size_t)-1, lo);
-    const int64_t bpx = band * 8 * W0 * 8;
-    const char* out = (const char*)rad_buf_ptr(c, m.dec_out.buf) +
-                      (a - lo) * 8 * W0 * 8 * 3 * (int64_t)sizeof(uint16_t);
-    RAD_ISSUE_N(c, m.op_bands, bpx * 3, RAD_P_T2(out, RAD_BF16, bpx, 3),
-                RAD_P_T2(rad_buf_ptr(c, m.b_rgbf), RAD_BF16, world * bpx, 3));
-    RAD_ISSUE_N(c, m.op_rgb_bands, npx, RAD_P_T2(rad_buf_ptr(c, m.b_rgbf), RAD_BF16, npx, 3),
-                RAD_P_T2(rad_buf_ptr(c, m.b_img), RAD_U8, npx, 3));
+    step_wan21_decode(c, batch, m.dec, m.C, m.max_image_tokens, m.b_state, m.b_prev,
+                      m.gt.world, m.gt.rank);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -1527,15 +1338,12 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
-} /* namespace QWENIMAGEEDITPLUS_NS */
+} /* namespace qwenimageeditplus */
 
 #ifndef RAD_ARCH_NO_EXPORTS
-#define RAD_EXP2(NS)                                                                               \
-    RAD_ARCH_PROBE(NS)                                                                             \
-    RAD_ARCH_MULTI_INSTANCE()                                                                      \
-    RAD_ARCH_PLUGIN(NS, "qwenimageeditplus", "", "0.1.0",                                          \
-                    "Qwen-Image-Edit-2511: Qwen2.5-VL-7B + 60-layer Dual-Stream MMDiT + Wan 2.1 "  \
-                    "16ch VAE; bf16, fp8, or rotated int4/int8")
-#define RAD_EXP(NS) RAD_EXP2(NS)
-RAD_EXP(QWENIMAGEEDITPLUS_NS)
+RAD_ARCH_PROBE(qwenimageeditplus)
+RAD_ARCH_MULTI_INSTANCE()
+RAD_ARCH_PLUGIN(qwenimageeditplus, "qwenimageeditplus", "", "0.1.0",
+                "Qwen-Image-Edit-2511: Qwen2.5-VL-7B + 60-layer Dual-Stream MMDiT + Wan 2.1 "
+                "16ch VAE; bf16, fp8, or rotated int4/int8")
 #endif

@@ -1,5 +1,5 @@
 /* inkling2_vision_test.cpp -- Inkling 2 Mini's vision tower block (arch/common/
- * rad_block_inkling2_vision.h) against the float32 golden of tests/mkinkling2vision.py, run through
+ * rad_block_inkling2_vision.h) against the float32 golden of tests/gen/mkinkling2vision.py, run through
  * the libref kernels the engine would resolve. The tiny checkpoint is the one the golden was made
  * from: its tensors are read through core's safetensors reader, converted from bf16 as the released
  * container stores them, and packed by the block exactly as the engine would at declare.
@@ -10,7 +10,7 @@
 #include "rad_test.h"
 #include "rad_abi.h"
 #include "rad_types.h"
-#include "../arch/common/rad_block_inkling2_vision.h"
+#include "../arch/inkling2/rad_block_inkling2_vision.h"
 #include "../core/format/safetensors.h"
 #include "inkling2_vision_golden.h"
 #include "plugin_loader.h"

@@ -82,7 +82,7 @@ TEST(ernie55_grammar_starts_on_tool_call_opener) {
 }
 
 TEST(ernie55_jinja_template_renders_settings_tools_history_and_generation_prompt) {
-    const std::string path = std::string(RAD_CHAT_FIXTURES) + "/../../../data/ernie55-chat-template.jinja";
+    const std::string path = std::string(RAD_CHAT_FIXTURES) + "/../../../deploy/chat-templates/ernie55-chat-template.jinja";
     std::ifstream file(path, std::ios::binary);
     REQUIRE((bool)file);
     std::ostringstream ss;

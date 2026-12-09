@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_rmsnorm_quant_i8.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_rmsnorm_quant_i8.hip - halo_rmsnorm_quant_i8: the RMS norm and the per-row int8 quantiser
 // halo_gemm_w4a8_nt_m64 reads, in one pass over the row -- optionally with the residual junction
 // in front of it: a post-norm on the branch output, the residual add and a scalar on the sum.

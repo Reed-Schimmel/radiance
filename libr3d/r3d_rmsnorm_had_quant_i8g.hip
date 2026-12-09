@@ -322,7 +322,7 @@ int r3d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s)
 #undef RHQ
 #undef RHQC
 #undef RHQ_
-    return (int)hipGetLastError();
+    return hipGetLastError() == hipSuccess ? RAD_OK : R3D_NO(RAD_E_DEVICE);
 }
 
 }  // extern "C"

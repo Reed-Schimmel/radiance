@@ -434,16 +434,9 @@ void History::fleet_sample(const json& fleet, double t, std::string body) {
     fleet_live_ = std::move(body);
 }
 
-namespace {
-int64_t steady_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-}  // namespace
-
 bool History::watched(double seconds) const {
     const int64_t at = asked_ns_.load(std::memory_order_relaxed);
-    return at != 0 && (double)(steady_ns() - at) * 1e-9 < seconds;
+    return at != 0 && (double)((int64_t)rad_mono_ns() - at) * 1e-9 < seconds;
 }
 
 void History::model_closed(const std::string& id) {
@@ -465,9 +458,12 @@ json History::model_since(const std::string& id, double since) const {
         Series().write(out, since);
     } else {
         it->second.series.write(out, since);
-        for (const json& h : it->second.finished)
-            /* In whole milliseconds on both sides, as `at` is. */
-            if (num0(h, "at") > (double)std::llround(since * 1000.0)) reqs.push_back(h);
+        if (std::isfinite(since)) {
+            const double since_ms = std::round(since * 1000.0);
+            for (const json& h : it->second.finished)
+                /* In whole milliseconds on both sides, as `at` is. */
+                if (num0(h, "at") > since_ms) reqs.push_back(h);
+        }
     }
     out["requests"] = std::move(reqs);
     return out;
@@ -493,7 +489,7 @@ std::string with_live(const json& o, const std::string& live) {
 }  // namespace
 
 std::string History::model_body(const std::string& id, double since) const {
-    asked_ns_.store(steady_ns(), std::memory_order_relaxed);
+    asked_ns_.store((int64_t)rad_mono_ns(), std::memory_order_relaxed);
     const json o = model_since(id, since);
     std::string live;
     {
@@ -504,7 +500,7 @@ std::string History::model_body(const std::string& id, double since) const {
 }
 
 std::string History::fleet_body(double since) const {
-    asked_ns_.store(steady_ns(), std::memory_order_relaxed);
+    asked_ns_.store((int64_t)rad_mono_ns(), std::memory_order_relaxed);
     const json o = fleet_since(since);
     std::string live;
     {

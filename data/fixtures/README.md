@@ -5,7 +5,7 @@ at the token counts its declare asks for. All were recorded on 2026-11-24 with t
 backend and libref as the oracle. `kernels.rkb` and `kernels_moe.rkb` in `data/` are not repeated here.
 
 Where a model's two cache widths record exactly the same cases (byte-identical files), one file is kept without the
-`_kv` suffix: eg2-bf16, embeddinggemma2-bf16, hunyuan3d-2-bf16, minimax-h3-i8, qwen-image-2.1-bf16 and qwen-image-2.1-iq8r.
+`_kv` suffix: embeddinggemma2-bf16, hunyuan3d-2-bf16, minimax-h3-i8, qwen-image-2.1-bf16 and qwen-image-2.1-iq8r.
 
 Recording one (CPU only; a skeleton holds the tables, so a 300 GB container records in minutes):
 
@@ -20,7 +20,7 @@ Recording one (CPU only; a skeleton holds the tables, so a 300 GB container reco
   - minimax-music3: 1380
   - hunyuan3d-2: 32768
   - minimax-h3-i8: 59301 (CPU reference at up to 59k tokens: about an hour)
-- `HIP_VISIBLE_DEVICES`: qwen3.8-next-flash-iqr-v4, its uncensored twin, q38-flashnext-bf16 and unlimited-ocr-bf16 need a
+- `HIP_VISIBLE_DEVICES`: qwen3.8-next-flash-iqr-v4, q38-flashnext-bf16 and unlimited-ocr-bf16 need a
   visible card for the declare (`router_gemm_topk_scatter_bf16` initialises a device instance). The reference itself still
   runs on the host.
 
@@ -38,9 +38,8 @@ Some of these tests fail at 4258a6a20:
   libref declines to describe an int8 cache (`ref_attn_paged_shape_impl`), libr4d's i8 rows publish no shape hook, and the
   fallback in `tools/opshapes.cpp` (around line 269) ignores `kv_dtype` and describes a bf16 `[., 2D]` cache. libr4d's
   `fill_paged_row` (`libr4d/r4d_attn_args.h:99-100`) needs the int8 row stride of 2*hd+4 bytes. So every *_kvi8 attention
-  case in these recordings is really bf16-cache attention. A fix exists: a RAD_FILL_KV_I8 draw law, libref describing the
-  int8 cache, opshapes honouring `kv_dtype`, and fixture format 7 (diff `kvi8.diff`, held in the cascadia project). The
-  *_kvi8 fixtures should be re-recorded once it is in;
+  case in these recordings is really bf16-cache attention. The *_kvi8 fixtures should be re-recorded once the recorder
+  honours `kv_dtype` for i8 KV caches;
 - attn_dense_h256_gqa4 is wrong on breeze-tts2 (rel 0.74);
 - qk_norm_rope_bf16 refuses imrope on qwen-image-2.1;
 - hc_read_e4m3 is over tolerance, and qsa_work_bf16 describes `nc` as i32[8] where the recording has i32[4], on

@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_ar_hc.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 #pragma once
 // halo_ar_hc.h: per-word arithmetic of the all-reduces fused with the gated residual write: the MoE
 // gather before the message and the hc write after the reduction. Shared by the exact kernels

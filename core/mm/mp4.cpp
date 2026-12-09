@@ -70,20 +70,27 @@ int mem_write(void* op, WriteBuf buf, int n) {
 int64_t mem_seek(void* op, int64_t off, int whence) {
     MemFile* f = static_cast<MemFile*>(op);
     const int64_t size = (int64_t)f->data.size();
+    int64_t next = 0;
     switch (whence & ~AVSEEK_FORCE) {
     case AVSEEK_SIZE: return size;
-    case SEEK_SET: f->pos = off; break;
-    case SEEK_CUR: f->pos += off; break;
-    case SEEK_END: f->pos = size + off; break;
+    case SEEK_SET: next = off; break;
+    case SEEK_CUR:
+        if (__builtin_add_overflow(f->pos, off, &next)) return AVERROR(EINVAL);
+        break;
+    case SEEK_END:
+        if (__builtin_add_overflow(size, off, &next)) return AVERROR(EINVAL);
+        break;
     default: return AVERROR(EINVAL);
     }
-    return f->pos < 0 ? AVERROR(EINVAL) : f->pos;
+    if (next < 0) return AVERROR(EINVAL);
+    f->pos = next;
+    return f->pos;
 }
 
 int mem_read(void* op, uint8_t* buf, int n) {
     MemReader* r = static_cast<MemReader*>(op);
     const int64_t size = (int64_t)r->f->data.size();
-    if (r->pos >= size) return AVERROR_EOF;
+    if (r->pos < 0 || r->pos >= size) return AVERROR_EOF;
     const int k = (int)std::min<int64_t>(n, size - r->pos);
     std::memcpy(buf, r->f->data.data() + r->pos, (size_t)k);
     r->pos += k;
@@ -93,14 +100,17 @@ int mem_read(void* op, uint8_t* buf, int n) {
 int64_t mem_read_seek(void* op, int64_t off, int whence) {
     MemReader* r = static_cast<MemReader*>(op);
     const int64_t size = (int64_t)r->f->data.size();
+    int64_t next = 0;
     switch (whence & ~AVSEEK_FORCE) {
     case AVSEEK_SIZE: return size;
-    case SEEK_SET: r->pos = off; break;
-    case SEEK_CUR: r->pos += off; break;
-    case SEEK_END: r->pos = size + off; break;
+    case SEEK_SET: next = off; break;
+    case SEEK_CUR: next = r->pos + off; break;
+    case SEEK_END: next = size + off; break;
     default: return AVERROR(EINVAL);
     }
-    return r->pos < 0 ? AVERROR(EINVAL) : r->pos;
+    if (next < 0 || next > size) return AVERROR(EINVAL);
+    r->pos = next;
+    return r->pos;
 }
 
 constexpr int kIoBuf = 1 << 16;

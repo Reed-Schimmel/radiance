@@ -26,5 +26,5 @@ not have, and add any other model the README lists with its keys from there. The
 header says what the fleet needs of the host and what a model costs to bring back; its
 `server.port` (8000) is the port, which the compose file's health check asks as well.
 
-`seccomp-radiance.json` is the profile `RADIANCE_SECCOMP` may name; `gemma3.jinja` is the chat
+`seccomp-radiance.json` is the profile `RADIANCE_SECCOMP` may name; `../chat-templates/gemma3.jinja` is the chat
 template TranslateGemma is served with (`override-chat-template`).

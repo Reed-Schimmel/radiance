@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_ar_gather_2rank.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_ar_gather_2rank.hip: halo_ar_gather_2rank -- multi-block one-shot P2P all-GATHER, exactly two
 // ranks, for dual R9700 (gfx1201/RDNA4, PCIe).
 //

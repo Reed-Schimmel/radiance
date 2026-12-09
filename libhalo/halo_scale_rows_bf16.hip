@@ -1,5 +1,3 @@
-/* Derived from libr4d/r4d_moe.hip by the libhalo rename transform (2026-10-26),
- * then ported to gfx1151; see libhalo/README.md. */
 // halo_scale_rows_bf16.hip -- the shared expert's one-scalar row gate, gfx1151.
 //
 // y[m, i] = x[m, i] * act(s[m]); with the optional `ad`, the fused gate-and-add form

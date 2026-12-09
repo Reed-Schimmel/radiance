@@ -417,18 +417,6 @@ private:
         }                                                                                   \
     } while (0)
 
-/* The status of a block whose declaration got no handle for the names in `what` (an op that
- * resolves to no kernel is recorded and handed back null, an error only if the block issues it, so
- * without this a missing kernel surfaces as a bare "invalid argument" at startup). The builder
- * has said why in its own words; this names which handle did not come back, so that message reads
- * against a line of the block. */
-inline int declare_refused(const char* block, std::initializer_list<const char*> what) {
-    std::string list;
-    for (const char* w : what) { if (!list.empty()) list += ", "; list += w; }
-    std::fprintf(stderr, "%s: the builder gave no handle for %s\n", block, list.c_str());
-    return RAD_E_INVAL;
-}
-
 /* ================================================================== C++-side decl helpers */
 /* C++ forms of rad_group_layer() and friends, which are C compound literals (a GNU extension in
  * C++; rad_builder.h points here). */
@@ -644,6 +632,16 @@ inline rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t
     if (map_copy(b, dn, src) < 0) return 0;
     return decl_w(b, dn, dtype, shape, access, RAD_SHARD_NONE, grp_layer(group));
 }
+inline rad_weight wcopy(RadBuilder* b, const char* dn, const char* src, uint32_t dtype,
+                        std::initializer_list<int64_t> shape, int group) {
+    return wcopy(b, dn, src, dtype, shape, RAD_ACCESS_PER_TOKEN, group);
+}
+inline rad_weight wcopy(RadBuilder* b, Names&, const char* dn, const char* src, uint32_t dtype,
+                        std::initializer_list<int64_t> shape, int group,
+                        int shard = RAD_SHARD_NONE, std::initializer_list<int64_t> row_parts = {}) {
+    if (map_copy(b, dn, src) < 0) return 0;
+    return decl_w(b, dn, dtype, shape, RAD_ACCESS_PER_TOKEN, shard, grp_layer(group), 0, row_parts);
+}
 
 /* A plain checkpoint tensor zero-padded at the tail of `dim` up to `target` elements. */
 inline int map_pad(RadBuilder* b, const char* declared, const char* src, int dim, int64_t target) {
@@ -774,6 +772,36 @@ inline rad_op rw(RadBuilder* b, rad_op h,
     rad_op_reads (b, h, reads.begin(),  (int)reads.size());
     rad_op_writes(b, h, writes.begin(), (int)writes.size());
     return h;
+}
+
+/* Two or more checkpoint tensors stacked along dim 0 into one replicated bf16 weight. */
+inline rad_weight wcat(RadBuilder* b, const char* dn, std::initializer_list<const char*> src,
+                       std::initializer_list<int64_t> shape, int group) {
+    if (map_concat(b, dn, src) < 0) return 0;
+    return decl_w(b, dn, RAD_BF16, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(group));
+}
+
+/* BF16 RMSNorm op wrapper over one or more reader buffers. */
+inline rad_op rmsnorm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w,
+                         std::initializer_list<rad_buf> x, rad_buf y, double wadd = 0.0) {
+    return rw(b, RAD_OP(b, "rmsnorm",
+                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_F64("eps", eps),
+                                   RAD_F64("wadd", wadd), RAD_STR("dtype", "bf16")),
+                        RAD_WEIGHTS(w)),
+              x, { y });
+}
+inline rad_op rmsnorm_op(RadBuilder* b, int64_t rows, int64_t n, double eps, rad_weight w,
+                         rad_buf x, rad_buf y, double wadd = 0.0) {
+    return rmsnorm_op(b, rows, n, eps, w, { x }, y, wadd);
+}
+
+/* Sequence length repeat op (`cu_repeat`) for audio/image/video sequence descriptors. */
+inline rad_op cu_repeat_op(RadBuilder* b, int64_t mult, rad_buf y,
+                           std::initializer_list<rad_buf> rds = {}, int64_t m_max = 2) {
+    return rw(b, RAD_OP(b, "cu_repeat",
+                        RAD_PARAMS(RAD_RANGE("M", 1, m_max), RAD_INT("mult", mult)),
+                        RAD_NOWEIGHTS),
+              rds, { y });
 }
 
 /* y = a + c over `rows` rows of `n`, at `dtype`. */
@@ -1054,7 +1082,7 @@ inline rad_op decl_gemm_q(RadBuilder* b, int64_t rows, int64_t N, int64_t K, int
 }
 
 
-/* A linear of the bf16 blocks (rad_block_mlp.h, rad_block_attn_gated.h, rad_block_gdn.h): its
+/* A linear of the bf16 blocks (rad_block_mlp_q.h, rad_block_attn_gated_q.h, rad_block_gdn_q.h): its
  * weight, declared at what the model holds, and the `gemm_nt` dtype that reads it. A `bf16x12`
  * weight, libquant's lossless packing of a bf16 one in 12.25 bits a value (docs/TOOLS.md), is
  * declared over every plane at its codes' dtype and read at "bf16x12" (docs/OPS.md), whose rows
@@ -1455,7 +1483,7 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
     }
 
     if (g.n_layer <= 0 || g.n_embd <= 0 || g.head_dim <= 0 || g.n_head_all <= 0 ||
-        g.n_ff_all <= 0 || g.n_vocab_all <= 0 || g.max_tok <= 0)
+        g.n_head_kv_all <= 0 || g.n_ff_all <= 0 || g.n_vocab_all <= 0 || g.max_tok <= 0)
         return RAD_E_INVAL;
     /* eps and theta are required, not defaulted: a wrong default yields fluent wrong text. */
     if (!(g.eps > 0.0f) || !(g.theta > 0.0f)) {

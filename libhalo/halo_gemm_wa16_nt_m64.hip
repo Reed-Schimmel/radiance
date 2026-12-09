@@ -327,7 +327,7 @@ void launch_wa16_m64(const char* tag, long a, long wq, long whi, long wsz, long 
 void halo_gemm_w4a16_nt_m64(long a, long wq, long wsz, long c, int M, int K, int N,
                             int WV, int SK, int MB, int NPW, int NT, long stream) {
   launch_wa16_m64<W4SymPolicy, false, false>(
-      "r4d gemm_w4a16_nt_m64", a, wq, 0, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream, 0, 0, 0,
+      "halo gemm_w4a16_nt_m64", a, wq, 0, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream, 0, 0, 0,
       HALO_GEMM_W4_MAX_M);
 }
 
@@ -339,11 +339,11 @@ void halo_gemm_w5a16_nt_m64(long a, long wq, long whi, long wsz, long c, int M, 
                             bool hi5, bool bf) {
   if (hi5)
     launch_wa16_m64<W5Policy<true>, false, true>(
-        "r4d gemm_w5a16_nt_m64", a, wq, whi, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream,
+        "halo gemm_w5a16_nt_m64", a, wq, whi, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream,
         lda, ldc, bf, HALO_GEMM_W4_MAX_M);
   else
     launch_wa16_m64<W5Policy<false>, false, true>(
-        "r4d gemm_w5a16_nt_m64", a, wq, whi, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream,
+        "halo gemm_w5a16_nt_m64", a, wq, whi, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream,
         lda, ldc, bf, HALO_GEMM_W4_MAX_M);
 }
 
@@ -353,7 +353,7 @@ int halo_gemm_w5a16_nt_m64_group(void) { return HALO_GEMM_W4_GROUP; }
 void halo_gemm_w8a16_nt_m64(long a, long wq, long wsz, long c, int M, int K, int N,
                             int WV, int SK, int MB, int NPW, int NT, long stream) {
   launch_wa16_m64<W8Policy, true, false>(
-      "r4d gemm_w8a16_nt_m64", a, wq, 0, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream, 0, 0, 0, 0);
+      "halo gemm_w8a16_nt_m64", a, wq, 0, wsz, c, M, K, N, WV, SK, MB, NPW, NT, stream, 0, 0, 0, 0);
 }
 
 int halo_gemm_w8a16_nt_m64_max_m(void) { return HALO_GEMM_W8_MAX_M; }

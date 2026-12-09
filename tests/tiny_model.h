@@ -51,22 +51,9 @@ namespace tiny {
 
 /* ------------------------------------------------------------------ files */
 
-/* A new directory under the test's temporary directory (radtest::tmpdir()), which the harness
- * removes when the binary passes. A kept one is made beside that directory instead, so it outlives
- * the run, for a person or a script to read. */
-struct TempDir {
-    std::string path;
-    explicit TempDir(const char* tag = "tiny", bool keep = false) {
-        const std::string base = keep
-            ? std::filesystem::path(radtest::tmpdir()).parent_path().string()
-            : radtest::tmpdir();
-        std::string tmpl = base + "/radiance_" + tag + ".XXXXXX";
-        if (mkdtemp(tmpl.data())) path = tmpl;
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-    bool ok() const { return !path.empty(); }
-    std::string operator/(const std::string& name) const { return path + "/" + name; }
+struct TempDir : radtest::TempDir {
+    explicit TempDir(const char* tag = "tiny", bool keep = false)
+        : radtest::TempDir(tag, keep, false) {}
 };
 
 inline bool write_text(const std::string& path, const std::string& body) {

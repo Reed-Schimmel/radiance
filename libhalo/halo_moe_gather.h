@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_moe_gather.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 // halo_moe_gather.h -- moe_gather's kernel for decode and short passes, beside its launcher in
 // halo_moe.hip; tests/halo_emu runs it from here against the inverse the sort writes.
 #pragma once

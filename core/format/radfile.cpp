@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -288,6 +289,14 @@ int RadFile::validate() {
     planes_ = (const RadFilePlane*)(base_ + hdr_->plane_off);
     encs_ = (const RadEncoding*)(base_ + hdr_->enc_off);
     prof_ = (const RadFileProfile*)(base_ + hdr_->prof_off);
+
+    for (uint64_t i = 0; i < hdr_->prof_count; ++i) {
+        if (!std::isfinite(prof_[i].share) || prof_[i].share < 0.0f) {
+            RAD_ERR("%s: profile entry #%llu has an invalid share", path_.c_str(),
+                    (unsigned long long)i);
+            return RAD_E_FORMAT;
+        }
+    }
 
     auto str_ok = [&](rad_stroff o) { return o < str_bytes_; };
 
@@ -592,18 +601,30 @@ int RadFile::index_experts() {
                 return RAD_E_FORMAT;
             }
             for (int32_t s = 0; s < g.n_slot; ++s) {
-                if (j + s >= n || dir_[j + s].expert != e_id || dir_[j + s].slot != s) {
+                if (j + s >= n || dir_[j + s].layer != layer ||
+                    dir_[j + s].expert != e_id || dir_[j + s].slot != s) {
                     RAD_ERR("%s: layer %d expert %d does not have the same %d slots expert 0 has",
                             path_.c_str(), layer, e_id, g.n_slot);
                     return RAD_E_FORMAT;
                 }
                 const RadFileEntry& e = dir_[j + s];
-                if (e.offset - ebase != g.slot_off[s] || e.bytes != g.slot_bytes[s]) {
-                    RAD_ERR("%s: layer %d expert %d slot %d is at +%llu/%llu bytes where expert 0 "
-                            "is at +%llu/%llu -- experts in a layer must share a shape and format",
-                            path_.c_str(), layer, e_id, s,
-                            (unsigned long long)(e.offset - ebase), (unsigned long long)e.bytes,
-                            (unsigned long long)g.slot_off[s], (unsigned long long)g.slot_bytes[s]);
+                const RadFileEntry& ref = dir_[g.first_index + s];
+                bool layout_ok = (e.offset - ebase == g.slot_off[s] && e.bytes == g.slot_bytes[s] &&
+                                  e.enc == ref.enc && e.rank == ref.rank &&
+                                  e.n_planes == ref.n_planes);
+                for (uint32_t d = 0; layout_ok && d < ref.rank && d < RAD_MAX_RANK; ++d)
+                    if (e.shape[d] != ref.shape[d]) layout_ok = false;
+                for (uint32_t p = 0; layout_ok && p < ref.n_planes; ++p) {
+                    const RadFilePlane& ep = planes_[e.plane_first + p];
+                    const RadFilePlane& rp = planes_[ref.plane_first + p];
+                    if (ep.offset - ebase != rp.offset - g.base || ep.bytes != rp.bytes)
+                        layout_ok = false;
+                }
+                if (!layout_ok) {
+                    RAD_ERR("%s: layer %d expert %d slot %d does not match expert 0's layout, "
+                            "encoding, shape, or planes -- experts in a layer must share a shape "
+                            "and format",
+                            path_.c_str(), layer, e_id, s);
                     return RAD_E_FORMAT;
                 }
             }
@@ -696,8 +717,14 @@ int RadWriter::begin_resume(const char* path) {
     spill_path_ = path_ + ".blob.tmp";
     sealed_ = late_ = false;
 
-    fd_out_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd_out_ < 0) { RAD_ERR("%s: %s", path_.c_str(), std::strerror(errno)); return RAD_E_IO; }
+    /* Resume requires the existing partial output file: creating a fresh 0-byte file would let
+     * journaled weights be skipped and silently zero-filled by ftruncate() on finish(). */
+    fd_out_ = ::open(path_.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd_out_ < 0) {
+        RAD_ERR("%s: cannot resume (%s); pass --no-resume to write from scratch",
+                path_.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
 
     fd_spill_ = ::open(spill_path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     spill_base_ = 0;
@@ -715,11 +742,33 @@ int RadWriter::begin_resume(const char* path) {
 /* After seal(): the weight's planes are already where finish() will find them. */
 int RadWriter::mark_weight_done(int64_t idx) {
     if (!began_ || !sealed_ || idx < 0 || idx >= (int64_t)dir_.size()) return RAD_E_STATE;
+    struct stat st{};
+    if (::fstat(fd_out_, &st) != 0) return RAD_E_IO;
+    const uint64_t fsz = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+    const uint64_t base = spill_base_ > 0 ? (uint64_t)spill_base_ : 0;
+    for (uint32_t k = 0; k < dir_[idx].n_planes; ++k) {
+        const size_t pi = (size_t)(dir_[idx].plane_first + k);
+        if (fsz < base || planes_[pi].offset > fsz - base ||
+            planes_[pi].bytes > fsz - base - planes_[pi].offset) {
+            RAD_ERR("%s: resumed weight #%lld plane %u lies past file end (base=%llu off=%llu bytes=%llu fsz=%llu)",
+                    path_.c_str(), (long long)idx, k,
+                    (unsigned long long)base,
+                    (unsigned long long)planes_[pi].offset,
+                    (unsigned long long)planes_[pi].bytes,
+                    (unsigned long long)fsz);
+            return RAD_E_FORMAT;
+        }
+    }
     for (uint32_t k = 0; k < dir_[idx].n_planes; ++k) {
         const size_t pi = (size_t)(dir_[idx].plane_first + k);
         written_[pi] = (int64_t)planes_[pi].bytes;
     }
     return RAD_OK;
+}
+
+int RadWriter::sync() {
+    if (fd_out_ < 0) return RAD_OK;
+    return ::fdatasync(fd_out_) == 0 ? RAD_OK : RAD_E_IO;
 }
 
 /* Deliberate checkpoint: keep what was written for a resume, unlike abort()'s discard. */
@@ -943,6 +992,14 @@ void RadWriter::meta_f(std::string_view k, double v) {
 void RadWriter::meta_s(std::string_view k, std::string_view v) {
     if (sealed_) late_ = true;
     RadFileKV kv{}; kv.key = intern(k); kv.type = RAD_P_STR; kv.v.s = intern(v); meta_.push_back(kv);
+}
+
+int RadWriter::meta_set_i(std::string_view k, int64_t v) {
+    const auto it = strmap_.find(std::string(k));
+    if (it == strmap_.end()) return RAD_E_INVAL;
+    for (RadFileKV& kv : meta_)
+        if (kv.key == it->second && kv.type == RAD_P_INT) { kv.v.i = v; return RAD_OK; }
+    return RAD_E_INVAL;
 }
 
 void RadWriter::add_profile(int32_t layer, int32_t expert, float share) {

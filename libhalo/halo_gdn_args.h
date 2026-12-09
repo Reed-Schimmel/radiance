@@ -1,7 +1,3 @@
-/* Derived from libr4d/r4d_gdn_args.h by the libhalo rename transform (2026-10-26);
- * see libhalo/README.md. Op schemas, row names and stored weight layouts are
- * shared with libr4d by design. Everything else in this file is libhalo's own
- * and diverges as it is measured on gfx1151. */
 /* halo_gdn_args.h -- argument helpers shared by the gated-delta-net kernels (and the DFlash ops):
  * dtype checks, num_seqs from cu_seqlens, the compiled-geometry check and a row-pitch reader.
  */
@@ -36,6 +32,7 @@ static inline int halo_raw_status(int rc, const char* file, int line) {
  * keeps an off-by-one N from reaching kernels that index cu[N] unconditionally. */
 static inline int seqs_of(const RadTensor* cu, int* out) {
     if (!cu || cu->rank != 1 || cu->shape[0] < 2) return HALO_NO(RAD_E_SHAPE);
+    if (cu->dtype != RAD_I32) return HALO_NO(RAD_E_DTYPE);
     if (!halo_contig(cu)) return HALO_NO(RAD_E_STRIDE);
     *out = (int)(cu->shape[0] - 1);
     return RAD_OK;
