@@ -1,5 +1,9 @@
 # radiance
 
+> [!NOTE]
+> **Fork notice:** This repository (`opengfx1030/radiance`) is an AMD RDNA2 (`gfx1030` / `libgfx1030`) fork of **[StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance)** (Codeberg).
+> View all changes over upstream in [`compare/upstream...main`](https://github.com/opengfx1030/radiance/compare/upstream...main).
+
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
 Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/v1/classify`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
@@ -7,7 +11,7 @@ Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completio
 **Hardware support:**
 - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d` and `plugin/glm` (EXL3-V3 plugins are maintained out of tree).
 - **AMD RDNA3** (`gfx110x`, `gfx11-generic`): `libr3d`.
-- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): `libr2d` (wave32 VALU; the family has no matrix cores).
+- **AMD RDNA2** (`gfx1030`..`gfx1036`, `gfx10-3-generic`): `libgfx1030` (full fork backend, takes priority over upstream `libr2d` wave32 VALU).
 - **AMD RDNA3.5** (Strix Halo `gfx1151`, `gfx1152`): `libhalo` (WMMA), with `libr3d` behind it.
 - **AMD Vega 20** (`gfx906`, Instinct MI50/MI60, Radeon VII): `libv20`, built with `-DRAD_GPU_TARGETS=gfx906`.
 - **AMD CDNA1** (`gfx908`, Instinct MI100): `libcdna`, built with `-DRAD_GPU_TARGETS=gfx908`.
