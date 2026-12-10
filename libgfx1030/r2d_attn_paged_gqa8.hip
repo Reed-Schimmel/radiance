@@ -90,9 +90,18 @@ using std::max;
 /* Prefill warps a workgroup; a unit whose ratio does not divide 384 rows lowers it (the gqa7
  * unit: 21 warps, 48 query positions). */
 #ifndef G8_P_NWARPS
-#define G8_P_NWARPS 24
+#if (256 % R2D_ATTN_GQA) == 0
+#define G8_P_NWARPS 16
+#define G8_P_TILE   32
+#else
+#define G8_P_NWARPS 12
+#define G8_P_TILE   16
 #endif
+#else
+#ifndef G8_P_TILE
 #define G8_P_TILE   48
+#endif
+#endif
 #if (256 % R2D_ATTN_GQA) == 0
 #define G8_P_NWARPS_256 16
 #define G8_P_TILE_256   32
