@@ -48,12 +48,8 @@ typedef int      int4v  __attribute__((ext_vector_type(4)));
 __device__ __forceinline__ v16hf mx_deq16_f16(const uint32_t* __restrict__ w4) {
     union { uint32_t u[8]; v16hf f; } q;
 #pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        const v2f p0 = r2d_fp8::e4m3_pk<false>(w4[d]);
-        const v2f p1 = r2d_fp8::e4m3_pk<true>(w4[d]);
-        q.u[d * 2]     = r2d::pk_f16(p0.x, p0.y);
-        q.u[d * 2 + 1] = r2d::pk_f16(p1.x, p1.y);
-    }
+    for (int d = 0; d < 4; ++d)
+        r2d_e4m3x4_to_f16x2(w4[d], q.u[d * 2], q.u[d * 2 + 1]);
     return q.f;
 }
 
@@ -77,7 +73,7 @@ __device__ __forceinline__ v16hf mx_frag16x_f16(unsigned dw, int lane) {
 
 #define R2D_MX_BOUNDS(MT, NPW) ((MT) * (NPW) >= 8 ? 256 : ((MT) * (NPW) >= 4 ? 512 : 1024))
 
-template <int MT, int NPW, bool ABLK, bool M8 = false>
+template <int MT, int NPW, bool ABLK>
 __global__ __launch_bounds__(R2D_MX_BOUNDS(MT, NPW)) void r2d_gemm_mxfp4a8_nt_m64_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
     const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
@@ -85,8 +81,10 @@ __global__ __launch_bounds__(R2D_MX_BOUNDS(MT, NPW)) void r2d_gemm_mxfp4a8_nt_m6
     int M, int K, int N, int WV, int SK, int as_rs, int lda, int ldws, int ldc,
     const uint16_t* __restrict__ Adq = nullptr) {
   R2D_DYN_LDS(float, red);
-  const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
-  const int col_local = wave / SK, ksplit = wave % SK;
+  const int tid = threadIdx.x, lane = tid % WAVE32;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE32);
+  const int col_local = __builtin_amdgcn_readfirstlane(wave / SK);
+  const int ksplit = __builtin_amdgcn_readfirstlane(wave % SK);
   const int nt0 = (blockIdx.x * WV + col_local) * NPW;
   const int mt0 = blockIdx.y * MT;
   const int Ks = K / SK, kbase = ksplit * Ks;
@@ -140,12 +138,11 @@ __global__ __launch_bounds__(R2D_MX_BOUNDS(MT, NPW)) void r2d_gemm_mxfp4a8_nt_m6
       }
 #pragma unroll
       for (int j = 0; j < NPW; j++) {
-        const unsigned dw = Wp[((size_t)wtile[j] * ksteps + kstep) * WAVE32 + lane];
+        const unsigned dw = __builtin_nontemporal_load(&Wp[((size_t)wtile[j] * ksteps + kstep) * WAVE32 + lane]);
         const v16hf bf = mx_frag16x_f16(dw, lane);
 #pragma unroll
         for (int i = 0; i < MT; i++)
-          tmp[j][i] = M8 ? r2d_wmma_f16_m8(af[i], bf, tmp[j][i])
-                         : r2d_wmma_f16(af[i], bf, tmp[j][i]);
+          tmp[j][i] = r2d_wmma_f16(af[i], bf, tmp[j][i]);
       }
     }
     /* Fold this 32-block: per accumulator row, the E8M0 scale * (row, 128) activation scale. */
@@ -155,7 +152,7 @@ __global__ __launch_bounds__(R2D_MX_BOUNDS(MT, NPW)) void r2d_gemm_mxfp4a8_nt_m6
 #pragma unroll
       for (int i = 0; i < MT; i++)
 #pragma unroll
-        for (int e = 0; e < (M8 ? 4 : 8); ++e) {
+        for (int e = 0; e < 8; ++e) {
           float f = ef;
           if constexpr (ABLK) {
             int r = (mt0 + i) * 16 + 2 * e + (lane >> 4);
@@ -211,6 +208,119 @@ __global__ __launch_bounds__(R2D_MX_BOUNDS(MT, NPW)) void r2d_gemm_mxfp4a8_nt_m6
   }
 }
 
+/* Direct non-DPP fdot2 kernel for M <= 8: 32 output columns/block (1 col/lane),
+ * cooperative 32-lane E4M3 -> f16x2 decode with readlane SGPR broadcast, bit-identical
+ * to r2d_wmma_f16. */
+template <int MR, bool ABLK>
+__global__ __launch_bounds__(512) void r2d_gemm_mxfp4a8_m8_kernel(
+    const unsigned char* __restrict__ A, const float* __restrict__ As,
+    const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
+    __hip_bfloat16* __restrict__ C,
+    int M, int K, int N, int SK, int as_rs, int lda, int ldws, int ldc) {
+  R2D_DYN_LDS(float, red);
+  const int tid = threadIdx.x, lane = tid & 31;
+  const int ksplit = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int Ks = K / SK, kbase = ksplit * Ks, ksteps = K >> 4, nblk = Ks >> 5;
+  const int r = lane & 15, half = lane >> 4;
+  const int ntmax = (N >> 4) - 1;
+  const int wtile_raw = (int)blockIdx.x * 2 + half;
+  const int wtile = wtile_raw < ntmax ? wtile_raw : ntmax;
+  const int wrow = wtile * 16 + r;
+  const int n_out = wtile_raw * 16 + r;
+
+  const int a_row = lane >> 2, a_row_c = a_row < M ? a_row : M - 1, a_col = (lane & 3) * 4;
+  const unsigned* wp = (const unsigned*)W + ((size_t)wtile * ksteps + (kbase >> 4)) * 32 + r;
+  const unsigned char* wsp = Ws + (size_t)(kbase >> 5) * ldws + wrow;
+  const unsigned char* ap = A + (size_t)a_row_c * lda + kbase + a_col;
+
+  float acc[MR];
+#pragma unroll
+  for (int m = 0; m < MR; ++m) acc[m] = 0.f;
+
+  for (int b = 0; b < nblk; ++b) {
+    const unsigned dw0 = __builtin_nontemporal_load(wp + 0);
+    const unsigned dw1 = __builtin_nontemporal_load(wp + 16);
+    const unsigned dw2 = __builtin_nontemporal_load(wp + 32);
+    const unsigned dw3 = __builtin_nontemporal_load(wp + 48);
+    const uint32_t a4_0 = *(const uint32_t*)(ap + 0);
+    const uint32_t a4_1 = *(const uint32_t*)(ap + 16);
+    const int e8 = (int)(*wsp);
+    wp += 64; ap += 32; wsp += ldws;
+
+    float tmp[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) tmp[m] = 0.f;
+
+    {
+      uint32_t alo, ahi, b0[4], b1[4];
+      r2d_e4m3x4_to_f16x2(a4_0, alo, ahi);
+      r2d_mx_frag8_f16(dw0, b0);
+      r2d_mx_frag8_f16(dw1, b1);
+#pragma unroll
+      for (int m = 0; m < MR; ++m) {
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          const uint32_t s0 = __builtin_amdgcn_readlane(alo, m * 4 + d);
+          const uint32_t s1 = __builtin_amdgcn_readlane(ahi, m * 4 + d);
+          const uint32_t bv0 = (d < 2) ? b0[2 * d]     : b1[2 * (d - 2)];
+          const uint32_t bv1 = (d < 2) ? b0[2 * d + 1] : b1[2 * (d - 2) + 1];
+          tmp[m] = r2d_mx_fdot2(s0, bv0, tmp[m]);
+          tmp[m] = r2d_mx_fdot2(s1, bv1, tmp[m]);
+        }
+      }
+    }
+    {
+      uint32_t alo, ahi, b0[4], b1[4];
+      r2d_e4m3x4_to_f16x2(a4_1, alo, ahi);
+      r2d_mx_frag8_f16(dw2, b0);
+      r2d_mx_frag8_f16(dw3, b1);
+#pragma unroll
+      for (int m = 0; m < MR; ++m) {
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          const uint32_t s0 = __builtin_amdgcn_readlane(alo, m * 4 + d);
+          const uint32_t s1 = __builtin_amdgcn_readlane(ahi, m * 4 + d);
+          const uint32_t bv0 = (d < 2) ? b0[2 * d]     : b1[2 * (d - 2)];
+          const uint32_t bv1 = (d < 2) ? b0[2 * d + 1] : b1[2 * (d - 2) + 1];
+          tmp[m] = r2d_mx_fdot2(s0, bv0, tmp[m]);
+          tmp[m] = r2d_mx_fdot2(s1, bv1, tmp[m]);
+        }
+      }
+    }
+
+    const float ef = r2d_mx_e8m0_f32(e8);
+    const int kg128 = (kbase + b * 32) >> 7;
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+      float f = ef;
+      if constexpr (ABLK) {
+        const int rm = m < M ? m : M - 1;
+        f *= As[(size_t)rm * as_rs + kg128];
+      }
+      acc[m] = fmaf(tmp[m], f, acc[m]);
+    }
+  }
+
+  if (SK == 1) {
+    if (n_out < N) {
+#pragma unroll
+      for (int m = 0; m < MR; ++m)
+        if (m < M)
+          C[(size_t)m * ldc + n_out] = (__hip_bfloat16)(ABLK ? acc[m] : acc[m] * As[m]);
+    }
+    return;
+  }
+#pragma unroll
+  for (int m = 0; m < MR; ++m) red[(ksplit * MR + m) * 32 + lane] = acc[m];
+  __syncthreads();
+  for (int m = ksplit; m < M; m += SK) {
+    float v = 0.f;
+    for (int s = 0; s < SK; ++s) v += red[(s * MR + m) * 32 + lane];
+    if (n_out < N)
+      C[(size_t)m * ldc + n_out] = (__hip_bfloat16)(ABLK ? v : v * As[m]);
+  }
+}
+
 /* The activation plane: mx_deq16_exact over the whole [M, K) activation, once per
  * launch, so the GEMM's waves read fragments instead of each re-dequantising the
  * same codes for its column. Values are mx_deq16_exact's own; products through
@@ -261,6 +371,26 @@ static void gemm_mxfp4a8_m64_impl(long a, long ascale, long wq, long ws, long wr
   auto Rp = (const unsigned char*)wref;
   auto Cp = (__hip_bfloat16*)c;
   hipStream_t st = (hipStream_t)stream;
+  if (M <= 8 && SK <= 16) {
+    const dim3 g8((N + 31) / 32, 1), b8(SK * WAVE32);
+    const int mr = (M == 1) ? 1 : (M == 2 ? 2 : (M <= 4 ? 4 : 8));
+    const size_t sm8 = (SK > 1) ? (size_t)SK * mr * WAVE32 * sizeof(float) : 0;
+#define MX_M8_L(MRv)                                                                               \
+  do {                                                                                             \
+    if (ablk) hipLaunchKernelGGL((r2d_gemm_mxfp4a8_m8_kernel<MRv, true>), g8, b8, sm8, st,         \
+                                 Ap, Sp, Wp, Zp, Cp, M, K, N, SK, as_rs, lda, ldws, ldc);          \
+    else      hipLaunchKernelGGL((r2d_gemm_mxfp4a8_m8_kernel<MRv, false>), g8, b8, sm8, st,        \
+                                 Ap, Sp, Wp, Zp, Cp, M, K, N, SK, as_rs, lda, ldws, ldc);          \
+  } while (0)
+    switch (mr) {
+      case 1: MX_M8_L(1); break;
+      case 2: MX_M8_L(2); break;
+      case 4: MX_M8_L(4); break;
+      default: MX_M8_L(8); break;
+    }
+#undef MX_M8_L
+    return;
+  }
   const uint16_t* Adq = nullptr;
   if (adq) {
       Adq = (const uint16_t*)(uintptr_t)adq;
@@ -268,19 +398,17 @@ static void gemm_mxfp4a8_m64_impl(long a, long ascale, long wq, long ws, long wr
       hipLaunchKernelGGL((mxfp4_adq_kernel), dim3((total + 255) / 256), 256, 0, st, Ap, (uint16_t*)Adq, M, K, lda);
       if (hipGetLastError() != hipSuccess) throw std::runtime_error("mxfp4 adq launch");
   }
-#define MX_LAUNCH_M8(MTv, NPv, M8v)                                                                \
+#define MX_LAUNCH(MTv, NPv)                                                                        \
   do {                                                                                             \
-    if (ablk) hipLaunchKernelGGL((r2d_gemm_mxfp4a8_nt_m64_kernel<MTv, NPv, true, M8v>), grid,     \
+    if (ablk) hipLaunchKernelGGL((r2d_gemm_mxfp4a8_nt_m64_kernel<MTv, NPv, true>), grid,           \
                                  block, smem, st, Ap, Sp, Wp, Zp, Rp, Cp, M, K, N, WV, SK, as_rs,  \
                                  lda, ldws, ldc, Adq);                                             \
-    else      hipLaunchKernelGGL((r2d_gemm_mxfp4a8_nt_m64_kernel<MTv, NPv, false, M8v>), grid,    \
+    else      hipLaunchKernelGGL((r2d_gemm_mxfp4a8_nt_m64_kernel<MTv, NPv, false>), grid,          \
                                  block, smem, st, Ap, Sp, Wp, Zp, Rp, Cp, M, K, N, WV, SK, as_rs,  \
                                  lda, ldws, ldc, Adq);                                             \
   } while (0)
-#define MX_LAUNCH(MTv, NPv) MX_LAUNCH_M8(MTv, NPv, false)
 #define MX_LAUNCH_MB(NPv) do { \
-    if (MB == 1 && M <= 8) { MX_LAUNCH_M8(1, NPv, true); } \
-    else switch (MB) { \
+    switch (MB) { \
       case 1: MX_LAUNCH(1, NPv); break; \
       case 2: MX_LAUNCH(2, NPv); break; \
       case 3: MX_LAUNCH(3, NPv); break; \
@@ -296,7 +424,6 @@ static void gemm_mxfp4a8_m64_impl(long a, long ascale, long wq, long ws, long wr
   }
 #undef MX_LAUNCH_MB
 #undef MX_LAUNCH
-#undef MX_LAUNCH_M8
 }
 
 void r2d_gemm_mxfp4a8_nt_m64_plane(long a, long ascale, long wq, long ws, long wref, long c,
@@ -354,6 +481,6 @@ extern "C" int r2d_rad_gemm_mxfp4a8_m64(const RadArgs* a, RadStream s) {
 
 extern "C" int64_t r2d_rad_gemm_mxfp4a8_m64_scratch(const RadArgs* a) {
     const long long M = r2d_geti_or(a, "M", 0), K = r2d_geti_or(a, "K", 0);
-    if (M < 1 || K < 1) return 0;
+    if (M <= 8 || K < 1) return 0;
     return M * K * 2;   /* the activation plane */
 }
