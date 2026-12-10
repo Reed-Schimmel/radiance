@@ -158,6 +158,62 @@ __device__ __forceinline__ void i8x8_to_f16x4w(uint2 raw, uint32_t s2, uint32_t*
     w4[3] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, x3) - bias) * s);
 }
 
+/* Eight 4-bit midrise codes of the rotated int4 cache (i4r, abi/rad_kv_i4r.h) as four f16 dwords,
+ * dims (2i, 2i+1) in dword i: c in [-8..7] represents (c + 0.5) * s. */
+__device__ __forceinline__ void i4x8_to_f16x4w_mr(uint32_t c, uint32_t s2, uint32_t* w4) {
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+    const uint32_t u  = c ^ 0x88888888u;
+    const uint32_t ev = u & 0x0F0F0F0Fu, od = (u >> 4) & 0x0F0F0F0Fu;
+    const h2 s = __builtin_bit_cast(h2, s2);
+    const h2 bias = { (_Float16)520.0f, (_Float16)520.0f };
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
+        const uint32_t x = (__builtin_amdgcn_perm(od, ev, sel) << 1) | 0x60016001u;
+        w4[b] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, x) - bias) * s);
+    }
+}
+
+/* Eight 6-bit midrise codes of the rotated int6 cache (i6r, abi/rad_kv_i4r.h) as four f16 dwords,
+ * dims (2i, 2i+1) in dword i: c in [-32..31] represents (c + 0.5) * s. */
+__device__ __forceinline__ void i6x8_to_f16x4w_mr(uint32_t lo, uint32_t hb, int half, uint32_t s2,
+                                                  uint32_t* w4) {
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+    const uint32_t ev = ((lo & 0x0F0F0F0Fu) | ((half ? hb : hb << 4) & 0x30303030u)) ^ 0x20202020u;
+    const uint32_t od = (((lo >> 4) & 0x0F0F0F0Fu) | ((half ? hb >> 2 : hb << 2) & 0x30303030u))
+                      ^ 0x20202020u;
+    const h2 s = __builtin_bit_cast(h2, s2);
+    const h2 bias = { (_Float16)544.0f, (_Float16)544.0f };
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
+        const uint32_t x = (__builtin_amdgcn_perm(od, ev, sel) << 1) | 0x60016001u;
+        w4[b] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(h2, x) - bias) * s);
+    }
+}
+
+/* A lane's eight dims of a rotated cache's code plane at either width (BITS 4: hb, half unused). */
+template <int BITS>
+__device__ __forceinline__ void rq_x8_to_f16x4w_mr(uint32_t lo, uint32_t hb, int half, uint32_t s2,
+                                                   uint32_t* w4) {
+    if constexpr (BITS == 6) i6x8_to_f16x4w_mr(lo, hb, half, s2, w4);
+    else                     i4x8_to_f16x4w_mr(lo, s2, w4);
+}
+
+/* Eight 6-bit two's-complement codes -> two packed int8x4 dwords in element order (for RDNA2
+ * v_dot4c_i32_i8 QK acceleration). Branchless SWAR sign-extension sets bits 6..7 from bit 5 with
+ * zero cross-byte borrow. */
+__device__ __forceinline__ void i6x8_to_i8x2w(uint32_t lo, uint32_t hb, int half, uint32_t* w2) {
+    uint32_t ev = (lo & 0x0F0F0F0Fu) | ((half ? hb : hb << 4) & 0x30303030u);
+    uint32_t od = ((lo >> 4) & 0x0F0F0F0Fu) | ((half ? hb >> 2 : hb << 2) & 0x30303030u);
+    const uint32_t sev = ev & 0x20202020u;
+    const uint32_t sod = od & 0x20202020u;
+    ev |= (sev << 1) | (sev << 2);
+    od |= (sod << 1) | (sod << 2);
+    w2[0] = __builtin_amdgcn_perm(od, ev, 0x05010400u);
+    w2[1] = __builtin_amdgcn_perm(od, ev, 0x07030602u);
+}
+
 /* Build a 16-consecutive-key P fragment from the lane's eight softmax values.
  *
  * On gfx1151 a lane's accumulator element e is key 2*e + (lane>>4) of the tile, so a lane holds

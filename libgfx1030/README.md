@@ -17,6 +17,10 @@ It preserves full schema, row, constraint, tunable, and stored weight layout par
    - Supports both direct PCIe P2P (`device.p2p == 1`) and pinned coherent host-memory mailbox (`device.p2p == 0` / `--p2p off`).
 4. **Device Selection**
    - `rad_plugin_open()` scans `/sys/class/kfd/kfd/topology/nodes/*/properties` for `gfx_target_version` in `100300..100399`, returning `RAD_E_UNSUPPORTED` on machines without RDNA2 hardware.
+5. **Rotated Low-Bit KV Cache (`i4r` / `i6r`, `r2d_kv_i4r.h`, `r2d_attn_paged_gqa8.hip`)**
+   - Implements Radiance's signed Walsh-Hadamard rotated 4-bit (`i4r`, `260 B/row`) and 6-bit (`i6r`, `388 B/row`) KV cache formats (`abi/rad_kv_i4r.h`) across plain & streamed stores, fused `qk_norm_rope_gate_kv_store` prologues, and paged attention (`prefill`, `decode`, `decode_gq`, `decode_ghq`, QSA union) at `head_dim = 256, block_size = 4, GQA ∈ {4, 6, 8, 12}` (covering Qwen3.8-Flash-Next and Qwen4-35B-A3B at TP1/2/4).
+   - Zero-LDS in-register wave32 FWHT (`rot_wave`/`unrot_wave`, `rot256_half16`/`unrot256_half16`) on `Q` load and `O` store, 16-candidate MSE-optimal scale search byte-identical to `rad_kvr_put`, and branchless SWAR 6-bit→int8 sign extension.
+   - Default QK path keeps exact `fdot2` (`R2D_KVR_INT_QK=0`; optional `v_dot8_i32_i4`/`v_dot4c_i32_i8` path retained behind `#ifndef R2D_KVR_INT_QK` after A/B evaluation showed 8-bit Q quantization pushing QSA union `rel_l2` to `5.05–5.47e-3` above the `5e-3` oracle threshold, while 12/15-bit integer Q was slower than `fdot2`). Unioning `s_tpar[8]` into `sK` reduced decode LDS from `32,800 B -> 32,768 B` (restoring 2 WGs/WGP and eliminating `gqa4_bs4` occupancy warnings).
 
 ## `.AMDGPU.csdata` Resource & Spill Audit (`gfx1030`)
 
@@ -94,3 +98,38 @@ End-to-end synthetic `arch/qwen4exp_fp8` verification (`Flash-Next` dimensions w
 - `4-GPU IQR-V4` (`--p2p on` / `--p2p off`) vs `1-GPU IQR-V4`: `mean KL = 2.23e-05`, `top1 = 1.0000`
 - `4-GPU IQR-V4` vs `BF16 libref`: `mean KL = 0.001664`, `top1 = 0.9045`
 - Live HTTP `/completion` (`tp=4`, `--num-speculative-tokens 3`, `--draft-coupling on`, concurrency 1 & 4, `--p2p on/off`): all requests returned HTTP 200 with 24 generated tokens and exit code 0.
+
+## Rotated Low-Bit KV Cache (`i4r` / `i6r`) Verification & Benchmarks
+
+Verified on 4x AMD Radeon Pro V620 (`gfx1030`) against `abi/rad_kv_i4r.h` and live `Qwen3.8-Flash-Next` IQR-V4 (`tp=4`, `block_size=4`, `GQA=6`):
+- **Correctness gates:** `r2d_selftest --case kv_i4r` passes 100% across `RADIANCE_KV_I4R_ROTATE={kv,k,none}` (0 byte diffs on all plain/streamed stores, fused prologues, and gated `gq`/`ghq` folds vs unfused pair; elementwise `<= 1e-3 + 2e-2*|ref|` vs `f32` oracle across all prefill/decode attention rows; `rel_l2 <= 5e-3` on QSA union); 0 regressions on `i8` rows; `--autodiagnose` passes **4/4** (`greedy_determinism`, `op_repeat` 1024/1024, `op_oracle` 256/256 vs `libref`, `prefix_cache_consistency`) for both `i6r` and `i4r`.
+
+### Full-Corpus KLD vs `bf16` KV (`Qwen3.8-Flash-Next` IQR-V4, 33,859 positions, `tp-wire: exact`, `--kld-top 512`, no MTP / 12 QSA layers)
+
+| KV Dtype | Bytes/tok (12 QSA layers) | KLD Mean | KLD Median | KLD p99 | KLD p99.9 | KLD Max | Top-1 | PPL (vs `bf16` 5.0037) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bf16` (ref) | `12.75 KiB` | `0.00000` | `0.00000` | `0.0000` | `0.0000` | `0.0000` | `100.00%` | `5.0037` (`1.0000x`) |
+| `i8` | `6.80 KiB` | `0.02746` | `0.00933` | `0.2399` | `0.7168` | `3.4742` | `93.34%` | `4.9875` (`0.9968x`) |
+| `i6r` | `5.30 KiB` | `0.02920` | `0.01000` | `0.2552` | `0.6978` | `2.4891` | `92.98%` | `4.9936` (`0.9980x`) |
+| `i4r` | `3.80 KiB` | `0.05252` | `0.01918` | `0.4310` | `1.1813` | `3.8653` | `90.68%` | `5.0202` (`1.0033x`) |
+
+*Note: `12.75 / 6.80 / 5.30 / 3.80 KiB/tok` are without MTP (12 QSA layers); with MTP's 13th QSA layer enabled (matching the QSA host-mirror streaming table below), `i8 / i6r / i4r` are `7.36 / 5.74 / 4.11 KiB/tok`.*
+
+### QSA Host-Mirror Streaming (`kv-resident: 32768 -> 49,248` ring, ~65.5 GiB pinned host mirror across 4x V620)
+
+| Metric | `i8` | `i6r` | `i4r` |
+| --- | ---: | ---: | ---: |
+| Host-mirror capacity (same ~65.5 GiB RAM, allocator-rounded) | `2,621,440 tok` (`2.5x 1M`) | `3,489,792 tok` (`3.3x 1M`, `+33%`) | `5,242,880 tok` (`5.0x 1M`, `+100%`) |
+| PCIe bytes / QSA block miss (`bs=4`) | `2,064 B` | `1,552 B` (`-24.8%`) | `1,040 B` (`-49.6%`) |
+| 81k cold prefill (TTFT / tok/s) | `20.08 s` (`4,036 tok/s`) | `19.69 s` (`4,117 tok/s`) | `19.51 s` (`4,154 tok/s`) |
+| 81k single-stream decode / 3-needle recall | `145.5 tok/s` (3/3 PASS) | `143.1 tok/s` (3/3 PASS) | `154.2 tok/s` (3/3 PASS) |
+| 2x 70k (= 140.6k active) agg decode / PCIe streamed | `157.7 tok/s` / `610.2 MiB` | `162.9 tok/s` / `482.6 MiB` | `157.2 tok/s` / `309.2 MiB` |
+| 2x 70k MTP draft acceptance / 6-needle recall | `0.794` (6/6 PASS) | `0.782` (6/6 PASS) | `0.720` (6/6 PASS) |
+
+### Production Throughput (`run_bench.py`, `kv-resident: 65536`, `Qwen3.8-Flash-Next` TP4)
+
+| Benchmark | `i8` (`2.62M` host tok) | `i6r` (`3.49M` host tok) | `i4r` (`5.24M` host tok) |
+| --- | ---: | ---: | ---: |
+| Single-stream decode (`Merge sort 384t` / `B-tree 256t`) | `167.4` / `134.2 tok/s` | `159.9` / `131.2 tok/s` | `163.0` / `140.4 tok/s` |
+| Cold prefill (`17.7k` / `35.3k` tok) | `4,508` / `4,452 tok/s` | `4,532` / `4,473 tok/s` | `4,542` / `4,504 tok/s` |
+| Concurrent agg decode (`c=1` / `c=4` / `c=8`) | `147.2` / `266.0` / `353.4 tok/s` | `143.2` / `258.1` / `330.3 tok/s` | `129.6` / `258.7` / `337.5 tok/s` |
