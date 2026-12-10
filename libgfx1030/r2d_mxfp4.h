@@ -98,3 +98,21 @@ static __device__ __forceinline__ void r2d_mx_frag8_f16(unsigned dw, uint32_t* o
     out[2 * h + 1] = __builtin_amdgcn_perm(0u, hi, 0x030C020Cu);
   }
 }
+
+/* Exact E4M3 (4 packed bytes) -> 2 packed f16x2 dwords, bit-identical to r2d_fp8::e4m3. */
+static __device__ __forceinline__ void r2d_e4m3x4_to_f16x2(uint32_t q, uint32_t& lo, uint32_t& hi) {
+  const uint32_t sub_hi = __builtin_amdgcn_perm(0x23222120u, 0x1E1C1800u, q & 0x07070707u);
+  auto one = [](uint32_t b, uint32_t sh) -> uint32_t {
+    const uint32_t sign = (b & 0x80u) << 8;
+    const uint32_t mag  = b & 0x7Fu;
+    return sign | ((mag & 0x78u) ? ((mag << 7) + 0x2000u) : (sh << 8));
+  };
+  lo = one(q & 0xFFu, sub_hi & 0xFFu) | (one((q >> 8) & 0xFFu, (sub_hi >> 8) & 0xFFu) << 16);
+  hi = one((q >> 16) & 0xFFu, (sub_hi >> 16) & 0xFFu) | (one(q >> 24, sub_hi >> 24) << 16);
+}
+
+typedef _Float16 r2d_mx_f16x2 __attribute__((ext_vector_type(2)));
+static __device__ __forceinline__ float r2d_mx_fdot2(uint32_t a, uint32_t b, float c) {
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(r2d_mx_f16x2, a),
+                                __builtin_bit_cast(r2d_mx_f16x2, b), c, false);
+}

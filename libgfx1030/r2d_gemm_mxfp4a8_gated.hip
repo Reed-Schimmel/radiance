@@ -54,196 +54,136 @@
 #define R2D_MXG_MAX_M 8           // the row's band (gemv's: M <= 8)
 #define R2D_MXGG_MAX_GROUPS 1024  // the gated fold's counter block: a gated width up to 131072
 
-typedef unsigned mxg_u2  __attribute__((ext_vector_type(2)));
-typedef unsigned mxg_u4  __attribute__((ext_vector_type(4)));
-typedef float    mxg_v8f __attribute__((ext_vector_type(8)));
-
 __device__ __forceinline__ float mxg_bf2f(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
 __device__ __forceinline__ uint16_t mxg_f2bf(float f) {   // as r2d_fused_quant_fp8.hip's f2bf
   const uint32_t u = __float_as_uint(f);
   return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-/* One e2m1 code and its block's (exp - ref) as a bf16 bit pattern (m64's arithmetic). */
-__device__ __forceinline__ unsigned mxg_e2m1_bf16(unsigned code, int ediff) {
-  const unsigned mag = code & 7u;
-  if (!mag) return (code & 8u) << 12;
-  unsigned E = mag >> 1, m = mag & 1u;
-  if (mag == 1) m = 0;   /* the subnormal 0.5: (1 + 0) * 2^-1, not (1 + 1/2) * 2^-1 */
-  const unsigned ef = E + (unsigned)(ediff + 126);
-  return ((code & 8u) << 12) | (ef << 7) | (m << 6);
-}
-
-/* Eight e2m1 codes at one (exp - ref) to four bf16-pair dwords, four codes a pass:
- * r2d_gemm_mxfp4a8_tiled.hip's mxt_frag8 (that file says how), bit-identical to the scalar
- * form for every code and every ediff with 0 <= E + ediff + 126 <= 255. */
-typedef unsigned short mxg_us2 __attribute__((ext_vector_type(2)));
-__device__ __forceinline__ void mxg_frag8(unsigned dw, int ediff, uint32_t* out) {
-    const uint32_t ed = (uint32_t)(ediff << 7) & 0xFFFFu;
-    const mxg_us2 ED2 = __builtin_bit_cast(mxg_us2, ed | (ed << 16));
-    const uint32_t z = (0u - ed) & 0xFFFFu;
-    const uint32_t T_LO = 0xC0800000u | (z & 0xFFu), T_HI = 0x3F3F3F00u | (z >> 8);
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const uint32_t x = __builtin_amdgcn_perm(dw, dw, h ? 0x03030202u : 0x01010000u);
-        const uint32_t mag = (x & 0x00070007u) | ((x >> 4) & 0x07000700u);
-        const uint32_t sg = ((x << 4) & 0x00800080u) | (x & 0x80008000u);
-        const uint32_t lo = __builtin_amdgcn_perm(0xC0804000u, T_LO, mag);
-        const uint32_t hi = __builtin_amdgcn_perm(0x40404040u, T_HI, mag);
-        const mxg_us2 p0 = __builtin_bit_cast(mxg_us2, __builtin_amdgcn_perm(hi, lo, 0x05010400u)) + ED2;
-        const mxg_us2 p1 = __builtin_bit_cast(mxg_us2, __builtin_amdgcn_perm(hi, lo, 0x07030602u)) + ED2;
-        out[2 * h]     = __builtin_bit_cast(uint32_t, p0) | __builtin_amdgcn_perm(0u, sg, 0x010C000Cu);
-        out[2 * h + 1] = __builtin_bit_cast(uint32_t, p1) | __builtin_amdgcn_perm(0u, sg, 0x030C020Cu);
-    }
-}
-
-/* The B fragment from this lane's own slot dword (row l & 15, codes k + 8 * (l >> 4) .. + 8) to
- * sixteen exact f16 in consecutive-K order. */
-__device__ __forceinline__ v16hf mxg_frag16x_f16(unsigned dw, int lane) {
-    uint32_t own[4], oth[4];
-    r2d_mx_frag8_f16(dw, own);
-#pragma unroll
-    for (int q = 0; q < 4; ++q)
-        oth[q] = __builtin_amdgcn_permlanex16(own[q], own[q], 0x76543210u, 0xfedcba98u, false, false);
-    const bool up = lane >= 16;
-    union { uint32_t u[8]; v16hf f; } r;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        r.u[q] = up ? oth[q] : own[q];
-        r.u[4 + q] = up ? own[q] : oth[q];
-    }
-    return r.f;
-}
-
-/* The A fragment: sixteen e4m3 bytes to exact f16 fragment. */
-__device__ __forceinline__ v16hf mxg_af16_f16(const uint32_t* __restrict__ w4) {
-  union { uint32_t u[8]; v16hf f; } q;
-#pragma unroll
-  for (int d = 0; d < 4; ++d) {
-    const v2f p0 = r2d_fp8::e4m3_pk<false>(w4[d]);
-    const v2f p1 = r2d_fp8::e4m3_pk<true>(w4[d]);
-    q.u[d * 2]     = r2d::pk_f16(p0.x, p0.y);
-    q.u[d * 2 + 1] = r2d::pk_f16(p1.x, p1.y);
-  }
-  return q.f;
-}
-
-/* The activation plane: mxg_af16_f16 over the whole [M, K) activation, once per launch, so the
- * blocks read their fragments instead of each re-decoding the same codes (n / 16 blocks of SK
- * waves). Values are mxg_af16_f16's own; products through the plane are bit-identical. */
-__global__ __launch_bounds__(256) void mxg_adq_kernel(const unsigned char* __restrict__ A,
-                                                      uint16_t* __restrict__ Adq, int M, int K,
-                                                      int lda) {
-  const int idx = blockIdx.x * (int)blockDim.x + threadIdx.x;
-  if (idx >= M * (K / 16)) return;
-  const int r = idx / (K / 16), c = (idx % (K / 16)) * 16;
-  const v16hf f = mxg_af16_f16((const uint32_t*)(A + (size_t)r * lda + c));
-  uint4* dst = (uint4*)(Adq + (size_t)r * K + c);
-  const uint4* src = (const uint4*)&f;
-  dst[0] = src[0];
-  dst[1] = src[1];
-}
-
-template <bool ABLK, int ACT, bool APLANE>
-__global__ void r2d_gemm_mxfp4a8_gated_kernel(
+template <int MR, bool ABLK, int ACT>
+__global__ __launch_bounds__(512) void r2d_gemm_mxfp4a8_gated_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
     const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
     const unsigned char* __restrict__ Wref, uint8_t* __restrict__ Q, float* __restrict__ S,
     uint16_t* __restrict__ Y, uint16_t* __restrict__ H, unsigned* __restrict__ cnt, int M, int K,
-    int n, int SK, int as_rs, int lda, int ldws, int q_ld, int s_ld, int y_ld,
-    const uint16_t* __restrict__ Adq) {
-  // One block per 16-column tile of the gated output: SK waves, each a contiguous K split, as the
-  // m64 kernel's geometry (r2d_gemm_mxfp4a8_nt_m64.hip), whose accumulation order this row must
-  // reproduce bit for bit. red[] holds each split's 8 accumulators per half: [2][SK][256].
+    int n, int SK, int as_rs, int lda, int ldws, int q_ld, int s_ld, int y_ld) {
+  // One block per 16-column tile of the gated output: SK waves, each a contiguous K split, as
+  // r2d_gemm_mxfp4a8_m8_kernel's geometry, reproducing its accumulation order bit for bit.
+  // Lanes 0..15 hold the gate tile (nt = j); lanes 16..31 hold the up tile (nt = n/16 + j).
   extern __shared__ float red[];
   __shared__ unsigned s_last;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int nwaves = __builtin_amdgcn_readfirstlane(blockDim.x >> 5);
   const int ksplit = __builtin_amdgcn_readfirstlane(tid >> 5);
-  const int j = blockIdx.x;                     // the gated output's 16-column tile
-  const int nlane = lane & 15;
+  const int j = blockIdx.x;
+  const int r = lane & 15, half = lane >> 4;
   (void)Wref;
-  const int ntg = j, ntu = (n >> 4) + j;        // the gate and up weight tiles
-  const int wrowg = ntg * 16 + nlane, wrowu = ntu * 16 + nlane;
-  const int Ks = K / SK, kbase = ksplit * Ks;
-  const int ksteps = K >> 4;
-  const unsigned* __restrict__ Wp = (const unsigned*)W;
-  const int r = nlane < M - 1 ? nlane : M - 1;   // m64's A-row clamp, discarded rows included
-  mxg_v8f accg = (mxg_v8f)(0.f), accu = (mxg_v8f)(0.f);
-  for (int k = kbase; k < kbase + Ks; k += 32) {
-    mxg_v8f tg = (mxg_v8f)(0.f), tu = (mxg_v8f)(0.f);
+  const int nt = (half ? (n >> 4) : 0) + j;
+  const int wrow = nt * 16 + r;
+  const int Ks = K / SK, kbase = ksplit * Ks, ksteps = K >> 4, nblk = Ks >> 5;
+
+  const int a_row = lane >> 2, a_row_c = a_row < M ? a_row : M - 1, a_col = (lane & 3) * 4;
+  const unsigned* wp = (const unsigned*)W + ((size_t)nt * ksteps + (kbase >> 4)) * 32 + r;
+  const unsigned char* wsp = Ws + (size_t)(kbase >> 5) * ldws + wrow;
+  const unsigned char* ap = A + (size_t)a_row_c * lda + kbase + a_col;
+
+  float acc[MR];
 #pragma unroll
-    for (int u = 0; u < 2; ++u) {
-      const int kg = k + u * 16, kstep = kg >> 4;
-      v16hf af;
-      if constexpr (APLANE) {
-        union { uint4 q[2]; v16hf f; } x;
-        x.q[0] = *(const uint4*)(Adq + (size_t)r * K + kg);
-        x.q[1] = *(const uint4*)(Adq + (size_t)r * K + kg + 8);
-        af = x.f;
-      } else {
-        af = mxg_af16_f16((const uint32_t*)(A + (size_t)r * lda + kg));
+  for (int m = 0; m < MR; ++m) acc[m] = 0.f;
+
+  for (int b = 0; b < nblk; ++b) {
+    const unsigned dw0 = __builtin_nontemporal_load(wp + 0);
+    const unsigned dw1 = __builtin_nontemporal_load(wp + 16);
+    const unsigned dw2 = __builtin_nontemporal_load(wp + 32);
+    const unsigned dw3 = __builtin_nontemporal_load(wp + 48);
+    const uint32_t a4_0 = *(const uint32_t*)(ap + 0);
+    const uint32_t a4_1 = *(const uint32_t*)(ap + 16);
+    const int e8 = (int)(*wsp);
+    wp += 64; ap += 32; wsp += ldws;
+
+    float tmp[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) tmp[m] = 0.f;
+
+    {
+      uint32_t alo, ahi, b0[4], b1[4];
+      r2d_e4m3x4_to_f16x2(a4_0, alo, ahi);
+      r2d_mx_frag8_f16(dw0, b0);
+      r2d_mx_frag8_f16(dw1, b1);
+#pragma unroll
+      for (int m = 0; m < MR; ++m) {
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          const uint32_t s0 = __builtin_amdgcn_readlane(alo, m * 4 + d);
+          const uint32_t s1 = __builtin_amdgcn_readlane(ahi, m * 4 + d);
+          const uint32_t bv0 = (d < 2) ? b0[2 * d]     : b1[2 * (d - 2)];
+          const uint32_t bv1 = (d < 2) ? b0[2 * d + 1] : b1[2 * (d - 2) + 1];
+          tmp[m] = r2d_mx_fdot2(s0, bv0, tmp[m]);
+          tmp[m] = r2d_mx_fdot2(s1, bv1, tmp[m]);
+        }
       }
-      const unsigned gw = __builtin_nontemporal_load(&Wp[((size_t)ntg * ksteps + kstep) * 32 + lane]);
-      tg = r2d_wmma_f16_m8(af, mxg_frag16x_f16(gw, lane), tg);
-      const unsigned uw = __builtin_nontemporal_load(&Wp[((size_t)ntu * ksteps + kstep) * 32 + lane]);
-      tu = r2d_wmma_f16_m8(af, mxg_frag16x_f16(uw, lane), tu);
     }
-    // The 32-block's fold, exactly as m64's M <= 8 arm: E8M0 scale * (row, 128) activation scale.
-    const float efg = r2d_mx_e8m0_f32((int)Ws[(size_t)(k >> 5) * ldws + wrowg]);
-    const float efu = r2d_mx_e8m0_f32((int)Ws[(size_t)(k >> 5) * ldws + wrowu]);
+    {
+      uint32_t alo, ahi, b0[4], b1[4];
+      r2d_e4m3x4_to_f16x2(a4_1, alo, ahi);
+      r2d_mx_frag8_f16(dw2, b0);
+      r2d_mx_frag8_f16(dw3, b1);
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int re = 2 * e + (lane >> 4);
-      const int rc = re < M - 1 ? re : M - 1;
-      float fg = efg, fu = efu;
+      for (int m = 0; m < MR; ++m) {
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          const uint32_t s0 = __builtin_amdgcn_readlane(alo, m * 4 + d);
+          const uint32_t s1 = __builtin_amdgcn_readlane(ahi, m * 4 + d);
+          const uint32_t bv0 = (d < 2) ? b0[2 * d]     : b1[2 * (d - 2)];
+          const uint32_t bv1 = (d < 2) ? b0[2 * d + 1] : b1[2 * (d - 2) + 1];
+          tmp[m] = r2d_mx_fdot2(s0, bv0, tmp[m]);
+          tmp[m] = r2d_mx_fdot2(s1, bv1, tmp[m]);
+        }
+      }
+    }
+
+    const float ef = r2d_mx_e8m0_f32(e8);
+    const int kg128 = (kbase + b * 32) >> 7;
+#pragma unroll
+    for (int m = 0; m < MR; ++m) {
+      float f = ef;
       if constexpr (ABLK) {
-        const float am = As[(size_t)rc * as_rs + (k >> 7)];
-        fg *= am;
-        fu *= am;
+        const int rm = m < M ? m : M - 1;
+        f *= As[(size_t)rm * as_rs + kg128];
       }
-      accg[e] = fmaf(tg[e], fg, accg[e]);
-      accu[e] = fmaf(tu[e], fu, accu[e]);
+      acc[m] = fmaf(tmp[m], f, acc[m]);
     }
   }
-  // Each split's partials in LDS, reduced in ascending split order as m64's epilogue sums its red[].
-  float* __restrict__ sg_ = red + (size_t)ksplit * 256;
-  float* __restrict__ su_ = red + (size_t)(SK + ksplit) * 256;
+
+  // Store each split's partials to LDS, then reduce in ascending split order (lanes 0..15).
 #pragma unroll
-  for (int e = 0; e < 8; ++e) {
-    sg_[e * 32 + lane] = accg[e];
-    su_[e * 32 + lane] = accu[e];
-  }
+  for (int m = 0; m < MR; ++m) red[(ksplit * MR + m) * 32 + lane] = acc[m];
   __syncthreads();
   const int g = j >> 3;                          // the 128-column group
-  if (tid < 256) {
-    const int e = tid >> 5, l = tid & 31;
-    const int m = 2 * e + (l >> 4), c = l & 15;
-    float vg = 0.f, vu = 0.f;
-    for (int s = 0; s < SK; ++s) {
-      vg += red[(size_t)s * 256 + tid];
-      vu += red[(size_t)(SK + s) * 256 + tid];
-    }
-    // m64's store: the per-row grid multiplies by As[m] once, the block-scaled grid does not.
-    if constexpr (!ABLK) {
-      const float am = As[(size_t)m * as_rs];
-      vg *= am;
-      vu *= am;
-    }
-    const uint16_t hg = mxg_f2bf(vg), hu = mxg_f2bf(vu);
-    const float gv = mxg_bf2f(hg);
-    // silu (SwiGLU) or the tanh GELU gelu_mul uses (GeGLU), both in float then rounded once.
-    float a_;
-    if constexpr (ACT == 0)
-      a_ = gv / (1.0f + __expf(-gv));
-    else {
-      const float k0 = 0.7978845608028654f, k1 = 0.044715f;
-      a_ = 0.5f * gv * (1.0f + tanhf(k0 * (gv + k1 * gv * gv * gv)));
-    }
-    const uint16_t h = mxg_f2bf(a_ * mxg_bf2f(hu));
-    const int cg = j * 16 + c;
-    if (m < M) {
+  for (int m = ksplit; m < M; m += SK) {
+    if (lane < 16) {
+      float vg = 0.f, vu = 0.f;
+      for (int s = 0; s < SK; ++s) {
+        vg += red[(s * MR + m) * 32 + lane];
+        vu += red[(s * MR + m) * 32 + 16 + lane];
+      }
+      if constexpr (!ABLK) {
+        const float am = As[(size_t)m * as_rs];
+        vg *= am;
+        vu *= am;
+      }
+      const uint16_t hg = mxg_f2bf(vg), hu = mxg_f2bf(vu);
+      const float gv = mxg_bf2f(hg);
+      float a_;
+      if constexpr (ACT == 0)
+        a_ = gv / (1.0f + __expf(-gv));
+      else {
+        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+        a_ = 0.5f * gv * (1.0f + tanhf(k0 * (gv + k1 * gv * gv * gv)));
+      }
+      const uint16_t h = mxg_f2bf(a_ * mxg_bf2f(hu));
+      const int cg = j * 16 + lane;
       if (Y) Y[(size_t)m * y_ld + cg] = h;
       H[(size_t)m * n + cg] = h;
     }
@@ -300,36 +240,32 @@ unsigned* mxgg_out_ctr(const void* out) {
 
 // The scratch: the gated product [M, n] in bf16. The quantiser reads it back after the group's
 // last block arrives (it needs all 128 columns' values for the amax), so it cannot live in LDS.
-// Behind it, the decoded activation plane [M, K] bf16 when the hook sized it (else the blocks
-// decode in-kernel).
 long long mxgg_h_bytes(long long M, long long n) { return (M * n * 2 + 255) / 256 * 256; }
 long long mxgg_scratch_bytes(long long M, long long n) { return mxgg_h_bytes(M, n); }
-long long mxgg_plane_bytes(long long M, long long K) { return M * K * 2; }
 
 void mxgg_launch(bool ablk, int act, const void* a, const void* as, const void* w, const void* ws,
-                 const void* wr, void* q, void* s, void* y, void* scratch, long long scratch_bytes,
+                 const void* wr, void* q, void* s, void* y, void* scratch,
                  unsigned* cnt, int M, int K, int n, int SK, int as_rs, int lda, int ldws, int q_ld,
                  int s_ld, int y_ld, RadStream stream) {
+  const int mr = (M == 1) ? 1 : (M == 2 ? 2 : (M <= 4 ? 4 : 8));
   const dim3 grid((uint32_t)(n / 16)), block((uint32_t)(SK * 32));
-  const size_t smem = (size_t)2 * SK * 256 * sizeof(float);
+  const size_t smem = (size_t)SK * mr * 32 * sizeof(float);
   hipStream_t st = (hipStream_t)stream;
   uint16_t* h = (uint16_t*)scratch;
-  const long long hb = mxgg_h_bytes(M, n);
-  uint16_t* adq = scratch_bytes >= hb + mxgg_plane_bytes(M, K) ? (uint16_t*)((char*)scratch + hb)
-                                                                : nullptr;
-  if (adq) {
-    const int total = M * (K / 16);
-    hipLaunchKernelGGL(mxg_adq_kernel, dim3((total + 255) / 256), dim3(256), 0, st,
-                       (const unsigned char*)a, adq, M, K, lda);
-  }
-#define MXGG_G(AB_, ACT_, PL_)                                                                     \
-  hipLaunchKernelGGL((r2d_gemm_mxfp4a8_gated_kernel<AB_, ACT_, PL_>), grid, block, smem, st,      \
+#define MXGG_G(MR_, AB_, ACT_)                                                                     \
+  hipLaunchKernelGGL((r2d_gemm_mxfp4a8_gated_kernel<MR_, AB_, ACT_>), grid, block, smem, st,       \
                      (const unsigned char*)a, (const float*)as, (const unsigned char*)w,           \
                      (const unsigned char*)ws, (const unsigned char*)wr, (uint8_t*)q, (float*)s,   \
-                     (uint16_t*)y, h, cnt, M, K, n, SK, as_rs, lda, ldws, q_ld, s_ld, y_ld, adq)
-#define MXGG_L(AB_, ACT_) do { if (adq) MXGG_G(AB_, ACT_, true); else MXGG_G(AB_, ACT_, false); } while (0)
-  if (act == 0) { if (ablk) MXGG_L(true, 0); else MXGG_L(false, 0); }
-  else          { if (ablk) MXGG_L(true, 1); else MXGG_L(false, 1); }
+                     (uint16_t*)y, h, cnt, M, K, n, SK, as_rs, lda, ldws, q_ld, s_ld, y_ld)
+#define MXGG_L(MR_, AB_) do { if (act == 0) MXGG_G(MR_, AB_, 0); else MXGG_G(MR_, AB_, 1); } while (0)
+#define MXGG_M(MR_) do { if (ablk) MXGG_L(MR_, true); else MXGG_L(MR_, false); } while (0)
+  switch (mr) {
+    case 1: MXGG_M(1); break;
+    case 2: MXGG_M(2); break;
+    case 4: MXGG_M(4); break;
+    default: MXGG_M(8); break;
+  }
+#undef MXGG_M
 #undef MXGG_L
 #undef MXGG_G
 }
@@ -402,7 +338,7 @@ extern "C" int r2d_rad_gemm_mxfp4a8_gated(const RadArgs* a, RadStream s) {
     if (cfg_for(a, K, M, R2D_MXFP4_GROUP, BR_FLAT, &cfg, 0, 1, 16) != RAD_OK) return R2D_NO(RAD_E_SHAPE);
     if (cfg.wv != 1 || cfg.npw != 1) return R2D_NO(RAD_E_UNSUPPORTED);
     const int SK = cfg.sk;
-    if ((size_t)2 * SK * 256 * sizeof(float) > 60 * 1024) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (SK > 16) return R2D_NO(RAD_E_UNSUPPORTED);
     /* The cross-block product plane is the op's scratch (sized by the hook below); a shorter one is
      * refused. */
     if (!a->scratch || a->scratch_bytes < mxgg_scratch_bytes(M, nout)) return R2D_NO(RAD_E_SCRATCH);
@@ -411,16 +347,14 @@ extern "C" int r2d_rad_gemm_mxfp4a8_gated(const RadArgs* a, RadStream s) {
 
     R2D_TRY("gemm_mxfp4a8_gated",
         mxgg_launch(ablk, actm, x->data, xs->data, w->data, ws->data, wr->data, q->data, sc->data,
-                    y ? y->data : nullptr, a->scratch, a->scratch_bytes, cnt, (int)M, (int)K, (int)nout, SK,
+                    y ? y->data : nullptr, a->scratch, cnt, (int)M, (int)K, (int)nout, SK,
                     (int)as_rs, (int)lda, (int)N, (int)qp, (int)sp, (int)yp, s));
     return RAD_OK;
 }
 
-/* The op's scratch: the product and amaxes at the band's widest M, from N (twice the gated
- * width), and the decoded activation plane behind them. */
+/* The op's scratch: the product plane at the band's widest M, from N (twice the gated width). */
 extern "C" int64_t r2d_rad_gemm_mxfp4a8_gated_scratch(const RadArgs* a) {
     const long long M = r2d_geti_or(a, "M", 0), N = r2d_geti_or(a, "N", 0);
-    const long long K = r2d_geti_or(a, "K", 0);
     if (M < 1 || M > R2D_MXG_MAX_M || N < 256 || N % 256) return 0;
-    return (int64_t)(mxgg_scratch_bytes(M, N / 2) + (K > 0 && K % 16 == 0 ? mxgg_plane_bytes(M, K) : 0));
+    return (int64_t)mxgg_scratch_bytes(M, N / 2);
 }
