@@ -1174,6 +1174,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
         }
     }
+    /* Under expert parallelism each owned expert is whole, so its weights are not sharded;
+     * RAD_SHARD_ROW would make the loader slice it again (and refuse). */
+    const bool ep = c.n_expert != c.n_expert_all;
     n_reg = ne - (int64_t)prot.size();
     /* The cohorts: experts served by one grouped GEMM a projection, in the order their first expert
      * appears. One cohort, every model shipped, is this layer as it was: one GEMM a projection over
@@ -1322,7 +1325,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         /* The quantised GEMM takes two equal tables by parity; with four classes
          * (Config::ff_lo4), four tables with the first n_reg % 4 one longer, so any count works. */
-        if (!(c.ff_hi4[0] > 0) && n_reg % 2) {
+        if (!(c.ff_hi4[0] > 0) && !ep && n_reg % 2) {
             fprintf(stderr, "radiance: layer %d keeps %zu experts plain bf16 on this rank, which "
                             "leaves %lld quantised; they come in pairs on a rank so the rest split "
                             "into two equal tables by parity\n", l, prot.size(), (long long)n_reg);
@@ -1507,15 +1510,17 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * The parity rule is the quantised GEMM's shape; a bf16-activation layer serves its experts
      * whole through the bf16 grouped pair and owes no parity (act_bf16(), as above). */
     for (const Cohort& co : cohorts) {
-        if (!act_bf16() && ncls == 2 && co.len % 2) {
+        if (!act_bf16() && ncls == 2 && ((!ep && (co.len & 1)) || co.len < 2)) {
             std::string who;
             for (int64_t j = 0; j < co.len && j < 12; ++j)
                 who += (who.empty() ? "" : ",") + std::to_string(gid(co.base + j));
             if (co.len > 12) who += ",...";
             fprintf(stderr, "radiance: layer %d serves %lld experts of one rate on this rank "
-                            "(%s); the grouped GEMM takes them as two equal tables by parity, so the "
-                            "count must be even (or run it with four classes, ff_lo4)\n",
-                    l, (long long)co.len, who.c_str());
+                            "(%s); the grouped GEMM takes them as two parity tables, so the "
+                            "count must be %s\n",
+                    l, (long long)co.len, who.c_str(),
+                    co.len < 2 ? "at least two experts"
+                               : "even (or run it with four classes, ff_lo4)");
             return RAD_E_INVAL;
         }
         if (ncls == 4 && co.len < 4) {
@@ -1563,9 +1568,6 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
     /* A format's views are in MoeQ::EFmt, resolved per expert above: what a cohort's declarations
      * take from an encoding is its own `s[i].ef`. */
-    /* Under expert parallelism each owned expert is whole, so its weights are not sharded;
-     * RAD_SHARD_ROW would make the loader slice it again (and refuse). */
-    const bool ep = c.n_expert != c.n_expert_all;
     if (ep && split) {
         fprintf(stderr, "radiance: a rank either owns whole experts or a slice of every one; this "
                         "configuration asks for both\n");

@@ -762,6 +762,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              (long long)g.n_ff_all, (long long)nb, RAD_SCALE_GROUP,
                              (long long)g.world);
                 }
+            } else if (mc.n_expert_all % g.world == 0 && (mc.n_expert_all / g.world) >= 2) {
+                const int64_t per = mc.n_expert_all / g.world;
+                mc.n_ff_exp    = g.n_ff_all;
+                mc.n_expert    = per;
+                mc.expert_base = (int64_t)g.rank * per;
+                rad_note(b, "routed experts: %lld blocks of %d cannot give %d ranks a whole block "
+                            "each; rank %d owns experts [%lld, %lld) of %lld whole",
+                         (long long)nb, RAD_SCALE_GROUP, g.world, g.rank,
+                         (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
+                         (long long)mc.n_expert_all);
             } else {
                 fprintf(stderr, "radiance: qwen4exp: an expert is %lld blocks of %d, which %d ranks "
                                 "cannot each take a whole block of in both parities. Lower the rank "

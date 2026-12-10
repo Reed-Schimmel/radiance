@@ -15937,6 +15937,168 @@ TEST(qwen4exp_on_a_rotated_trunk_gates_and_quantises_in_the_sparse_merge) {
     CHECK(issues_of(b, *v[0], "gate_had_quant_i8g").empty());
 }
 
+TEST(qwen4_moe_35b_a3b_declares_at_tp8_with_ep_and_odd_protected_experts) {
+    static const char* q4m_keys[] = {
+        "model_type", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "mtp_num_hidden_layers", "rope_parameters.mrope_interleaved",
+        "rope_parameters.mrope_section",
+    };
+    static const char* q4m_vals[] = {
+        "qwen4_moe", "4", "256", "4",
+        "0.25", "16", "32",
+        "128", "128", "4",
+        "sigmoid", "256", "8",
+        "512", "2", "2048",
+        "3", "8", "248044", "128",
+        "4", "10000000",
+        "512", "2048",
+        "4", "4", "128",
+        "1", "true",
+        "11 11 10",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen4-35b-a3b-tp8";
+    meta.quant       = "";
+    meta.n_layers    = 4;
+    meta.n_embd      = 2048;
+    meta.n_head      = 16;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 512;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(q4m_keys) / sizeof(q4m_keys[0]));
+    meta.kv_key      = q4m_keys;
+    meta.kv_val      = q4m_vals;
+
+    /* IQR-V4 encodings: trellis u4 gate_up, w4nl64 down, rotated i8 trunk, and two protected BF16
+     * experts on layer 1 (154 -> rank 4, 209 -> rank 6) so ranks 4 and 6 get n_reg = 31 (odd). */
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[t].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+
+    RadEncoding w4{};
+    rad_enc_clear(&w4);
+    rad_enc_copy_str(w4.scheme, "affine");
+    rad_enc_add_plane(&w4, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&w4, "scale", RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&w4, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&w4, "table", RAD_F32, 1, 16);
+    rad_enc_copy_str(w4.transform, "fwht128");
+
+    const RadEncoding r8 = fwht_enc(RAD_I8);
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+
+    for (int rank = 0; rank < 8; ++rank) {
+        RadBuilder graph;
+        graph.kv_block = 4;
+        graph.encs = {
+            { "blk.1.ffn_gate_up_exps.154.weight", plain },
+            { "blk.1.ffn_down_exps.154.weight", plain },
+            { "blk.1.ffn_gate_up_exps.209.weight", plain },
+            { "blk.1.ffn_down_exps.209.weight", plain },
+            { "ffn_gate_up_exps", tq },
+            { "ffn_down_exps", w4 },
+        };
+        add_q4_trunk_encs(graph, r8);
+
+        RadBuildCtx build = build_ctx(rank, 8);
+        build.max_tok = 64; build.max_seqs = 2; build.max_spec = 3; build.max_ctx = 65536;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &meta, &build), RAD_OK);
+
+        const auto& gm = qwen4exp_fp8::g_model[rad_build_slot(&build)];
+        CHECK_EQ(gm.moecfg.n_expert, (int64_t)32);
+        CHECK_EQ(gm.moecfg.expert_base, (int64_t)rank * 32);
+        CHECK_EQ(gm.moecfg.n_ff_exp, (int64_t)512);
+        if (rank < 4) {
+            CHECK_EQ(gm.moecfg.n_ff_shared, (int64_t)128);
+            CHECK_EQ(gm.moecfg.shared_lo, (int64_t)rank * 128);
+            CHECK_EQ(gm.moecfg.shared_hi, (int64_t)(rank + 1) * 128);
+        } else {
+            CHECK_EQ(gm.moecfg.n_ff_shared, (int64_t)0);
+        }
+
+        int routed_weights = 0;
+        for (const auto& w : graph.weights) {
+            if (w.name.find("ffn_gate_up_exps.") != std::string::npos ||
+                w.name.find("ffn_down_exps.") != std::string::npos) {
+                CHECK_EQ(w.d.shard, RAD_SHARD_NONE);
+                ++routed_weights;
+            }
+        }
+        CHECK(routed_weights > 0);
+
+        bool saw_attn_gqa2 = false, saw_ghq_gqa2 = false;
+        for (const auto& o : graph.ops) {
+            if (o.op != "attn_paged" && o.op != "attn_paged_gate_had_quant") continue;
+            const RecParam* pg = param(&o, "gqa");
+            const RecParam* pb = param(&o, "block_size");
+            const RecParam* ph = param(&o, "head_dim");
+            REQUIRE(pg && pb && ph);
+            CHECK_EQ(pg->ival, 2);
+            CHECK_EQ(pb->ival, 4);
+            CHECK_EQ(ph->ival, 256);
+            if (o.op == "attn_paged") saw_attn_gqa2 = true;
+            else saw_ghq_gqa2 = true;
+        }
+        CHECK(saw_attn_gqa2);
+        CHECK(saw_ghq_gqa2);
+
+        if (rank == 4 || rank == 6) {
+            const auto k = kit(graph, {}, { 16 }, 4096);
+            const auto v = run_passes(graph, qwen4exp_fp8::step, { k.get() }, rank, 8);
+            CHECK_PASSES(graph, v);
+            const auto moes = issues_of(graph, *v[0], "moe_gemm_q");
+            bool saw_odd_nreg = false;
+            for (const RecIssue* i : moes) {
+                const RecOp* o = graph.op_of(i->op);
+                REQUIRE(o != nullptr);
+                const RecParam* ne = param(o, "n_expert");
+                if (ne && ne->ival == 31) {
+                    saw_odd_nreg = true;
+                    CHECK_EQ(i->opd[2].rows, (int64_t)16);
+                    CHECK_EQ(i->opd[3].rows, (int64_t)16);
+                    CHECK_EQ(i->opd[6].rows, (int64_t)15);
+                    CHECK_EQ(i->opd[7].rows, (int64_t)15);
+                }
+            }
+            CHECK(saw_odd_nreg);
+        }
+    }
+
+    /* Flash-Next (n_ff = 640, 512 experts) also falls back to EP at TP8. */
+    {
+        RadModelMeta fn = qwen4exp_meta();
+        RadBuilder graph;
+        RadBuildCtx build = build_ctx(3, 8);
+        build.max_tok = 64; build.max_seqs = 2; build.max_spec = 0; build.max_ctx = 65536;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&graph, &fn, &build), RAD_OK);
+        const auto& gm = qwen4exp_fp8::g_model[rad_build_slot(&build)];
+        CHECK_EQ(gm.moecfg.n_expert, (int64_t)64);
+        CHECK_EQ(gm.moecfg.expert_base, (int64_t)3 * 64);
+        CHECK_EQ(gm.moecfg.n_ff_exp, (int64_t)640);
+    }
+}
+
 /* Where gated_had_quant_fp8 is not served, a four-bit routed down projection's input is made by
  * silu_mul into the bf16 plane and had_quant_act_fp8 from it, into the rotated codes the fused op
  * writes. */

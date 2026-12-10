@@ -48,6 +48,7 @@ set(R2D_UNITS
   "r2d_attn_paged_h128_gqa8w|"
   "r2d_attn_paged_h256_gqa12|"
   "r2d_attn_paged_h256_gqa2|"
+  "r2d_attn_paged_h256_gqa2_bs4|"
   "r2d_attn_paged_h256_gqa4|"
   "r2d_attn_paged_h256_gqa4_bs4|"
   "r2d_attn_paged_h256_gqa6|"
