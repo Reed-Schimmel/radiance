@@ -46,7 +46,11 @@
 #include "r2d.h"
 #include "r2d_common.h"   // lds_barrier
 #include "r2d_gdn_args.h"
-#include "r2d_wmma.h"     // r2d::pk_bf16, r2d::f32_to_bf16
+
+__device__ __forceinline__ uint16_t kkt_f32_to_bf16(float x) { return f32_to_bf16(x); }
+__device__ __forceinline__ uint32_t kkt_pk_bf16(float a, float b) {
+  return (uint32_t)f32_to_bf16(a) | ((uint32_t)f32_to_bf16(b) << 16);
+}
 
 __device__ __forceinline__ float kkt_bf2f_u16(unsigned short x) {
   return __uint_as_float((uint32_t)x << 16);
@@ -213,10 +217,10 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
           const int j1 = b_col1 + in;
           v4_8[in] = (live && i > j1 && j1 < rows) ? (bi * __expf(gi - s.gb[j1]) * P[im][in + 4]) : 0.0f;
         }
-        *(uint2*)&s.A[i][b_col0] = make_uint2(r2d::pk_bf16(v0_4[0], v0_4[1]),
-                                              r2d::pk_bf16(v0_4[2], v0_4[3]));
-        *(uint2*)&s.A[i][b_col1] = make_uint2(r2d::pk_bf16(v4_8[0], v4_8[1]),
-                                              r2d::pk_bf16(v4_8[2], v4_8[3]));
+        *(uint2*)&s.A[i][b_col0] = make_uint2(kkt_pk_bf16(v0_4[0], v0_4[1]),
+                                              kkt_pk_bf16(v0_4[2], v0_4[3]));
+        *(uint2*)&s.A[i][b_col1] = make_uint2(kkt_pk_bf16(v4_8[0], v4_8[1]),
+                                              kkt_pk_bf16(v4_8[2], v4_8[3]));
       }
     }
     lds_barrier();
@@ -236,7 +240,7 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
       }
       if (lane < 16) {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) s.A[b0 + i][b0 + lo] = r2d::f32_to_bf16(d[i]);
+        for (int i = 0; i < 16; ++i) s.A[b0 + i][b0 + lo] = kkt_f32_to_bf16(d[i]);
       }
     }
     lds_barrier();
@@ -270,7 +274,7 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
           y[3] = fmaf(d1, xv.w, y[3]);
         }
         *(uint2*)&s.A[r0_32 + 16 + i_loc][r0_32 + j_base] = make_uint2(
-            r2d::pk_bf16(-y[0], -y[1]), r2d::pk_bf16(-y[2], -y[3]));
+            kkt_pk_bf16(-y[0], -y[1]), kkt_pk_bf16(-y[2], -y[3]));
       }
       lds_barrier();
     }
@@ -311,9 +315,9 @@ void r2d_gdn_kkt_solve_kernel(const unsigned short* __restrict__ k,
           z1[2] = fmaf(q1, yv.z, z1[2]); z1[3] = fmaf(q1, yv.w, z1[3]);
         }
         *(uint2*)&s.A[32 + r_a0][c_a] = make_uint2(
-            r2d::pk_bf16(-z0[0], -z0[1]), r2d::pk_bf16(-z0[2], -z0[3]));
+            kkt_pk_bf16(-z0[0], -z0[1]), kkt_pk_bf16(-z0[2], -z0[3]));
         *(uint2*)&s.A[32 + r_a1][c_a] = make_uint2(
-            r2d::pk_bf16(-z1[0], -z1[1]), r2d::pk_bf16(-z1[2], -z1[3]));
+            kkt_pk_bf16(-z1[0], -z1[1]), kkt_pk_bf16(-z1[2], -z1[3]));
       }
       lds_barrier();
     }
