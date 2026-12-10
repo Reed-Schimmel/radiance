@@ -1,0 +1,230 @@
+name: RDNA Docker image
+
+on:
+  push:
+    branches:
+      - gfx1030
+  create:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the branch supersedes an in-flight image build; tags always finish.
+concurrency:
+  group: radiance-image-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  IMAGE_NAME: ghcr.io/opengfx1030/radiance
+  ROCM_VERSION: 10.2.0
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'opengfx1030/radiance' &&
+      github.event.deleted != true &&
+      (github.event_name != 'create' || github.event.ref_type == 'tag') &&
+      (github.ref == 'refs/heads/gfx1030' || startsWith(github.ref, 'refs/tags/'))
+    runs-on: ${{ vars.RADIANCE_RUNNER || vars.VLLM_RDNA_RUNNER || 'rdna-image-builder-vm' }}
+    environment: image-build
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      commit: ${{ steps.metadata.outputs.commit }}
+      digest: ${{ steps.build-release.outputs.digest || steps.build-nightly.outputs.digest }}
+      nightly_tag: ${{ steps.metadata.outputs.nightly_tag }}
+
+    steps:
+      - name: Mask runner infrastructure identifiers
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import ipaddress
+          import json
+          import socket
+          import subprocess
+
+          if socket.gethostname() != "rdna-image-builder":
+              raise SystemExit("Runner hostname isolation required")
+          addresses = json.loads(subprocess.check_output(
+              ["ip", "--json", "address", "show"], text=True,
+          ))
+          identifiers = {
+              address["local"]
+              for interface in addresses
+              for address in interface.get("addr_info", [])
+              if not ipaddress.ip_address(address["local"]).is_loopback
+          }
+          identifiers.add(subprocess.check_output(
+              ["docker", "info", "--format", "{{.Name}}"], text=True,
+          ).strip())
+          for value in sorted(identifiers):
+              if value:
+                  escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::add-mask::{escaped}")
+          PY
+
+      - name: Check out triggering source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve source and image tags
+        id: metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          short_commit=$(git rev-parse --short=12 HEAD)
+          version=$(sed -n 's/^project(radiance VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [[ -z "$version" ]]; then
+            printf '::error::Could not parse project(radiance VERSION ...) from CMakeLists.txt\n'
+            exit 1
+          fi
+          nightly_tag=""
+          tags=""
+          case "$GITHUB_REF" in
+            refs/heads/gfx1030)
+              nightly_tag="nightly-${version}-rocm$ROCM_VERSION"
+              image_tag="gfx1030"
+              ;;
+            refs/tags/*)
+              image_tag=${GITHUB_REF#refs/tags/}
+              if [[ ! "$image_tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || (( ${#image_tag} > 117 )); then
+                printf '::error::Release tag must be a valid Docker tag of at most 117 characters: %s\n' "$image_tag"
+                exit 1
+              fi
+              case "$image_tag" in
+                nightly|nightly-*|sha-*|latest|gfx1030)
+                  printf '::error::Release tag is reserved: %s\n' "$image_tag"
+                  exit 1
+                  ;;
+              esac
+              tags=$(printf '%s:%s\n%s:%s-rocm%s' \
+                "$IMAGE_NAME" "$image_tag" "$IMAGE_NAME" "$image_tag" "$ROCM_VERSION")
+              ;;
+            *)
+              printf '::error::Unsupported source ref: %s\n' "$GITHUB_REF"
+              exit 1
+              ;;
+          esac
+          {
+            printf 'commit=%s\n' "$commit"
+            printf 'short_commit=%s\n' "$short_commit"
+            printf 'version=%s\n' "$version"
+            printf 'image_tag=%s\n' "$image_tag"
+            printf 'nightly_tag=%s\n' "$nightly_tag"
+            printf 'tags<<EOF\n%s\nEOF\n' "$tags"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx (stable builder; state volume on the NAS)
+        id: buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          name: rdna-buildkit
+          keep-state: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish release image
+        id: build-release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: docker/Dockerfile.rdna
+          target: runtime
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.metadata.outputs.tags }}
+          build-args: |
+            GPU_TARGETS=${{ vars.RADIANCE_GPU_TARGETS || 'gfx1030' }}
+            JOBS=${{ vars.RADIANCE_MAX_JOBS || vars.VLLM_RDNA_MAX_JOBS || '4' }}
+            TEST_CPU_BUDGET_SCALE=${{ vars.RADIANCE_TEST_CPU_BUDGET_SCALE || '5' }}
+            TEST_EXCLUDE=${{ vars.RADIANCE_TEST_EXCLUDE || '' }}
+            VERSION=${{ steps.metadata.outputs.version }}
+            REVISION=${{ steps.metadata.outputs.short_commit }}
+            IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
+          cache-from: type=gha,scope=radiance-rocm10.2.0
+          cache-to: type=gha,mode=max,scope=radiance-rocm10.2.0,ignore-error=true
+
+      - name: Build and push nightly image by digest
+        id: build-nightly
+        if: github.ref == 'refs/heads/gfx1030'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: docker/Dockerfile.rdna
+          target: runtime
+          platforms: linux/amd64
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          build-args: |
+            GPU_TARGETS=${{ vars.RADIANCE_GPU_TARGETS || 'gfx1030' }}
+            JOBS=${{ vars.RADIANCE_MAX_JOBS || vars.VLLM_RDNA_MAX_JOBS || '4' }}
+            TEST_CPU_BUDGET_SCALE=${{ vars.RADIANCE_TEST_CPU_BUDGET_SCALE || '5' }}
+            TEST_EXCLUDE=${{ vars.RADIANCE_TEST_EXCLUDE || '' }}
+            VERSION=${{ steps.metadata.outputs.version }}
+            REVISION=${{ steps.metadata.outputs.short_commit }}
+            IMAGE_TAG=${{ steps.metadata.outputs.image_tag }}
+          cache-from: type=gha,scope=radiance-rocm10.2.0
+          cache-to: type=gha,mode=max,scope=radiance-rocm10.2.0,ignore-error=true
+
+  promote-nightly:
+    needs: build
+    if: github.ref == 'refs/heads/gfx1030'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: radiance-nightly-promotion
+      cancel-in-progress: false
+
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote current branch digest to nightly
+        id: promote
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RADIANCE_COMMIT: ${{ needs.build.outputs.commit }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
+          NIGHTLY_TAG: ${{ needs.build.outputs.nightly_tag }}
+        run: |
+          set -euo pipefail
+          branch_tip=$(gh api "repos/$GH_REPO/git/ref/heads/gfx1030" --jq '.object.sha')
+          if [[ "$branch_tip" != "$RADIANCE_COMMIT" ]]; then
+            printf 'Skipping stale source %s; gfx1030 is now %s\n' "$RADIANCE_COMMIT" "$branch_tip"
+            printf 'promoted=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          docker buildx imagetools create \
+            --tag "$IMAGE_NAME:$NIGHTLY_TAG" \
+            --tag "$IMAGE_NAME:gfx1030" \
+            --tag "$IMAGE_NAME:nightly" \
+            --tag "$IMAGE_NAME:nightly-rocm$ROCM_VERSION" \
+            "$IMAGE_NAME@$IMAGE_DIGEST"
+          printf 'promoted=true\n' >> "$GITHUB_OUTPUT"

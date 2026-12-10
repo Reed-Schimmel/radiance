@@ -42,6 +42,32 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(__linux__) && !defined(STATX_DIOALIGN)
+#define STATX_DIOALIGN 0x00002000U
+struct rad_statx_61 {
+    uint32_t stx_mask, stx_blksize; uint64_t stx_attributes;
+    uint32_t stx_nlink, stx_uid, stx_gid; uint16_t stx_mode, _p0;
+    uint64_t stx_ino, stx_size, stx_blocks, stx_attributes_mask;
+    uint64_t _t[8];
+    uint32_t stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint32_t stx_dio_mem_align, stx_dio_offset_align;
+    uint64_t _p3[12];
+};
+static_assert(sizeof(rad_statx_61) == sizeof(struct statx));
+static inline uint32_t rad_stx_dio_offset_align(const struct statx& sx) {
+    rad_statx_61 u{}; std::memcpy(&u, &sx, sizeof u); return u.stx_dio_offset_align;
+}
+#elif defined(__linux__)
+static inline uint32_t rad_stx_dio_offset_align(const struct statx& sx) { return sx.stx_dio_offset_align; }
+#endif
+#if defined(__linux__) && !defined(IORING_SETUP_SINGLE_ISSUER)
+#define IORING_SETUP_SINGLE_ISSUER (1U << 12)
+#endif
+#if defined(__linux__) && !defined(IORING_SETUP_DEFER_TASKRUN)
+#define IORING_SETUP_DEFER_TASKRUN (1U << 13)
+#endif
+
 /* The errno of creating a ring as the gather does (avx_ngram.cpp: ReadRing::init), or 0. */
 static int ring_probe() {
     io_uring_params p{};
@@ -182,7 +208,7 @@ static RowTable* row_table(const std::string& dir, bool bf16, int64_t V, int64_t
         struct statx sx {};
         const bool dio = dfd >= 0 &&
                          ::statx(dfd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &sx) == 0 &&
-                         !((sx.stx_mask & STATX_DIOALIGN) && sx.stx_dio_offset_align == 0);
+                         !((sx.stx_mask & STATX_DIOALIGN) && rad_stx_dio_offset_align(sx) == 0);
         reported = (sx.stx_mask & STATX_DIOALIGN) != 0;
         if (dfd >= 0) ::close(dfd);
         if (!dio) {

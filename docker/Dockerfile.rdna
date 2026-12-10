@@ -1,0 +1,181 @@
+# syntax=docker/dockerfile:1
+#
+# radiance for RDNA2 (gfx1030) on top of ghcr.io/opengfx1030/rocm-base:10.2.0.
+#
+# Stages:
+#   ffmpeg   Minimal LGPL FFmpeg 8.1.3 (demuxers, decoders and three encoders core/mm uses)
+#   build    rocm-base:10.2.0 + build tools; configures, compiles and stages to /stage using
+#            ROCm's clang/clang++ (VOPD pairing off; gfx1030 has no VOPD)
+#   test     Host-only ctest suites
+#   rootfs   Stripped install tree + shared libraries resolved by ldd + chroot verification
+#   runtime  FROM scratch + rootfs; the shipped image
+
+ARG BASE_IMAGE=ghcr.io/opengfx1030/rocm-base:10.2.0@sha256:23638388adb06e0fd2ab078e6d9d9bb6df0b1bf5c131ab18bb8d1b37d34839c2
+ARG FFMPEG_VERSION=8.1.3
+ARG FFMPEG_SHA256=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
+ARG DAV1D_VERSION=1.5.1
+ARG DAV1D_SHA256=401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21
+
+# ----------------------------------------------------------------------------------------- ffmpeg
+FROM docker.io/ubuntu:22.04 AS ffmpeg
+ARG FFMPEG_VERSION
+ARG FFMPEG_SHA256
+ARG DAV1D_VERSION
+ARG DAV1D_SHA256
+ARG JOBS=
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential meson ninja-build nasm pkg-config ca-certificates curl xz-utils zlib1g-dev \
+      libwebp-dev libopenh264-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /tmp
+RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
+    curl -fsSL "https://downloads.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.xz" -o dav1d.tar.xz \
+ && echo "${DAV1D_SHA256}  dav1d.tar.xz" | sha256sum -c - \
+ && tar -xJf dav1d.tar.xz \
+ && meson setup "dav1d-${DAV1D_VERSION}/build" "dav1d-${DAV1D_VERSION}" \
+      --prefix=/tmp/dav1d --libdir=lib --buildtype=release \
+      -Ddefault_library=static -Db_staticpic=true \
+      -Denable_tools=false -Denable_tests=false -Denable_examples=false \
+ && ninja -C "dav1d-${DAV1D_VERSION}/build" -j"${JOBS:-$(nproc)}" \
+ && ninja -C "dav1d-${DAV1D_VERSION}/build" install \
+ && curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o ffmpeg.tar.xz \
+ && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
+ && tar -xJf ffmpeg.tar.xz && cd "ffmpeg-${FFMPEG_VERSION}" \
+ && PKG_CONFIG_PATH=/tmp/dav1d/lib/pkgconfig ./configure --prefix=/opt/ffmpeg \
+      --enable-shared --disable-static --disable-debug \
+      --disable-programs --disable-doc --disable-network --disable-autodetect --disable-everything \
+      --disable-avdevice --disable-avfilter --enable-swresample \
+      --enable-zlib --enable-libdav1d --enable-libwebp \
+      --enable-demuxer=mov,matroska,avi,mpegts,flv,ogg,gif,apng,image2pipe,image_png_pipe,image_jpeg_pipe,image_jpegls_pipe,image_jpegxl_pipe,image_webp_pipe,image_bmp_pipe,image_tiff_pipe,image_qoi_pipe,image_pgm_pipe,image_ppm_pipe,image_pbm_pipe,image_pam_pipe,image_gif_pipe,wav,w64,mp3,flac,aac,aiff \
+      --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg1video,mpeg2video,mjpeg,jpegls,png,apng,gif,webp,bmp,tiff,qoi,pgm,ppm,pbm,pam,pgmyuv,theora,vp3,flv,h263,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_alaw,pcm_mulaw,mp3float,mp2float,flac,vorbis,opus,aac \
+      --enable-encoder=png,mjpeg,libwebp,libopenh264,aac --enable-muxer=mp4 --enable-libopenh264 \
+      --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,png,gif,bmp,webp,vp3,qoi,pnm,h263,jpegxl,mpegaudio,flac,aac,vorbis,opus \
+ && make -j"${JOBS:-$(nproc)}" \
+ && make install \
+ && mkdir -p /opt/ffmpeg/share/doc/ffmpeg \
+ && cp LICENSE.md COPYING.LGPLv2.1 "../dav1d-${DAV1D_VERSION}/COPYING" /opt/ffmpeg/share/doc/ffmpeg/ \
+ && mv /opt/ffmpeg/share/doc/ffmpeg/COPYING /opt/ffmpeg/share/doc/ffmpeg/dav1d-COPYING \
+ && sed -n 's/^#define FFMPEG_CONFIGURATION "\(.*\)"$/\1/p' config.h \
+      > /opt/ffmpeg/share/doc/ffmpeg/CONFIGURATION \
+ && printf '%s\n%s\n' \
+      "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz, sha256 ${FFMPEG_SHA256}" \
+      "https://downloads.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.xz, sha256 ${DAV1D_SHA256}" \
+      > /opt/ffmpeg/share/doc/ffmpeg/SOURCE
+
+# ------------------------------------------------------------------------------------------ build
+FROM ${BASE_IMAGE} AS build
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      cmake ninja-build pkg-config gawk libwebp7 libopenh264-6 busybox-static \
+      libopenblas-dev ccache \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ffmpeg /opt/ffmpeg /opt/ffmpeg
+RUN echo /opt/ffmpeg/lib > /etc/ld.so.conf.d/ffmpeg.conf \
+ && echo /opt/rocm/lib > /etc/ld.so.conf.d/rocm.conf && ldconfig
+
+ENV ROCM_PATH=/opt/rocm \
+    HIP_PATH=/opt/rocm \
+    CC=/opt/rocm/lib/llvm/bin/clang \
+    CXX=/opt/rocm/lib/llvm/bin/clang++ \
+    PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+
+WORKDIR /src
+COPY . .
+
+ARG GPU_TARGETS="gfx1030"
+ARG JOBS=
+
+RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
+    echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
+    export CCACHE_DIR=/ccache CCACHE_MAXSIZE=30G CCACHE_DEPEND=1; \
+    ccache -z > /dev/null \
+ && cmake -S . -B /build -G Ninja \
+      -DCMAKE_INSTALL_PREFIX=/opt/radiance \
+      -DCMAKE_CXX_FLAGS="-include /opt/rocm/include/rocm_smi/kfd_ioctl.h" \
+      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
+      "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
+      -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+      -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
+      -DRAD_HIP_VOPD_REPEATABLE=OFF \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
+ && cmake --build /build ${JOBS:+-j${JOBS}} \
+ && ccache -s \
+ && DESTDIR=/stage cmake --install /build \
+ && mkdir -p /stage/opt/radiance/share/radiance/recipes \
+ && cp data/recipes/*.recipe /stage/opt/radiance/share/radiance/recipes/
+
+# ------------------------------------------------------------------------------------------- test
+FROM build AS test
+ARG JOBS=
+ARG TEST_JOBS=
+ARG TEST_CPU_BUDGET_SCALE=5
+ARG TEST_EXCLUDE=
+RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
+    RAD_TEST_CPU_BUDGET_SCALE="${TEST_CPU_BUDGET_SCALE}" \
+    ctest --test-dir /build -LE 'gpu|oot|parity' ${TEST_EXCLUDE:+-E "${TEST_EXCLUDE}"} \
+      -j"${TEST_JOBS:-${JOBS:-$(( ($(nproc) + 1) / 2 ))}}" --timeout 600 --output-on-failure \
+ && touch /build/host-tests-passed
+
+# ----------------------------------------------------------------------------------------- rootfs
+FROM build AS rootfs
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      curl jq ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=test /build/host-tests-passed /rootfs/opt/radiance/share/radiance/.host-tests-passed
+RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
+    mkdir -p $L $R/lib64 $R/usr/bin $R/bin $R/etc/ssl/certs $R/data $R/tmp; \
+    chmod 1777 $R/tmp; \
+    cp -a /stage/opt/radiance $R/opt/; \
+    elves=$(find $R/opt/radiance -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print); \
+    strip --strip-unneeded $elves; \
+    libs=$(for f in $elves /usr/bin/curl /usr/bin/jq /opt/rocm/lib/libamd_comgr.so.3; do ldd "$f"; done \
+           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | sort -u); \
+    for lib in $libs; do \
+      case "$lib" in */ld-linux-x86-64.so.2) cp -L "$lib" $R/lib64/ ;; *) cp -L "$lib" $L/ ;; esac; \
+    done; \
+    cp -L /opt/rocm/lib/libamd_comgr.so.3 $L/; \
+    cp /bin/busybox $R/usr/bin/busybox; ln -s /usr/bin/busybox $R/bin/sh; \
+    cp /usr/bin/curl /usr/bin/jq $R/usr/bin/; \
+    cp /etc/ssl/certs/ca-certificates.crt $R/etc/ssl/certs/; \
+    sh /src/docker/licenses.sh $R $libs /opt/rocm/lib/libamd_comgr.so.3 /bin/busybox \
+      /usr/bin/curl /usr/bin/jq /usr/share/ca-certificates/mozilla; \
+    for f in $(cd $R && find opt/radiance usr/lib -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print) \
+             usr/bin/curl usr/bin/jq; do \
+      out=$(chroot $R /lib64/ld-linux-x86-64.so.2 --list "/$f" 2>&1) || { echo "$f: $out" >&2; exit 1; }; \
+      if echo "$out" | grep -q 'not found'; then echo "$f: $out" >&2; exit 1; fi; \
+    done; \
+    chroot $R /opt/radiance/bin/radiance --help > /dev/null; \
+    chroot $R /usr/bin/curl --version > /dev/null; chroot $R /usr/bin/jq --version > /dev/null; \
+    du -sh $R $L $R/opt/radiance
+
+# ---------------------------------------------------------------------------------------- runtime
+FROM scratch AS runtime
+ARG GPU_TARGETS="gfx1030"
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG IMAGE_TAG=nightly
+
+LABEL org.opencontainers.image.title="radiance" \
+      org.opencontainers.image.description="LLM inference engine for AMD GPUs (RDNA2 gfx1030)" \
+      org.opencontainers.image.source="https://github.com/opengfx1030/radiance" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.ref.name="${IMAGE_TAG}" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      radiance.gpu-targets="${GPU_TARGETS}"
+
+COPY --from=rootfs /rootfs/ /
+
+ENV PATH=/opt/radiance/bin:/usr/bin:/bin \
+    GPU_MAX_ALLOC_PERCENT=100 \
+    GPU_MAX_HEAP_SIZE=100
+
+WORKDIR /data
+EXPOSE 8000
+ENTRYPOINT ["radiance"]
+CMD ["--help"]
