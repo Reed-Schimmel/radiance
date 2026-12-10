@@ -98,16 +98,15 @@ __device__ __forceinline__ void mxg_frag8(unsigned dw, int ediff, uint32_t* out)
 }
 
 /* The B fragment from this lane's own slot dword (row l & 15, codes k + 8 * (l >> 4) .. + 8) to
- * sixteen exact bf16 in consecutive-K order (m64's mx_frag16x): each half unpacks its dword and
- * the halves trade results by v_permlanex16, so a slot is one load and each code one unpack. */
-__device__ __forceinline__ v16bf mxg_frag16x(unsigned dw, int exp, int ref, int lane) {
+ * sixteen exact f16 in consecutive-K order. */
+__device__ __forceinline__ v16hf mxg_frag16x_f16(unsigned dw, int lane) {
     uint32_t own[4], oth[4];
-    mxg_frag8(dw, exp - ref, own);
+    r2d_mx_frag8_f16(dw, own);
 #pragma unroll
     for (int q = 0; q < 4; ++q)
         oth[q] = __builtin_amdgcn_permlanex16(own[q], own[q], 0x76543210u, 0xfedcba98u, false, false);
     const bool up = lane >= 16;
-    union { uint32_t u[8]; v16bf f; } r;
+    union { uint32_t u[8]; v16hf f; } r;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         r.u[q] = up ? oth[q] : own[q];
@@ -116,29 +115,29 @@ __device__ __forceinline__ v16bf mxg_frag16x(unsigned dw, int exp, int ref, int 
     return r.f;
 }
 
-/* The A fragment: sixteen e4m3 bytes to the exact bf16 fragment (m64's mx_deq16_exact). */
-__device__ __forceinline__ v16bf mxg_af16(const uint32_t* __restrict__ w4) {
-  union { uint32_t u[8]; v16bf f; } q;
+/* The A fragment: sixteen e4m3 bytes to exact f16 fragment. */
+__device__ __forceinline__ v16hf mxg_af16_f16(const uint32_t* __restrict__ w4) {
+  union { uint32_t u[8]; v16hf f; } q;
 #pragma unroll
   for (int d = 0; d < 4; ++d) {
     const v2f p0 = r2d_fp8::e4m3_pk<false>(w4[d]);
     const v2f p1 = r2d_fp8::e4m3_pk<true>(w4[d]);
-    q.u[d * 2]     = r2d::pk_bf16(p0.x, p0.y);
-    q.u[d * 2 + 1] = r2d::pk_bf16(p1.x, p1.y);
+    q.u[d * 2]     = r2d::pk_f16(p0.x, p0.y);
+    q.u[d * 2 + 1] = r2d::pk_f16(p1.x, p1.y);
   }
   return q.f;
 }
 
-/* The activation plane: mxg_af16 over the whole [M, K) activation, once per launch, so the
+/* The activation plane: mxg_af16_f16 over the whole [M, K) activation, once per launch, so the
  * blocks read their fragments instead of each re-decoding the same codes (n / 16 blocks of SK
- * waves). Values are mxg_af16's own; products through the plane are bit-identical. */
+ * waves). Values are mxg_af16_f16's own; products through the plane are bit-identical. */
 __global__ __launch_bounds__(256) void mxg_adq_kernel(const unsigned char* __restrict__ A,
                                                       uint16_t* __restrict__ Adq, int M, int K,
                                                       int lda) {
   const int idx = blockIdx.x * (int)blockDim.x + threadIdx.x;
   if (idx >= M * (K / 16)) return;
   const int r = idx / (K / 16), c = (idx % (K / 16)) * 16;
-  const v16bf f = mxg_af16((const uint32_t*)(A + (size_t)r * lda + c));
+  const v16hf f = mxg_af16_f16((const uint32_t*)(A + (size_t)r * lda + c));
   uint4* dst = (uint4*)(Adq + (size_t)r * K + c);
   const uint4* src = (const uint4*)&f;
   dst[0] = src[0];
@@ -164,10 +163,9 @@ __global__ void r2d_gemm_mxfp4a8_gated_kernel(
   const int ksplit = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int j = blockIdx.x;                     // the gated output's 16-column tile
   const int nlane = lane & 15;
+  (void)Wref;
   const int ntg = j, ntu = (n >> 4) + j;        // the gate and up weight tiles
   const int wrowg = ntg * 16 + nlane, wrowu = ntu * 16 + nlane;
-  const float rfg = __int_as_float((int)Wref[wrowg] << 23);
-  const float rfu = __int_as_float((int)Wref[wrowu] << 23);
   const int Ks = K / SK, kbase = ksplit * Ks;
   const int ksteps = K >> 4;
   const unsigned* __restrict__ Wp = (const unsigned*)W;
@@ -178,31 +176,28 @@ __global__ void r2d_gemm_mxfp4a8_gated_kernel(
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
       const int kg = k + u * 16, kstep = kg >> 4;
-      v16bf af;
+      v16hf af;
       if constexpr (APLANE) {
-        union { uint4 q[2]; v16bf f; } x;
+        union { uint4 q[2]; v16hf f; } x;
         x.q[0] = *(const uint4*)(Adq + (size_t)r * K + kg);
         x.q[1] = *(const uint4*)(Adq + (size_t)r * K + kg + 8);
         af = x.f;
       } else {
-        af = mxg_af16((const uint32_t*)(A + (size_t)r * lda + kg));
+        af = mxg_af16_f16((const uint32_t*)(A + (size_t)r * lda + kg));
       }
       const unsigned gw = __builtin_nontemporal_load(&Wp[((size_t)ntg * ksteps + kstep) * 32 + lane]);
-      tg = r2d::mma(af, mxg_frag16x(gw, (int)Ws[(size_t)(k >> 5) * ldws + wrowg],
-                                     (int)Wref[wrowg], lane),
-                     tg);
+      tg = r2d_wmma_f16_m8(af, mxg_frag16x_f16(gw, lane), tg);
       const unsigned uw = __builtin_nontemporal_load(&Wp[((size_t)ntu * ksteps + kstep) * 32 + lane]);
-      tu = r2d::mma(af, mxg_frag16x(uw, (int)Ws[(size_t)(k >> 5) * ldws + wrowu],
-                                     (int)Wref[wrowu], lane),
-                     tu);
+      tu = r2d_wmma_f16_m8(af, mxg_frag16x_f16(uw, lane), tu);
     }
-    // The 32-block's fold, exactly as m64's: f = rf, and on the block-scaled grid times the
-    // element row's (row, 128) activation scale. The element row is 2e + (lane >> 4).
+    // The 32-block's fold, exactly as m64's M <= 8 arm: E8M0 scale * (row, 128) activation scale.
+    const float efg = r2d_mx_e8m0_f32((int)Ws[(size_t)(k >> 5) * ldws + wrowg]);
+    const float efu = r2d_mx_e8m0_f32((int)Ws[(size_t)(k >> 5) * ldws + wrowu]);
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
+    for (int e = 0; e < 4; ++e) {
       const int re = 2 * e + (lane >> 4);
       const int rc = re < M - 1 ? re : M - 1;
-      float fg = rfg, fu = rfu;
+      float fg = efg, fu = efu;
       if constexpr (ABLK) {
         const float am = As[(size_t)rc * as_rs + (k >> 7)];
         fg *= am;
@@ -241,7 +236,7 @@ __global__ void r2d_gemm_mxfp4a8_gated_kernel(
     // silu (SwiGLU) or the tanh GELU gelu_mul uses (GeGLU), both in float then rounded once.
     float a_;
     if constexpr (ACT == 0)
-      a_ = gv / (1.0f + expf(-gv));
+      a_ = gv / (1.0f + __expf(-gv));
     else {
       const float k0 = 0.7978845608028654f, k1 = 0.044715f;
       a_ = 0.5f * gv * (1.0f + tanhf(k0 * (gv + k1 * gv * gv * gv)));
