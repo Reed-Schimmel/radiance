@@ -26,8 +26,8 @@ using std::max;
 // The h256/gqa6 prefill option set but at K prefetch 4 (P_OPT there is 3954187); O_KWIDE is valid
 // at head_dim 256. At gqa 2 a block covers NWARPS * 16 / 2 = 192 query positions. WIN is on;
 // window <= 0 gives full attention.
-#define P_NWARPS 24
-#define P_TILE   48
+#define P_NWARPS 16
+#define P_TILE   32
 #define P_OPT    3955211
 
 template <int KVP, int XOPT = 0>
