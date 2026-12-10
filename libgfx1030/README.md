@@ -104,14 +104,16 @@ End-to-end synthetic `arch/qwen4exp_fp8` verification (`Flash-Next` dimensions w
 Verified on 4x AMD Radeon Pro V620 (`gfx1030`) against `abi/rad_kv_i4r.h` and live `Qwen3.8-Flash-Next` IQR-V4 (`tp=4`, `block_size=4`, `GQA=6`):
 - **Correctness gates:** `r2d_selftest --case kv_i4r` passes 100% across `RADIANCE_KV_I4R_ROTATE={kv,k,none}` (0 byte diffs on all plain/streamed stores, fused prologues, and gated `ghq` epilogues; `rel_l2 <= 5e-3` vs `f64` oracle across all 32 attention rows & QSA union); 0 regressions on `i8` rows; `--autodiagnose` passes **4/4** (`greedy_determinism`, `op_repeat` 1024/1024, `op_oracle` 256/256 vs `libref`, `prefix_cache_consistency`) for both `i6r` and `i4r`.
 
-### Full-Corpus KLD vs `bf16` KV (`Qwen3.8-Flash-Next` IQR-V4, 33,859 positions, `tp-wire: exact`, `--kld-top 512`)
+### Full-Corpus KLD vs `bf16` KV (`Qwen3.8-Flash-Next` IQR-V4, 33,859 positions, `tp-wire: exact`, `--kld-top 512`, no MTP / 12 QSA layers)
 
-| KV Dtype | Bytes/tok (rank) | KLD Mean | KLD Median | KLD p99 | KLD p99.9 | KLD Max | Top-1 | PPL (vs `bf16` 5.0037) |
+| KV Dtype | Bytes/tok (12 QSA layers) | KLD Mean | KLD Median | KLD p99 | KLD p99.9 | KLD Max | Top-1 | PPL (vs `bf16` 5.0037) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `bf16` (ref) | `12.75 KiB` | `0.00000` | `0.00000` | `0.0000` | `0.0000` | `0.0000` | `100.00%` | `5.0037` (`1.0000x`) |
 | `i8` | `6.80 KiB` | `0.02746` | `0.00933` | `0.2399` | `0.7168` | `3.4742` | `93.34%` | `4.9875` (`0.9968x`) |
 | `i6r` | `5.30 KiB` | `0.02920` | `0.01000` | `0.2552` | `0.6978` | `2.4891` | `92.98%` | `4.9936` (`0.9980x`) |
 | `i4r` | `3.80 KiB` | `0.05252` | `0.01918` | `0.4310` | `1.1813` | `3.8653` | `90.68%` | `5.0202` (`1.0033x`) |
+
+*Note: `12.75 / 6.80 / 5.30 / 3.80 KiB/tok` are without MTP (12 QSA layers); with MTP's 13th QSA layer enabled (matching the QSA host-mirror streaming table below), `i8 / i6r / i4r` are `7.36 / 5.74 / 4.11 KiB/tok`.*
 
 ### QSA Host-Mirror Streaming (`kv-resident: 32768 -> 49,248` ring, ~65.5 GiB pinned host mirror across 4x V620)
 

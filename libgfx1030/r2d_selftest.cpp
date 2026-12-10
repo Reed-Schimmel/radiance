@@ -1773,7 +1773,7 @@ static void kvq_fill_rows(std::vector<uint8_t>& kv, int64_t nelem, int64_t rowe,
  * attn_paged_qrow row reads it at that pitch, as from a fused q|k|v projection). */
 static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
                               int64_t q_len, const char* kv_dtype, int window, int64_t ctx = 64,
-                              int64_t bs = 16, int64_t q_extra = 0) {
+                              int64_t bs = 16, int64_t q_extra = 0, bool force_ds = false) {
     if (!sel(name)) return;
     const RadKernelInfo* r = find(pl, name);
     if (!r) { ok(name, false, "row absent"); return; }
@@ -1827,7 +1827,12 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
         T(d_out, RAD_BF16, { total_q, q_heads, head_dim }),
     };
     ts[0].stride[0] = q_ld;
-    if (kvdt == RAD_BF16) { absent(ts[4]); absent(ts[5]); }
+    /* For i4r / i6r, absent descales match the engine's real launch and exercise the native
+     * gfx1030 fdot2 prefill/decode kernels on gqa4_bs4 / gqa6_bs4; force_ds=true passes 1.0f
+     * descales to also oracle-check the generic WMMA fallback path. */
+    if (kvdt == RAD_BF16 || ((kvdt == RAD_I4R || kvdt == RAD_I6R) && !force_ds)) {
+        absent(ts[4]); absent(ts[5]);
+    }
     absent(ts[6]);
     std::vector<RadParam> ps = {
         PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa), PI("block_size", bs),
@@ -36307,11 +36312,24 @@ static void device_phase(const Plugin& pl) {
             const bool kvr_all = g_case && !std::strcmp(g_case, "kv_i4r");
             const char* saved_case = g_case;
             if (kvr_all) g_case = nullptr;
-            attn_numeric_case(pl, p.c_str(), 256, g.second, 33, dt, 0, 512, 4);
-            attn_numeric_case(pl, p.c_str(), 256, g.second, 12, dt, 0, 2048, 4);
-            attn_numeric_case(pl, d.c_str(), 256, g.second, 1,  dt, 0, 128, 4);
-            attn_numeric_case(pl, d.c_str(), 256, g.second, 4,  dt, 0, 1024, 4);
-            attn_numeric_case(pl, d.c_str(), 256, g.second, vq, dt, 0, 2048, 4);
+            /* Native fdot2 prefill (splits==1 at ctx=109, and blocks>=64 at q_len=257/ctx=260),
+             * generic WMMA split-KV prefill (ctx=512, 2048), and non-null-descale fallback. */
+            attn_numeric_case(pl, p.c_str(), 256, g.second, 33,  dt, 0, 109,  4);
+            if (g.second == 4 || g.second == 6)
+                attn_numeric_case(pl, p.c_str(), 256, g.second, 257, dt, 0, 260, 4);
+            attn_numeric_case(pl, p.c_str(), 256, g.second, 33,  dt, 0, 512,  4);
+            attn_numeric_case(pl, p.c_str(), 256, g.second, 12,  dt, 0, 2048, 4);
+            /* Native fdot2 decode: unsplit (ctx=45) & split-KV (ctx=128/1024), q_len=1 & q_len>1,
+             * plus generic WMMA decode (q_len=vq>8 and force_ds=true). */
+            attn_numeric_case(pl, d.c_str(), 256, g.second, 1,   dt, 0, 45,   4);
+            attn_numeric_case(pl, d.c_str(), 256, g.second, 4,   dt, 0, 45,   4);
+            attn_numeric_case(pl, d.c_str(), 256, g.second, 1,   dt, 0, 128,  4);
+            attn_numeric_case(pl, d.c_str(), 256, g.second, 4,   dt, 0, 1024, 4);
+            attn_numeric_case(pl, d.c_str(), 256, g.second, vq,  dt, 0, 2048, 4);
+            if (g.second == 4 || g.second == 6) {
+                attn_numeric_case(pl, p.c_str(), 256, g.second, 33, dt, 0, 109, 4, 0, true);
+                attn_numeric_case(pl, d.c_str(), 256, g.second, 1,  dt, 0, 128, 4, 0, true);
+            }
             attn_gq_fold_case(pl, 3,  false, true, kvq, g.first, false);
             attn_gq_fold_case(pl, 3,  false, true, kvq, g.first, true);
             attn_gq_fold_case(pl, 24, false, true, kvq, g.first, true);

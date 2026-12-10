@@ -1223,11 +1223,6 @@ void r2d_attn_decode_i8_fdot2_body(const R2dArgs& a, int splits, const R2dGateQu
         uint16_t ksc[2][16];
         float qmeta[G8_GQA * 2][8];
     };
-    struct DecodeSkF16 {
-        SkT sk[2][16][32];
-        uint16_t ksc[1][1];
-        float qmeta[1][1];
-    };
     union DecodeSk {
         typename std::conditional<INT_QK, DecodeSkInt, SkT[2][16][32]>::type body;
         int tpar[8];
@@ -2400,7 +2395,7 @@ extern "C" int GQ_SYM(r2d_rad_attn_decode_ghq_h256_gqa, _##TAG)(const RadArgs* a
     return g8_decode_launch<256, 0, (XOPT)>(&r, s, &gq);                                       \
 }
 G8_I8_ENTRIES(i8, 516, O_KVI8, 0)
-#if G8_BLOCK_SIZE == 4
+#if G8_BLOCK_SIZE == 4 && G8_GQA != 2
 G8_I8_ENTRIES(i4r, 260, O_KVI4R, 4)
 G8_I8_ENTRIES(i6r, 388, O_KVI6R, 6)
 #endif
