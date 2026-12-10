@@ -60,6 +60,36 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__) && !defined(STATX_DIOALIGN)
+#define STATX_DIOALIGN 0x00002000U
+struct rad_statx_61 {
+    uint32_t stx_mask, stx_blksize; uint64_t stx_attributes;
+    uint32_t stx_nlink, stx_uid, stx_gid; uint16_t stx_mode, _p0;
+    uint64_t stx_ino, stx_size, stx_blocks, stx_attributes_mask;
+    uint64_t _t[8];
+    uint32_t stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint32_t stx_dio_mem_align, stx_dio_offset_align;
+    uint64_t _p3[12];
+};
+static_assert(sizeof(rad_statx_61) == sizeof(struct statx));
+static inline uint32_t rad_stx_dio_mem_align(const struct statx& sx) {
+    rad_statx_61 u{}; std::memcpy(&u, &sx, sizeof u); return u.stx_dio_mem_align;
+}
+static inline uint32_t rad_stx_dio_offset_align(const struct statx& sx) {
+    rad_statx_61 u{}; std::memcpy(&u, &sx, sizeof u); return u.stx_dio_offset_align;
+}
+#elif defined(__linux__)
+static inline uint32_t rad_stx_dio_mem_align(const struct statx& sx) { return sx.stx_dio_mem_align; }
+static inline uint32_t rad_stx_dio_offset_align(const struct statx& sx) { return sx.stx_dio_offset_align; }
+#endif
+#if defined(__linux__) && !defined(IORING_SETUP_SINGLE_ISSUER)
+#define IORING_SETUP_SINGLE_ISSUER (1U << 12)
+#endif
+#if defined(__linux__) && !defined(IORING_SETUP_DEFER_TASKRUN)
+#define IORING_SETUP_DEFER_TASKRUN (1U << 13)
+#endif
+
 namespace {
 
 /* Prefetch distance, in rows, for cache lookups and decodes. Rows are scattered over an 80 MiB
@@ -157,13 +187,15 @@ long long direct_granule(const TableFile& t, const uint8_t* p, long long n, unsi
         return 0;
     }
     const bool reported = (sx.stx_mask & STATX_DIOALIGN) != 0;
-    if (reported && sx.stx_dio_offset_align == 0) {
+    const uint32_t dio_off = rad_stx_dio_offset_align(sx);
+    const uint32_t dio_mem = rad_stx_dio_mem_align(sx);
+    if (reported && dio_off == 0) {
         *why = "the filesystem says this file has no direct I/O";
         return 0;
     }
     const long long a = !reported ? (long long)sx.stx_blksize
-                      : sx.stx_dio_offset_align > sx.stx_dio_mem_align
-                      ? (long long)sx.stx_dio_offset_align : (long long)sx.stx_dio_mem_align;
+                      : dio_off > dio_mem
+                      ? (long long)dio_off : (long long)dio_mem;
     if (a <= 0 || (a & (a - 1))) {
         *why = reported ? "the filesystem's direct-I/O alignment is not a power of two"
                         : "the filesystem reports no direct-I/O alignment, and its block size is "

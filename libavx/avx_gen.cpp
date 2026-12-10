@@ -594,7 +594,7 @@ AVX_KERNEL(flow_euler) {
                 const float* vn = in_row(V, rowoff(V, p0 + k, n), n, u);
                 float nc2 = 0.0f;
                 if (renorm) {
-                    for (int64_t c = 0; c < n; ++c) nc2 += vv[c] * vv[c];
+                    for (int64_t c = 0; c < n; ++c) nc2 += keep(vv[c] * vv[c]);
                 }
                 int64_t c = 0;
                 for (; c + VF_N <= n; c += VF_N)
@@ -610,7 +610,7 @@ AVX_KERNEL(flow_euler) {
                 narrow_row(dt, vv, n, tmp);
                 if (renorm) {
                     float nm2 = 0.0f;
-                    for (c = 0; c < n; ++c) nm2 += vv[c] * vv[c];
+                    for (c = 0; c < n; ++c) nm2 += keep(vv[c] * vv[c]);
                     const float scale = std::sqrt(nc2) / std::fmax(std::sqrt(nm2), 1e-12f);
                     const vf vsc = vf_set1(scale);
                     for (c = 0; c + VF_N <= n; c += VF_N)
