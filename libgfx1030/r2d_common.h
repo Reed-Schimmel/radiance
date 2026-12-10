@@ -530,6 +530,33 @@ __device__ __forceinline__ V8F r2d_wmma_f16(V16H a, V16H b, V8F c) {
     return out;
 }
 
+/* Half-height f16 WMMA for M <= 8: computes only rows 0..7 (acc[0..3], row_share 0/2/4/6).
+ * Bit-identical on rows 0..7 to r2d_wmma_f16 while halving the dot instructions. */
+template <typename V16H, typename V8F>
+__device__ __forceinline__ V8F r2d_wmma_f16_m8(V16H a, V16H b, V8F c) {
+    uint32_t au[8], bu[8];
+    float acc[8];
+    __builtin_memcpy(au, &a, 32);
+    __builtin_memcpy(bu, &b, 32);
+    __builtin_memcpy(acc, &c, 32);
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t ak = au[k], bk = bu[k];
+        uint32_t ash = ak;
+        asm("v_mov_b32_dpp %0, %1 row_shl:1 row_mask:0x2 bank_mask:0xf bound_ctrl:1"
+            : "+v"(ash) : "v"(ak));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:0  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[0]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:2  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[1]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:4  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[2]) : "v"(ash), "v"(bk));
+        asm("v_dot2c_f32_f16_dpp %0, %1, %2 row_share:6  row_mask:0xf bank_mask:0xf bound_ctrl:1" : "+v"(acc[3]) : "v"(ash), "v"(bk));
+    }
+#endif
+    V8F out;
+    __builtin_memcpy(&out, acc, 32);
+    return out;
+}
+
 template <typename V16BF, typename V8F>
 __device__ __forceinline__ V8F r2d_wmma_bf16(V16BF a, V16BF b, V8F c) {
     uint32_t au[8], bu[8];

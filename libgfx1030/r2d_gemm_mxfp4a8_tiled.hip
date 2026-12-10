@@ -526,6 +526,25 @@ extern "C" void r2d_gemm_mxfp4a8_tiled(long at, long ascale, long wq, long ws, l
 #define MXT2_BK    64
 #define MXT2_PITCH (MXT2_BK + 8)
 
+__device__ __forceinline__ v16hf mxt2_deq16_f16(const uint32_t* __restrict__ w4) {
+  union { uint32_t u[8]; v16hf f; } q;
+#pragma unroll
+  for (int d = 0; d < 4; ++d) {
+    const v2f p0 = r2d_fp8::e4m3_pk<false>(w4[d]);
+    const v2f p1 = r2d_fp8::e4m3_pk<true>(w4[d]);
+    q.u[d * 2]     = r2d::pk_f16(p0.x, p0.y);
+    q.u[d * 2 + 1] = r2d::pk_f16(p1.x, p1.y);
+  }
+  return q.f;
+}
+
+__device__ __forceinline__ v16hf mxt2_fragP(const unsigned short* p) {
+  union { uint4 w[2]; v16hf f; } u;
+  u.w[0] = ((const uint4*)p)[0];
+  u.w[1] = ((const uint4*)p)[1];
+  return u.f;
+}
+
 __global__ __launch_bounds__(256) void mxt2_adq_kernel(const unsigned char* __restrict__ A,
                                                        uint16_t* __restrict__ Adq, int M, int K,
                                                        int lda) {
@@ -533,7 +552,7 @@ __global__ __launch_bounds__(256) void mxt2_adq_kernel(const unsigned char* __re
   if (idx >= (long long)M * (K / 16)) return;
   const int r = (int)(idx / (K / 16)), c = (int)(idx % (K / 16)) * 16;
   const mxt_v4i av = *(const mxt_v4i*)(A + (size_t)r * lda + c);
-  const v16bf f = mxt_deq16_exact((const uint32_t*)&av);
+  const v16hf f = mxt2_deq16_f16((const uint32_t*)&av);
   uint4* dst = (uint4*)(Adq + (size_t)r * K + c);
   const uint4* src = (const uint4*)&f;
   dst[0] = src[0];
@@ -580,6 +599,8 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
   __shared__ __attribute__((aligned(16))) unsigned short sA[BM * MXT2_PITCH];
   __shared__ __attribute__((aligned(16))) unsigned short sW[BN * MXT2_PITCH];
   __shared__ __attribute__((aligned(16))) float sS[ABLK ? BM : 1];
+  __shared__ __attribute__((aligned(16))) uint8_t sE[2][BN];
+  (void)Wref;
 
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
   const int wm = wave / WNW, wn = wave % WNW;
@@ -605,31 +626,24 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
   /* Weight chunk c: n tile c >> 5 of the block (clamped to the last real one, as m64 clamps),
    * dwords d0 .. d0+3 of its 512-byte four-step run: step d0 >> 5, rows (d0 & 15) .. +3, k run
    * 8 * ((d0 >> 4) & 1). */
-  unsigned woff[WL], eoff[WL];
+  unsigned woff[WL];
   unsigned short* wdst[WL];
-  unsigned wref4[WL];
 #pragma unroll
   for (int i = 0; i < WL; ++i) {
     const int c = WCH < 256 ? tid % WCH : tid + 256 * i, t = c >> 5, d0 = (c & 31) * 4;
     const int s = d0 >> 5, l0 = d0 & 31;
     int gt = (n0 >> 4) + t;
     gt = gt < ntmax ? gt : ntmax;
-    const int n4 = gt * 16 + (l0 & 15);
     woff[i] = (((unsigned)gt * (unsigned)ksteps + s) * 32u + l0) * 4u;
-    eoff[i] = (unsigned)(s >> 1) * (unsigned)ldws + n4;   /* the step's 32-block, past the slab's first */
-    wref4[i] = *(const unsigned*)(Wref + n4);
     wdst[i] = sW + (t * 16 + (l0 & 15)) * MXT2_PITCH + s * 16 + (l0 >> 4) * 8;
   }
+  const int eb_blk = tid / BN, eb_col = tid % BN;
+  const int egt = ((n0 >> 4) + (eb_col >> 4)) < ntmax ? ((n0 >> 4) + (eb_col >> 4)) : ntmax;
+  const unsigned eeoff = (tid < 2 * BN)
+      ? (unsigned)eb_blk * (unsigned)ldws + (unsigned)(egt * 16 + (eb_col & 15))
+      : 0u;
   const int srow = tid < BM ? (m0 + tid < M ? m0 + tid : M - 1) : 0;
   const unsigned soff = (unsigned)srow * (unsigned)as_rs * 4u;
-
-  float rf[TN];
-#pragma unroll
-  for (int j = 0; j < TN; ++j) {
-    int t = (n0 >> 4) + wn * TN + j;
-    t = t < ntmax ? t : ntmax;
-    rf[j] = __int_as_float((int)Wref[t * 16 + (lane & 15)] << 23);   /* 2^(ref - 127) */
-  }
 
   /* PART: this wave's fragments that hold a row below M, wave-uniform; past them (the padding of
    * a block the M edge cuts) the WMMAs and folds are skipped and the rows dropped at the store. */
@@ -655,7 +669,7 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
   }
 
   r2d_u32x4 ra[PD][AL], rw[PD][WL];
-  unsigned re[PD][WL];
+  uint8_t re_b[PD];
   float rs[PD];
   /* Every load is unconditional (a fetch past the last slab re-reads it): a load issued on one
    * path only makes the wait-count pass assume the worst at the merge, an s_waitcnt vmcnt(0) at
@@ -676,8 +690,8 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
     for (int i = 0; i < WL; ++i) {
       /* A 64-wide tile's upper threads repeat the lower half's chunk; only the lower half stores. */
       rw[d][i] = *(const r2d_u32x4*)(wb + woff[i]);
-      re[d][i] = *(const unsigned*)(eb + eoff[i]);
     }
+    re_b[d] = eb[eeoff];
   };
 
 #pragma unroll
@@ -697,7 +711,7 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
       if constexpr (APLANE) {
         *(r2d_u32x4*)adst[i] = ra[d][i];
       } else {
-        const v16bf f = mxt_deq16_exact((const uint32_t*)&ra[d][i]);
+        const v16hf f = mxt2_deq16_f16((const uint32_t*)&ra[d][i]);
         const r2d_u32x4* q = (const r2d_u32x4*)&f;
         *(r2d_u32x4*)adst[i] = q[0];
         *(r2d_u32x4*)(adst[i] + 8) = q[1];
@@ -708,11 +722,11 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
 #pragma unroll
       for (int q = 0; q < 4; ++q) {
         if (WCH < 256 && tid >= WCH) break;
-        const int ed = (int)((re[d][i] >> (8 * q)) & 0xFF) - (int)((wref4[i] >> (8 * q)) & 0xFF);
         union { uint32_t u[4]; r2d_u32x4 v; } pk;
-        mxt_frag8(rw[d][i][q], ed, pk.u);
+        r2d_mx_frag8_f16(rw[d][i][q], pk.u);
         *(r2d_u32x4*)(wdst[i] + q * MXT2_PITCH) = pk.v;
       }
+    if (tid < 2 * BN) sE[eb_blk][eb_col] = re_b[d];
     if constexpr (ABLK) {
       /* Row r at its accumulator slot's order: fragment r / 16, half r & 1, slot (r & 15) / 2,
        * so a lane's eight fold scales are two 16-byte reads. */
@@ -722,11 +736,11 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
     fetch(d, kt + PD);
 #pragma unroll
     for (int s = 0; s < MXT2_BK / 16; ++s) {
-      v16bf af[TM], bf[TN];
+      v16hf af[TM], bf[TN];
 #pragma unroll
-      for (int i = 0; i < TM; ++i) af[i] = fragP(fa + i * 16 * MXT2_PITCH + s * 16);
+      for (int i = 0; i < TM; ++i) af[i] = mxt2_fragP(fa + i * 16 * MXT2_PITCH + s * 16);
 #pragma unroll
-      for (int j = 0; j < TN; ++j) bf[j] = fragP(fw + j * 16 * MXT2_PITCH + s * 16);
+      for (int j = 0; j < TN; ++j) bf[j] = mxt2_fragP(fw + j * 16 * MXT2_PITCH + s * 16);
 #pragma unroll
       for (int i = 0; i < TM; ++i) {
         if (PART && i >= live) break;
@@ -735,6 +749,10 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
       }
       if (s & 1) {
         /* A 32-block closed: m64's fold. */
+        float ef[TN];
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+          ef[j] = r2d_mx_e8m0_f32((int)sE[s >> 1][(wn * TN + j) * 16 + (lane & 15)]);
 #pragma unroll
         for (int i = 0; i < TM; ++i) {
           if (PART && i >= live) break;
@@ -745,7 +763,7 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
             const float as = asv[e];   /* row 2e + (lane >> 4) of the fragment (accRow) */
 #pragma unroll
             for (int j = 0; j < TN; ++j) {
-              float f = rf[j];
+              float f = ef[j];
               if constexpr (ABLK) f *= as;
               acc[i][j][e] = fmaf(tmp[i][j][e], f, acc[i][j][e]);
             }

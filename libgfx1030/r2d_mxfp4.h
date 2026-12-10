@@ -80,3 +80,21 @@ static __device__ __forceinline__ float r2d_mxfp4_carried(const float* __restric
   }
   return 1.f;
 }
+
+/* Exact E8M0 (2^(e8 - 127)) to float; e8 == 0 is 2^-127. */
+static __device__ __forceinline__ float r2d_mx_e8m0_f32(int e8) {
+  return e8 ? __int_as_float(e8 << 23) : __uint_as_float(0x00400000u);
+}
+
+/* Eight raw e2m1 nibbles -> four packed f16x2 dwords, exact (all low bytes are 0x00). */
+static __device__ __forceinline__ void r2d_mx_frag8_f16(unsigned dw, uint32_t* out) {
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const uint32_t x = __builtin_amdgcn_perm(dw, dw, h ? 0x03030202u : 0x01010000u);
+    const uint32_t mag = (x & 0x00070007u) | ((x >> 4) & 0x07000700u);
+    const uint32_t sg = ((x << 4) & 0x00800080u) | (x & 0x80008000u);
+    const uint32_t hi = __builtin_amdgcn_perm(0x46444240u, 0x3E3C3800u, mag) | sg;
+    out[2 * h]     = __builtin_amdgcn_perm(0u, hi, 0x010C000Cu);
+    out[2 * h + 1] = __builtin_amdgcn_perm(0u, hi, 0x030C020Cu);
+  }
+}

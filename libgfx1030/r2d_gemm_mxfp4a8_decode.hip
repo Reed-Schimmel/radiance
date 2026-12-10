@@ -23,6 +23,7 @@
 #include "r2d_gdn_wmma.h"
 #include "r2d_fp8_wmma.h"
 #include "r2d_wmma.h"
+#include "r2d_mxfp4.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
 
@@ -30,54 +31,22 @@
 
 typedef int      int4v  __attribute__((ext_vector_type(4)));
 
-__device__ __forceinline__ v16bf mxd_deq16_exact(const uint32_t* __restrict__ w4) {
-    union { uint32_t u[8]; v16bf f; } q;
+__device__ __forceinline__ v16hf mxd_deq16_f16(const uint32_t* __restrict__ w4) {
+    union { uint32_t u[8]; v16hf f; } q;
 #pragma unroll
     for (int d = 0; d < 4; ++d) {
         const v2f p0 = r2d_fp8::e4m3_pk<false>(w4[d]);
         const v2f p1 = r2d_fp8::e4m3_pk<true>(w4[d]);
-        q.u[d * 2]     = r2d::pk_bf16(p0.x, p0.y);
-        q.u[d * 2 + 1] = r2d::pk_bf16(p1.x, p1.y);
+        q.u[d * 2]     = r2d::pk_f16(p0.x, p0.y);
+        q.u[d * 2 + 1] = r2d::pk_f16(p1.x, p1.y);
     }
     return q.f;
 }
 
-__device__ __forceinline__ unsigned mxd_e2m1_bf16(unsigned code, int ediff) {
-    const unsigned mag = code & 7u;
-    if (!mag) return (code & 8u) << 12;
-    unsigned E = mag >> 1, m = mag & 1u;
-    if (mag == 1) m = 0;   /* the subnormal 0.5 */
-    const unsigned ef = E + (unsigned)(ediff + 126);
-    return ((code & 8u) << 12) | (ef << 7) | (m << 6);
-}
-
-/* Eight e2m1 codes at one (exp - ref) to four bf16-pair dwords, four codes a pass:
- * r2d_gemm_mxfp4a8_tiled.hip's mxt_frag8 (that file says how), bit-identical to the scalar
- * form for every code and every ediff with 0 <= E + ediff + 126 <= 255. */
-typedef unsigned short mxd_us2 __attribute__((ext_vector_type(2)));
-__device__ __forceinline__ void mxd_frag8(unsigned dw, int ediff, uint32_t* out) {
-    const uint32_t ed = (uint32_t)(ediff << 7) & 0xFFFFu;
-    const mxd_us2 ED2 = __builtin_bit_cast(mxd_us2, ed | (ed << 16));
-    const uint32_t z = (0u - ed) & 0xFFFFu;
-    const uint32_t T_LO = 0xC0800000u | (z & 0xFFu), T_HI = 0x3F3F3F00u | (z >> 8);
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-        const uint32_t x = __builtin_amdgcn_perm(dw, dw, h ? 0x03030202u : 0x01010000u);
-        const uint32_t mag = (x & 0x00070007u) | ((x >> 4) & 0x07000700u);
-        const uint32_t sg = ((x << 4) & 0x00800080u) | (x & 0x80008000u);
-        const uint32_t lo = __builtin_amdgcn_perm(0xC0804000u, T_LO, mag);
-        const uint32_t hi = __builtin_amdgcn_perm(0x40404040u, T_HI, mag);
-        const mxd_us2 p0 = __builtin_bit_cast(mxd_us2, __builtin_amdgcn_perm(hi, lo, 0x05010400u)) + ED2;
-        const mxd_us2 p1 = __builtin_bit_cast(mxd_us2, __builtin_amdgcn_perm(hi, lo, 0x07030602u)) + ED2;
-        out[2 * h]     = __builtin_bit_cast(uint32_t, p0) | __builtin_amdgcn_perm(0u, sg, 0x010C000Cu);
-        out[2 * h + 1] = __builtin_bit_cast(uint32_t, p1) | __builtin_amdgcn_perm(0u, sg, 0x030C020Cu);
-    }
-}
-
-__device__ __forceinline__ v16bf mxd_frag16(unsigned dw0, unsigned dw1, int exp, int ref) {
-    union { uint32_t u[8]; v16bf f; } q;
-    mxd_frag8(dw0, exp - ref, q.u);
-    mxd_frag8(dw1, exp - ref, q.u + 4);
+__device__ __forceinline__ v16hf mxd_frag16_f16(unsigned dw0, unsigned dw1) {
+    union { uint32_t u[8]; v16hf f; } q;
+    r2d_mx_frag8_f16(dw0, q.u);
+    r2d_mx_frag8_f16(dw1, q.u + 4);
     return q.f;
 }
 
@@ -85,7 +54,7 @@ __device__ __forceinline__ v16bf mxd_frag16(unsigned dw0, unsigned dw1, int exp,
  * (PARTIAL) or the bf16 output directly (ks == 1). WPW waves share a block; a wave's tile
  * and its K order are unchanged by the block's width, so the output bits do not depend
  * on WPW -- it only buys latency hiding on a part whose grid is otherwise a wave a CU. */
-template <int MT, int NPW, bool ABLK, bool PARTIAL, int WPW = 8>
+template <int MT, int NPW, bool ABLK, bool PARTIAL, bool M8 = false, int WPW = 8>
 __global__ __launch_bounds__(WPW * WAVE32) void mxd_partial_kernel(
     const unsigned char* __restrict__ A, const float* __restrict__ As,
     const unsigned char* __restrict__ W, const unsigned char* __restrict__ Ws,
@@ -100,15 +69,14 @@ __global__ __launch_bounds__(WPW * WAVE32) void mxd_partial_kernel(
     const int ksteps = K / 16;
     const int kend = kbase + Ks;
 
+    (void)Wref;
     const int ntmax = N / 16 - 1;
     int wtile[NPW], wrow[NPW];
-    float rf[NPW];
 #pragma unroll
     for (int j = 0; j < NPW; j++) {
         const int t = nt0 + j;
         wtile[j] = t < ntmax ? t : ntmax;
         wrow[j] = wtile[j] * 16 + nlane;
-        rf[j] = __int_as_float((int)Wref[wrow[j]] << 23);
     }
 
     v8f acc[NPW][MT];
@@ -125,41 +93,42 @@ __global__ __launch_bounds__(WPW * WAVE32) void mxd_partial_kernel(
 
     for (int kg = kbase; kg < kend; kg += 16) {
         const int kstep = kg / 16;
-        v16bf af[MT];
+        v16hf af[MT];
 #pragma unroll
         for (int i = 0; i < MT; i++) {
             int r = (mt0 + i) * 16 + nlane;
             r = r < M - 1 ? r : M - 1;
             if (Adq) {
-                /* The launch's activation plane (mxd_deq16_exact's outputs, [M, K] bf16). */
+                /* The launch's activation plane (mxd_deq16_f16's outputs, [M, K] f16). */
                 const uint16_t* src = Adq + (size_t)r * K + kg;
                 uint32_t* dst = (uint32_t*)&af[i];
                 *(uint4*)dst = *(const uint4*)src;
                 *(uint4*)(dst + 4) = *(const uint4*)(src + 8);
             } else {
                 const int4v av = *(const int4v*)(A + (size_t)r * lda + kg);
-                af[i] = mxd_deq16_exact((const uint32_t*)&av);
+                af[i] = mxd_deq16_f16((const uint32_t*)&av);
             }
         }
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
-            const int n = wrow[j];
             const unsigned dw0 = Wp[((size_t)wtile[j] * ksteps + kstep) * WAVE32 + nlane];
             const unsigned dw1 = Wp[((size_t)wtile[j] * ksteps + kstep) * WAVE32 + 16 + nlane];
-            const v16bf bf = mxd_frag16(dw0, dw1,
-                                        (int)Ws[(size_t)(kg / 32) * ldws + n], (int)Wref[n]);
+            const v16hf bf = mxd_frag16_f16(dw0, dw1);
 #pragma unroll
-            for (int i = 0; i < MT; i++) tmp[j][i] = r2d::mma(af[i], bf, tmp[j][i]);
+            for (int i = 0; i < MT; i++)
+                tmp[j][i] = M8 ? r2d_wmma_f16_m8(af[i], bf, tmp[j][i])
+                               : r2d_wmma_f16(af[i], bf, tmp[j][i]);
         }
         if (((kg + 16) % 32 == 0) || (kg + 16 == kend)) {
             /* The 32-block (or the split tail) closed: fold it. kg/128 is its scale group. */
 #pragma unroll
-            for (int j = 0; j < NPW; j++)
+            for (int j = 0; j < NPW; j++) {
+                const float ef = r2d_mx_e8m0_f32((int)Ws[(size_t)(kg / 32) * ldws + wrow[j]]);
 #pragma unroll
                 for (int i = 0; i < MT; i++)
 #pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        float f = rf[j];
+                    for (int e = 0; e < (M8 ? 4 : 8); ++e) {
+                        float f = ef;
                         if constexpr (ABLK) {
                             int r = (mt0 + i) * 16 + 2 * e + (lane >> 4);
                             r = r < M - 1 ? r : M - 1;
@@ -168,6 +137,7 @@ __global__ __launch_bounds__(WPW * WAVE32) void mxd_partial_kernel(
                         acc[j][i][e] = fmaf(tmp[j][i][e], f, acc[j][i][e]);
                         tmp[j][i][e] = 0.f;
                     }
+            }
         }
     }
 
@@ -219,7 +189,7 @@ __global__ __launch_bounds__(256) void mxd_adq_kernel(const unsigned char* __res
     if (idx >= M * (K / 16)) return;
     const int r = idx / (K / 16), c = (idx % (K / 16)) * 16;
     const int4v av = *(const int4v*)(A + (size_t)r * lda + c);
-    const v16bf f = mxd_deq16_exact((const uint32_t*)&av);
+    const v16hf f = mxd_deq16_f16((const uint32_t*)&av);
     uint4* dst = (uint4*)(Adq + (size_t)r * K + c);
     const uint4* src = (const uint4*)&f;
     dst[0] = src[0];
@@ -291,11 +261,11 @@ static int mxd_run(const RadArgs* a, RadStream s, const GemmOps& g, const MxPart
                     (int)M, (int)K, (int)np, lda, (int)g.N, (int)g.N, kbase, Ks, as_rs, adq);
             };
             if (partial) {
-                if (ABLK) { if (mt == 1) emit(mxd_partial_kernel<1, 1, true, true>); else emit(mxd_partial_kernel<2, 1, true, true>); }
-                else      { if (mt == 1) emit(mxd_partial_kernel<1, 1, false, true>); else emit(mxd_partial_kernel<2, 1, false, true>); }
+                if (ABLK) { if (M <= 8) emit(mxd_partial_kernel<1, 1, true, true, true>); else if (mt == 1) emit(mxd_partial_kernel<1, 1, true, true, false>); else emit(mxd_partial_kernel<2, 1, true, true, false>); }
+                else      { if (M <= 8) emit(mxd_partial_kernel<1, 1, false, true, true>); else if (mt == 1) emit(mxd_partial_kernel<1, 1, false, true, false>); else emit(mxd_partial_kernel<2, 1, false, true, false>); }
             } else {
-                if (ABLK) { if (mt == 1) emit(mxd_partial_kernel<1, 1, true, false>); else emit(mxd_partial_kernel<2, 1, true, false>); }
-                else      { if (mt == 1) emit(mxd_partial_kernel<1, 1, false, false>); else emit(mxd_partial_kernel<2, 1, false, false>); }
+                if (ABLK) { if (M <= 8) emit(mxd_partial_kernel<1, 1, true, false, true>); else if (mt == 1) emit(mxd_partial_kernel<1, 1, true, false, false>); else emit(mxd_partial_kernel<2, 1, true, false, false>); }
+                else      { if (M <= 8) emit(mxd_partial_kernel<1, 1, false, false, true>); else if (mt == 1) emit(mxd_partial_kernel<1, 1, false, false, false>); else emit(mxd_partial_kernel<2, 1, false, false, false>); }
             }
         };
         if (ks == 1) {
