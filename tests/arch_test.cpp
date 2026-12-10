@@ -18207,6 +18207,41 @@ TEST(inkling2_declares_incoais_dflash2_drafter) {
     }
 }
 
+/* Inkling 2's fused q/k/v/r/gate projection (gemm_nt_q_multi over the rotated int8 attention
+ * linears) is a probe: a kernel library that refuses it (libgfx1030 builds it over IQR trellis
+ * weights alone) leaves no fatal hole, and every step issues the five gemm_nt_q instead. Where the
+ * op resolves, a decode step issues it in their place. */
+TEST(inkling2_fused_projection_is_optional_and_falls_back_to_five_gemms) {
+    MetaKV mk = ink2_df2_meta();
+    const RadEncoding r8 = fwht_enc(RAD_I8);
+    std::vector<std::string> ops[2];
+    for (int refuse = 0; refuse < 2; ++refuse) {
+        RadBuilder b;
+        b.encs = { { ".wq", r8 }, { ".wk", r8 }, { ".wv", r8 }, { ".wr", r8 },
+                   { ".gate", r8 }, { ".wo", r8 }, { "dflash.fc.", r8 },
+                   { "dflash.blk.", r8 }, { ".gu", ink2_iqr(128) }, { ".dn", ink2_iqr(256) } };
+        if (refuse) b.refuse.insert("gemm_nt_q_multi");
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 512;
+        ctx.max_spec = 7;
+        REQUIRE_EQ(inkling2::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int probes = 0, holes = 0;
+        for (const auto& o : b.ops) {
+            if (o.op != "gemm_nt_q_multi") continue;
+            ++probes;
+            CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+            holes += !o.resolved && !o.optional;   /* what a real engine reports as a device hole */
+        }
+        CHECK(probes > 0);
+        CHECK_EQ(holes, 0);
+        ops[refuse] = run_decode(b, inkling2::step).ops;
+    }
+    const int fused = count_issued(ops[0], "gemm_nt_q_multi");
+    CHECK(fused > 0);
+    CHECK_EQ(count_issued(ops[1], "gemm_nt_q_multi"), 0);
+    CHECK_EQ(count_issued(ops[1], "gemm_nt_q"), count_issued(ops[0], "gemm_nt_q") + 5 * fused);
+}
+
 /* The bf16 calibration container (data/recipes/inkling2-mini-bf16.recipe) under --calib-dir, at one
  * rank and at two: bf16 experts split evenly (576 of the 1152 columns a rank at two, the buffers
  * between the expert GEMMs that wide), one Gram scratch a rank over every rank's columns gathered
