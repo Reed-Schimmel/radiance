@@ -22,10 +22,10 @@ set(SPECHUB_COMMON
     ${CMAKE_CURRENT_SOURCE_DIR}/exports.cpp)
 
 if(RAD_HIP_FOUND)
-  rad_plugin_gpu_targets(SPECHUB_GPU_TARGETS "^gfx1[12]")
+  rad_plugin_gpu_targets(SPECHUB_GPU_TARGETS "^gfx103" "^gfx10-3-generic" "^gfx1[12]")
 endif()
 if(NOT RAD_HIP_FOUND OR NOT SPECHUB_GPU_TARGETS)
-  message(STATUS "spechub: no device build for gfx11/gfx12 here -- only the host reference is built")
+  message(STATUS "spechub: no device build for gfx103/gfx11/gfx12 here -- only the host reference is built")
   rad_add_plugin(spechub kernels SOURCES ${SPECHUB_COMMON})
   target_compile_definitions(spechub PRIVATE RAD_SPECHUB_BUILD_TARGET="host")
 else()
