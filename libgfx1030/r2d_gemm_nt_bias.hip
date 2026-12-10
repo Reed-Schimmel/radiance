@@ -18,10 +18,20 @@
 #include <cstdint>
 #include <cmath>
 
-#define NB_BK 64                // K per staged tile: four WMMA k steps
-#define NB_PITCH (NB_BK + 8)
-#define NB_WM 2                 // waves over M
-#define NB_WN 4                 // waves over N
+#define NB_BK 32                // K per staged tile: two 16-K units (matches K % 8 tail)
+
+typedef unsigned int nb_v4u __attribute__((ext_vector_type(4)));
+typedef __attribute__((address_space(1))) const r2d_u32x4* nb_g4u;
+typedef _Float16 nb_f16x2 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ unsigned int nb_bf2_to_f16x2(unsigned int w) {
+  return __builtin_bit_cast(unsigned int,
+      (nb_f16x2)__builtin_amdgcn_cvt_pkrtz(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u)));
+}
+__device__ __forceinline__ float nb_fdot2(unsigned int a, unsigned int b, float c) {
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(nb_f16x2, a),
+                                __builtin_bit_cast(nb_f16x2, b), c, false);
+}
 
 __device__ __forceinline__ float nb_act(int act, float t) {
   if (act == 1) return 0.5f * t * (1.0f + erff(t * 0.70710678118654752f));
@@ -32,115 +42,141 @@ __device__ __forceinline__ float nb_act(int act, float t) {
   return t;
 }
 
-// TM x TN WMMA tiles a wave; BM = 2*TM*16, BN = 4*TN*16.
-template <int TM, int TN>
-__global__ __launch_bounds__(256) void r2d_gemm_nt_bias_kernel(
+// 64 x (WN*32) x 32 non-DPP full-rate v_dot2c_f32_f16 double-buffered LDS prefill kernel.
+// WN=4 -> 64x128 (256 thr, 24 KiB LDS), WN=2 -> 64x64 (128 thr, 16 KiB LDS).
+template <int WN>
+__global__ __launch_bounds__(2 * WN * 32) __attribute__((amdgpu_waves_per_eu(4, 8)))
+void r2d_gemm_nt_bias_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
     const void* __restrict__ Bias, const unsigned short* __restrict__ Res,
     __hip_bfloat16* __restrict__ C, int M, int K, int N,
     int lda, int ldw, int ldc, int ldr, int act, int bias_f32, int has_res) {
-  constexpr int BM = NB_WM * TM * 16, BN = NB_WN * TN * 16;
-  constexpr int CPR = NB_BK / 8;                  // 16-byte chunks a staged row
-  constexpr int AL = BM * CPR / 256, WL = BN * CPR / 256;
-  static_assert(AL >= 1 && WL >= 1 && BM * CPR % 256 == 0 && BN * CPR % 256 == 0,
-                "a tile is whole 16-byte chunks for every thread");
-  __shared__ __attribute__((aligned(16))) unsigned short sA[BM * NB_PITCH];
-  __shared__ __attribute__((aligned(16))) unsigned short sW[BN * NB_PITCH];
+  constexpr int BM = 64, BN = WN * 32, NTHR = 2 * WN * 32, AL = 256 / NTHR;
+  __shared__ __attribute__((aligned(16))) unsigned int sA[2][16][64];
+  __shared__ __attribute__((aligned(16))) unsigned int sW[2][16][BN];
 
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-  const int wm = wave / NB_WN, wn = wave % NB_WN;
+  const int wm = wave / WN, wn = wave % WN;
+  const int lm = lane >> 2, ln = lane & 3;
+
   constexpr unsigned kGroupM = 8;
   const unsigned per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
   const unsigned first = lin / per * kGroupM, r = lin % per;
   const unsigned gm = min(gridDim.y - first, kGroupM);
   const int m0 = (int)(first + r % gm) * BM, n0 = (int)(r / gm) * BN;
 
-  unsigned aoff[AL], woff[WL];
-  unsigned short* adst[AL];
-  unsigned short* wdst[WL];
+  const int ak = tid & 3;
+  const unsigned short* ap[AL];
+  int acol[AL];
 #pragma unroll
   for (int i = 0; i < AL; ++i) {
-    const int c = tid + 256 * i, rr = c / CPR, e = (c % CPR) * 8;
-    const int gr = m0 + rr < M ? m0 + rr : M - 1;
-    aoff[i] = (unsigned)gr * (unsigned)lda + (unsigned)e;
-    adst[i] = sA + rr * NB_PITCH + e;
+    const int ar = (tid >> 2) + i * (NTHR >> 2);
+    const int agr = m0 + ar < M ? m0 + ar : M - 1;
+    ap[i] = A + (size_t)agr * lda + ak * 8;
+    acol[i] = ar ^ (ak << 3);
   }
-#pragma unroll
-  for (int i = 0; i < WL; ++i) {
-    const int c = tid + 256 * i, rr = c / CPR, e = (c % CPR) * 8;
-    const int gr = n0 + rr < N ? n0 + rr : N - 1;
-    woff[i] = (unsigned)gr * (unsigned)ldw + (unsigned)e;
-    wdst[i] = sW + rr * NB_PITCH + e;
-  }
+  const int wr0 = tid >> 2, wr1 = wr0 + (BN >> 1);
+  const int wgr0 = n0 + wr0 < N ? n0 + wr0 : N - 1;
+  const int wgr1 = n0 + wr1 < N ? n0 + wr1 : N - 1;
+  const unsigned short* wp0 = W + (size_t)wgr0 * ldw + ak * 8;
+  const unsigned short* wp1 = W + (size_t)wgr1 * ldw + ak * 8;
+  const int wcol0 = wr0 ^ (ak << 3), wcol1 = wr1 ^ (ak << 3);
 
-  const unsigned short* fa = sA + (wm * TM * 16 + (lane & 15)) * NB_PITCH;
-  const unsigned short* fw = sW + (wn * TN * 16 + (lane & 15)) * NB_PITCH;
+  const int a_col0 = wm * 32 + lm * 4;
+  const int w_col0 = wn * 32 + ln * 4;
+  const int w_col1 = w_col0 + 16;
 
-  v8f acc[TM][TN];
+  float acc[4][8];
 #pragma unroll
-  for (int i = 0; i < TM; ++i)
+  for (int im = 0; im < 4; ++im)
 #pragma unroll
-    for (int j = 0; j < TN; ++j) acc[i][j] = (v8f)(0.f);
+    for (int in = 0; in < 8; ++in) acc[im][in] = 0.f;
 
-  const int nk = (K + NB_BK - 1) / NB_BK;
-  // A staged chunk is eight elements; chunks starting past K stage zeros. K is a multiple
-  // of 8, so a chunk is whole or absent.
-  auto load_tile = [&](int kt, r2d_u32x4* ra, r2d_u32x4* rw) {
-    const unsigned k0 = (unsigned)kt * NB_BK;
+  // A staged chunk is eight elements; chunks starting past K stage zeros (K % 8 == 0).
+  auto load_tile = [&](int kt, r2d_u32x4* ra, r2d_u32x4& rw0, r2d_u32x4& rw1) {
+    const int k0 = kt * NB_BK;
+    const bool valid = (k0 + ak * 8 < K);
 #pragma unroll
-    for (int i = 0; i < AL; ++i) {
-      const int c = tid + 256 * i, e = (c % CPR) * 8;
-      ra[i] = (k0 + (unsigned)e < (unsigned)K)
-                  ? *(const r2d_u32x4*)(A + aoff[i] + k0) : (r2d_u32x4)0u;
-    }
+    for (int i = 0; i < AL; ++i)
+      ra[i] = valid ? *(nb_g4u)(ap[i] + k0) : (r2d_u32x4)0u;
+    rw0 = valid ? *(nb_g4u)(wp0 + k0) : (r2d_u32x4)0u;
+    rw1 = valid ? *(nb_g4u)(wp1 + k0) : (r2d_u32x4)0u;
+  };
+  auto store_lds = [&](int buf, const r2d_u32x4* ta, const r2d_u32x4& tw0, const r2d_u32x4& tw1) {
 #pragma unroll
-    for (int i = 0; i < WL; ++i) {
-      const int c = tid + 256 * i, e = (c % CPR) * 8;
-      rw[i] = (k0 + (unsigned)e < (unsigned)K)
-                  ? *(const r2d_u32x4*)(W + woff[i] + k0) : (r2d_u32x4)0u;
+    for (int d = 0; d < 4; ++d) {
+#pragma unroll
+      for (int i = 0; i < AL; ++i)
+        sA[buf][ak * 4 + d][acol[i]] = nb_bf2_to_f16x2(ta[i][d]);
+      sW[buf][ak * 4 + d][wcol0] = nb_bf2_to_f16x2(tw0[d]);
+      sW[buf][ak * 4 + d][wcol1] = nb_bf2_to_f16x2(tw1[d]);
     }
   };
 
-  r2d_u32x4 ra[AL], rw[WL];
-  load_tile(0, ra, rw);
+  r2d_u32x4 ra[AL], rw0{}, rw1{};
+  load_tile(0, ra, rw0, rw1);
+  store_lds(0, ra, rw0, rw1);
+  lds_barrier();
+
+  const int nk = (K + NB_BK - 1) / NB_BK;
+  if (1 < nk) load_tile(1, ra, rw0, rw1);
 
   for (int kt = 0; kt < nk; ++kt) {
-    __syncthreads();
+    const int buf = kt & 1;
+#pragma unroll 1
+    for (int kg = 0; kg < 4; ++kg) {
+      const int sw = kg << 3;
+      const unsigned int* pa  = &sA[buf][kg * 4][a_col0 ^ sw];
+      const unsigned int* pw0 = &sW[buf][kg * 4][w_col0 ^ sw];
+      const unsigned int* pw1 = &sW[buf][kg * 4][w_col1 ^ sw];
+      nb_v4u av_c  = *(const nb_v4u*)pa;
+      nb_v4u wv0_c = *(const nb_v4u*)pw0;
+      nb_v4u wv1_c = *(const nb_v4u*)pw1;
 #pragma unroll
-    for (int i = 0; i < AL; ++i) *(r2d_u32x4*)adst[i] = ra[i];
+      for (int kh = 0; kh < 4; ++kh) {
+        const unsigned int au[4] = { av_c[0], av_c[1], av_c[2], av_c[3] };
+        const unsigned int wu[8] = {
+          wv0_c[0], wv0_c[1], wv0_c[2], wv0_c[3],
+          wv1_c[0], wv1_c[1], wv1_c[2], wv1_c[3]
+        };
+        if (kh + 1 < 4) {
+          av_c  = *(const nb_v4u*)(pa  + (kh + 1) * 64);
+          wv0_c = *(const nb_v4u*)(pw0 + (kh + 1) * BN);
+          wv1_c = *(const nb_v4u*)(pw1 + (kh + 1) * BN);
+        }
 #pragma unroll
-    for (int i = 0; i < WL; ++i) *(r2d_u32x4*)wdst[i] = rw[i];
-    __syncthreads();
-    if (kt + 1 < nk) load_tile(kt + 1, ra, rw);
+        for (int im = 0; im < 4; ++im)
 #pragma unroll
-    for (int s = 0; s < NB_BK / 16; ++s) {
-      v16bf af[TM], bf[TN];
-#pragma unroll
-      for (int i = 0; i < TM; ++i) af[i] = fragP(fa + i * 16 * NB_PITCH + s * 16);
-#pragma unroll
-      for (int j = 0; j < TN; ++j) bf[j] = fragP(fw + j * 16 * NB_PITCH + s * 16);
-#pragma unroll
-      for (int i = 0; i < TM; ++i)
-#pragma unroll
-        for (int j = 0; j < TN; ++j) acc[i][j] = mma(af[i], bf[j], acc[i][j]);
+          for (int in = 0; in < 8; ++in)
+            acc[im][in] = nb_fdot2(au[im], wu[in], acc[im][in]);
+      }
+    }
+    if (kt + 1 < nk) {
+      store_lds(buf ^ 1, ra, rw0, rw1);
+      lds_barrier();
+      if (kt + 2 < nk) load_tile(kt + 2, ra, rw0, rw1);
     }
   }
 
+  const int mbase = m0 + wm * 32 + lm * 4;
+  const int ncol0 = n0 + w_col0, ncol1 = n0 + w_col1;
+  float bv[8];
 #pragma unroll
-  for (int i = 0; i < TM; ++i)
+  for (int in = 0; in < 8; ++in) {
+    const int n = (in < 4) ? (ncol0 + in) : (ncol1 + in - 4);
+    bv[in] = (n < N)
+        ? (bias_f32 ? ((const float*)Bias)[n] : bf16_to_f32(((const unsigned short*)Bias)[n]))
+        : 0.f;
+  }
 #pragma unroll
-    for (int j = 0; j < TN; ++j) {
-      const int n = n0 + (wn * TN + j) * 16 + (lane & 15);
-      const int mb = m0 + (wm * TM + i) * 16;
-      float bv = 0.f;
-      if (n < N)
-        bv = bias_f32 ? ((const float*)Bias)[n]
-                      : bf16_to_f32(((const unsigned short*)Bias)[n]);
+  for (int im = 0; im < 4; ++im) {
+    const int m = mbase + im;
+    if (m < M) {
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int m = mb + accRow(lane, e);
-        if (n < N && m < M) {
-          float t = bf16_to_f32(f32_to_bf16(acc[i][j][e] + bv));
+      for (int in = 0; in < 8; ++in) {
+        const int n = (in < 4) ? (ncol0 + in) : (ncol1 + in - 4);
+        if (n < N) {
+          float t = bf16_to_f32(f32_to_bf16(acc[im][in] + bv[in]));
           if (act) t = bf16_to_f32(f32_to_bf16(nb_act(act, t)));
           if (has_res)
             t = bf16_to_f32(f32_to_bf16(bf16_to_f32(Res[(size_t)m * ldr + n]) + t));
@@ -148,6 +184,7 @@ __global__ __launch_bounds__(256) void r2d_gemm_nt_bias_kernel(
         }
       }
     }
+  }
 }
 
 static int gemm_nt_bias_launch(long a, long w, long bias, long res, long c, int M, int K, int N,
@@ -155,16 +192,19 @@ static int gemm_nt_bias_launch(long a, long w, long bias, long res, long c, int 
                                int has_res, long stream) {
   if (M < 1 || N < 1 || K < 8 || (K % 8)) return -1;
   if ((long long)M * lda >= (1ll << 32) || (long long)N * ldw >= (1ll << 32)) return -1;
-  const long long g = (long long)((N + 127) / 128) * ((M + 127) / 128);
-  const int bt = g >= 32 ? 128 : 64;
-  dim3 grid((N + bt - 1) / bt, (M + bt - 1) / bt), block(256);
+  const long long g128 = (long long)((N + 127) / 128) * ((M + 63) / 64);
   auto Ap = (const unsigned short*)a; auto Wp = (const unsigned short*)w;
   auto Rp = (const unsigned short*)res; auto Cp = (__hip_bfloat16*)c;
   hipStream_t st = (hipStream_t)stream;
-#define NB_LAUNCH(TM, TN) hipLaunchKernelGGL((r2d_gemm_nt_bias_kernel<TM, TN>), grid, block, 0, \
-    st, Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res)
-  if (bt == 128) NB_LAUNCH(4, 2); else NB_LAUNCH(2, 1);
-#undef NB_LAUNCH
+  if (g128 >= 36) {
+    dim3 grid((N + 127) / 128, (M + 63) / 64), block(256);
+    hipLaunchKernelGGL((r2d_gemm_nt_bias_kernel<4>), grid, block, 0, st,
+        Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+  } else {
+    dim3 grid((N + 63) / 64, (M + 63) / 64), block(128);
+    hipLaunchKernelGGL((r2d_gemm_nt_bias_kernel<2>), grid, block, 0, st,
+        Ap, Wp, (const void*)bias, Rp, Cp, M, K, N, lda, ldw, ldc, ldr, act, bias_f32, has_res);
+  }
   return (int)hipGetLastError();
 }
 
