@@ -33,9 +33,14 @@ licfiles() {   # licfiles PACKAGE -- the license files PACKAGE installed that ar
 }
 
 ffmpeg=
+rocm_sdk=
 for f in "$@"; do
-  case "$f" in
-    /opt/ffmpeg/*) ffmpeg=1 ;;
+  rp=$(readlink -f "$f" 2>/dev/null || echo "$f")
+  case "$f:$rp" in
+    /opt/ffmpeg/*|*/opt/ffmpeg/*) ffmpeg=1 ;;
+    /opt/rocm/*|*/_rocm_sdk_*/*|*:/opt/rocm/*|*:*/_rocm_sdk_*/*)
+      rocm_sdk=1
+      echo "$(basename "$f")" >> "$W/rocm_files" ;;
     *) p=$(owner "$f") || { echo "licenses.sh: no package owns $f" >&2; exit 1; }
        echo "$p $(basename "$f")" >> "$W/owned" ;;
   esac
@@ -71,6 +76,36 @@ ffmpeg
   license: /usr/share/doc/ffmpeg/LICENSE.md, /usr/share/doc/ffmpeg/COPYING.LGPLv2.1
 EOF
   fi
+  if [ -n "$rocm_sdk" ]; then
+    mkdir -p "$D/rocm-sdk"
+    rocm_dest=""
+    for l in /opt/rocm/share/doc/NOTICES.txt \
+             /opt/rocm/share/doc/rocm-core/LICENSE* \
+             /opt/rocm/share/doc/amd_comgr/LICENSE* \
+             /opt/rocm/share/doc/hip/LICENSE* \
+             /opt/rocm/share/doc/rocr/LICENSE* \
+             /opt/rocm/share/doc/rocprofiler-register/LICENSE*; do
+      [ -f "$l" ] || continue
+      sub=$(basename "$(dirname "$l")")
+      if [ "$sub" = "doc" ]; then
+        t="$D/rocm-sdk/$(basename "$l")"
+      else
+        t="$D/rocm-sdk/$sub-$(basename "$l")"
+      fi
+      cp "$l" "$t"
+      rocm_dest="$rocm_dest${rocm_dest:+, }${t#"$R"}"
+    done
+    [ -n "$rocm_dest" ] || { echo "licenses.sh: rocm-sdk ships no license file" >&2; exit 1; }
+    rocm_files=$(sort -u "$W/rocm_files" | tr '\n' ' ' | sed 's/ $//')
+    cat <<EOF
+
+rocm-sdk $rocm
+  source:  ROCm $rocm, https://github.com/ROCm
+  files:   $rocm_files
+  license: $rocm_dest
+EOF
+  fi
+  [ -f "$W/owned" ] || : > "$W/owned"
   for p in $(cut -d' ' -f1 "$W/owned" | sort -u); do
     files=$(grep "^$p " "$W/owned" | cut -d' ' -f2 | sort -u | tr '\n' ' ' | sed 's/ $//')
     lic=$(licfiles "$p")
