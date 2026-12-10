@@ -604,8 +604,8 @@ template <int HD> struct WGeo {
     static constexpr int VS = 48;                 /* bytes a dim row of the V^T tile: 16 keys + pad */
 };
 
-/* Q,K are bf16 fragments and P,V are f16 ones; both go through r2d_dt16.h's traits. */
-typedef DT16<0> WQ;
+/* Q,K and P,V both run as f16 through r2d_dt16.h's DT16<1> traits. */
+typedef DT16<1> WQ;
 typedef DT16<1> WP;
 
 /* f32 -> f16 bits, round to nearest even; a finite value past f16's range saturates, NaN stays */
@@ -622,17 +622,16 @@ __device__ __forceinline__ void bf16x8_f16(const w4_t w, unsigned (&h)[8]) {
         h[2 * q + 1] = f16_bits(bf16w_hi(in[q]));
     }
 }
-/* fp8 e4m3 or int8 -> bf16 bits (the K tile), exact: the f32 a byte widens to has nothing below
- * bit 16 */
+/* fp8 e4m3 or int8 -> packed f16x2 dwords (the K tile), exact: every e4m3 and int8 value is exact in f16. */
 template <int KV8>
-__device__ __forceinline__ void kv8x16_bf16(const w4_t w, unsigned (&h)[16]) {
+__device__ __forceinline__ void kv8x16_f16(const w4_t w, uint32_t (&out)[8]) {
     const unsigned in[4] = { w.x, w.y, w.z, w.w };
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         float f[4];
         kv8x4<KV8>(in[q], f);
-#pragma unroll
-        for (int e = 0; e < 4; ++e) h[q * 4 + e] = __float_as_uint(f[e]) >> 16;
+        out[2 * q]     = WP::pk(f[0], f[1]);
+        out[2 * q + 1] = WP::pk(f[2], f[3]);
     }
 }
 
@@ -717,7 +716,10 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
         for (int kc = 0; kc < NKS; ++kc) {
             const uint4 u0 = rval ? *(const uint4*)(qp + kc * 16) : make_uint4(0u, 0u, 0u, 0u);
             const uint4 u1 = rval ? *(const uint4*)(qp + kc * 16 + 8) : make_uint4(0u, 0u, 0u, 0u);
-            const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
+            const uint32_t w8[8] = {
+                WQ::from_bf16w(u0.x), WQ::from_bf16w(u0.y), WQ::from_bf16w(u0.z), WQ::from_bf16w(u0.w),
+                WQ::from_bf16w(u1.x), WQ::from_bf16w(u1.y), WQ::from_bf16w(u1.z), WQ::from_bf16w(u1.w),
+            };
             qf[kc] = WQ::mk(w8);
         }
     }
@@ -790,15 +792,14 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                 const bool keep = tok && kk >= lo && kk < hi;
                 const w4_t w = keep ? pk[j] : zero4;
                 if constexpr (KV8) {
-                    unsigned hb[16];
-                    kv8x16_bf16<KV8>(w, hb);
+                    uint32_t hb[8];
+                    kv8x16_f16<KV8>(w, hb);
                     uint4* dst = (uint4*)(kb + key * KS + ch * 32);
-                    dst[0] = make_uint4(hb[0] | hb[1] << 16, hb[2] | hb[3] << 16,
-                                        hb[4] | hb[5] << 16, hb[6] | hb[7] << 16);
-                    dst[1] = make_uint4(hb[8] | hb[9] << 16, hb[10] | hb[11] << 16,
-                                        hb[12] | hb[13] << 16, hb[14] | hb[15] << 16);
+                    dst[0] = make_uint4(hb[0], hb[1], hb[2], hb[3]);
+                    dst[1] = make_uint4(hb[4], hb[5], hb[6], hb[7]);
                 } else {
-                    *(w4_t*)(kb + key * KS + ch * 16) = w;
+                    *(uint4*)(kb + key * KS + ch * 16) = make_uint4(
+                        WQ::from_bf16w(w.x), WQ::from_bf16w(w.y), WQ::from_bf16w(w.z), WQ::from_bf16w(w.w));
                 }
             }
         }
@@ -866,6 +867,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                 const uint4 u1 = *(const uint4*)(ka + kc * 32 + 16);
                 const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
                 sacc = WQ::wmma(WQ::mk(w8), qf[kc], sacc);
+                sched_barrier();
             }
         }
         /* ---- the slices' partials meet: every slice sums them in slice order */
@@ -986,6 +988,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                 const uint4 u1 = *(const uint4*)(va + mc * 16 * VS + 16);
                 const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
                 oacc[mc] = WP::wmma(WP::mk(w8), pf, oacc[mc]);
+                sched_barrier();
             }
         } else {
 #pragma unroll
@@ -995,6 +998,7 @@ __global__ __launch_bounds__(kWThreads) void attn_wmma_kernel(AttnArgs A) {
                 const uint32_t w8[8] = { u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w };
                 oacc[mc] *= corr;
                 oacc[mc] = WP::wmma(WP::mk(w8), pf, oacc[mc]);
+                sched_barrier();
             }
         }
     }
