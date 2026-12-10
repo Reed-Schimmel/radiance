@@ -1,0 +1,50 @@
+# ming3-tts-bf16.recipe -- Ming-3.0-tts-0.5B served at bf16, the precision its reference runs at
+# (the model is loaded `.to(bfloat16)`).
+#
+#   rad-convert <Ming-3.0-tts-0.5B directory> \
+#       --recipe data/recipes/ming3-tts-bf16.recipe -o ming3-tts-bf16.rad
+#
+# The checkpoint ships bf16 and is kept. The norms' gains are widened to f32 (exact), read once a
+# row. The converter's own tables (core/format/checkpoint.cpp, ming3tts_tables) are f32 and stay so,
+# but for the timestep embeddings (dit.temb, under dit.*), whose values are already bf16. The
+# vocoder's Hann window (voc.window), which irfft and istft_ola read (its squares make the
+# overlap-add's envelope), stays f32 as upstream's f32 ISTFT reads it.
+#
+# A reference's encoders: the AudioVAE encoder like the decoder (bf16, norms f32); CAM++
+# (campplus.onnx, f32) in bf16 but for its batch norms' per-channel scale and shift, its f32
+# front end (the 44.1 -> 16 kHz resampler and the Kaldi fbank's basis and mel matrix) and its
+# last dense layer, whose batch norm cancels its mean after scaling.
+
+lm.*.attn_norm.weight                cast dtype=f32
+lm.*.ffn_norm.weight                 cast dtype=f32
+lm.norm.weight                       cast dtype=f32
+lm.rope                              cast dtype=f32
+dit.*.n1.weight                      cast dtype=f32
+dit.*.n2.weight                      cast dtype=f32
+dit.final.norm.weight                cast dtype=f32
+dit.rope                             cast dtype=f32
+dit.dt                               cast dtype=f32
+dit.*                                cast dtype=bf16
+agg.*.n1.weight                      cast dtype=f32
+agg.*.n2.weight                      cast dtype=f32
+agg.final.norm.weight                cast dtype=f32
+agg.*                                cast dtype=bf16
+head.*                               cast dtype=bf16
+voc.*.attn_norm.weight               cast dtype=f32
+voc.*.ffn_norm.weight                cast dtype=f32
+voc.norm.weight                      cast dtype=f32
+voc.window                           cast dtype=f32
+voc.*                                cast dtype=bf16
+ref.enc.*.attn_norm.weight           cast dtype=f32
+ref.enc.*.ffn_norm.weight            cast dtype=f32
+ref.agg.*.attn_norm.weight           cast dtype=f32
+ref.agg.*.ffn_norm.weight            cast dtype=f32
+ref.enc.norm.weight                  cast dtype=f32
+ref.agg.norm.weight                  cast dtype=f32
+ref.*                                cast dtype=bf16
+cam.*.scale                          cast dtype=f32
+cam.*.shift                          cast dtype=f32
+cam.resample                         cast dtype=f32
+cam.fbank.*                          cast dtype=f32
+cam.dense.weight                     cast dtype=f32
+cam.*                                cast dtype=bf16

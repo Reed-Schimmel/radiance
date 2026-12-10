@@ -221,7 +221,8 @@ struct Vae {
                                  RAD_INT("groups", groups), RAD_F64("eps", eps),
                                  RAD_STR("act", silu ? "silu" : "none"), RAD_STR("dtype", "bf16")),
                       RAD_WEIGHTS(o.w, o.b));
-        rw(b, o.op, { x.buf, gn_stats }, { o.y.buf, gn_stats });
+        /* The statistics are the op's workspace, written before it reads them. */
+        rw(b, o.op, { x.buf }, { o.y.buf, gn_stats });
         ops.push_back(o);
         return o.y;
     }

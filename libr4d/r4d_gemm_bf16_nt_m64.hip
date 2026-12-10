@@ -21,9 +21,11 @@
 #include "r4d_bf16_gemm_rows.h"
 #include "r4d_gdn_wmma.h"
 #include "r4d_chain.h"
+#include "r4d_bias_epi.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 
@@ -47,16 +49,61 @@ __device__ __forceinline__ v8bf fragU(r4d_gu2 p, int u) {
   return x.f;
 }
 
+// The store of one reduced element. M64Store is the plain GEMM's: the language's float-to-bf16
+// conversion on purpose (the header's f2bf rounds half away from zero), or f32 logits as summed.
+struct M64Store {
+  template <typename CT>
+  __device__ __forceinline__ void operator()(CT* C, int m, int n, int LDC, float v) const {
+    if constexpr (std::is_same<CT, float>::value) C[(size_t)m * LDC + n] = v;
+    else C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
+  }
+};
+// gemm_nt_bias's store: C = res + act(sum + bias), libref's three roundings (r4d_bias_epi.h), so
+// at the same sums it stores gemm_bf16_nt_bias_tiled's bits. `act` 0..6 (r4d_bias::act);
+// `R` null for no residual (it may be C itself: the thread that stores an element reads it).
+// Runtime, not template, parameters: the epilogue runs once an output element.
+struct M64Bias {
+  const void* bias;
+  const unsigned short* R;
+  int ldr, act, bf32;
+  __device__ __forceinline__ void operator()(__hip_bfloat16* C, int m, int n, int LDC,
+                                             float v) const {
+    const float bv = bf32 ? r4d_bias::bias_at<true>(bias, (uint32_t)n)
+                          : r4d_bias::bias_at<false>(bias, (uint32_t)n);
+    unsigned short t = f32_to_bf16(v + bv);
+    if (act != 0) {
+      const float x = bf16_to_f32(t);
+      float y = x;
+      switch (act) {
+      case 1: y = r4d_bias::act<1>(x); break;
+      case 2: y = r4d_bias::act<2>(x); break;
+      case 3: y = r4d_bias::act<3>(x); break;
+      case 4: y = r4d_bias::act<4>(x); break;
+      case 5: y = r4d_bias::act<5>(x); break;
+      case 6: y = r4d_bias::act<6>(x); break;
+      default: break;
+      }
+      t = f32_to_bf16(y);
+    }
+    if (R) {
+      const unsigned short r = R[(size_t)m * ldr + n];
+      t = f32_to_bf16(bf16_to_f32(r) + bf16_to_f32(t));
+    }
+    ((unsigned short*)C)[(size_t)m * LDC + n] = t;
+  }
+};
+
 // MT = row tiles per block, held as MT v8f accumulators (8 VGPRs each); grid.y covers the rest.
 // More amortises each weight fragment, fewer puts more blocks on the machine, so MT is tunable.
 // KU is the k-step unroll; see the loop.
 constexpr int KU = 8;
 // CHAIN brackets the body with the chained launch's wait and add (r4d_chain.h); no block returns
 // early. r4d_gemm_bf16_nt_m64_kernel and r4dchain_gemm_bf16_nt_m64 below wrap it.
-template <int MT, bool CHAIN, typename CT = __hip_bfloat16>
+template <int MT, bool CHAIN, typename CT = __hip_bfloat16, typename Epi = M64Store>
 __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
-    CT* __restrict__ C, int M, int K, int N, int WV, int SK, int LDA, int LDC) {
+    CT* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, Epi epi = Epi{}) {
+  // C is not __restrict__: the bias form's residual may be C itself.
   if (CHAIN) r4d_chain_wait_vec();
   extern __shared__ float red[];              // WV*SK*256 floats: one 16x16 tile per (column, split)
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
@@ -125,12 +172,7 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
       const int l = off & 31;
       const int n = (blockIdx.x * WV + col) * 16 + (l & 15);
       const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
-      // The language's float-to-bf16 conversion on purpose; the header's f2bf rounds half away
-      // from zero.
-      if (n < N && m < M) {
-        if constexpr (std::is_same<CT, float>::value) C[(size_t)m * LDC + n] = v;   // f32 logits
-        else C[(size_t)m * LDC + n] = (__hip_bfloat16)v;
-      }
+      if (n < N && m < M) epi(C, m, n, LDC, v);
     }
   }
   if (CHAIN) r4d_chain_done();
@@ -335,4 +377,149 @@ extern "C" int r4d_rad_logits_gemm_wmma(const RadArgs* a, RadStream s) {
     return r4d_logits_gemm_bf16_wmma(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,
                                      (int)n_vocab, 0, 0, (long)(uintptr_t)s) == 0 ? RAD_OK
                                                                                   : RAD_E_DEVICE;
+}
+
+
+// ============================================================== gemm_nt_bias at decode heights
+//
+// gemm_bf16_nt_bias_tiled's op (C = res + act(A @ W^T + bias)) on this file's skinny body: the
+// WMMA sequence, split and reduction of gemm_bf16_nt_m64 at the same wv, sk and mb, with the
+// biased store (M64Bias). The tiled kernel stages 64 x 64 tiles with no split, so at a few rows it
+// puts a handful of blocks on the card (Ming-3.0-tts's flow head, N = 1024, K = 4096, M = 24: 16
+// blocks, 264 GB/s); this one spreads N tiles and K splits over it. Its sums differ from the
+// tiled kernel's only in order, its stores round as the tiled kernel's do.
+template <int MT>
+__global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_bias_m64_kernel(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    __hip_bfloat16* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, M64Bias epi) {
+  r4d_gemm_bf16_nt_m64_body<MT, false, __hip_bfloat16, M64Bias>(A, W, C, M, K, N, WV, SK, LDA,
+                                                                 LDC, epi);
+}
+template <int MT>
+__global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_bias_m64(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    __hip_bfloat16* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, M64Bias epi) {
+  r4d_gemm_bf16_nt_m64_body<MT, true, __hip_bfloat16, M64Bias>(A, W, C, M, K, N, WV, SK, LDA,
+                                                                LDC, epi);
+}
+
+static void gemm_bf16_bias_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
+                                      int MB, long stream, bool chain, long long lda,
+                                      long long ldc, M64Bias epi) {
+  if (M < 1) throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: M out of range");
+  if (lda < K || ldc < N || lda % 4 || ldc > INT32_MAX || (epi.R && epi.ldr < N))
+    throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: row pitch unsupported");
+  if (WV < 1 || SK < 1 || (int64_t)WV * SK > 1024 / WAVE32)
+    throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: invalid threads/block");
+  if (K % ((int64_t)SK * 16))
+    throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: K must be divisible by SK*16");
+  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: MB must be 1..4");
+  const int chunk = r4d_bf16_gemm_chunk_rows_lda(M, N, K, lda, MB * 16, WV * 16);
+  if (!chunk) throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: invalid dimensions");
+  if (chain && chunk < M)
+    throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: chained rows need one launch");
+  const int ntiles = (N + 15) / 16;
+  dim3 block(WV * SK * WAVE32);
+  const size_t smem = (size_t)WV * SK * 256 * sizeof(float);
+  auto Wp = (const unsigned short*)w;
+  hipStream_t st = (hipStream_t)stream;
+  for (int64_t m0 = 0; m0 < M; m0 += chunk) {
+    const int mm = (int)std::min<int64_t>(chunk, M - m0), mtiles = (mm + 15) / 16;
+    dim3 grid((ntiles + WV - 1) / WV, (mtiles + MB - 1) / MB);
+    auto Ap = (const unsigned short*)a + m0 * lda;
+    auto Cp = (__hip_bfloat16*)c + m0 * ldc;
+    M64Bias e = epi;
+    if (e.R) e.R += m0 * e.ldr;
+#define LAUNCH(MT)                                                                                 \
+    hipLaunchKernelGGL((chain ? r4dchain_gemm_bf16_nt_bias_m64<MT>                                 \
+                              : r4d_gemm_bf16_nt_bias_m64_kernel<MT>),                             \
+                       grid, block, smem, st, Ap, Wp, Cp, mm, K, N, WV, SK, (int)lda, (int)ldc, e)
+    switch (MB) {
+    case 1: LAUNCH(1); break;
+    case 2: LAUNCH(2); break;
+    case 3: LAUNCH(3); break;
+    default: LAUNCH(4); break;
+    }
+#undef LAUNCH
+    const hipError_t err = hipGetLastError();
+    if (err != hipSuccess) throw std::runtime_error(hipGetErrorString(err));
+  }
+}
+
+/* This row's own law for the axes left untuned (cfg_for's is the decode GEMMs'): its callers are
+ * wide, cold weights at one or two row tiles, where cfg_for's split and one block a row tile
+ * leave the card short of loads in flight.
+ *
+ *   sk  the largest ladder split with at most kBiasWaves waves (N tiles x sk) whose slices keep at
+ *       least 8 WMMA steps of K; from N and K alone, so a row's sums never depend on M
+ *   mb  every row tile in one block (at most 4): the weight read once. mb moves no sum. */
+enum { kBiasWaves = 1024, kBiasMinSteps = 8 };
+static void bias_m64_law(const RadArgs* a, long long N, long long K, long long M, Cfg* c) {
+    R4dGemmCfg t;
+    r4d_cfg_gemm(a, &t);
+    if (t.sk <= 0) {
+        static const int ladder[] = { 1, 2, 4, 8, 16 };
+        const long long tiles = (N + 15) / 16;
+        int best = 1;
+        for (int s : ladder)
+            if (K % (16LL * s) == 0 && K / (16LL * s) >= kBiasMinSteps && tiles * s <= kBiasWaves &&
+                (long long)c->wv * s * 32 <= 1024)
+                best = s;
+        c->sk = best;
+    }
+    if (t.mb <= 0) c->mb = (int)std::min<long long>(4, std::max<long long>(1, (M + 15) / 16));
+}
+
+/* gemm_nt_bias's operands: a, w, bias, res (optional), y (r4d_rad_gemm_nt_bias's order). */
+enum { GBM_A = 0, GBM_W, GBM_BIAS, GBM_RES, GBM_Y };
+
+extern "C" int r4d_rad_gemm_bf16_nt_bias_m64(const RadArgs* a, RadStream s) {
+    const RadTensor* A = r4d_opt(a, GBM_A);
+    const RadTensor* W = r4d_opt(a, GBM_W);
+    const RadTensor* B = r4d_opt(a, GBM_BIAS);
+    const RadTensor* R = r4d_opt(a, GBM_RES);
+    const RadTensor* Y = r4d_opt(a, GBM_Y);
+    if (!A || !W || !B || !Y) return R4D_NO(RAD_E_INVAL);
+    if (A->dtype != RAD_BF16 || W->dtype != RAD_BF16 || Y->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_DTYPE);
+    if (B->dtype != RAD_BF16 && B->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    if (R && R->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
+    if (!r4d_contig(W) || !r4d_contig(B)) return R4D_NO(RAD_E_STRIDE);
+    const long long K = r4d_geti_or(a, "K", r4d_dim(W, (int)W->rank - 1));
+    const long long N = r4d_geti_or(a, "N", r4d_numel(W) / (K > 0 ? K : 1));
+    if (K <= 0 || N <= 0 || (K % 16) || r4d_numel(W) < N * K || r4d_numel(B) < N)
+        return R4D_NO(RAD_E_SHAPE);
+    long long M = 0, Ma = 0, Mr = 0;
+    const long long ldc = r4d_rows_pitch(Y, N, &M);
+    const long long lda = r4d_rows_pitch(A, K, &Ma);
+    const long long ldr = R ? r4d_rows_pitch(R, N, &Mr) : 0;
+    if (ldc < 0 || lda < 0 || ldr < 0) return R4D_NO(RAD_E_STRIDE);
+    if (M <= 0 || Ma < M || (R && Mr < M)) return R4D_NO(RAD_E_SHAPE);
+    if (!r4d_bf16_gemm_chunk_rows(M, N, K, 16, 16)) return R4D_NO(RAD_E_SHAPE);
+    /* Fragments are 8-byte loads at 16-byte aligned bases. */
+    if (lda % 4 || ldc > INT32_MAX || ldr > INT32_MAX) return R4D_NO(RAD_E_STRIDE);
+    if (!r4d_aligned(r4d_p(A), 16) || !r4d_aligned(r4d_p(W), 16)) return R4D_NO(RAD_E_ALIGN);
+    int act = 0;
+    if (const char* act_s = r4d_gets(a, "act"); act_s && *act_s) {
+        if (!std::strcmp(act_s, "gelu")) act = 1;
+        else if (!std::strcmp(act_s, "gelu_tanh")) act = 2;
+        else if (!std::strcmp(act_s, "lrelu")) act = 3;
+        else if (!std::strcmp(act_s, "mish")) act = 4;
+        else if (!std::strcmp(act_s, "sigmoid")) act = 5;
+        else if (!std::strcmp(act_s, "lrelu001")) act = 6;
+        else if (std::strcmp(act_s, "none")) return R4D_NO(RAD_E_SCHEMA);
+    }
+    Cfg c;
+    int rc = cfg_for(a, K, M, 16, BR_FLAT, &c, (N + 15) / 16);
+    if (rc != RAD_OK) return rc;
+    bias_m64_law(a, N, K, M, &c);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    if (chain && r4d_bf16_gemm_chunk_rows_lda(M, N, K, lda, c.mb * 16, c.wv * 16) < M)
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    const M64Bias epi{ r4d_p(B), R ? (const unsigned short*)r4d_p(R) : nullptr, (int)ldr, act,
+                       B->dtype == RAD_F32 };
+    R4D_TRY("gemm_bf16_nt_bias_m64",
+        gemm_bf16_bias_m64_launch(r4d_addr(A), r4d_addr(W), r4d_addr(Y), (int)M, (int)K, (int)N,
+                                  c.wv, c.sk, c.mb, (long)(uintptr_t)s, chain, lda, ldc, epi));
+    return RAD_OK;
 }

@@ -106,9 +106,10 @@ struct Request {
 };
 
 /* ================================================================== the sampler's schedule */
-/* The n + 1 sigmas a request steps through, the last 0: the decl's fixed schedule, or `steps`
- * (0: the default) shifted as the decl says. `tokens` is the image's latent token count, read by a
- * dynamic shift. f32, matching the reference. */
+/* The n + 1 sigmas a request steps through, the last 0: the decl's fixed schedule, `steps`
+ * (0: the default) of its logit-normal schedule (ln_std > 0), or `steps` shifted as the decl says.
+ * `tokens` is the image's latent token count, read by a dynamic shift and the logit-normal mean.
+ * f32, matching the reference. */
 std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>& fixed,
                             int32_t steps, int64_t tokens);
 
@@ -162,16 +163,22 @@ void image_rope(int32_t pos, int32_t h, int32_t w, int32_t* planes, int64_t n_to
 
 /* A conditioning in the JOINT_STEP layout (RadGeneratorDecl): the prompt's rows after its drop
  * prefix, padding to a multiple of `pad_multiple` (0: none), then each reference picture's latent
- * tokens. `src` is the prompt row behind a text row -- a padding row's is past the prompt's last,
+ * tokens, positioned as `rope_scheme` says (RAD_GEN_ROPE_*). `src` is the prompt row behind a text row -- a padding row's is past the prompt's last,
  * where the COND pass appends the padding tokens -- or -(1 + i) for reference latent row i. One
  * text segment (causal) and a segment per picture (bidirectional). */
 int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, bool text_l,
                        const std::vector<std::pair<int32_t, int32_t>>& ref_hw, Layout* out,
                        std::string* why, bool grounded = false, int32_t target_h = 0,
                        int32_t target_w = 0,
-                       const Request::Outfill& outfill = {});
+                       const Request::Outfill& outfill = {},
+                       int32_t rope_scheme = RAD_GEN_ROPE_GRID);
 /* The f32 positions (0, s h, s w, l) of an h x w grid: [4, h * w] component-major. */
 void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, int64_t n_total);
+/* Qwen-VL's positions of an h x w grid whose block starts at `base` (RAD_GEN_ROPE_QWEN):
+ * (base, base + r, base + c, 0), [4, h * w] component-major. */
+void qwen_grid_rope_f(float base, int32_t h, int32_t w, float* planes, int64_t n_total);
+/* The standard normal's quantile, f64 (torch.special.ndtri); the logit-normal schedule's. */
+double ndtri(double p);
 
 /* A prompt's pictures for the vision tower of a conditioning pass (RadBatch::enc_*, mm_rows), the
  * image and the video drivers': every item's patches in prompt order at `patch_dim` bf16 each, their

@@ -139,6 +139,7 @@ static const RadConstraint cCausalConv[] = { C_IN("dtype", "bf16"), C_GE("width"
                                              C_LE("width", 8) };
 static const RadConstraint cF32Row[]    = { C_IN("dtype", "f32") };
 static const RadConstraint cGemmBiasF32[] = { C_GE("M", 1), C_IN("dtype", "f32") };
+static const RadConstraint cGemmBiasBf16[] = { C_GE("M", 1), C_IN("dtype", "bf16") };
 static const RadConstraint cRmsMod[] = { C_IN("dtype", "bf16"), C_DIV("n", 8), C_LE("n", 8192) };
 static const RadConstraint cRmsModQ[] = { C_IN("dtype", "bf16"), C_DIV("n", 128), C_LE("n", 8192),
                                           C_EQ("group", 128) };
@@ -237,6 +238,9 @@ static const RadConstraint cCastBf16[] = {
 static const RadConstraint cCastF32[] = {
     C_IN("from", "f32"), C_IN("to", "f32"),
 };
+static const RadConstraint cCastI32[] = {
+    C_IN("from", "i32"), C_IN("to", "i32"),
+};
 static const RadConstraint cConv3dPointwise[] = { C_IN("dtype", "bf16"), C_EQ("stride", 1), C_EQ("stride_t", 1), C_IN("pad", "same"), C_IN("tpad", "zero"), C_EQ("tpre", 0), C_GE("cout", 1), C_LE("cout", 16384), C_EQ("k", 1), C_EQ("kt", 1),
     C_GE("cin", 1), C_LE("cin", 16384), C_EQ("causal", 0), C_EQ("reflect", 0) };
 static const RadConstraint cConv3dRgb[] = { C_IN("dtype", "bf16"), C_EQ("stride", 1), C_EQ("stride_t", 1), C_IN("pad", "same"), C_IN("tpad", "zero"), C_EQ("tpre", 0), C_GE("cout", 1), C_LE("cout", 16384), C_EQ("k", 3), C_EQ("kt", 3),
@@ -317,7 +321,7 @@ static const RadConstraint cQkvNormRopeKvI8[] = {
 };
 static const RadConstraint cResizeBil[] = { C_IN("dtype", "bf16 f32"), C_DIV("n", 8) };
 static const RadConstraint cRopeRow[]   = { C_GE("head_dim", 1),
-                                            C_IN("mode", "neox mrope gptj imrope axial") };
+                                            C_IN("mode", "neox mrope gptj imrope axial imrope_gptj") };
 static const RadConstraint cRopeTable[] = {
     C_GE("M", 1), C_GE("rot", 2), C_DIV("rot", 2), C_IN("dtype", "f32 bf16"),
 };
@@ -345,6 +349,17 @@ static const RadConstraint cSwigluClampedQuant[] = {
 };
 static const RadConstraint cTconvDw[] = { C_IN("dtype", "bf16"), C_EQ("k", 5), C_DIV("n", 8) };
 static const RadConstraint cU8Row4[]    = { C_IN("dtype", "u8"), C_DIV("n", 4) };
+/* The image filters' ops (gen_filter.hip). */
+static const RadConstraint cFiltElem[]  = { C_IN("dtype", "bf16 f32"), C_GE("n", 1) };
+static const RadConstraint cUnshuffle[] = { C_IN("dtype", "bf16 f32"), C_GE("C", 1), C_GE("r", 1) };
+static const RadConstraint cConv2dDw[]  = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("width", 1),
+                                            C_GE("k", 1), C_IN("act", "none gelu") };
+static const RadConstraint cAttnSwin[]  = { C_IN("dtype", "bf16"), C_GE("head_dim", 1),
+                                            C_LE("head_dim", 64), C_GE("n_head", 1) };
+static const RadConstraint cXca[]       = { C_IN("dtype", "bf16"), C_GE("head_dim", 1),
+                                            C_LE("head_dim", 64), C_GE("n_head", 1) };
+static const RadConstraint cGateMix[]   = { C_IN("dtype", "bf16"), C_GE("n", 1) };
+static const RadConstraint cPoolWide[]  = { C_IN("dtype", "bf16"), C_GE("n", 1), C_GE("k", 1024) };
 
 static const RadConstraint cNormJoin[] = {
     C_GE("n", 1), C_LE("n", 6144), C_IN("dtype", "bf16"),
@@ -478,6 +493,12 @@ ROW_DEV_NOTUNE("sample_mask_f32", "sample_mask", "sample",
     D_7,
     "f32 logits, RadSampleParams, i32 bitmask",
     GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_mask, nullptr, nullptr, nullptr, gen_shape_sample_mask, nullptr),
+
+ROW_DEV_NOTUNE("sample_logit_bias_f32", "sample_logit_bias", "sample",
+    "per-row single-token additive logit bias",
+    D_7,
+    "f32 logits, i32 cols, f32 boosts",
+    GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_logit_bias, nullptr, nullptr, nullptr, gen_shape_sample_logit_bias, nullptr),
 
 ROW_DEV_NOTUNE("sample_topk_f32", "sample_topk", "sample",
     "exact radix top-k over a logits row with bitonic sort descending, optional vocab-parallel pairs",
@@ -761,6 +782,12 @@ ROW_DEV_NOTUNE("attn_local_rel_bf16", "attn_local_rel", "attn",
     "any head_dim and heads, left <= 63, right 0; a workgroup a (row, head), each logit a workgroup sum",
     "bf16 q / k / v / relk / out, bf16 or f32 per-dim scale, f32 softmax",
     GEN_PRIO_ONLY, cAttnLocalRel, gen_rad_attn_local_rel),
+/* Before pool_rows_bf16: where both match (k >= 1024) the row declared first is chosen. */
+ROW_DEV_NOTUNE("pool_rows_wide_bf16", "pool_rows", "elem",
+    "mean over few long windows (DAT's global pool)",
+    "k >= 1024: 32 columns a block, 32 lanes of rows a column, an LDS tree over the lanes",
+    "bf16 in and out, f32 sum (tree order: within rounding of libref's), two roundings",
+    GEN_PRIO_ONLY, cPoolWide, gen_rad_pool_rows_wide),
 ROW_DEV_NOTUNE("pool_rows_bf16", "pool_rows", "elem",
     "mean of every k consecutive rows, then a multiplier: a vision pooler over windows its processor laid out consecutively",
     "any n and k; a workgroup an output row, a thread a column",
@@ -991,6 +1018,11 @@ ROW_DEV_NOTUNE("gemm_f32_nt_bias", "gemm_nt_bias", "gemm",
     "any M, N and K; A and C at their own row pitches; `res` may be the output itself",
     "f32 A / W, f32 or bf16 bias, f32 accumulate, C f32 or bf16 with res in C's dtype (each epilogue step rounded to C's dtype)",
     GEN_PRIO_ONLY, cGemmBiasF32, gen_rad_gemm_f32_nt_bias, nullptr, nullptr, nullptr, gen_shape_gemm_nt_bias),
+ROW_DEV_NOTUNE("gemm_bf16_nt_bias", "gemm_nt_bias", "gemm",
+    "biased bf16 GEMM C = res + act(A @ W^T + bias) for the K the chip libraries refuse: a 64x64 tile of 4x4 outputs a thread over LDS-staged 16-deep K slabs of f32",
+    "any M, N and K; A, C and res at their own row pitches; `res` may be the output itself",
+    "bf16 A / W / C / res, bf16 or f32 bias, f32 accumulate over ascending k (libref's sum), three RNE roundings in the store",
+    GEN_PRIO_ONLY, cGemmBiasBf16, gen_rad_gemm_bf16_nt_bias, nullptr, nullptr, nullptr, gen_shape_gemm_nt_bias),
 ROW_DEV_NOTUNE("gemm_f32_nt", "gemm_nt", "gemm",
     "unbiased f32 GEMM on the shared FMA tile",
     "pitched A and Y, contiguous W",
@@ -1357,6 +1389,45 @@ ROW_DEV_NOTUNE("frame_mix_store_bf16", "frame_mix_store", "audio",
   nullptr, 0, NOTUNE,
   nullptr, nullptr, gen_rad_end_status },
 
+{ "stop_status", "stop_status", "audio",
+  "a frame's status from a two-way stop head, the stop frame kept", "a thread a lane",
+  "bf16 or f32 logits, i32 lanes, frames, positions and state",
+  RAD_DOMAIN_DEVICE, GEN_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, gen_rad_stop_status },
+
+ROW_DEV_NOTUNE("spec_polar", "spec_polar", "audio",
+    "a spectrum from [log-magnitude | phase] rows: a thread a bin",
+    "row pitches honoured, up to 65535 rows",
+    "bf16 or f32 x, f32 y",
+    GEN_PRIO_ONLY, cAudioAny, gen_rad_spec_polar),
+{ "irfft", "irfft", "audio",
+  "an inverse real DFT a row, windowed: a workgroup a row, a mixed-radix Stockham inverse FFT in LDS",
+  "n_fft even, at most 4000, factoring over 2, 3, 5 and 7; the rows' pitches honoured, w contiguous",
+  "f32, twiddles reduced exactly in integers: within f32 FFT error of libref's f64 sum (rel_l2 ~1e-7), not its bits",
+  RAD_DOMAIN_DEVICE, GEN_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, gen_rad_irfft },
+{ "istft_ola", "istft_ola", "audio",
+  "an inverse STFT's overlap-add over the window envelope: a thread an output sample",
+  "contiguous w and y, the frames' row pitch honoured", "f32",
+  RAD_DOMAIN_DEVICE, GEN_PRIO_ONLY,
+  nullptr, 0, NOTUNE,
+  nullptr, nullptr, gen_rad_istft_ola },
+ROW_DEV_NOTUNE("kaldi_fbank", "kaldi_fbank", "audio",
+    "Kaldi log-mel frames through a folded basis: a workgroup a frame, its power in LDS; the "
+    "column means off in a second pass",
+    "contiguous operands; frames and bins up to 1024, up to 65535 frames", "f32",
+    GEN_PRIO_ONLY, cAudioAny, gen_rad_kaldi_fbank),
+ROW_DEV_NOTUNE("gauss_sample", "gauss_sample", "audio",
+    "a diagonal Gaussian's sample from the seed's philox stream: a thread an element",
+    "row pitches honoured", "bf16 or f32 x and y, i32 or u32 seed",
+    GEN_PRIO_ONLY, cAudioAny, gen_rad_gauss_sample),
+ROW_DEV_NOTUNE("stats_pool", "stats_pool", "audio",
+    "statistics pooling, f64 sums: a thread a (segment, column)",
+    "row pitches honoured, up to 65535 segments", "bf16 or f32 x and y, i32 cu",
+    GEN_PRIO_ONLY, cAudioAny, gen_rad_stats_pool),
+
 { "ras_pick", "ras_pick", "audio",
   "a repetition-aware choice between two draws a lane", "a thread a lane", "i32",
   RAD_DOMAIN_DEVICE, GEN_PRIO_ONLY,
@@ -1592,6 +1663,12 @@ ROW_DEV_NOTUNE("cast_f32_f32", "cast", "elem",
     "f32 in, f32 out, byte-for-byte",
     GEN_PRIO_ONLY, cCastF32, gen_rad_cast, nullptr, nullptr, nullptr, gen_shape_cast),
 
+ROW_DEV_NOTUNE("cast_i32_i32", "cast", "elem",
+    "y = x, i32 to i32 -- a strided row copy through 2D copy",
+    D_2,
+    "i32 in, i32 out, byte-for-byte",
+    GEN_PRIO_ONLY, cCastI32, gen_rad_cast, nullptr, nullptr, nullptr, gen_shape_cast),
+
 ROW_DEV_NOTUNE("seg_mean_bf16_sum", "seg_mean_bf16_sum", "elem",
     "native BF16 sum/division mean pooling over whole nonempty segments",
     "M and segment count fit int32; pitched BF16 rows and int32 cumulative lengths",
@@ -1646,6 +1723,12 @@ ROW_DEV_NOTUNE("grid_embed_hw_bf16", "grid_embed_hw", "elem",
     D_1,
     GEN_PRIO_ONLY, cGridEmbed, gen_rad_grid_embed_hw, nullptr, nullptr, nullptr, gen_shape_grid_embed_cpe),
 
+ROW_DEV_NOTUNE("grid_embed_sf_bf16", "grid_embed_sf", "elem",
+    "a learned position grid resampled half-pixel bilinear at scale_factor (size + offset) / side (Hy4-Flash)",
+    D_3,
+    D_1,
+    GEN_PRIO_ONLY, cGridEmbed, gen_rad_grid_embed_sf, nullptr, nullptr, nullptr, gen_shape_grid_embed),
+
 ROW_DEV_NOTUNE("posemb_resample", "posemb_resample", "elem",
     "a learned position table resampled bilinearly to a T_h x T_w grid, written as a table",
     "any S, T and n; table [S_h * S_w, n] and y contiguous",
@@ -1661,7 +1744,7 @@ ROW_DEV_NOTUNE("add_bf16", "add", "elem",
 ROW_DEV_NOTUNE("add_f32", "add", "elem",
     "elementwise f32 sum, the same broadcast rule and `div`, flat over the extent so a narrow row over a million rows keeps every lane busy",
     "any M and n; `y` may be `a` (an in-place residual)",
-    "f32 in and out",
+    "f32 `a` and `y`; `b` f32 or bf16 (a bf16 projection into an f32 stream), widened exactly",
     GEN_PRIO_ONLY, cF32Row, gen_rad_add, nullptr, nullptr, nullptr, gen_shape_binary),
 
 ROW_DEV_NOTUNE("add_i32", "add", "elem",
@@ -1673,7 +1756,7 @@ ROW_DEV_NOTUNE("add_i32", "add", "elem",
 ROW_DEV_NOTUNE("mul_bf16", "mul", "elem",
     "elementwise product, with the one row-broadcast form",
     "any n; the same broadcast rule as add",
-    "bf16 in and out, fp32 arithmetic",
+    "bf16 a / y, bf16 or f32 b, fp32 arithmetic",
     GEN_PRIO_ONLY, cAttnUmt5, gen_rad_mul, nullptr, nullptr, nullptr, gen_shape_binary),
 
 ROW_DEV_NOTUNE("mul_weight_bf16", "mul_weight", "elem",
@@ -1700,6 +1783,12 @@ ROW_DEV_NOTUNE("fill_f32", "fill", "elem",
     "f32 out, the value exactly",
     GEN_PRIO_ONLY, cF32Row, gen_rad_fill, nullptr, nullptr, nullptr, gen_shape_fill),
 
+ROW_DEV_NOTUNE("fill_i32", "fill", "elem",
+    "constant fill, a row a workgroup",
+    "any M, n; a row pitch is honoured",
+    "i32 out; the value rounds to nearest even and saturates as libref's integer store",
+    GEN_PRIO_ONLY, cI32Row, gen_rad_fill, nullptr, nullptr, nullptr, gen_shape_fill),
+
 ROW_DEV_NOTUNE("softmax2_f32", "softmax", "elem",
     "Max-subtracted softmax over two scores",
     "One thread per pitched row",
@@ -1709,7 +1798,7 @@ ROW_DEV_NOTUNE("softmax2_f32", "softmax", "elem",
 ROW_DEV_NOTUNE("sigmoid_bf16", "sigmoid", "elem",
     "logistic sigmoid, grid-strided over the whole extent",
     "any extent; contiguous in and out",
-    "bf16 in and out, fp32 arithmetic",
+    "bf16 in, bf16 or f32 out, fp32 arithmetic",
     GEN_PRIO_ONLY, cAttnUmt5, gen_rad_sigmoid, nullptr, nullptr, nullptr, gen_shape_unary),
 
 ROW_DEV_NOTUNE("logit_softcap_bf16", "logit_softcap", "elem",
@@ -1999,6 +2088,48 @@ ROW_DEV_NOTUNE("cond_aug_f32", "cond_aug", "elem",
     "any M and n, row pitches honoured",
     "f32 rows, u32 seed words",
     GEN_PRIO_ONLY, cF32Row, gen_rad_cond_aug),
+
+/* ---- the image filters' (upscalers') ops, gen_filter.hip */
+ROW_DEV_NOTUNE("add_scaled", "add_scaled", "elem",
+    "a + alpha b, one rounding (ESRGAN's residuals)",
+    "any M and n, row pitches honoured",
+    "bf16 a, b and y, or f32 all three",
+    GEN_PRIO_ONLY, cFiltElem, gen_rad_add_scaled),
+ROW_DEV_NOTUNE("pixel_unshuffle", "pixel_unshuffle", "elem",
+    "space to depth in torch's channel order",
+    "any C and r dividing the image, x's row pitch honoured",
+    "bf16 or f32 x and y",
+    GEN_PRIO_ONLY, cUnshuffle, gen_rad_pixel_unshuffle),
+ROW_DEV_NOTUNE("pixel_shuffle", "pixel_shuffle", "elem",
+    "depth to space in torch's order, + a residual",
+    "any C and r, x's and res's row pitches honoured",
+    "bf16 or f32 x, res and y",
+    GEN_PRIO_ONLY, cUnshuffle, gen_rad_pixel_shuffle),
+ROW_DEV_NOTUNE("conv2d_dw_bf16", "conv2d_dw", "conv",
+    "depthwise k x k over row-held pixels, gelu, gate (DAT)",
+    "any n, width and odd k; x's, g's and y's row pitches honoured",
+    "bf16 x, g and y; bf16 or f32 w and b",
+    GEN_PRIO_ONLY, cConv2dDw, gen_rad_conv2d_dw),
+ROW_DEV_NOTUNE("attn_swin_bf16", "attn_swin", "attn",
+    "shifted-window attention, position-bias table (DAT): a workgroup a (window, head), a thread a query",
+    "head_dim <= 64, the window's K and V within 64 KiB of LDS; row pitches honoured",
+    "bf16 q, k, v and out; bf16 or f32 bias",
+    GEN_PRIO_ONLY, cAttnSwin, gen_rad_attn_swin),
+ROW_DEV_NOTUNE("attn_xca_map_bf16", "attn_xca_map", "attn",
+    "channel attention's map, a workgroup a channel row, 32-lane sums met in LDS",
+    "head_dim <= 64; q's and k's row pitches honoured",
+    "bf16 q and k; bf16 or f32 temp; f32 A",
+    GEN_PRIO_ONLY, cXca, gen_rad_attn_xca_map),
+ROW_DEV_NOTUNE("attn_xca_apply_bf16", "attn_xca_apply", "attn",
+    "channel attention's map applied",
+    "n_head head_dim^2 <= 16384; row pitches honoured",
+    "f32 A; bf16 v and out",
+    GEN_PRIO_ONLY, cXca, gen_rad_attn_xca_apply),
+ROW_DEV_NOTUNE("gate_mix_bf16", "gate_mix", "elem",
+    "a gc[col] + b gr[row], one rounding (DAT)",
+    "any M and n, row pitches honoured",
+    "bf16 throughout",
+    GEN_PRIO_ONLY, cGateMix, gen_rad_gate_mix),
 
 ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "quant",
     "asymmetrically clipped SwiGLU and the fp8 activation quantiser in one pass",

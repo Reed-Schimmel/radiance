@@ -55,6 +55,7 @@ struct ErnieDsa {
         rad_buf idx_q_raw = 0, idx_qq = 0, idx_qs = 0;
         rad_buf idx_k_raw = 0, idx_k = 0, idx_kq = 0, idx_ks = 0;
         rad_buf idx_gate = 0, scores = 0, slots = 0, length = 0;
+        rad_buf cu_step = 0, cu_part = 0;
         rad_buf lat_out = 0, v_out = 0, o_mix = 0, part = 0, gate = 0;
         rad_buf q_b_1 = 0, q_abs_1 = 0;
         rad_buf lat_out_1 = 0, v_out_1 = 0, o_mix_1 = 0;
@@ -110,19 +111,21 @@ struct ErnieDsa {
     rad_op op_kva_norm = 0, op_k_rope = 0, op_kv_store = 0;
     rad_op op_idx_q_rope = 0, op_idx_qq = 0;
     rad_op op_idx_knorm = 0, op_idx_k_rope = 0, op_idx_kq = 0, op_idx_store = 0;
-    rad_op op_idx_gate = 0, op_score = 0, op_select = 0;
+    rad_op op_idx_gate = 0, op_score = 0, op_select = 0, op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
     rad_op op_absorb = 0, op_attn = 0, op_expand = 0, op_vha = 0, op_act_mul = 0, op_gate_hq = 0;
     rad_op op_vha_partial = 0, op_vha_finish = 0, op_part_ar = 0, op_fill = 0;
     rad_op op_q_rope_1 = 0;
     rad_op op_absorb_1 = 0, op_attn_1 = 0, op_expand_1 = 0, op_act_mul_1 = 0, op_gate_hq_1 = 0;
     rad_op op_vha_partial_1 = 0, op_vha_finish_1 = 0, op_part_ar_1 = 0, op_fill_1 = 0;
 
-    static void score_bounds(const Geom& g, int64_t* cols, int64_t* rows) {
+    static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
-        const int64_t per_row = c * (int64_t)sizeof(float);
-        const int64_t max_r = std::max<int64_t>(1, kScoreMaxBytes / std::max<int64_t>(1, per_row));
-        *cols = c;
-        *rows = std::min<int64_t>(g.max_tok, max_r);
+        return std::max<int64_t>(1, kScoreMaxBytes / std::max<int64_t>(1, c * (int64_t)sizeof(float)));
+    }
+
+    static void score_bounds(const Geom& g, int64_t* cols, int64_t* rows) {
+        *cols = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
+        *rows = std::min<int64_t>(g.max_tok, plane_rows(g));
     }
 
     static rad_op decl_plain_rope(RadBuilder* b, int64_t max_tok, int64_t head_dim,
@@ -138,7 +141,7 @@ struct ErnieDsa {
         return rad_decl_op(b, "rope", ps, rotary_offset ? 9 : 8, RAD_NOWEIGHTS);
     }
 
-    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w) {
+    static int declare_wire(RadBuilder* b, Names& nm, const Geom& g, Wire* w, int64_t real_tok = 0) {
         if (!b || !w || g.n_embd != kEmbd || g.max_tok < 1 || g.max_ctx < 1 || g.max_seqs < 1)
             return RAD_E_INVAL;
         const int64_t T = g.max_tok;
@@ -175,6 +178,12 @@ struct ErnieDsa {
         w->scores = decl_b(b, nm.f("dsa.scores"), RAD_F32, { sc_rows, sc_cols });
         w->slots = decl_b(b, nm.f("dsa.slots"), RAD_I32, { T, kMaxSel });
         w->length = decl_b(b, nm.f("dsa.length"), RAD_I32, { T });
+        const int64_t chunk_tok = real_tok > 0 ? real_tok : T;
+        const bool multi_chunk = chunk_tok > plane_rows(g) && g.max_seqs > 1;
+        if (multi_chunk) {
+            w->cu_step = decl_b(b, nm.f("dsa.cu_step"), RAD_I32, { 1 });
+            w->cu_part = decl_b(b, nm.f("dsa.cu_part"), RAD_I32, { g.max_seqs + 1 });
+        }
 
         const int64_t w_vdim = sp.out ? (kHeads * kVHead) / sp.aw : (kHeads * kVHead);
 
@@ -204,6 +213,7 @@ struct ErnieDsa {
             !w->idx_q_raw || !w->idx_qq || !w->idx_qs ||
             !w->idx_k_raw || !w->idx_k || !w->idx_kq || !w->idx_ks || !w->idx_gate ||
             !w->scores || !w->slots || !w->length ||
+            (multi_chunk && (!w->cu_step || !w->cu_part)) ||
             !w->lat_out || !w->v_out || !w->o_mix || !w->gate || !w->gated.x ||
             ((sp.heads || alias_w) && !w->part))
             return RAD_E_INVAL;
@@ -211,7 +221,8 @@ struct ErnieDsa {
     }
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
-                const char* ckpt_attn, Caches* out_caches, bool calib_gated_out = false) {
+                const char* ckpt_attn, Caches* out_caches, bool calib_gated_out = false,
+                int64_t real_tok = 0) {
         g = geom;
         w = wire;
         layer = l;
@@ -466,6 +477,32 @@ struct ErnieDsa {
                                            RAD_STR("w_dtype", "bf16")),
                                 RAD_WEIGHTS(w_idx_gate)),
                          { w.in.x }, { w.idx_gate });
+        const int64_t p_rows = plane_rows(g);
+        const int64_t chunk_tok = real_tok > 0 ? real_tok : T;
+        const bool multi_chunk = chunk_tok > p_rows && g.max_seqs > 1;
+        if (multi_chunk) {
+            if (!w.cu_step || !w.cu_part) return RAD_E_INVAL;
+            op_cu_fill = rw(b,
+                            RAD_OP(b, "fill",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("n", 1),
+                                              RAD_STR("dtype", "i32"),
+                                              RAD_F64("value", -(double)p_rows)),
+                                   RAD_NOWEIGHTS),
+                            {}, { w.cu_step });
+            op_cu_add0 = rw(b,
+                            RAD_OP(b, "add",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs + 1), RAD_INT("n", 1),
+                                              RAD_STR("dtype", "i32")),
+                                   RAD_NOWEIGHTS),
+                            { w.cu_step }, { w.cu_part });
+            op_cu_add = rw(b,
+                           RAD_OP(b, "add",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_seqs + 1), RAD_INT("n", 1),
+                                             RAD_STR("dtype", "i32")),
+                                  RAD_NOWEIGHTS),
+                           { w.cu_part, w.cu_step }, { w.cu_part });
+            if (!op_cu_fill || !op_cu_add0 || !op_cu_add) return RAD_E_INVAL;
+        }
         op_score = rw(b,
                       RAD_OP(b, "dsa_token_score",
                              RAD_PARAMS(RAD_RANGE("M", 1, score_rows), RAD_INT("n", kIdxDim),
@@ -481,6 +518,10 @@ struct ErnieDsa {
                                          RAD_INT("seqs", g.max_seqs)),
                               RAD_NOWEIGHTS),
                        { w.scores }, { w.slots, w.length });
+        if (multi_chunk) {
+            if (op_score) RAD_ARCH_TRY(rad_op_reads(b, op_score, RAD_BUFS(w.cu_part)));
+            if (op_select) RAD_ARCH_TRY(rad_op_reads(b, op_select, RAD_BUFS(w.cu_part)));
+        }
         if (!op_idx_q_rope || !op_idx_qq || !op_idx_knorm || !op_idx_k_rope ||
             !op_idx_kq || !op_idx_gate || !op_score || !op_select)
             return RAD_E_INVAL;
@@ -521,8 +562,11 @@ struct ErnieDsa {
                               RAD_WEIGHTS(w_kv_b)),
                        { w.q_b }, { w.q_abs });
         /* Keep score inputs live across the chunked score/select loop (T > score_rows). */
-        if (op_absorb)
+        if (op_absorb) {
             RAD_ARCH_TRY(rad_op_reads(b, op_absorb, RAD_BUFS(w.idx_qq, w.idx_qs, w.idx_gate)));
+            if (multi_chunk)
+                RAD_ARCH_TRY(rad_op_reads(b, op_absorb, RAD_BUFS(w.cu_step, w.cu_part)));
+        }
         op_attn = rw(b,
                      RAD_OP(b, "mla_attn_sparse",
                             RAD_PARAMS(RAD_RANGE("M", lo_w, T), RAD_INT("heads", local_heads),
@@ -744,8 +788,8 @@ struct ErnieDsa {
             rad_step_fail(ctx, "ernie_dsa: missing latent/index KV batch or sequence bounds");
             return;
         }
-        if (T > score_rows && S != 1) {
-            rad_step_fail(ctx, "ernie_dsa: multi-sequence step exceeds score plane rows");
+        if (T > score_rows && S > 1 && (!op_cu_fill || !op_cu_add0 || !op_cu_add || S > g.max_seqs)) {
+            rad_step_fail(ctx, "ernie_dsa: multi-sequence chunking exceeds declared max_seqs");
             return;
         }
         const bool use_alias = T == 1 && head_alias;
@@ -818,23 +862,35 @@ struct ErnieDsa {
                         brows(w.slots, T),
                         brows(w.length, T));
         } else {
+            if (S > 1) RAD_ISSUE_N(ctx, op_cu_fill, 1, brows(w.cu_step, 1));
             for (int64_t r0 = 0; r0 < T; r0 += score_rows) {
                 const int64_t rn = std::min(score_rows, T - r0);
+                if (S > 1 && r0 > 0) {
+                    const bool first_shift = (r0 == score_rows);
+                    const RadOperand cu_src = first_shift
+                        ? praw(batch->cu_seqlens, RAD_I32, S + 1)
+                        : brows(w.cu_part, S + 1);
+                    RAD_ISSUE_N(ctx, first_shift ? op_cu_add0 : op_cu_add, S + 1, cu_src,
+                                brows(w.cu_step, 1), brows(w.cu_part, S + 1));
+                }
+                const RadOperand cu_opd = (S > 1 && r0 > 0)
+                    ? brows(w.cu_part, S + 1)
+                    : praw(batch->cu_seqlens, RAD_I32, S + 1);
                 RAD_ISSUE_N(ctx, op_score, rn,
                             brow_slice(w.idx_qq, r0 * kHeads, rn * kHeads, kIdxDim),
                             brow_slice(w.idx_qs, r0 * kHeads, rn * kHeads, 1),
                             brow_slice(w.idx_gate, r0, rn, kHeads),
                             kv_cache(caches.index, layer),
-                            praw2(ib->block_table, RAD_I32, 1, ib->block_table_pitch),
+                            praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                             praw(batch->positions + r0, RAD_I32, rn),
-                            praw(batch->cu_seqlens, RAD_I32, 2),
+                            cu_opd,
                             bcol_at(w.scores, 0, score_cols, 0, live_cols, rn),
                             RAD_NONE);
                 RAD_ISSUE_N(ctx, op_select, rn,
                             bcol_at(w.scores, 0, score_cols, 0, live_cols, rn),
-                            praw2(lb->block_table, RAD_I32, 1, lb->block_table_pitch),
+                            praw2(lb->block_table, RAD_I32, S, lb->block_table_pitch),
                             praw(batch->positions + r0, RAD_I32, rn),
-                            praw(batch->cu_seqlens, RAD_I32, 2),
+                            cu_opd,
                             brow_slice(w.slots, r0, rn, kMaxSel),
                             brow_slice(w.length, r0, rn, 1));
             }

@@ -192,7 +192,7 @@ int Engine::step_state_init() {
             draft_depth_load_defaults(&depth_cfg_);
             depth_cfg_.load      = true;
             depth_load_on_       = true;
-            depth_cfg_.load_from = std::max(2, cfg_.draft_depth_load_from);
+            depth_cfg_.load_from = std::max(1, cfg_.draft_depth_load_from);
             depth_cfg_.load_min  = std::min(std::max(cfg_.draft_depth_load_min, 1), depth_cfg_.max);
             depth_cfg_.late      = cfg_.draft_depth_load_late;
             depth_cfg_.late_lag  = 1;

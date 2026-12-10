@@ -7,6 +7,7 @@
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
+#include "gen/restoration_driver.h"
 #include "gen/shape_driver.h"
 #include "gen/filter_driver.h"
 #include "kld.h"
@@ -863,7 +864,7 @@ int Engine::repin_host_spare(std::string* why) {
     const int rc = cfg_.checkpoint_dir.empty()
                        ? ck_store_.open(ck_slot_, ck_cap_)
                        : ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), ck_slot_, ck_slots_,
-                                             CheckpointStore::kDefaultStagingSlots,
+                                             (int)cfg_.checkpoint_staging_slots,
                                              /*allow_buffered=*/true, force_buffered);
     if (rc != RAD_OK) {
         *why = cfg_.checkpoint_dir.empty()
@@ -1156,9 +1157,17 @@ Engine::~Engine() {
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
     if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
+    for (int k = 0; k < 2; ++k)
+        if (tgate_pid_host_[k]) rad_dev_free(tgate_pid_host_[k], RAD_MEM_HOST_PINNED);
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
-    for (auto& r : ranks_) if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
+    for (auto& r : ranks_) {
+        if (r->score_host) rad_dev_free(r->score_host, RAD_MEM_HOST_PINNED);
+        for (int k = 0; k < 2; ++k) {
+            if (r->te_cols_stage[k])   rad_dev_free(r->te_cols_stage[k], RAD_MEM_HOST_PINNED);
+            if (r->te_boosts_stage[k]) rad_dev_free(r->te_boosts_stage[k], RAD_MEM_HOST_PINNED);
+        }
+    }
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer
      * residency histogram shows whether the global ranking starved a layer, which a hit rate
      * cannot. */
@@ -1295,7 +1304,30 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
         d.shape[0] = std::min<int64_t>(d.shape[0], std::max<int64_t>(cfg_.max_tok, cfg_.max_seqs));
     d.kind     = RAD_BUF_PERSIST;
     tok = rad_decl_buffer(b, "sampler.tokens", &d);
-    return tok ? RAD_OK : RAD_E_STATE;
+    if (!tok) return RAD_E_STATE;
+
+    if (!cvec_.has_think_exit() && cfg_.control_vector_slots <= 0) return RAD_OK;
+
+    /* CAST think_exit single-token logit bias (op `sample_logit_bias`): declared beside the
+     * sampler when think-exit steering or slotted control vectors are active. */
+    rad_op  scratch_te_op = 0;
+    rad_buf scratch_te_cols = 0, scratch_te_boosts = 0;
+    rad_op&  te_op     = sizing ? scratch_te_op     : r.op_think_exit_bias;
+    rad_buf& te_cols   = sizing ? scratch_te_cols   : r.buf_te_cols;
+    rad_buf& te_boosts = sizing ? scratch_te_boosts : r.buf_te_boosts;
+    const int64_t te_rows = d.shape[0];
+    RadParam tep[2] = {
+        RadParam{ "M", RAD_P_RANGE, 1, te_rows, nullptr },
+        RadParam{ "n_vocab", RAD_P_INT, (long long)sc.n_vocab_local, 0, nullptr },
+    };
+    te_op = rad_decl_op(b, "sample_logit_bias", tep, 2, nullptr, 0);
+    RadBufDecl tdb{};
+    tdb.dtype = RAD_I32; tdb.rank = 1; tdb.shape[0] = te_rows; tdb.kind = RAD_BUF_PERSIST;
+    te_cols = rad_decl_buffer(b, "cast.think_exit_cols", &tdb);
+    tdb.dtype = RAD_F32;
+    te_boosts = rad_decl_buffer(b, "cast.think_exit_boosts", &tdb);
+    if (!sizing) r.te_rows_cap = te_rows;
+    return (te_cols && te_boosts) ? RAD_OK : RAD_E_STATE;
 }
 
 /* ------------------------------------------------------------------ the tiering seam
@@ -2131,6 +2163,8 @@ int Engine::step_loop() {
         /* Behind the step's last resolve and before its end event, so collect_step's wait covers it. */
         st = stream_probe_issue(b);
         if (st < 0) return fail_loop(st);
+        st = tgate_pid_probe_issue(b, so);
+        if (st < 0) return fail_loop(st);
         st = mark_step_end(b, so);
         if (st < 0) return fail_loop(st);
         /* Then the next step's forward pass, before this step is read back. Its rows continue from
@@ -2278,6 +2312,7 @@ int Engine::step_loop() {
             st = stream_probe_take(b, res.n_prefill_done > 0, res.n_finished > 0);
             if (st < 0) return fail_loop(st);
         }
+        tgate_pid_probe_take(plan, so);
         /* Every scatter out of a parcel an admission took in ran ahead of this step, so once a
          * step has actually waited on the device (so.n_rows > 0 or embedding_) those host slots
          * are no longer read. A chunk that produced no row did not wait; keep holding until a
@@ -2888,6 +2923,161 @@ int Engine::issue_scored_rows(Rank& r) {
     return RAD_OK;
 }
 
+bool Engine::think_exit_needs_pid() const {
+    if (!cvec_.has_think_exit() || cvec_.tgate_has_pid == 0 || cvec_.tgate_n_gates <= 0)
+        return false;
+    if (cvec_.cast_think_exit.enabled && cvec_.cast_think_exit.pid_gate_index >= 0) return true;
+    for (const auto& kv : cvec_.cast_think_exit_by_effort) {
+        if (kv.second.enabled && kv.second.pid_gate_index >= 0) return true;
+    }
+    return false;
+}
+
+/* Async shadow copy of rank 0's tgate_pid_state into double-buffered pinned host memory, queued
+ * before mark_step_end so step_end_'s existing wait covers it with zero extra sync stalls. */
+int Engine::tgate_pid_probe_issue(const RadBatch* b, const StepOut& so) {
+    tgate_pid_issued_ = false;
+    if (so.n_rows <= 0 || !b || b->n_tok_decode <= 0) return RAD_OK;
+    if (!think_exit_needs_pid() || ranks_.empty() || cvec_views_.empty()) return RAD_OK;
+    const RadControlVector& v0 = cvec_views_[0];
+    if (!v0.tgate_pid_state || v0.cast_max_slots <= 0 || cvec_.tgate_n_gates <= 0) return RAD_OK;
+    const int64_t n_floats = v0.cast_max_slots * cvec_.tgate_n_gates *
+                             (int64_t)RAD_CONTROL_VECTOR_PID_HIST * 2;
+    if (n_floats <= 0) return RAD_OK;
+    if (!tgate_pid_host_[0] || !tgate_pid_host_[1] || tgate_pid_floats_ < n_floats) {
+        for (int k = 0; k < 2; ++k) {
+            if (tgate_pid_host_[k]) rad_dev_free(tgate_pid_host_[k], RAD_MEM_HOST_PINNED);
+            tgate_pid_host_[k] = static_cast<float*>(
+                rad_dev_alloc(n_floats * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
+        }
+        if (!tgate_pid_host_[0] || !tgate_pid_host_[1]) {
+            for (int k = 0; k < 2; ++k) {
+                if (tgate_pid_host_[k]) rad_dev_free(tgate_pid_host_[k], RAD_MEM_HOST_PINNED);
+                tgate_pid_host_[k] = nullptr;
+            }
+            tgate_pid_floats_ = 0;
+            tgate_pid_max_slots_ = 0;
+            tgate_pid_slots_.clear();
+            RAD_ERR("tgate pid probe: no pinned host memory for double-buffered PID shadow");
+            return RAD_E_NOMEM;
+        }
+        tgate_pid_floats_ = n_floats;
+        tgate_pid_max_slots_ = v0.cast_max_slots;
+        tgate_pid_wr_ = 0;
+        tgate_pid_slots_.assign((size_t)v0.cast_max_slots, TgatePidSlot{});
+        for (int k = 0; k < 2; ++k)
+            std::memset(tgate_pid_host_[k], 0, (size_t)n_floats * sizeof(float));
+    }
+    const int rc = rad_memcpy_async(tgate_pid_host_[tgate_pid_wr_], v0.tgate_pid_state,
+                                    n_floats * (int64_t)sizeof(float), ranks_[0]->ctx.stream());
+    if (rc < 0) {
+        RAD_ERR("tgate pid probe: async D2H copy failed: %s", rad_dev_last_error());
+        return RAD_E_STATE;
+    }
+    tgate_pid_issued_ = true;
+    return RAD_OK;
+}
+
+/* Consume the landed PID shadow buffer after step_end_ has completed: resolves per-slot PID u
+ * (including kd derivative) using the committed acceptance / tree path, keyed by request id so
+ * recycled slots never leak stale state and issued-ahead (e.dev) steps never read stale n_accepted. */
+void Engine::tgate_pid_probe_take(const StepPlan& plan, const StepOut& so) {
+    if (!tgate_pid_issued_) return;
+    tgate_pid_issued_ = false;
+    const float* buf = tgate_pid_host_[tgate_pid_wr_];
+    tgate_pid_wr_ ^= 1;
+    if (!buf || tgate_pid_slots_.empty() || cvec_.tgate_has_pid == 0 || cvec_.tgate_n_gates <= 0)
+        return;
+
+    const int64_t n_gates = std::min<int64_t>(cvec_.tgate_n_gates, RAD_CONTROL_VECTOR_MAX_TOKEN_GATES);
+    if (cvec_.tgate_pid_cfg.size() < (size_t)(n_gates * 5)) return;
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        const Request* r = e.req;
+        const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+        if (slot < 0 || (int64_t)slot >= tgate_pid_max_slots_) continue;
+        TgatePidSlot& ss = tgate_pid_slots_[(size_t)slot];
+
+        if (!r || !r->sp.use_control_vector) {
+            ss = TgatePidSlot{};
+            continue;
+        }
+        /* Clear finished/EOS requests immediately so a recycled slot starts clean. */
+        if (i < so.eos.size() && so.eos[i]) {
+            ss = TgatePidSlot{};
+            continue;
+        }
+        if (ss.req_id != r->id) {
+            ss = TgatePidSlot{};
+            ss.req_id = r->id;
+        }
+        if (e.is_prefill) {
+            /* Prefill chunks reset PID history; wait for the first decode step to populate u. */
+            ss.valid = false;
+            continue;
+        }
+
+        const int32_t acc = (i < so.accepted.size()) ? so.accepted[i] : 0;
+        int32_t last_idx = 0;
+        int32_t penult_idx = -1;
+        if (!so.path.empty() && acc > 0) {
+            /* Tree speculation: so.path[i * RAD_SCHED_MAX_SPEC + t] holds the accepted node row
+             * for draft step t (1-based node index); row 0 is the root/anchor token. */
+            const size_t pbase = i * (size_t)RAD_SCHED_MAX_SPEC;
+            if (pbase + (size_t)(acc - 1) < so.path.size()) {
+                last_idx = std::clamp<int32_t>(
+                    so.path[pbase + (size_t)(acc - 1)], 0, RAD_CONTROL_VECTOR_PID_HIST - 1);
+                if (acc >= 2) {
+                    penult_idx = std::clamp<int32_t>(
+                        so.path[pbase + (size_t)(acc - 2)], 0, RAD_CONTROL_VECTOR_PID_HIST - 1);
+                } else {
+                    penult_idx = 0;
+                }
+            }
+        } else {
+            /* Linear chain / DFlash2: row 0 is the anchor token and rows 1..acc are accepted
+             * draft tokens, so `acc` (0..n_spec) is the last committed row index. */
+            last_idx = std::clamp<int32_t>(acc, 0, RAD_CONTROL_VECTOR_PID_HIST - 1);
+            if (acc >= 1) {
+                penult_idx = std::clamp<int32_t>(acc - 1, 0, RAD_CONTROL_VECTOR_PID_HIST - 1);
+            }
+        }
+
+        for (int64_t g = 0; g < n_gates; ++g) {
+            const int64_t hist_base =
+                ((int64_t)slot * cvec_.tgate_n_gates + g) * (int64_t)RAD_CONTROL_VECTOR_PID_HIST;
+            const int64_t base = (hist_base + (int64_t)last_idx) * 2;
+            if (base + 1 >= tgate_pid_floats_) continue;
+
+            const float I_val = buf[base + 0];
+            const float e_val = buf[base + 1];
+            float e_prev = ss.valid ? ss.prev_e[(size_t)g] : 0.0f;
+            if (penult_idx >= 0) {
+                const int64_t pbase = (hist_base + (int64_t)penult_idx) * 2;
+                if (pbase + 1 < tgate_pid_floats_ && std::isfinite(buf[pbase + 1]))
+                    e_prev = buf[pbase + 1];
+            }
+
+            const float kp    = cvec_.tgate_pid_cfg[(size_t)(g * 5 + 0)];
+            const float ki    = cvec_.tgate_pid_cfg[(size_t)(g * 5 + 1)];
+            const float kd    = cvec_.tgate_pid_cfg[(size_t)(g * 5 + 2)];
+            const float i_max = cvec_.tgate_pid_cfg[(size_t)(g * 5 + 4)];
+            float pid_u = 0.0f;
+            if (std::isfinite(I_val) && std::isfinite(e_val)) {
+                const float de = std::isfinite(e_prev) ? (e_val - e_prev) : 0.0f;
+                const float u = kp * e_val + ki * I_val + kd * de;
+                if (std::isfinite(u) && u > 0.0f) pid_u = u;
+                ss.prev_e[(size_t)g] = e_val;
+            }
+            ss.pid_u[(size_t)g] = pid_u;
+            ss.u_max[(size_t)g] =
+                std::max(1.0f, kp + ki * std::max(0.0f, i_max) + std::max(0.0f, kd));
+        }
+        ss.valid = true;
+    }
+}
+
 /* Sampler </think> logit-bias exit: computes per-row boosts from committed tokens while ranks are
  * parked. Disabled by default. */
 void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
@@ -2910,7 +3100,10 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         const Request* r = e.req;
         if (!r || !r->sp.use_control_vector || !r->sp.reasoning.known() || prompt_closed(r)) continue;
 
-        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(cfg_.reasoning_effort);
+        const std::string& effort = !r->reasoning_effort.empty()
+                                        ? r->reasoning_effort
+                                        : cfg_.reasoning_effort;
+        const CastThinkExitConfig& cfg = cvec_.think_exit_for_effort(effort);
         if (!cfg.enabled) continue;
 
         const int32_t close_tok = (cfg.think_close_token >= 0)
@@ -2926,15 +3119,51 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
         }
         if (base_rc.st == ReasoningCount::Done) continue;
 
+        /* Read race-free, req_id-verified PID state collected after the previous step's end event. */
+        float pid_u = 0.0f;
+        float pid_u_max = 1.0f;
+        int   pid_pmask = 7;
+        if (cfg.pid_gate_index >= 0 && !e.is_prefill && r->output.size() > 1 &&
+            cvec_.tgate_has_pid != 0 && cfg.pid_gate_index < cvec_.tgate_n_gates &&
+            cfg.pid_gate_index < RAD_CONTROL_VECTOR_MAX_TOKEN_GATES) {
+            const int64_t g = cfg.pid_gate_index;
+            if ((size_t)(g * 5 + 4) < cvec_.tgate_cfg.size())
+                pid_pmask = (int)cvec_.tgate_cfg[(size_t)(g * 5 + 4)];
+            const int32_t slot = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : -1);
+            if (slot >= 0 && (size_t)slot < tgate_pid_slots_.size()) {
+                const TgatePidSlot& ss = tgate_pid_slots_[(size_t)slot];
+                if (ss.valid && ss.req_id == r->id) {
+                    pid_u     = ss.pid_u[(size_t)g];
+                    pid_u_max = ss.u_max[(size_t)g];
+                }
+            }
+        }
+
         const int32_t n_rows = e.is_prefill ? 1 : (1 + e.n_spec);
         for (int32_t k = 0; k < n_rows; ++k) {
             ReasoningCount cur = base_rc;
             int64_t draft_depth = 0;
             if (!e.is_prefill && k > 0 && e.draft && (k - 1) < e.n_draft) {
-                for (int32_t d = 0; d < k && d < e.n_draft; ++d) {
-                    cur.push(r->sp.reasoning, e.draft[(size_t) d]);
-                    ++draft_depth;
-                    if (cur.st == ReasoningCount::Done) break;
+                if (e.draft_parent) {
+                    int32_t anc[RAD_SCHED_MAX_SPEC];
+                    int32_t n_anc = 0;
+                    int32_t node = k;
+                    while (node > 0 && n_anc < RAD_SCHED_MAX_SPEC) {
+                        if (node - 1 < e.n_draft) anc[n_anc++] = node - 1;
+                        int32_t p = e.draft_parent[node - 1];
+                        node = (p >= 0 && p < node) ? p : (node - 1);
+                    }
+                    for (int32_t a = n_anc - 1; a >= 0; --a) {
+                        cur.push(r->sp.reasoning, e.draft[(size_t)anc[a]]);
+                        ++draft_depth;
+                        if (cur.st == ReasoningCount::Done) break;
+                    }
+                } else {
+                    for (int32_t d = 0; d < k && d < e.n_draft; ++d) {
+                        cur.push(r->sp.reasoning, e.draft[(size_t) d]);
+                        ++draft_depth;
+                        if (cur.st == ReasoningCount::Done) break;
+                    }
                 }
             }
             const bool in_think = (cur.st == ReasoningCount::Think) ||
@@ -2943,7 +3172,10 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
             if (!in_think) continue;
             const int64_t t_think = (cur.st == ReasoningCount::Think) ? cur.body : 0;
             const int64_t t_gen   = (int64_t) r->output.size() + draft_depth;
-            const float boost = cast_think_exit_boost(cfg, true, t_think, 0.0f, 1.0f,
+            const int row_phase = (t_think < cvec_.cast_think_after) ? 2 : 3;
+            const bool pid_phase_ok = (pid_pmask > 0) && (((pid_pmask >> (row_phase - 2)) & 1) != 0);
+            const float boost = cast_think_exit_boost(cfg, true, t_think,
+                                                      pid_phase_ok ? pid_u : 0.0f, pid_u_max,
                                                       t_gen, (int64_t) r->max_tokens);
             if (boost > 0.0f)
                 think_exit_rows_.push_back(ThinkExitRow{ so.first_row[i] + k, close_tok, boost });
@@ -2952,55 +3184,76 @@ void Engine::stage_think_exit_rows(const StepPlan& plan, const StepOut& so) {
 }
 
 int Engine::issue_think_exit_rows(Rank& r) {
-    if (think_exit_rows_.empty()) return RAD_OK;
+    if (think_exit_rows_.empty() || !r.op_think_exit_bias || !r.buf_te_cols || !r.buf_te_boosts)
+        return RAD_OK;
     const SamplerConfig& scfg = r.sampler.config();
     const int64_t width = scfg.n_vocab_local;
     const int64_t voff  = scfg.vocab_off;
-    char* const logits  = static_cast<char*>(r.ctx.buf_ptr(r.program.logits_buf));
-    if (!logits || width <= 0) return RAD_E_STATE;
+    if (width <= 0 || r.te_rows_cap <= 0) return RAD_E_STATE;
 
-    std::vector<size_t> active;
-    active.reserve(think_exit_rows_.size());
-    for (size_t i = 0; i < think_exit_rows_.size(); ++i) {
-        const int64_t tok = think_exit_rows_[i].tok;
-        if (tok >= voff && tok < voff + width && think_exit_rows_[i].boost > 0.0f)
-            active.push_back(i);
+    int32_t max_row = -1;
+    for (const ThinkExitRow& tr : think_exit_rows_) {
+        const int64_t tok = tr.tok;
+        if (tr.row >= 0 && (int64_t)tr.row < r.te_rows_cap &&
+            tok >= voff && tok < voff + width &&
+            tr.boost > 0.0f && std::isfinite(tr.boost)) {
+            if (tr.row > max_row) max_row = tr.row;
+        }
     }
-    if (active.empty()) return RAD_OK;
+    if (max_row < 0) return RAD_OK;
+    const int64_t n_rows = (int64_t)max_row + 1;
+
+    if (!r.te_cols_stage[0] || !r.te_cols_stage[1] || !r.te_boosts_stage[0] || !r.te_boosts_stage[1]) {
+        for (int k = 0; k < 2; ++k) {
+            if (!r.te_cols_stage[k])
+                r.te_cols_stage[k] = static_cast<int32_t*>(
+                    rad_dev_alloc(r.te_rows_cap * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+            if (!r.te_boosts_stage[k])
+                r.te_boosts_stage[k] = static_cast<float*>(
+                    rad_dev_alloc(r.te_rows_cap * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
+        }
+        if (!r.te_cols_stage[0] || !r.te_cols_stage[1] ||
+            !r.te_boosts_stage[0] || !r.te_boosts_stage[1])
+            return RAD_E_NOMEM;
+    }
+    const int bank = r.te_stage_wr;
+    r.te_stage_wr ^= 1;
+    int32_t* const cols_stage   = r.te_cols_stage[bank];
+    float*   const boosts_stage = r.te_boosts_stage[bank];
+    for (int64_t m = 0; m < n_rows; ++m) {
+        cols_stage[m]   = -1;
+        boosts_stage[m] = 0.0f;
+    }
+    for (const ThinkExitRow& tr : think_exit_rows_) {
+        const int64_t tok = tr.tok;
+        if (tr.row >= 0 && (int64_t)tr.row < n_rows &&
+            tok >= voff && tok < voff + width &&
+            tr.boost > 0.0f && std::isfinite(tr.boost)) {
+            cols_stage[tr.row]   = (int32_t)(tok - voff);
+            boosts_stage[tr.row] = tr.boost;
+        }
+    }
 
     const RadStream st = r.ctx.stream();
-    std::vector<float> vals(active.size(), 0.0f);
-    int rc = RAD_OK;
-    bool queued = false;
-    for (size_t j = 0; j < active.size(); ++j) {
-        const ThinkExitRow& tr = think_exit_rows_[active[j]];
-        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
-        rc = rad_memcpy_async(&vals[j], logits + elem * (int64_t) sizeof(float),
-                              sizeof(float), st);
-        if (rc < 0) break;
-        queued = true;
-    }
-    if (queued) {
-        const int sr = rad_stream_sync(st);
-        if (rc >= 0) rc = sr;
-    }
-    if (rc < 0) return rc;
-    bool wrote = false;
-    for (size_t j = 0; j < active.size(); ++j) {
-        const ThinkExitRow& tr = think_exit_rows_[active[j]];
-        if (!std::isfinite(vals[j])) continue;
-        vals[j] += tr.boost;
-        const int64_t elem = (int64_t) tr.row * width + ((int64_t) tr.tok - voff);
-        rc = rad_memcpy_async(logits + elem * (int64_t) sizeof(float), &vals[j],
-                              sizeof(float), st);
-        if (rc < 0) break;
-        wrote = true;
-    }
-    if (wrote) {
-        const int sr = rad_stream_sync(st);
-        if (rc >= 0) rc = sr;
-    }
-    return rc;
+    void* const dev_cols   = r.ctx.buf_ptr(r.buf_te_cols);
+    void* const dev_boosts = r.ctx.buf_ptr(r.buf_te_boosts);
+    if (!dev_cols || !dev_boosts) return RAD_E_STATE;
+    RAD_TRY(rad_memcpy_async(dev_cols, cols_stage, n_rows * (int64_t)sizeof(int32_t), st));
+    RAD_TRY(rad_memcpy_async(dev_boosts, boosts_stage, n_rows * (int64_t)sizeof(float), st));
+
+    auto make_opd = [](rad_buf h, int64_t rows) {
+        RadOperand o{};
+        o.kind   = RAD_OPK_BUF;
+        o.handle = h;
+        o.rows   = rows;
+        return o;
+    };
+    const RadOperand ops[3] = {
+        make_opd(r.program.logits_buf, n_rows),
+        make_opd(r.buf_te_cols, n_rows),
+        make_opd(r.buf_te_boosts, n_rows),
+    };
+    return rad_issue(&r.ctx, r.op_think_exit_bias, ops, 3, n_rows);
 }
 
 /* A scored step's logits: the dot product of a row's hidden state with each candidate's table row,
@@ -3857,6 +4110,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     const bool video_gen = ranks_[0]->program.is_video_generator();
     const bool shape_gen = ranks_[0]->program.is_shape_generator();
     const bool filter = ranks_[0]->program.is_image_filter();
+    const bool restoration = ranks_[0]->program.is_restoration();
+    if (restoration && ranks_.size() != 1) {
+        RAD_ERR("the restoration engine requires tensor parallelism of one");
+        return RAD_E_UNSUPPORTED;
+    }
     const bool generator = ranks_[0]->program.is_pass_driven();
     if (ranks_[0]->program.logits_buf == RAD_NULL_HANDLE && !embedding_ && !generator) {
         RAD_ERR("the '%s' plugin declared no logits buffer (rad_declare_logits), no pooled output "
@@ -3869,7 +4127,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     }
     if (generator) {
         const char* const what = audio_gen ? "audio" : video_gen ? "video"
-                               : shape_gen ? "shapes" : filter ? "larger pictures" : "images";
+                               : shape_gen ? "shapes" : filter ? "larger pictures"
+                               : restoration ? "restorations" : "images";
         if (cfg_.kld() || cfg_.n_spec > 0) {
             RAD_ERR("the '%s' plugin makes %s: --kld and speculative decoding have no tokens to "
                     "work on", plugins_.arch_plugin.c_str(), what);
@@ -3880,6 +4139,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                 ranks_[i]->program.is_video_generator() != video_gen ||
                 ranks_[i]->program.is_shape_generator() != shape_gen ||
                 ranks_[i]->program.is_image_filter() != filter ||
+                ranks_[i]->program.is_restoration() != restoration ||
                 !ranks_[i]->program.is_pass_driven()) {
                 RAD_ERR("rank %zu declared a different generator from rank 0's", i);
                 return RAD_E_STATE;
@@ -3890,6 +4150,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
               "after them"
             : video_gen
             ? "a video generator: a prompt is read by its own request's steps and keeps no KV"
+            : restoration
+            ? "a restoration model: each image tile comes from the source and keeps no KV"
             : shape_gen
             ? "a shape generator: a picture is read by its own request's steps and keeps no KV"
             : filter
@@ -4066,6 +4328,12 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         flt_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
+    } else if (restoration) {
+        auto d = std::make_unique<gen::RestorationDriver>();
+        RAD_TRY(d->init(ranks_[0]->program, ranks_[0]->device, ranks_[0]->ctx.stream(),
+                        rad_tools_encode_geom(plugins_)));
+        restoration_ = d.get();
+        gen_ = std::move(d);
     } else if (shape_gen) {
         /* As for the image generator below. */
         std::vector<gen::ShapeDriver::RankIO> gio;
@@ -4489,8 +4757,9 @@ std::string Engine::engine_info() const {
     e["control_vector"]         = Json::parse(cvec_json());
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
     if (!cfg_.checkpoint_dir.empty()) {
-        e["checkpoint_dir"]     = cfg_.checkpoint_dir;
-        e["checkpoint_io"]      = cfg_.checkpoint_io;
+        e["checkpoint_dir"]           = cfg_.checkpoint_dir;
+        e["checkpoint_io"]            = cfg_.checkpoint_io;
+        e["checkpoint_staging_slots"] = cfg_.checkpoint_staging_slots;
     }
     e["deterministic"]          = cfg_.deterministic;
 

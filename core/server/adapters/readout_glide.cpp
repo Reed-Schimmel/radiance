@@ -76,9 +76,10 @@ int glide_options(const std::string& path, const std::string& type, const json& 
         } else if (crit.is_object()) {
             std::vector<std::pair<double, json>> byk;
             for (const auto& kv : crit.items()) {
+                const std::string& key = kv.key();
                 char* end = nullptr;
-                const double k = std::strtod(kv.key().c_str(), &end);
-                if (kv.key().empty() || !end || *end || !std::isfinite(k)) {
+                const double k = std::strtod(key.c_str(), &end);
+                if (key.empty() || !end || *end || !std::isfinite(k)) {
                     *err = err_bad(path + ".criteria", "score criteria keys must be numeric levels");
                     return RAD_E_INVAL;
                 }

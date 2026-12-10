@@ -4,6 +4,7 @@
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
+#include "gen/restoration_driver.h"
 #include "gen/shape_driver.h"
 #include "gen/filter_driver.h"
 #include "mm/processor.h"
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <thread>
@@ -429,9 +431,17 @@ int Engine::run_server() {
     o.embedding_model = embedding_;
     o.image_model = img_gen_ != nullptr;
     o.audio_model = aud_gen_ != nullptr;
+    o.voice_dir = cfg_.voice_dir;
+    if (!o.voice_dir.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(o.voice_dir, ec)) {
+            RAD_ERR("--voice-dir %s: not a directory", o.voice_dir.c_str());
+            return RAD_E_INVAL;
+        }
+    }
     o.video_model = vid_gen_ != nullptr;
     o.shape_model = shp_gen_ != nullptr;
-    o.filter_model = flt_gen_ != nullptr;
+    o.filter_model = flt_gen_ != nullptr || restoration_ != nullptr;
     o.decision_type = rad_meta_gets(&meta_, "decision.type", "");
     /* clef's learned scalars, which the server applies to what the head returns (server/adapters/clef.h);
      * rad-convert writes them beside decision.type. */
@@ -453,6 +463,9 @@ int Engine::run_server() {
         o.mica.temperature     = rad_meta_getf(&meta_, "decision.mica.temperature", 1.0);
         o.mica.noul_logit_bias = rad_meta_getf(&meta_, "decision.mica.noul_logit_bias", 0.0);
     }
+    /* hs-decide-1-flash's request limit (server/adapters/hsdecide.h); rad-convert writes it from decision.json. */
+    if (o.decision_type == "hsdecide")
+        o.hsdecide_max_request_tokens = rad_meta_geti(&meta_, "decision.hsdecide.max_request_tokens", 131072);
     if (o.decision_type == "laya") {
         server::LayaSettings& l = o.laya;
         l.max_len      = rad_meta_geti(&meta_, "decision.laya.max_len", 0);
@@ -1009,10 +1022,11 @@ int Engine::run_server() {
         // unless vit_ref_area selects dual-resolution independent reference sizing (Qwen-Image-Edit).
         in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only &&
                              gd.vit_ref_area <= 0;
-        in.max_refs = mm_proc || in.refs_encoder_only ? gd.max_refs : 0;
+        in.max_refs = mm_proc || in.refs_encoder_only ? gen::refs_within(gd, o.max_ctx) : 0;
         in.ref_shrink_only = gd.ref_shrink_only != 0;
         in.ref_area = gd.ref_area;
         in.vit_ref_area = gd.vit_ref_area;
+        in.ref_multiple = gd.ref_latent_scale > 0 ? gd.ref_latent_scale : gd.size_multiple;
         in.default_width = gd.default_width;
         in.default_height = gd.default_height;
         in.default_steps = gd.default_steps;
@@ -1114,6 +1128,8 @@ int Engine::run_server() {
         in.ref_hop = ad.ref_hop;
         in.ref_max_samples = ad.ref_max_samples;
         in.ref_max = ad.ref_max;
+        in.ref_pad_left = ad.ref_pad_left != 0;
+        in.split_words = ad.split_words;
         audio_bridge.drv = aud_gen_;
         audio_bridge.plugins = &plugins_;
         d.audio = &audio_bridge;
@@ -1264,6 +1280,31 @@ int Engine::run_server() {
                  cfg_.mm_max_patches == 0 ? "is served text only (--mm-max-patches 0)"
                                           : "takes no images or video");
 
+    struct RestorationBridge final : server::IImageFilter {
+        gen::RestorationDriver* drv = nullptr;
+        const gen::FilterInfo& info() const override { return drv->info(); }
+        int submit(std::unique_ptr<gen::FilterRequest> r, std::string* why) override {
+            return drv->submit(std::move(r), why);
+        }
+        int64_t queued() const override { return drv->queued(); }
+        int64_t running() const override { return drv->running(); }
+    } restoration_bridge;
+    struct ClipBridge final : server::IRestorationGen {
+        gen::RestorationDriver* drv = nullptr;
+        const RadRestorationDecl& info() const override { return drv->decl(); }
+        int submit(gen::ClipRestorationRequest r, std::string* why) override {
+            return drv->submit(std::move(r), why);
+        }
+    } clip_bridge;
+    if (restoration_) {
+        restoration_bridge.drv = restoration_;
+        d.filter = &restoration_bridge;
+        clip_bridge.drv = restoration_;
+        if (restoration_->decl().clip_frames) d.restoration = &clip_bridge;
+        RAD_INFO("restoration: a picture to 1, 2 or 4x its size in tiles of %d pixels%s",
+                 (int)restoration_->info().tile,
+                 restoration_->decl().clip_frames ? ", and clips on /v1/videos" : "");
+    }
     server::Server srv(d, o);
     {
         std::lock_guard<std::mutex> lk(srv_mu_);
@@ -1345,7 +1386,7 @@ int Engine::run_server() {
     else if (vid_gen_)
         RAD_INFO("model %s serves  (/v1/videos; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
-    else if (flt_gen_)
+    else if (flt_gen_ || restoration_)
         RAD_INFO("model %s serves  (/v1/images/edits, one picture upscaled; completions and chat "
                  "are 501%s)", cfg_.served_model_name.c_str(), keyed);
     else if (shp_gen_)

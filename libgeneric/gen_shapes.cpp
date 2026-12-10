@@ -504,6 +504,13 @@ extern "C" int gen_shape_sample_mask(const RadParam* p, int n_p, int operand, Ra
     GEN_RET(opd(kF32, M, nv), opd_sample_params(M), opd(kI32, M, (nv + 31) / 32));
 }
 
+extern "C" int gen_shape_sample_logit_bias(const RadParam* p, int n_p, int operand,
+                                           RadOpdDesc* out) {
+    const int64_t M = PI("M"), nv = PI("n_vocab");
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    GEN_RET(opd(kF32, M, nv), opd_idx(M, 0, nv, -1), opd(kF32, M));
+}
+
 extern "C" int gen_shape_sample_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), nv = PI("n_vocab"), nc = 64;
     GEN_RET(opd(kF32, M, nv), opd_sample_params(M), opd(kI32, M, nc), opd(kF32, M, nc),
@@ -837,9 +844,10 @@ extern "C" int gen_shape_rope(const RadParam* p, int n_p, int operand, RadOpdDes
         ++nc;
         q = e;
     }
-    const bool multi = nc > 0 && (!std::strcmp(mode, "mrope") || !std::strcmp(mode, "imrope") ||
+    const bool im = !std::strcmp(mode, "imrope") || !std::strcmp(mode, "imrope_gptj");
+    const bool multi = nc > 0 && (!std::strcmp(mode, "mrope") || im ||
                                   !std::strcmp(mode, "axial"));
-    if (multi && !std::strcmp(mode, "imrope")) nc = 3;
+    if (multi && im) nc = 3;
     GEN_RET(opd(kBF16, M, row), multi ? opd_idx(nc, M, M) : opd_idx(M, 0, M));
 }
 

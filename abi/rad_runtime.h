@@ -639,7 +639,7 @@ typedef struct RadAudioGenBatch {
     int32_t         voc_window;
     int32_t         voc_latents;   /* the window's latents */
     int32_t         voc_left;      /* latents at its start not played */
-    int32_t         voc_right;     /* latents at its end not played */
+    int32_t         voc_right;     /* latents at its end not played (a chunk's lookahead) */
 
     /* VOCODE with RadAudioGenDecl::voc_chunk: the lane's first frame the pass reads, counted
      * from the first kept frame. 64 bits so that it starts past the struct's ABI 18 end. */
@@ -656,7 +656,8 @@ typedef struct RadAudioGenBatch {
     const int32_t*  prev_used;
 
     /* PROMPT of a request with references (RadAudioGenDecl::tmpl_ref; n_ref 0 without): its
-     * clips' samples end to end (`ref_samples` f32 on the device), the clips' bounds in samples
+     * clips' samples end to end (`ref_samples` f32 on the device, then -- ABI 50 -- ref_hop zeros,
+     * so a reader may run up to a hop past the last clip's end), the clips' bounds in samples
      * ([n_ref + 1], each a whole number of RadAudioGenDecl::ref_hop), and for every row of the
      * pass the frame of the clips it is or -1 for a token row ([n_tok]), frames counted over the
      * clips in order, frame f the samples [f ref_hop, (f + 1) ref_hop). A frame's row stages
@@ -671,6 +672,8 @@ typedef struct RadAudioGenBatch {
     /* ABI 40: PROMPT branch boundaries on the host, [n_seq + 1], including unequal
      * reference-direction branches. Same rows as RadBatch::cu_seqlens on device. */
     const int32_t*  prompt_cu_h;
+    /* ABI 50: each clip's own samples, its padding not counted ([n_ref], host). */
+    const int32_t*  ref_len_h;
 } RadAudioGenBatch;
 
 /* A window entry's flags on a WINDOW pass. FIRST is RAD_GEN_F_FIRST's bit and the others are clear
@@ -949,8 +952,13 @@ typedef struct RadOperand {
     ((RadOperand){ RAD_OPK_RAW, (dt), 0, (void*)(ptr), 0, (r), (c) })
 #define RAD_NONE            ((RadOperand){ RAD_OPK_NONE,   RAD_DT_INVALID, 0, 0, 0, 0, 0 })
 
+#if defined(__cplusplus) && __cplusplus >= 202002L
+#define RAD_OPD(...)  (std::to_array<RadOperand>({ __VA_ARGS__ }).data()), \
+                      (int)std::tuple_size_v<decltype(std::to_array<RadOperand>({ __VA_ARGS__ }))>
+#else
 #define RAD_OPD(...)  ((const RadOperand[]){ __VA_ARGS__ }), \
                       (int)(sizeof((const RadOperand[]){ __VA_ARGS__ }) / sizeof(RadOperand))
+#endif
 
 /* ================================================================== issue */
 /* The core resolves each weight handle to a pointer, waits on the mover's event if the weight is

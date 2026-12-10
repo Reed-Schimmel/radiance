@@ -3,7 +3,7 @@
  * the whole file has arrived.
  *
  * The frames arrive in order, in any number of calls; the soundtrack may come before, between or
- * after them, whole or in pieces. Nothing is written until finish(), which encodes the soundtrack
+ * after them, whole or in pieces. At finish(), the writer encodes supplied samples or copies AAC packets
  * and interleaves it with the video: a video is at most tens of seconds, and its frames are
  * encoded as they come so the RGB is never all held at once.
  *
@@ -21,15 +21,18 @@
 namespace rad {
 namespace mm {
 
+struct AacTrack;
+
 class Mp4Writer {
 public:
     Mp4Writer();
+    explicit Mp4Writer(std::shared_ptr<const AacTrack> soundtrack);
     ~Mp4Writer();
     Mp4Writer(const Mp4Writer&) = delete;
     Mp4Writer& operator=(const Mp4Writer&) = delete;
 
     /* A video of `width` x `height` (even) at fps_num / fps_den frames a second, with a soundtrack
-     * of `channels` channels at `sample_rate` (0 channels: none). */
+     * of `channels` channels at `sample_rate` (use zero channels for silence or AAC passthrough). */
     int open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_den, int64_t sample_rate,
              int64_t channels, std::string* why);
     /* `n` frames, each [height, width, 3] u8 RGB, after those already added. */

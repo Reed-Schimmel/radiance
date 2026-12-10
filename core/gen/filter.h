@@ -103,8 +103,16 @@ struct FilterRequest {
     int32_t       scale = 0;         /* the network's factor, one the model serves; 0: its default */
     int32_t       level = -1;        /* the strength level, 0..levels-1; -1: the default */
     double        outscale = 0.0;    /* the output's side over the input's; 0: `scale` */
+    int32_t       width = 0, height = 0;   /* the output's size, over `outscale`; 0: none */
     std::shared_ptr<FilterTicket> ticket;
 };
+
+/* A request's output size when its network runs at `scale`: its width x height when it names one,
+ * else each side by filter_out_side. */
+inline void filter_out_size(const FilterRequest& r, int32_t scale, int32_t* w, int32_t* h) {
+    *w = r.width ? r.width : filter_out_side(r.picture.w, scale, r.outscale);
+    *h = r.width ? r.height : filter_out_side(r.picture.h, scale, r.outscale);
+}
 
 }  /* namespace gen */
 }  /* namespace rad */

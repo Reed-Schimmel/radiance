@@ -16,11 +16,13 @@
  */
 #include "iface.h"
 #include "convert_work_queue.h"
+#include "device/device.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/imatrix.h"
 #include "format/quantise.h"
 #include "format/recipe.h"
+#include "place/xstats.h"
 #include "plugin/registry.h"
 #include "text/tokenizer.h"
 #include "rad_plugin.h"
@@ -67,6 +69,7 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
 extern const char* const kLayaBf16;
 int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta,
                   std::string* tokjson);
+int hsdecide_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta);
 }
 
 namespace {
@@ -188,7 +191,7 @@ RadQuantWeight quant_weight(const Logical& L, const float* importance) {
 }
 
 /* Movement-unit order: model-level weights, then each layer's own, then its experts in id order
- * with their slots adjacent, so experts are addressable as base + id * stride. */
+ * with their slots adjacent, so a layer's expert run is contiguous in the directory. */
 bool plan_less(const Logical* a, const Logical* b) {
     auto key = [](const Logical* p) {
         return std::make_tuple(p->layer < 0 ? -1 : p->layer, p->expert, p->slot, p->src.name);
@@ -211,6 +214,10 @@ void usage() {
         "                       $NAME in a value is the environment's\n"
         "      --quant RULE     'PATTERN=QUANTISER:key=value,...', ahead of the recipe file's\n"
         "                       rules. Repeatable\n"
+        "      --expert-stats FILE\n"
+        "                       ranks the model's experts for a recipe's rank:LO-HI rules: the\n"
+        "                       radiance-expert-stats JSON's `decode` counts summed over layers,\n"
+        "                       rank 1 the busiest. Required when a rule names a rank\n"
         "      --list-quantizers  every quantiser loaded and the options each takes, then exit\n"
         "      --arch ID        override the architecture id from the checkpoint\n"
         "      --home DIR       $RADIANCE_HOME (kernels/, architectures/, quantizers/)\n"
@@ -358,7 +365,8 @@ int for_row_pieces(int64_t n, bool parallel, std::string* why, F fn) {
 }  /* namespace */
 
 int main(int argc, char** argv) {
-    std::string in, out, arch_override, home = rad_home(), tokjson, imat_path, draft_dir, chat_tmpl;
+    std::string in, out, arch_override, home = rad_home(), tokjson, imat_path, draft_dir, chat_tmpl,
+                expert_stats;
     std::string tokjson2, config_dir;
     std::vector<std::string> add_files;
     std::vector<std::string> hierarchy = rad_hierarchy_from_env();
@@ -401,6 +409,7 @@ int main(int argc, char** argv) {
         else if (a == "-o" || a == "--out") out = next("--out");
         else if (a == "--recipe")    recipe_files.push_back(next("--recipe"));
         else if (a == "--quant")     quant_flags.push_back(next("--quant"));
+        else if (a == "--expert-stats") expert_stats = next("--expert-stats");
         else if (a == "--list-quantizers") list_quant = true;
         else if (a == "--arch")      arch_override = next("--arch");
         else if (a == "--home")      home = next("--home");
@@ -504,7 +513,7 @@ int main(int argc, char** argv) {
     if (!vision_base.empty()) {
         if (in.empty() || out.empty() || in_place || list_quant || !reuse_path.empty() ||
             reuse_only || !recipe_files.empty() || !quant_flags.empty() || !set_kv.empty() ||
-            !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
+            !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
             !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
             !lora_map.empty() || lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() ||
             max_tok_given || max_ctx != 0 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
@@ -711,6 +720,9 @@ int main(int argc, char** argv) {
         (meta.arch == "laya" || (dt && !std::strcmp(dt, "laya"))) &&
         laya_metadata(in, config_dir, meta, &tokjson) < 0)
         return 1;
+    if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "hsdecide") &&
+                                                     hsdecide_metadata(in, config_dir, meta) < 0)
+        return 1;
     /* f16 to bf16 rounds, so it is a recipe's rule (spec §4.4). Every Laya checkpoint needs the
      * same rules, so they follow any the caller gave, and the container records them with the
      * rest. */
@@ -829,6 +841,28 @@ int main(int argc, char** argv) {
         meta.finish();
     }
     Registry& reg = rad_tools_registry();
+    /* Filter device kernel plugins to one target GPU when cards are present (preferring --gpus,
+     * else the first discrete GPU, else the first non-host GPU), so sibling device plugins built
+     * for other architectures (e.g. libr2d alongside libr4d) cannot mix bands during declare. */
+    {
+        int code_dev = -1;
+        if (!gpus.empty()) {
+            RadDeviceProps dp{};
+            if (rad_dev_props(gpus.front(), &dp) == RAD_OK && !dp.is_host_backend)
+                code_dev = gpus.front();
+        } else {
+            const int nd = rad_dev_count();
+            int first_non_host = -1;
+            for (int i = 0; i < nd; ++i) {
+                RadDeviceProps dp{};
+                if (rad_dev_props(i, &dp) < 0 || dp.is_host_backend) continue;
+                if (first_non_host < 0) first_non_host = i;
+                if (!dev_integrated(i)) { code_dev = i; break; }
+            }
+            if (code_dev < 0) code_dev = first_non_host;
+        }
+        if (code_dev >= 0) reg.set_code_device(code_dev);
+    }
     if (!gpus.empty()) {
         /* Every quantiser plugin that runs on a card is handed the list (rad_quant.h,
          * RadQuantDevicesFn); a plugin without the hook stays on the host. */
@@ -853,6 +887,33 @@ int main(int argc, char** argv) {
         }
     }
     std::deque<CompiledRule> compiled;
+    /* A `rank:LO-HI` rule orders the model's experts the way a served model routes them: the
+     * radiance-expert-stats JSON's per-layer decode shares, summed per expert -- the operator's
+     * "busiest N" and "coldest M" are places in that order, and one expert keeps one width in
+     * every layer, so a rate's cohort count is the same count in every layer (serve wants it
+     * even; the plan prints what each range decides). */
+    bool rank_rules = false;
+    for (const RecipeRule& r : recipe.rules())
+        if (is_rank_pattern(r.pattern)) rank_rules = true;
+    if (rank_rules && expert_stats.empty()) {
+        RAD_ERR("the recipe has rank: rules; --expert-stats FILE gives the order they rank in");
+        return 2;
+    }
+    if (!expert_stats.empty()) {
+        std::vector<RadFileProfile> prof;
+        int32_t n_trunk = -1;
+        if (xs_profile_load(expert_stats, &prof, &n_trunk) < 0) return 2;   /* names the file */
+        if (!rank_rules) RAD_WARN("--expert-stats is given but the recipe has no rank: rules");
+        /* The drafter's layers are not the trunk's traffic, and every expert of the model is
+         * in the order the rules cut: what has no rank takes the fallback, which is the
+         * HIGHER rate when the ranges price down. */
+        int32_t best = -1;
+        const size_t n_exp = meta.m.n_expert > 0 ? (size_t)meta.m.n_expert : 0;
+        const int64_t n_rank = recipe.set_ranks_from_traffic(prof, n_trunk, n_exp, &best);
+        RAD_INFO("ranks    %lld expert(s) by %s, busiest first%s", (long long)n_rank,
+                 expert_stats.c_str(), best >= 0 ? fmt(", rank 1 is expert %d", best).c_str() : "");
+    }
+
     std::map<const RecipeRule*, const CompiledRule*> by_rule;
     std::map<const RecipeRule*, ImportForm> import_forms;
     for (const RecipeRule& r : recipe.rules()) {
@@ -1117,9 +1178,59 @@ int main(int argc, char** argv) {
         for (const auto& c : compiled) {
             int64_t n = 0;
             for (const Logical* L : plan) if (L->rule == &c) ++n;
-            if (n == 0)
+            if (n == 0) {
                 RAD_WARN("%s: rule '%s %s' matches no weight", c.rule->origin.c_str(),
                          c.rule->pattern.c_str(), c.rule->quantizer.c_str());
+                continue;
+            }
+            if (!is_rank_pattern(c.rule->pattern)) continue;
+            /* What a rank range decides, in experts: the operator weighing the rates wants
+             * these numbers, and serve's parity contract wants each rate's count even. */
+            std::set<long long> experts;
+            for (const auto& [name, L] : logical)
+                if (L.declared && L.status == RAD_OK && L.rule == &c &&
+                    recipe_rank_expert(name) >= 0)
+                    experts.insert(recipe_rank_expert(name));
+            RAD_INFO("plan     '%s' decides %zu expert(s) at %s", c.rule->pattern.c_str(),
+                     experts.size(), c.rule->quantizer.c_str());
+            if (experts.size() % 2)
+                RAD_WARN("'%s' decides an odd expert count: a rate is served as two equal "
+                         "tables unless the model runs four classes (ff_lo4); move the range's "
+                         "end unless it does", c.rule->pattern.c_str());
+        }
+        /* What the model's experts ended up at, by rate and by layer: serve's parity contract
+         * wants each layer's rate cohorts even, so the layer is part of the count -- a set of
+         * expert ids over the whole model would let a uniform draft stage's 512 hide the
+         * trunk's 384-at-u4. A rate is the width, not the quantiser family: two rules of one
+         * family at different code widths are two rates the layer serves separately (a
+         * mixed-rate MoE), and keying by the family alone printed the ERNIE keeper as
+         * "512 gptq". */
+        {
+            std::map<std::string, std::map<int, std::set<long long>>> per_layer;
+            for (const auto& [name, L] : logical) {
+                if (!L.declared || L.status != RAD_OK) continue;
+                const long long e = recipe_rank_expert(name);
+                if (e < 0) continue;
+                std::string key = L.rule ? L.rule->rule->quantizer : std::string("kept");
+                if (L.rule)
+                    for (const auto& [k, v] : L.rule->rule->options)
+                        if (k == "codes") { key += " codes=" + v; break; }
+                /* The layer from the declaration: re-reading it from the name with sscanf would
+                 * collapse any prefix it does not spell (draft.blk.*) into -1. */
+                per_layer[key][L.layer].insert(e);
+            }
+            std::string line;
+            for (const auto& [rate, layers] : per_layer) {
+                /* One entry per distinct per-layer count: 43 layers at 128, 3 at 512. */
+                std::map<size_t, int> cohorts;
+                for (const auto& [layer, es] : layers) cohorts[es.size()]++;
+                for (const auto& [n, layers_at] : cohorts) {
+                    if (!line.empty()) line += ", ";
+                    line += std::to_string(n) + " " + rate + " in " +
+                            std::to_string(layers_at) + " layer(s)";
+                }
+            }
+            if (!line.empty()) RAD_INFO("plan     experts by rate: %s", line.c_str());
         }
         /* The import rules: what each re-expressed, and every scale its dtype rounded. */
         for (const auto& [r, f] : import_forms) {
@@ -1393,8 +1504,8 @@ int main(int argc, char** argv) {
             if (recipe_glob(g.c_str(), name.c_str())) return true;
         return false;
     };
-    /* The layers whose experts --replace writes again: a layer's experts sit at one stride, so the
-     * ones whose rule did not change move with the ones whose did, their planes copied. */
+    /* The layers whose experts --replace writes again: a layer is kept whole or written whole, so
+     * the ones whose rule did not change move with the ones whose did, their planes copied. */
     std::unordered_set<int32_t> moved_layers;
     if (in_place && !replace.empty())
         for (const Logical* Lp : plan) {
@@ -1540,7 +1651,8 @@ int main(int argc, char** argv) {
     sink.w = &w;
 
     VocabBuild vb;
-    const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m);
+    const bool use_post_processor_ids = uses_qwen3_embedding_tokenizer(meta.m) ||
+                                        uses_modernbert_tokenizer(meta.m);
     if (!tokjson.empty()) {
         if (parse_tokenizer_json(tokjson.c_str(), vb, use_post_processor_ids) < 0) { w.abort(); return 1; }
     } else if (ck.is_gguf()) {

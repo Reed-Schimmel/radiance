@@ -684,6 +684,13 @@ __device__ __forceinline__ void moe_gemm_q_kernel_body(
          * `jrun`. With the map the entry's row is the run's start and the loop runs once. */
         uint32_t e = e_sel;
         uint32_t rs = ES ? rs_first : r0, run = ES ? jrun : 0u;
+        /* A cohort's slice starts past the rows already served: off[0] > 0 says which rows those
+         * are. The map's entry and ES's run are scoped to their expert already; the plain row
+         * grid must skip the earlier call's rows, or it reads this call's expert 0 over them. */
+        if (!ES && !map) {
+            const uint32_t a = (uint32_t)off[0];
+            if (a > rs) rs = a;
+        }
         while (rs < rN && rs < live) {
             /* This run: rows [rs, re) all belong to expert `e`. The advance is at the top so `e`
              * never passes the last expert (`off[e + 1]` is read only for e < n_expert). */

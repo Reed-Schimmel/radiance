@@ -1,0 +1,24 @@
+# nanbeige4.3-33b-w4nl-df2.recipe -- Nanbeige 4.3 33B with a DFlash2 drafter in 4-bit IQR
+# (w4nl normal-float codebook, rotated by fwht128, bf16 scale per [1 x 128]), RTN without
+# calibration data. Fits on one 32 GB R9700 (~19.5 GiB) or runs TP=2 on two cards.
+#
+#   rad-convert Nanbeige/Nanbeige4.3-33B \
+#       --draft-model ProCreations/Nanbeige4.3-33B-DFlash2 \
+#       --recipe data/recipes/nanbeige4.3-33b-w4nl-df2.recipe \
+#       -o nanbeige4.3-33b-w4nl-df2.rad
+
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+dflash.draft_head.weight             rtn  codes=u2 zero=u8 group=128 scale=f16 rule=search
+
+blk.*.attn_qkv.weight                rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+blk.*.attn_output.weight             rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+blk.*.ffn_gate_up.weight             rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+blk.*.ffn_down.weight                rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+
+dflash.fc.weight                     rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+dflash.blk.*.attn_q.weight           rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+dflash.blk.*.attn_k.weight           rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+dflash.blk.*.attn_v.weight           rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+dflash.blk.*.attn_output.weight      rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+dflash.blk.*.ffn_gate_up.weight      rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search
+dflash.blk.*.ffn_down.weight         rtn  table=-127;-97;-75;-58;-43;-30;-18;-6;6;18;30;43;58;75;97;127 group=128 scale=bf16 transform=fwht128 rule=search

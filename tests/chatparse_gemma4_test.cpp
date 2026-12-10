@@ -495,6 +495,21 @@ TEST(what_gemma_writes_reads_as_decided) {
     }
 }
 
+/* Gemma 4's reasoning sits between calls (ChatFormat::reasoning_anywhere), so a call written
+ * inside an open thought is a call at once, whatever follows it, as before: the parser holds
+ * nothing (ReplyParser::holds_calls_in_reasoning) and the lazy grammar sees the thought. */
+TEST(a_call_inside_an_open_thought_is_read_at_once) {
+    std::shared_ptr<const ReplyParser> p = parser(kOn);
+    REQUIRE(p != nullptr);
+    CHECK(!p->holds_calls_in_reasoning());
+    const std::string ls = G("bash", "command:" + S("ls"));
+    const std::string text = "<|channel>thought\nList it.\n" + ls + "Then more.<channel|>Done.";
+    const ReplyMessage m = parse(*p, text);
+    CHECK_EQ(m.calls.size(), (size_t)1);
+    if (!m.calls.empty()) CHECK_EQ(m.calls[0].name, std::string("bash"));
+    streams(*p, text, "a call inside an open thought");
+}
+
 /* Where the reply is within the format, llama.cpp's Gemma 4 parser (run on generation prompt and
  * reply, as its handler does) reads exactly what this one reads. */
 TEST(the_shapes_in_the_format_read_as_llama_cpp_reads_them) {

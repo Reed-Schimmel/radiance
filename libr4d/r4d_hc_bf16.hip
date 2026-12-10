@@ -660,26 +660,39 @@ __device__ __forceinline__ void hc_red3(float v0, float v1, float v2, float s_bu
     __syncthreads();
 }
 
+/* Exact scale-invariant geodesic cosine rotation coefficients in span(h, d):
+ *   h' = a * h + b * d, with ||h'|| == ||h|| and cos(h', d_hat) == cos(theta').
+ * Uses scale-invariant angular interpolation toward acos(c_star) weighted by t = min(1, ||d||),
+ * avoiding 1/||h|| underdosing and FP32 1 - c*c cancellation near +/-1. */
 __device__ __forceinline__ bool hc_geodesic_coeffs(float tot_h, float tot_d, float tot_dot,
                                                    float target, int is_cos,
                                                    float* out_a, float* out_b) {
+    if (!isfinite(tot_h) || !isfinite(tot_d) || !isfinite(tot_dot) || !isfinite(target))
+        return false;
+    if (tot_h <= 1e-24f || tot_d <= 1e-24f) return false;
     const float L_h = sqrtf(tot_h);
     const float L_d = sqrtf(tot_d);
-    const float c = fminf(1.0f, fmaxf(-1.0f, tot_dot / (L_h * L_d)));
+    const float denom = L_h * L_d;
+    if (!isfinite(L_h) || !isfinite(L_d) || !isfinite(denom) || denom <= 0.0f) return false;
+    const float c = fminf(1.0f, fmaxf(-1.0f, tot_dot / denom));
     const float c_raw = (is_cos != 0) ? target : (target / L_h);
+    if (!isfinite(c) || !isfinite(c_raw)) return false;
     const float c_star = fminf(0.999999f, fmaxf(-0.999999f, c_raw));
     if (c >= c_star) return false;
-    const float sin2_c = 1.0f - c * c;
-    if (sin2_c <= 1e-12f) return false;
-    const float theta = acosf(c);
-    const float theta_star = acosf(c_star);
-    const float dtheta_max = L_d / L_h;
-    const float theta_p = fmaxf(theta_star, theta - dtheta_max);
-    if (theta_p >= theta - 1e-7f) return false;
-    const float c_p = cosf(theta_p);
-    const float sin2_cp = fmaxf(0.0f, 1.0f - c_p * c_p);
-    const float a = sqrtf(sin2_cp / sin2_c);
-    const float b = L_h * (c_p - a * c) / L_d;
+    /* Factored (1 - c)*(1 + c) avoids catastrophic FP32 cancellation near c = +/-1. */
+    const float sin_theta = sqrtf(fmaxf(0.0f, (1.0f - c) * (1.0f + c)));
+    if (sin_theta <= 1e-4f) return false;
+    const float theta = atan2f(sin_theta, c);
+    const float sin_star = sqrtf(fmaxf(0.0f, (1.0f - c_star) * (1.0f + c_star)));
+    const float theta_star = atan2f(sin_star, c_star);
+    /* Scale-invariant angular interpolation toward theta_star (independent of ||h||). */
+    const float t = fminf(1.0f, L_d);
+    const float dtheta = t * (theta - theta_star);
+    if (dtheta <= 1e-7f) return false;
+    const float theta_p = theta - dtheta;
+    const float a = sinf(theta_p) / sin_theta;
+    const float b = (L_h / L_d) * (sinf(dtheta) / sin_theta);
+    if (!isfinite(a) || !isfinite(b)) return false;
     *out_a = a;
     *out_b = b;
     return true;
@@ -809,6 +822,21 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     if ((flag & 0xF) != 1) return;
     const int slot = (flag >> 8) & 0xFFF;
     if (slot < 0 || slot >= max_slots) return;
+
+    /* Deterministic last-row-wins when multiple batch rows target the same slot: if any later
+     * row r2 > r also latches this slot, exit before computing or writing seq_route/trace_out. */
+    __shared__ int s_superseded;
+    if (threadIdx.x == 0) s_superseded = 0;
+    __syncthreads();
+    for (long r2 = r + 1 + threadIdx.x; r2 < rows; r2 += kThreads) {
+        const int32_t f2 = on[r2];
+        if ((f2 & 0xF) == 1 && ((f2 >> 8) & 0xFFF) == slot) {
+            atomicOr(&s_superseded, 1);
+            break;
+        }
+    }
+    __syncthreads();
+    if (s_superseded) return;
 
     const long hn = (long)hc * n;
     const unsigned short* hp = h + r * hrow;

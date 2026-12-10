@@ -226,6 +226,7 @@ public:
      * so engines on cards of different architectures share one loaded plugin set without dropping
      * another architecture's device kernels. */
     void set_code_device(int device);
+    void set_code_devices(const std::vector<int>& devices);
     int  code_device() const { return code_device_; }
     /* Whether plugin `plugin_idx` (index in plugins()) has device code runnable on this registry's
      * code_device_. True when code_device_ < 0 or the plugin registered no fat binaries. */
@@ -429,6 +430,7 @@ private:
     std::shared_ptr<Set> set_;
 
     int       code_device_ = -1;
+    std::vector<int> code_devices_;
     bool      has_own_tune_ = false;
     TuneCache own_tune_;
     std::vector<int8_t> plugin_runs_;

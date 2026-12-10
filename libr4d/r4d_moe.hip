@@ -1041,6 +1041,14 @@ __device__ __forceinline__ void moe_gemm_q_body(R4D_MOEGQ_PARAMS) {
         const uint32_t a = (uint32_t)off[e];
         rs = a > r0 ? a : r0;
         run = jrun;
+    } else if constexpr (!AL) {
+        /* A call may serve a trailing segment of the sort (a cohort, after the cohort below it
+         * was served); then off[0] > 0 and the rows below belong to another call. The map (AL)
+         * and the run search never reach them; the plain row grid must skip them, or it reads
+         * this call's expert 0 over rows the earlier call already wrote. Same shape as the
+         * protected-experts call this kernel already guards at the down-GEMM entry. */
+        const uint32_t a = (uint32_t)off[0];
+        rs = a > r0 ? a : r0;
     }
     while (rs < rN && rs < live) {
         /* This run: rows [rs, re) all belong to expert `e`. The advance is at the top so `e` never
@@ -1886,6 +1894,7 @@ __global__ __launch_bounds__(4 * kWave) void moe_w4_rows_kernel(
     const uint32_t row = blockIdx.x, n0 = blockIdx.y * 64u;
     const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
     if (row >= T || n0 >= N) return;
+    if (row < (uint32_t)off[0]) return;
     if (row >= (uint32_t)off[n_expert]) {
         if (tid < 64 && n0 + tid < N) Y[(size_t)row * y_ld + n0 + tid] = 0;
         return;

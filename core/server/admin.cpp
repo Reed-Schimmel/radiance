@@ -14,6 +14,8 @@
  */
 #include "server.h"
 #include "gen/filter.h"
+#include "gen/restoration_driver.h"
+#include "mm/media.h"
 
 #include "rad_internal.h"
 #include "text/tokenizer.h"
@@ -444,6 +446,7 @@ json Server::capabilities() const {
                                (deps_.images->info().cond_opts & RAD_GEN_COND_INPAINT);
     if (deps_.images) {
         const ImageGenInfo& info = deps_.images->info();
+        caps["image_max_batch"] = info.max_lanes;
         caps["image_max_ref_images"] = info.max_refs;
         caps["image_max_output_pixels"] = info.max_output_pixels();
         caps["image_size_multiple"] = info.size_multiple;
@@ -479,6 +482,17 @@ json Server::capabilities() const {
         caps["upscale_scale"] = fi.scale;
         caps["upscale_levels"] = fi.levels;
         if (fi.levels) caps["upscale_default_level"] = fi.default_level;
+    }
+    if (deps_.restoration) {
+        /* A restoration model that upscales clips on /v1/videos: up to upscale_max_frames
+         * frames, upscaled to at most upscale_max_clip_side a side and a multiple of
+         * upscale_clip_size_multiple. */
+        const RadRestorationDecl& info = deps_.restoration->info();
+        if (mm::h264_roundtrip_available()) {
+            caps["upscale_max_frames"] = gen::restoration_max_frames(info);
+            caps["upscale_max_clip_side"] = info.tile_side;
+            caps["upscale_clip_size_multiple"] = info.latent_scale;
+        }
     }
     /* The efforts a chat request may send, probed from the template at startup; null when it
      * takes any word. "none" and "minimal" are always served: as enable_thinking = false, or as
@@ -749,9 +763,10 @@ HttpResponse Server::handle_prefix_cache_save(const HttpRequest& req) {
  * would dominate the 2xx/5xx ratio. */
 HttpResponse Server::handle_health(const HttpRequest& req) { return handle_ping(req); }
 
-/* How long the device may be stuck (Deps::stuck_ms) before /health answers 503. The stall watch
- * counts the drive reads of the file tier as progress, so a slow drive is not a stuck device, and
- * a minute of nothing advancing anywhere is a hang a restart clears. */
+/* How long an engine's queues may be stuck (Deps::stuck_ms) before /health answers 503. The stall
+ * watch counts the drive reads of the file tier as progress, so a slow drive is not a stuck device,
+ * and a minute of nothing advancing on a busy engine is a hang a restart clears even if other
+ * models in the process keep serving. */
 constexpr int64_t kStuckMs = 60000;
 
 HttpResponse Server::handle_ping(const HttpRequest&) {

@@ -60,7 +60,7 @@ struct FakeDetok : IDetokenizer {
 };
 
 struct FakeTokenizer : ITokenizer {
-    mutable bool last_parse_special = false;
+    mutable std::atomic<bool> last_parse_special{false};
     /* A vocabulary with llama's three fill-in-the-middle markers as special tokens, for /infill.
      * With `repo` also the repository-level pair, `<REPO>` and `<filename>`. */
     bool fim = false;

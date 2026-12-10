@@ -650,6 +650,9 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
     }
 
     st.think.start(sp.reasoning);
+    st.gate = st.grammar && sp.grammar_lazy && sp.grammar_after_reasoning && sp.reasoning.known();
+    st.span = sp.reasoning;
+    st.gthink.start(sp.reasoning);
     seqs_[req_id] = std::move(st);
     return RAD_OK;
 }
@@ -663,10 +666,21 @@ std::vector<uint64_t> Sampler::take_failed() {
     return v;
 }
 
+/* Whether `token`, read after `c`, is reasoning a gated lazy grammar does not see: inside the
+ * block, its opener or its close. Advances `c`. */
+static bool reasoning_token(ReasoningCount& c, const ReasoningSpan& s, int32_t token) {
+    const bool before = c.inside();
+    c.push(s, token);
+    return before || c.inside();
+}
+
 int Sampler::accept_token(uint64_t req_id, int32_t token) {
     auto it = seqs_.find(req_id);
     if (it == seqs_.end()) return RAD_OK;      /* no grammar, nothing to advance */
     if (!it->second.grammar) return RAD_OK;
+    SeqState& sq = it->second;
+    if (sq.gate && reasoning_token(sq.gthink, sq.span, token) && !sq.grammar->constrains())
+        return RAD_OK;
     /* Timed at Debug, like build_step: runs once per accepted token per rank on the step thread,
      * so it is wall time on every constrained token. */
     if ((int)log_level() < (int)Log::Debug) return it->second.grammar->accept_token(token);
@@ -808,6 +822,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         const bool walk_tree = gr && n_pos > 1 && tpar;
         if (walk) gr->push_state();
         bool dead = false;
+        ReasoningCount gwalk = st ? st->gthink : ReasoningCount{};
 
         /* The reasoning budget is walked over the window like the grammar: position k is
          * judged by the committed reply plus drafts 0..k-1. */
@@ -845,14 +860,24 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
             } else {
                 for (; dk < k; ++dk) anc[dk] = r->draft[dk];
             }
-            if (walk && k > 0 && !dead && gr->accept_token(r->draft[k - 1]) < 0) dead = true;
+            /* A gated lazy grammar is offered the drafts as accept_token offers tokens: none of
+             * the reasoning, while it waits for its trigger. */
+            if (walk && k > 0 && !dead &&
+                !(st->gate && reasoning_token(gwalk, st->span, r->draft[k - 1]) &&
+                  !gr->constrains()) &&
+                gr->accept_token(r->draft[k - 1]) < 0)
+                dead = true;
             bool row_dead = false;   /* a tree row whose path the grammar refuses */
             bool pushed   = false;
             if (walk_tree && dk > 0) {
                 RAD_TRY(gr->push_state());
                 pushed = true;
-                for (int32_t t = 0; t < dk && !row_dead; ++t)
+                ReasoningCount gk = st->gthink;
+                for (int32_t t = 0; t < dk && !row_dead; ++t) {
+                    if (st->gate && reasoning_token(gk, st->span, anc[t]) && !gr->constrains())
+                        continue;
                     row_dead = gr->accept_token(anc[t]) < 0;
+                }
             }
             if (bounded && tpar) {
                 think = think0;

@@ -310,6 +310,14 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
          * same tensor names, gated residual, n-gram layer, QSA indexer and MTP head; only the
          * geometry, which the qwen4exp plugins read from the config, differs. */
         if (out->arch == "qwen4moe") out->arch = "qwen4exp";
+        /* Ming-3.0-tts (BailingMM's dense form): `dense` names only its talker's kind, a Qwen2.5
+         * language model; the flow head's config marks the speech generator around it. */
+        if (out->arch == "dense") {
+            const char* ar = gs("architectures");
+            if (ar && std::strcmp(ar, "BailingMMNativeForConditionalGeneration") == 0 &&
+                gs("ditar_config.depth"))
+                out->arch = "ming3tts";
+        }
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -1010,7 +1018,118 @@ int Checkpoint::open_diffusers() {
         return RAD_E_NOTFOUND;
     }
     if (meta_.arch == "kandinskyimagesr") RAD_TRY(finish_kandinsky_sr());
+    if (meta_.arch == "ideogram46") RAD_TRY(finish_ideogram46());
     meta_.finish();
+    return RAD_OK;
+}
+
+/* Ideogram 4.6 (Ideogram46Pipeline): the orders the pipeline lays its values out in, turned into
+ * the ones the engine's kernels write, so the plugin needs no gather to undo them. Each tensor keeps
+ * its name, type and shape; only its values move (and the output's sign):
+ *
+ *   transformer.input_proj.weight's 128 columns, transformer.final_layer.linear's rows and bias,
+ *       and vae.bn.running_mean / running_var: a latent token's value (i 2 + j) 32 + c (the
+ *       pipeline's channel-last 2 x 2 patch) moved to c 4 + 2 i + j, FLUX.2's channel-first one
+ *       that space-to-depth writes and depth-to-space reads. The output layer is also negated:
+ *       the pipeline steps its scheduler on -v.
+ *   transformer.ref_latent_proj.weight's 512 columns: a reference token's (pi 4 + pj) 32 + c
+ *       (a channel-last 4 x 4 patch) moved to ((c 4 + 2 i1 + j1) 4 + 2 i2 + j2), pi = 2 i2 + i1 and
+ *       pj = 2 j2 + j1: two space-to-depth passes, the BatchNorm between them.
+ *   transformer.llm_cond_norm.weight and llm_cond_proj.weight's columns: the text feature e 13 + k
+ *       (the 13 tapped hidden states interleaved, the pipeline's stack(..).permute(1, 2, 3, 0))
+ *       moved to k E + e, each tap's E values side by side.
+ *   transformer.t_embedding.mlp_in.weight's columns: the sinusoid's [sin | cos] halves swapped to
+ *       [cos | sin], the order timestep_embed writes.
+ *
+ * `transformer.radiance_layout` 1 records it; the plugin refuses a container without it. */
+int Checkpoint::finish_ideogram46() {
+    auto find_t = [&](const std::string& n) -> SrcTensor* {
+        auto it = index_.find(n);
+        return it == index_.end() ? nullptr : &tensors_[it->second];
+    };
+    SrcTensor* w_in  = find_t("transformer.input_proj.weight");
+    SrcTensor* w_out = find_t("transformer.final_layer.linear.weight");
+    SrcTensor* b_out = find_t("transformer.final_layer.linear.bias");
+    SrcTensor* bn_m  = find_t("vae.bn.running_mean");
+    SrcTensor* bn_v  = find_t("vae.bn.running_var");
+    SrcTensor* w_ref = find_t("transformer.ref_latent_proj.weight");
+    SrcTensor* w_cn  = find_t("transformer.llm_cond_norm.weight");
+    SrcTensor* w_cp  = find_t("transformer.llm_cond_proj.weight");
+    SrcTensor* w_ti  = find_t("transformer.t_embedding.mlp_in.weight");
+    SrcTensor* emb   = find_t("language_model.embed_tokens.weight");
+    if (!emb) emb = find_t("model.language_model.embed_tokens.weight");
+    const bool have = w_in && w_out && b_out && bn_m && bn_v && w_ref && w_cn && w_cp && w_ti && emb;
+    auto is2 = [](const SrcTensor* t, uint32_t dt) {
+        return t->rad_dtype == dt && t->shape.size() == 2;
+    };
+    if (!have || !is2(w_in, RAD_BF16) || !is2(w_out, RAD_BF16) || !is2(w_ref, RAD_BF16) ||
+        !is2(w_cp, RAD_BF16) || !is2(w_ti, RAD_BF16) || emb->shape.size() != 2 ||
+        b_out->rad_dtype != RAD_BF16 || w_cn->rad_dtype != RAD_BF16) {
+        RAD_ERR("%s: not the Ideogram 4.6 bundle served here (bf16 transformer with input_proj, "
+                "final_layer, ref_latent_proj, llm_cond_norm/proj and t_embedding, a VAE with "
+                "BatchNorm statistics, a language model)", dir_.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    const int64_t D = w_in->shape[0], C = w_in->shape[1], zc = C / 4, R = w_ref->shape[1];
+    const int64_t E = emb->shape[1], F = w_cp->shape[1], nt = E > 0 ? F / E : 0;
+    if (C % 4 || R != 4 * C || w_out->shape[0] != C || w_out->shape[1] != D ||
+        b_out->numel() != C || bn_m->numel() != C || bn_v->numel() != C || w_ref->shape[0] != D ||
+        w_cp->shape[0] != D || w_cn->numel() != F || nt <= 0 || nt * E != F ||
+        w_ti->shape[0] != D || w_ti->shape[1] != D || D % 2 ||
+        bn_m->rad_dtype != bn_v->rad_dtype || (bn_m->rad_dtype != RAD_F32 && bn_m->rad_dtype != RAD_BF16)) {
+        RAD_ERR("%s: Ideogram 4.6's tensors do not agree on their widths (hidden %lld, latent %lld, "
+                "reference %lld, text features %lld of a %lld-wide language model)", dir_.c_str(),
+                (long long)D, (long long)C, (long long)R, (long long)F, (long long)E);
+        return RAD_E_FORMAT;
+    }
+    /* new index -> old index, for each permuted axis */
+    std::vector<int64_t> p_lat((size_t)C), p_ref((size_t)R), p_txt((size_t)F), p_t((size_t)D);
+    for (int64_t c = 0; c < zc; ++c)
+        for (int64_t i = 0; i < 2; ++i)
+            for (int64_t j = 0; j < 2; ++j) p_lat[(size_t)(c * 4 + 2 * i + j)] = (2 * i + j) * zc + c;
+    for (int64_t c = 0; c < zc; ++c)
+        for (int64_t i1 = 0; i1 < 2; ++i1)
+            for (int64_t j1 = 0; j1 < 2; ++j1)
+                for (int64_t i2 = 0; i2 < 2; ++i2)
+                    for (int64_t j2 = 0; j2 < 2; ++j2) {
+                        const int64_t pi = 2 * i2 + i1, pj = 2 * j2 + j1;
+                        p_ref[(size_t)(((c * 4 + 2 * i1 + j1) * 4) + 2 * i2 + j2)] =
+                            (pi * 4 + pj) * zc + c;
+                    }
+    for (int64_t k = 0; k < nt; ++k)
+        for (int64_t e = 0; e < E; ++e) p_txt[(size_t)(k * E + e)] = e * nt + k;
+    for (int64_t j = 0; j < D; ++j) p_t[(size_t)j] = (j + D / 2) % D;
+    /* [rows, cols] of `es`-byte values: the columns (cols_axis) or the rows moved by `p`, and with
+     * `neg` every bf16 value's sign flipped. */
+    auto permute = [&](SrcTensor* t, int64_t rows, int64_t cols, bool cols_axis,
+                       const std::vector<int64_t>& p, bool neg) {
+        const int64_t es = t->bytes / (rows * cols);
+        const uint8_t* src = (const uint8_t*)t->data;
+        std::vector<uint8_t> raw((size_t)t->bytes);
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < cols; ++c) {
+                const int64_t sr = cols_axis ? r : p[(size_t)r], sc = cols_axis ? p[(size_t)c] : c;
+                std::memcpy(raw.data() + (r * cols + c) * es, src + (sr * cols + sc) * es,
+                            (size_t)es);
+            }
+        if (neg)
+            for (int64_t i = 0; i < rows * cols; ++i) raw[(size_t)(i * 2 + 1)] ^= 0x80;
+        t->owned_raw = std::move(raw);
+        t->data = t->owned_raw.data();
+    };
+    permute(w_in, D, C, true, p_lat, false);
+    permute(w_out, C, D, false, p_lat, true);
+    permute(b_out, 1, C, true, p_lat, true);
+    permute(bn_m, 1, C, true, p_lat, false);
+    permute(bn_v, 1, C, true, p_lat, false);
+    permute(w_ref, D, R, true, p_ref, false);
+    permute(w_cn, 1, F, true, p_txt, false);
+    permute(w_cp, D, F, true, p_txt, false);
+    permute(w_ti, D, D, true, p_t, false);
+    meta_.set("transformer.radiance_layout", "1");
+    meta_.set("transformer.text_taps", std::to_string(nt).c_str());
+    RAD_INFO("%s: Ideogram 4.6, latent tokens to channel-first order, %lld text taps of %lld "
+             "side by side, the output negated", dir_.c_str(), (long long)nt, (long long)E);
     return RAD_OK;
 }
 
@@ -2161,6 +2280,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
         RAD_TRY(add_torch_files());
+        RAD_TRY(add_onnx_files());
     }
     /* HYV3's FP8 release indexes its static per-layer K/V cache descales as scalar F32 tensors in
      * kv_cache_scales.safetensors. They are runtime attention parameters, not model weights; carry
@@ -2202,6 +2322,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
         RAD_TRY(regroup_inkling_static_w());
     }
     if (meta_.arch == "raon1mini") RAD_TRY(raon_mhc_fuse());
+    if (meta_.arch == "ming3tts") RAD_TRY(ming3tts_tables());
     detect_import();
     retag_modelopt_blocks();
     meta_.finish();
@@ -2301,6 +2422,52 @@ int Checkpoint::add_torch_files() {
         RAD_INFO("%s: %zu tensors under '%s', read from the pickle as data", path.c_str(),
                  tz->tensors().size(), prefix.c_str());
         torch_.push_back(std::move(tz));
+    }
+    return RAD_OK;
+}
+
+/* ONNX models beside the safetensors (onnx_file.h): a model part that ships only as ONNX, such as
+ * Ming-3.0-tts' CAM++ speaker encoder (campplus.onnx), its initializers read as data under
+ * `<stem>.`, in name order. A file the reader refuses is not an error of the checkpoint, only of a
+ * plugin that maps its tensors, which then finds them absent; the warning says why. */
+int Checkpoint::add_onnx_files() {
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const auto& de : std::filesystem::directory_iterator(dir_, ec)) {
+        if (!de.is_regular_file(ec)) continue;
+        const std::string f = de.path().filename().string();
+        if (f.size() <= 5 || f.compare(f.size() - 5, 5, ".onnx") != 0) continue;
+        files.push_back(f);
+    }
+    std::sort(files.begin(), files.end());
+    for (const std::string& f : files) {
+        auto ox = std::make_unique<OnnxFile>();
+        std::string why;
+        const std::string path = dir_ + "/" + f;
+        if (ox->open(path, &why) < 0) {
+            RAD_WARN("%s: not read (%s); a plugin that maps its tensors will not find them",
+                     path.c_str(), why.c_str());
+            continue;
+        }
+        const std::string prefix = f.substr(0, f.size() - 5) + ".";
+        for (const OnnxTensor& t : ox->tensors()) {
+            if (index_.count(prefix + t.name)) {
+                RAD_ERR("%s: '%s%s' is already in the checkpoint", path.c_str(), prefix.c_str(),
+                        t.name.c_str());
+                return RAD_E_FORMAT;
+            }
+            SrcTensor s;
+            s.name      = prefix + t.name;
+            s.rad_dtype = t.dtype;
+            s.shape     = t.shape;
+            s.data      = t.data;
+            s.bytes     = (int64_t)t.bytes;
+            index_.emplace(s.name, tensors_.size());
+            tensors_.push_back(std::move(s));
+        }
+        RAD_INFO("%s: %zu tensors under '%s', read from the protobuf as data", path.c_str(),
+                 ox->tensors().size(), prefix.c_str());
+        onnx_.push_back(std::move(ox));
     }
     return RAD_OK;
 }
@@ -5548,6 +5715,298 @@ int Checkpoint::qwen4exp_layouts() {
             v = std::log(-v);
         }
         add_f32(fmt("blk.%lld.ssm_a_log", (long long)l), sa->shape, std::move(a));
+    }
+    return RAD_OK;
+}
+
+/* Ming-3.0-tts (checkpoint.h). Every value is what the reference computes, rounding included:
+ *
+ *   ming.rope      [4096, 64]  the Qwen2 stacks' (talker, AudioVAE encoder and decoder; head_dim 64,
+ *                              theta 1e6): inv_freq bf16, angle f32(inv * p), cos | sin each rounded
+ *                              to bf16 (transformers' Qwen2RotaryEmbedding after `.to(bf16)`)
+ *   ming.dit_rope  [3, 64]     the flow head's and aggregator's (x_transformers, base 1e4): inv_freq
+ *                              bf16, angle bf16(inv * p), cos | sin rounded to bf16
+ *   ming.dt        [10]        each step's bf16(t[k + 1] - t[k]) over the ten-step EPSS schedule with
+ *                              sway (coefficient -1), every operation in bf16
+ *   ming.temb      [10, 1024]  the flow head's timestep embedder at each step's t, the schedule being
+ *                              fixed: its sinusoid [sin | cos] of f32(bf16(1000 t) exp(-i ln(1e4) /
+ *                              127)) rounded to bf16, then time_mlp (Linear, SiLU, Linear) as a bf16
+ *                              torch Linear runs it, each output bf16(f32 sum + bias), SiLU in f32
+ *                              rounded to bf16
+ *   ming.tok_zero  [V] i32     ids, the speaker slot's <|vision_pad|> (151654) mapped to -1: a zero row
+ *   ming.tok_spk   [V] i32     -1 everywhere but the speaker slot (0): the row its embedding goes to
+ *
+ * With campplus.onnx (CAM++, the speaker encoder a reference's embedding comes from):
+ *   campplus.<bn>.scale/.shift [C]  each batch norm as x scale + shift (eval, eps 1e-5)
+ *   ming.cam_tdnn  [128, 320, 5] the TDNN's weight, its inputs (frequency, channel) as the front
+ *                              end lays them out
+ *   ming.resample16k [160, 441, 3] torchaudio's 44.1 -> 16 kHz resampler as a 3-tap convolution
+ *                              over rows of 441 samples
+ *   ming.fbank_basis [514, 400] Kaldi's frame pipeline (DC, pre-emphasis, Povey window, rfft 512)
+ *   ming.fbank_mel [80, 257]   Kaldi's mel triangles, 20 Hz to Nyquist
+ *
+ * The schedule's eleven bf16 values were checked against the reference sampler (CFM.sample). */
+int Checkpoint::ming3tts_tables() {
+    auto bf = [](float v) -> float {
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        if ((u & 0x7f800000u) != 0x7f800000u) u += 0x7fffu + ((u >> 16) & 1u);
+        u &= 0xffff0000u;
+        float r;
+        std::memcpy(&r, &u, 4);
+        return r;
+    };
+    auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float>&& v) {
+        if (index_.count(name)) return;
+        SrcTensor s;
+        s.name = name;
+        s.rad_dtype = RAD_F32;
+        s.shape = std::move(shape);
+        s.owned = std::move(v);
+        s.data = s.owned.data();
+        s.bytes = (int64_t)(s.owned.size() * sizeof(float));
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+    auto add_i32 = [&](const std::string& name, const std::vector<int32_t>& v) {
+        if (index_.count(name)) return;
+        SrcTensor s;
+        s.name = name;
+        s.rad_dtype = RAD_I32;
+        s.shape = { (int64_t)v.size() };
+        s.owned_raw.resize(v.size() * 4);
+        std::memcpy(s.owned_raw.data(), v.data(), v.size() * 4);
+        s.data = s.owned_raw.data();
+        s.bytes = (int64_t)s.owned_raw.size();
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    };
+    /* Qwen2's rotary: inv_freq = 1 / 1e6^(2i / 64) in f32, then bf16. */
+    {
+        const int64_t P = 4096, half = 32;
+        std::vector<float> t((size_t)(P * 2 * half));
+        float inv[32];
+        for (int i = 0; i < half; ++i)
+            inv[i] = bf(1.0f / (float)std::pow(1000000.0, (double)(2 * i) / 64.0));
+        for (int64_t p = 0; p < P; ++p)
+            for (int i = 0; i < half; ++i) {
+                const float a = inv[i] * (float)p;
+                t[(size_t)(p * 2 * half + i)] = bf((float)std::cos((double)a));
+                t[(size_t)(p * 2 * half + half + i)] = bf((float)std::sin((double)a));
+            }
+        add_f32("ming.rope", { P, 2 * half }, std::move(t));
+    }
+    /* x_transformers' rotary at the flow head's three positions (the aggregator uses two). */
+    {
+        const int64_t P = 3, half = 32;
+        std::vector<float> t((size_t)(P * 2 * half));
+        for (int64_t p = 0; p < P; ++p)
+            for (int i = 0; i < half; ++i) {
+                const float inv = bf((float)(1.0 / std::pow(10000.0, (double)(2 * i) / 64.0)));
+                const float a = bf(inv * (float)p);
+                t[(size_t)(p * 2 * half + i)] = bf((float)std::cos((double)a));
+                t[(size_t)(p * 2 * half + half + i)] = bf((float)std::sin((double)a));
+            }
+        add_f32("ming.dit_rope", { P, 2 * half }, std::move(t));
+    }
+    /* The schedule (bf16 throughout) and each step's sinusoid. */
+    static const float kSched[11] = { 0.0f, 0.00390625f, 0.01953125f, 0.04296875f, 0.07421875f,
+                                      0.16796875f, 0.29296875f, 0.4453125f, 0.6171875f,
+                                      0.8046875f, 1.0f };
+    {
+        std::vector<float> s(10);
+        for (int k = 0; k < 10; ++k) s[(size_t)k] = bf(kSched[k + 1] - kSched[k]);
+        add_f32("ming.dt", { 10 }, std::move(s));
+        const int half = 128;
+        const float step = (float)(std::log(10000.0) / (half - 1));
+        std::vector<float> f(10 * 2 * half);
+        for (int k = 0; k < 10; ++k) {
+            const float st = bf(1000.0f * kSched[k]);
+            for (int i = 0; i < half; ++i) {
+                const float e = (float)std::exp((double)((float)i * -step));
+                const float a = st * e;
+                f[(size_t)(k * 2 * half + i)] = bf((float)std::sin((double)a));
+                f[(size_t)(k * 2 * half + half + i)] = bf((float)std::cos((double)a));
+            }
+        }
+        /* time_mlp over the ten sinusoids, sums in f64 (one bf16 rounding a sum below the
+         * f32 accumulation's own error). */
+        const char* tm = "flowloss.cfm.model.t_embedder.time_mlp.";
+        const SrcTensor *w0 = find(std::string(tm) + "0.weight"), *b0 = find(std::string(tm) + "0.bias");
+        const SrcTensor *w2 = find(std::string(tm) + "2.weight"), *b2 = find(std::string(tm) + "2.bias");
+        constexpr int64_t F = 2 * half, D = 1024;
+        if (!w0 || !b0 || !w2 || !b2 || w0->numel() != D * F || b0->numel() != D ||
+            w2->numel() != D * D || b2->numel() != D) {
+            RAD_ERR("ming3tts: %s{0,2}.{weight,bias} are missing or not [1024, 256] and [1024, 1024]",
+                    tm);
+            return RAD_E_FORMAT;
+        }
+        std::vector<float> W0((size_t)(D * F)), B0((size_t)D), W2((size_t)(D * D)), B2((size_t)D);
+        RAD_TRY(piece_f32(*w0, 0, D * F, W0.data()));
+        RAD_TRY(piece_f32(*b0, 0, D, B0.data()));
+        RAD_TRY(piece_f32(*w2, 0, D * D, W2.data()));
+        RAD_TRY(piece_f32(*b2, 0, D, B2.data()));
+        std::vector<float> h((size_t)D), e((size_t)(10 * D));
+        for (int k = 0; k < 10; ++k) {
+            const float* x = &f[(size_t)(k * F)];
+            for (int64_t o = 0; o < D; ++o) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < F; ++i) acc += (double)x[i] * W0[(size_t)(o * F + i)];
+                const float t = bf((float)acc + B0[(size_t)o]);
+                h[(size_t)o] = bf(t / (1.0f + std::exp(-t)));
+            }
+            for (int64_t o = 0; o < D; ++o) {
+                double acc = 0.0;
+                for (int64_t i = 0; i < D; ++i) acc += (double)h[(size_t)i] * W2[(size_t)(o * D + i)];
+                e[(size_t)(k * D + o)] = bf((float)acc + B2[(size_t)o]);
+            }
+        }
+        add_f32("ming.temb", { 10, D }, std::move(e));
+    }
+    /* The speaker slot's token maps. */
+    {
+        const SrcTensor* emb = find("model.model.embed_tokens.weight");
+        constexpr int32_t kPad = 151654;
+        if (!emb || emb->shape.size() != 2 || emb->shape[0] <= kPad) {
+            RAD_ERR("ming3tts: model.model.embed_tokens.weight is missing or narrower than %d rows",
+                    kPad + 1);
+            return RAD_E_FORMAT;
+        }
+        const int64_t V = emb->shape[0];
+        std::vector<int32_t> z((size_t)V), sp((size_t)V, -1);
+        for (int64_t i = 0; i < V; ++i) z[(size_t)i] = (int32_t)i;
+        z[kPad] = -1;
+        sp[kPad] = 0;
+        add_i32("ming.tok_zero", z);
+        add_i32("ming.tok_spk", sp);
+    }
+    /* The speaker encoder's, when campplus.onnx was read. */
+    if (find("campplus.xvector.tdnn.linear.weight")) {
+        /* Each batch norm as the per-channel affine x scale + shift (eval mode, eps 1e-5): scale
+         * = w / sqrt(var + eps) and shift = b - mean scale, w 1 and b 0 when it has none (the
+         * embedding's last). */
+        std::vector<std::string> bns;
+        const std::string rm = ".running_mean";
+        for (const SrcTensor& t : tensors_)
+            if (t.name.rfind("campplus.", 0) == 0 && t.name.size() > rm.size() &&
+                t.name.compare(t.name.size() - rm.size(), rm.size(), rm) == 0)
+                bns.push_back(t.name.substr(0, t.name.size() - rm.size()));
+        for (const std::string& p : bns) {
+            const SrcTensor *mu = find(p + rm), *var = find(p + ".running_var");
+            const SrcTensor *w = find(p + ".weight"), *b = find(p + ".bias");
+            const int64_t C = mu->numel();
+            if (!var || var->numel() != C || (w && w->numel() != C) || (b && b->numel() != C)) {
+                RAD_ERR("ming3tts: %s's statistics do not agree in width", p.c_str());
+                return RAD_E_FORMAT;
+            }
+            std::vector<float> m((size_t)C), v((size_t)C), g((size_t)C, 1.0f), z((size_t)C, 0.0f);
+            RAD_TRY(piece_f32(*mu, 0, C, m.data()));
+            RAD_TRY(piece_f32(*var, 0, C, v.data()));
+            if (w) RAD_TRY(piece_f32(*w, 0, C, g.data()));
+            if (b) RAD_TRY(piece_f32(*b, 0, C, z.data()));
+            std::vector<float> sc((size_t)C), sh((size_t)C);
+            for (int64_t i = 0; i < C; ++i) {
+                const double s = (double)g[(size_t)i] / std::sqrt((double)v[(size_t)i] + 1e-5);
+                sc[(size_t)i] = (float)s;
+                sh[(size_t)i] = (float)((double)z[(size_t)i] - (double)m[(size_t)i] * s);
+            }
+            add_f32(p + ".scale", { C }, std::move(sc));
+            add_f32(p + ".shift", { C }, std::move(sh));
+        }
+        /* The TDNN's weight with its input channels in the order the front end lays them out:
+         * (frequency, channel), where the reshape of [32, 10, T] reads (channel, frequency). */
+        {
+            constexpr int64_t O = 128, Cc = 32, Fq = 10, K = 5;
+            const SrcTensor* td = find("campplus.xvector.tdnn.linear.weight");   /* after adds */
+            if (td->shape != std::vector<int64_t>{ O, Cc * Fq, K }) {
+                RAD_ERR("ming3tts: campplus.xvector.tdnn.linear.weight is not [128, 320, 5]");
+                return RAD_E_FORMAT;
+            }
+            std::vector<float> in((size_t)(O * Cc * Fq * K)), out(in.size());
+            RAD_TRY(piece_f32(*td, 0, (int64_t)in.size(), in.data()));
+            for (int64_t o = 0; o < O; ++o)
+                for (int64_t c = 0; c < Cc; ++c)
+                    for (int64_t f = 0; f < Fq; ++f)
+                        for (int64_t k = 0; k < K; ++k)
+                            out[(size_t)(((o * Fq + f) * Cc + c) * K + k)] =
+                                in[(size_t)(((o * Cc + c) * Fq + f) * K + k)];
+            add_f32("ming.cam_tdnn", { O, Cc * Fq, K }, std::move(out));
+        }
+        /* torchaudio's Resample(44100, 16000) (sinc_interp_hann, lowpass width 6, rolloff 0.99):
+         * 441 samples in, 160 out, each output phase o a 475-tap filter reaching 17 samples
+         * either side. Laid out as a 1-D convolution of three taps over rows of 441 samples:
+         * w[o, i, j] is the filter's tap 441 (j - 1) + i + 17 (zero outside 0..474), so output
+         * row r is input rows r - 1, r and r + 1, as the reference's stride-441 convolution over
+         * its zero-padded clip reads them. Computed in f64, rounded to f32, as torchaudio does. */
+        {
+            constexpr int64_t Or = 441, Nw = 160, Wd = 17, Kt = 2 * Wd + Or;
+            const double base = 160.0 * 0.99, lw = 6.0;
+            std::vector<double> ker((size_t)(Nw * Kt));
+            for (int64_t o = 0; o < Nw; ++o)
+                for (int64_t k = 0; k < Kt; ++k) {
+                    double t = (-(double)o / (double)Nw + (double)(k - Wd) / (double)Or) * base;
+                    t = std::min(lw, std::max(-lw, t));
+                    const double c = std::cos(t * M_PI / lw / 2.0), win = c * c;
+                    t *= M_PI;
+                    const double s = t == 0.0 ? 1.0 : std::sin(t) / t;
+                    ker[(size_t)(o * Kt + k)] = s * win * (base / (double)Or);
+                }
+            std::vector<float> w((size_t)(Nw * Or * 3), 0.0f);
+            for (int64_t o = 0; o < Nw; ++o)
+                for (int64_t i = 0; i < Or; ++i)
+                    for (int64_t j = 0; j < 3; ++j) {
+                        const int64_t k = Or * (j - 1) + i + Wd;
+                        if (k >= 0 && k < Kt)
+                            w[(size_t)((o * Or + i) * 3 + j)] = (float)ker[(size_t)(o * Kt + k)];
+                    }
+            add_f32("ming.resample16k", { Nw, Or, 3 }, std::move(w));
+        }
+        /* Kaldi's fbank as torchaudio computes it for CAM++ (80 bins at 16 kHz, frames of 400
+         * every 160, snip_edges, no dither): each frame's DC removed, pre-emphasis 0.97 (its
+         * first sample against itself), the Povey window (Hann, not periodic, to the 0.85), zero
+         * padded to 512 and transformed. All of that is linear in the frame, so it is one basis:
+         * rows k the real part of bin k, rows 257 + k the imaginary part. The mel matrix is
+         * Kaldi's triangles from 20 Hz to Nyquist, zero at bin 256. */
+        {
+            constexpr int64_t L = 400, Nf = 512, Kb = Nf / 2 + 1, Nm = 80;
+            std::vector<double> A((size_t)(L * L), 0.0);   /* window . preemphasis . DC */
+            std::vector<double> win((size_t)L);
+            for (int64_t j = 0; j < L; ++j)
+                win[(size_t)j] = std::pow(0.5 - 0.5 * std::cos(2.0 * M_PI * (double)j / (double)(L - 1)),
+                                          0.85);
+            for (int64_t j = 0; j < L; ++j)
+                for (int64_t n = 0; n < L; ++n) {
+                    auto dc = [&](int64_t r) { return (r == n ? 1.0 : 0.0) - 1.0 / (double)L; };
+                    const double pre = j == 0 ? dc(0) - 0.97 * dc(0) : dc(j) - 0.97 * dc(j - 1);
+                    A[(size_t)(j * L + n)] = win[(size_t)j] * pre;
+                }
+            std::vector<float> B((size_t)(2 * Kb * L));
+            for (int64_t k = 0; k < Kb; ++k)
+                for (int64_t n = 0; n < L; ++n) {
+                    double re = 0.0, im = 0.0;
+                    for (int64_t j = 0; j < L; ++j) {
+                        const double a = 2.0 * M_PI * (double)((k * j) % Nf) / (double)Nf;
+                        re += std::cos(a) * A[(size_t)(j * L + n)];
+                        im -= std::sin(a) * A[(size_t)(j * L + n)];
+                    }
+                    B[(size_t)(k * L + n)] = (float)re;
+                    B[(size_t)((Kb + k) * L + n)] = (float)im;
+                }
+            add_f32("ming.fbank_basis", { 2 * Kb, L }, std::move(B));
+            auto mel = [](double f) { return 1127.0 * std::log(1.0 + f / 700.0); };
+            const double lo = mel(20.0), hi = mel(8000.0), d = (hi - lo) / (double)(Nm + 1);
+            std::vector<float> M((size_t)(Nm * Kb), 0.0f);
+            for (int64_t b = 0; b < Nm; ++b) {
+                const double l = lo + (double)b * d, c = lo + (double)(b + 1) * d,
+                             r = lo + (double)(b + 2) * d;
+                for (int64_t i = 0; i < Nf / 2; ++i) {
+                    const double m = mel(16000.0 / (double)Nf * (double)i);
+                    const double v = std::min((m - l) / (c - l), (r - m) / (r - c));
+                    M[(size_t)(b * Kb + i)] = (float)std::max(0.0, v);
+                }
+            }
+            add_f32("ming.fbank_mel", { Nm, Kb }, std::move(M));
+        }
     }
     return RAD_OK;
 }

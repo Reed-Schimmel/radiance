@@ -915,6 +915,127 @@ TEST(a_request_joins_a_loading_member_and_follows_the_first_to_open) {
     }
 }
 
+/* With nothing open, a pool asks for the first member the fleet says has room beside busy
+ * work (set_room), else -- room unknown, the default -- for the first, as before. A
+ * low-priority request does not ask by room. */
+TEST(a_cold_pool_asks_for_the_first_member_with_room) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
+    front.add("fast", {}, 100, false);
+    front.add("one", {}, 100, false);
+    front.add("klein", {}, 100, false, {"fast", "one"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(10);
+    auto ask = [&](const std::string& body) {
+        demanded.clear();
+        const auto r = client.Post("/v1/completions", body, "application/json");
+        CHECK(r != nullptr);
+        if (r) CHECK_EQ(r->status, 503);
+        return demanded.front_or_empty();
+    };
+    CHECK_EQ(ask(comp_body("klein")), "fast");
+    front.set_room("one", true);
+    CHECK_EQ(ask(comp_body("klein")), "one");
+    CHECK_EQ(ask(R"({"model":"klein","prompt":"hello","max_tokens":2,"priority":-1})"), "fast");
+    front.set_room("fast", true);
+    CHECK_EQ(ask(comp_body("klein")), "fast");
+}
+
+/* pool-spill: an open member holding that many requests sends new ones to a member that has
+ * room (and answers them there once it opens); without room, or for a low-priority request, or
+ * with spill off, they stay on the open member. Nothing in flight moves. */
+TEST(a_busy_pool_member_spills_to_a_member_with_room) {
+    Fixture fast(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "fast"; }});
+    Fixture one(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "one"; }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demanded;
+    demanded.wire(front);
+    front.add("fast", {}, 100, false);
+    front.add("one", {}, 100, false);
+    front.add("klein", {}, 100, false, {"fast", "one"});
+    front.set_spill("klein", 1);
+    front.add("plain", {}, 100, false, {"fast", "one"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(10);
+    auto served = [&](const std::string& body) {
+        demanded.clear();
+        const auto r = client.Post("/v1/completions", body, "application/json");
+        CHECK(r != nullptr);
+        if (!r || r->status != 200) return std::string();
+        return json::parse(r->body, nullptr, false).value("model", std::string());
+    };
+    front.attach("fast", {}, fast.srv.get());
+    front.set_room("one", true);
+    CHECK_EQ(served(comp_body("klein")), "fast");   /* idle: no spill */
+
+    std::shared_ptr<void> busy;
+    REQUIRE(front.partner("fast", &busy) == fast.srv.get());
+    CHECK_EQ(served(comp_body("klein")), "");       /* spilled to one: cold, so it waits */
+    CHECK_EQ(demanded.front_or_empty(), "one");
+    CHECK_EQ(served(comp_body("plain")), "fast");   /* spill off: as before */
+    CHECK_EQ(served(R"({"model":"klein","prompt":"hello","max_tokens":2,"priority":-1})"), "fast");
+    CHECK(demanded.empty());
+    front.set_room("one", false);
+    CHECK_EQ(served(comp_body("klein")), "fast");   /* no room beside busy work: stays */
+
+    front.attach("one", {}, one.srv.get());
+    CHECK_EQ(served(comp_body("klein")), "one");    /* open below the threshold */
+    busy.reset();
+    CHECK_EQ(served(comp_body("klein")), "fast");   /* the preferred member is free again */
+    if (const auto cards = client.Get("/v1/models")) {
+        const json data = json::parse(cards->body)["data"];
+        const json* k = find_card(data, "klein");
+        CHECK(k != nullptr);
+        if (k) CHECK(k->value("pool", json()) == json::array({"fast", "one"}));
+    } else CHECK(false);
+}
+
+/* What a request asks of a pool member, and whether a member's card takes it: a limit the card
+ * does not state takes anything. */
+TEST(a_pool_request_fits_by_the_member_card) {
+    HttpRequest q;
+    q.body = R"({"model":"v","size":"2048x2048","images":["a","b","c","d"],"loras":[{"name":"x"}],"priority":-3})";
+    const Front::Ask a = Front::read_ask(q);
+    CHECK_EQ(a.width, 2048);
+    CHECK_EQ(a.height, 2048);
+    CHECK_EQ(a.refs, 4);
+    CHECK(a.loras);
+    CHECK(a.low);
+    HttpRequest form;
+    form.form = { FormPart{ "image[]", "", "", "x" }, FormPart{ "image[]", "", "", "y" },
+                  FormPart{ "seconds", "", "", "8" } };
+    const Front::Ask f = Front::read_ask(form);
+    CHECK_EQ(f.refs, 2);
+    CHECK_EQ(f.seconds, 8.0);
+    CHECK(!f.low);
+
+    CHECK(Front::fits("", a));
+    CHECK(Front::fits(R"({"chat":true})", a));
+    const std::string small = R"({"image_generation":true,"image_edit":true,"image_max_output_pixels":1806336,"image_max_ref_images":3})";
+    const std::string large = R"({"image_generation":true,"image_edit":true,"image_max_output_pixels":4194304,"image_max_ref_images":4})";
+    CHECK(!Front::fits(small, a));
+    CHECK(Front::fits(large, a));
+    CHECK(!Front::fits(R"({"image_generation":true,"image_edit":false})", a));
+    CHECK(!Front::fits(R"({"loras":false})", a));
+    const std::string video = R"({"video_max_frames":121,"video_fps_num":24,"video_fps_den":1})";
+    CHECK(!Front::fits(video, f));
+    Front::Ask shorter = f;
+    shorter.seconds = 5;
+    CHECK(Front::fits(video, shorter));
+
+    /* A pool's card states the widest limits among its members, and why it refuses. */
+    const json pool = json::parse(Front::pool_caps(small, {small, large, ""}));
+    CHECK_EQ(pool.value("image_max_ref_images", 0), 4);
+    CHECK_EQ(pool.value("image_max_output_pixels", 0), 4194304);
+    CHECK(!json::parse(Front::pool_caps(small, {small, R"({"image_generation":true})"})).contains("image_max_ref_images"));
+    Front::Ask five = a;
+    five.refs = 5;
+    CHECK_EQ(Front::misfit(pool.dump(), five), "takes at most 4 pictures a request");
+}
+
 /* A reload that drops a virtual id removes the name while a request still waits through it:
  * the removal drains behind that wait -- the routing it reads is never freed underneath -- and
  * the request completes on the member it was waiting for. */
@@ -1623,6 +1744,48 @@ TEST(forward_waiting_sse_wakes_immediately_when_client_disconnects) {
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     CHECK(ms < 2000);
     CHECK_EQ(front.activity("cold-sse").waiting, 0);
+}
+
+/* A refusal while a stream waits for its model is the error event the endpoint's own stream ends
+ * in: a typed `error` event for images, a bare data event for completions. */
+TEST(a_refusal_during_a_load_wait_streams_as_the_endpoints_error) {
+    for (const char* path : { "/v1/images/generations", "/v1/images/generations/",
+                              "/v1/responses", "/v1/completions" }) {
+        Front front(TransportOptions{}, /*keepalive_ms=*/20);
+        front.add("cold-err", {}, 30000, false);
+        front.set_demand([](const std::string&) {});
+        HttpRequest req;
+        req.method = "POST";
+        req.path = path;
+        req.body = R"({"model":"cold-err","prompt":"x","stream":true})";
+        HttpResponse res = front.forward(std::move(req));
+        REQUIRE(res.streaming());
+        std::string chunk, last;
+        REQUIRE(res.next(chunk));
+        CHECK(chunk.starts_with(": loading model "));
+        front.begin_stop();
+        while (res.next(chunk)) last = chunk;
+        if (std::string(path) == "/v1/completions") {
+            CHECK(last.starts_with("data: {\"error\":{"));
+        } else {
+            CHECK(last.starts_with("event: error\ndata: {\"type\":\"error\",\"error\":{"));
+        }
+    }
+}
+
+TEST(read_ask_ignores_null_image_and_pool_caps_merges_ref_limit_when_widening_edit) {
+    HttpRequest q;
+    q.body = R"({"model":"pool","prompt":"cat","image":null,"images":null})";
+    CHECK_EQ(Front::read_ask(q).refs, (int64_t)0);
+
+    const std::string merged = Front::pool_caps(
+        R"({"image_generation":true,"image_edit":false})",
+        { R"({"image_generation":true,"image_edit":false})",
+          R"({"image_generation":true,"image_edit":true,"image_max_ref_images":2})" });
+    const json c = json::parse(merged);
+    CHECK(c.value("image_edit", false));
+    REQUIRE(c.contains("image_max_ref_images"));
+    CHECK_EQ(c["image_max_ref_images"].get<int>(), 2);
 }
 
 RAD_TEST_MAIN()

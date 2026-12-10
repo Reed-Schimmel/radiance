@@ -2081,19 +2081,38 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
                 if (!is_required && schema_info.unsatisfiable(param_schema)) {
                     continue;
                 }
-                bool is_string   = schema_info.resolves_to_string(param_schema);
+                // RADIANCE: distinguish pure string, pure non-string/unconstrained, and mixed union schemas.
+                const uint8_t types = schema_info.allowed_types(param_schema);
+                const bool can_string = (types & COMMON_SCHEMA_TYPE_STRING) != 0;
+                const bool can_non_string = (types & ~COMMON_SCHEMA_TYPE_STRING) != 0;
 
-                auto arg = p.tool_arg(
-                    p.tool_arg_open(
-                        p.literal(PARAM_START + " name=\"") +
-                        p.tool_arg_name(p.literal(param_name)) +
-                        p.literal("\" string=\"" + std::string(is_string ? "true" : "false") + "\">")) +
-                    (is_string
-                         ? p.tool_arg_string_value(p.until(PARAM_END))
-                         : p.tool_arg_json_value(p.schema(p.json(),
-                                                          "tool-" + name + "-arg-" + param_name + "-schema",
-                                                          param_schema, false))) +
-                    p.tool_arg_close(p.literal(PARAM_END)));
+                auto make_arg = [&](const char * str_flag, common_peg_parser val) {
+                    return p.tool_arg(
+                        p.tool_arg_open(
+                            p.literal(PARAM_START + " name=\"") +
+                            p.tool_arg_name(p.literal(param_name)) +
+                            p.literal(std::string("\" string=\"") + str_flag + "\">")) +
+                        val +
+                        p.tool_arg_close(p.literal(PARAM_END)));
+                };
+                auto str_val = [&]() {
+                    return p.tool_arg_string_value(p.until(PARAM_END));
+                };
+                auto json_val = [&]() {
+                    return p.tool_arg_json_value(p.schema(
+                        p.json(), "tool-" + name + "-arg-" + param_name + "-schema",
+                        param_schema, false));
+                };
+
+                common_peg_parser arg = p.choice();
+                if (can_string && !can_non_string) {
+                    arg = make_arg("true", str_val());
+                } else if (!can_string || types == COMMON_SCHEMA_TYPE_ALL) {
+                    arg = make_arg("false", json_val());
+                } else {
+                    arg |= make_arg("true", str_val());
+                    arg |= make_arg("false", json_val());
+                }
 
                 auto named_arg = p.rule("tool-" + name + "-arg-" + param_name, arg);
                 if (is_required) {

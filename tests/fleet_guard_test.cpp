@@ -526,6 +526,72 @@ struct FleetSwapHoldTestAccess {
         CHECK(m->resident);
         CHECK(m->engine != nullptr);
     }
+
+    static void grant_caps_oversized_kv_one_and_ignores_parked_models() {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || p.vram_bytes <= (4ll << 30)) {
+            radtest::skip("needs a device with >4 GiB reported VRAM");
+            return;
+        }
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        /* Leave primary parked on card 0; a parked model holds no VRAM and must not block
+         * try_empty_card_cap() when secondary's kv_one pushes claim past physical VRAM. */
+        f.primary->resident = false;
+        f.primary->parked = true;
+        f.primary->cards = { 0 };
+        f.secondary->warm.store(true);
+
+        const int64_t hard = std::min<int64_t>(p.vram_bytes / 4, 2ll << 30);
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.kv_fixed = 0;
+        ask.kv_one = p.vram_bytes;
+        ask.kv_ceiling = p.vram_bytes;
+        ask.need = hard + ask.kv_one;
+        ask.want = ask.need;
+
+        int64_t granted = 0;
+        std::string why;
+        const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
+        CHECK_EQ(rc, (int)RAD_OK);
+        CHECK(granted > hard);
+        CHECK(granted <= p.vram_bytes);
+        CHECK(!f.secondary->room_retry.load());
+    }
+
+    static void grant_does_not_retry_when_hard_floor_exceeds_card() {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || p.vram_bytes <= (4ll << 30)) {
+            radtest::skip("needs a device with >4 GiB reported VRAM");
+            return;
+        }
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        f.primary->starting.store(true);
+        {
+            std::lock_guard<std::mutex> lk(f.fleet->mu_);
+            Fleet::Reservation r;
+            r.m = f.primary;
+            r.claim = 1ll << 30;
+            r.cards = { 0 };
+            f.fleet->reserved_.push_back(r);
+        }
+        f.secondary->warm.store(true);
+
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.need = p.vram_bytes + (4ll << 30);
+        ask.want = ask.need;
+
+        int64_t granted = 0;
+        std::string why;
+        const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
+        CHECK_EQ(rc, (int)RAD_E_NOMEM);
+        CHECK(!f.secondary->room_retry.load());
+    }
 };
 
 }  // namespace
@@ -559,6 +625,12 @@ TEST(make_room_refuses_empty_when_other_reservation_exists) {
 }
 TEST(ttl_tick_survives_future_timestamps_without_underflow) {
     rad::fleet::FleetSwapHoldTestAccess::ttl_tick_survives_future_timestamps_without_underflow();
+}
+TEST(grant_caps_oversized_kv_one_and_ignores_parked_models) {
+    rad::fleet::FleetSwapHoldTestAccess::grant_caps_oversized_kv_one_and_ignores_parked_models();
+}
+TEST(grant_does_not_retry_when_hard_floor_exceeds_card) {
+    rad::fleet::FleetSwapHoldTestAccess::grant_does_not_retry_when_hard_floor_exceeds_card();
 }
 
 RAD_TEST_MAIN()

@@ -125,7 +125,7 @@ enum class Kind { Image, Video, Audio };
  *           span is one placeholder id repeated, each position typed (image row, newline, start,
  *           end), with ordinary 1-D rotary positions. Images only. */
 enum class Family { QwenVL, Gemma4, Lfm2, UnlimitedOcr, Glm5Next, Pixtral, Radio, MuseGlimmer,
-                    Inkling2, DeepSeek41 };
+                    Inkling2, DeepSeek41, HyV4Flash };
 
 struct VisionConfig {
     Family  family = Family::QwenVL;
@@ -147,6 +147,10 @@ struct VisionConfig {
     int32_t max_frame_rows = 768;
     float   mean[3] = { 0.5f, 0.5f, 0.5f };
     float   stdv[3] = { 0.5f, 0.5f, 0.5f };
+    /* HyV4Flash: a video's own normalisation (IMAGENET_STANDARD 0.5 defaults) and per-frame cap. */
+    float   vmean[3] = { 0.5f, 0.5f, 0.5f };
+    float   vstdv[3] = { 0.5f, 0.5f, 0.5f };
+    int64_t video_frame_max_pixels = 0;
     int32_t tok_image = -1, tok_video = -1, tok_start = -1, tok_end = -1;
     /* MuseGlimmer: the video run's own markers, <vid_start>, <vid_end> and the groups'
      * <|vid_frame_separator|> (a picture shares tok_start and tok_end). A container that numbers
@@ -527,6 +531,8 @@ private:
     std::vector<int32_t> tok_tiles_;
     int video_gemma4(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
     int video_muse(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
+    int image_hy(const Frame& f, std::shared_ptr<Item>* out, std::string* why) const;
+    int video_hy(const Video& v, std::shared_ptr<Item>* out, std::string* why) const;
 
     VisionConfig cfg_{};
     AudioConfig  acfg_{};
@@ -579,6 +585,8 @@ int inkling2_size(int64_t h, int64_t w, int32_t factor, int64_t max_tokens, int6
  * 24 fps. */
 std::vector<int64_t> sample_frames_muse(const VideoInfo& info, double fps, int32_t temporal,
                                         int32_t num_frames);
+int hy_video_size(int64_t h, int64_t w, int64_t frames, int32_t factor, int64_t max_px,
+                  int64_t max_frame_px, int64_t* oh, int64_t* ow, std::string* why);
 
 /* Radio's tile for a picture of w x h pixels (NVIDIA's _compute_target_patches, Python's
  * round-half-even included) and for a video frame (_compute_target_patches_video), in patches. */

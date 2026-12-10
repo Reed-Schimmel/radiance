@@ -4,8 +4,9 @@
  *                                      encoding (rad_encoding.h), row-major; no kernel library
  *                                      is named anywhere in the file, and the kernel that reads a
  *                                      weight rearranges it at load (spec §4.3)
- *   grouped by movement unit        -- an expert's entries are adjacent, and addressing within a
- *                                      layer is base + id*stride
+ *   grouped by movement unit        -- an expert's entries are adjacent, and a layer's experts are
+ *                                      a run the reader walks in directory order (one size a layer
+ *                                      is also addressable as base + id*stride)
  *   aligned                         -- pool 2 MiB, movement unit 4 KiB, plane 256 B
  *   self-describing                 -- each entry carries its encoding, its logical shape and the
  *                                      quantiser and options that made it
@@ -79,9 +80,9 @@ typedef struct RadFileKV {
 enum { RAD_KV_F64 = 100 };
 
 /* ------------------------------------------------------------------ weight directory */
-/* One logical weight: what a declaration's `source` names (RadWeightDecl). Fixed stride, so an
- * expert's address inside a layer is base + id*stride and no table is walked on the critical
- * path. */
+/* One logical weight: what a declaration's `source` names (RadWeightDecl). Each entry states its
+ * own offset and length, so experts within a layer may differ in size (a mixed-rate table); a
+ * layer whose experts are one size is additionally addressable as base + id*stride. */
 typedef struct RadFileEntry {
     rad_stroff name;          /* the logical weight's name */
     rad_stroff quantizer;     /* the quantiser that wrote the planes; "" for the checkpoint's own */

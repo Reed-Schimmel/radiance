@@ -51,6 +51,8 @@ struct AudioRequest {
     std::vector<float>   ref_audio;
     std::vector<int32_t> ref_cu;
     std::vector<int32_t> ref_frame;
+    /* Each clip's own samples, its padding not counted ([clips]). */
+    std::vector<int32_t> ref_len;
     /* Reference-direction guidance: the negative prompt's own map into the same clips. */
     std::vector<int32_t> neg_ref_frame;
     int64_t  max_frames = 0;       /* the most frames to make, >= 1 */

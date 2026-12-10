@@ -134,5 +134,11 @@ extern const ReadoutTemplate kReadoutMeteor = {
     meteor_answer };
 static const bool kMeteorAdded = readout_template_add(&kReadoutMeteor);
 
+/* vLLM-SR Decision 3.0 (d3) shares Meteor's exact prompt and answer format. */
+extern const ReadoutTemplate kReadoutD3 = {
+    "d3", meteor_options, meteor_chunks, ReadoutTemplate::kNoImages, 0, kMeteorMaxLen,
+    meteor_answer };
+static const bool kD3Added = readout_template_add(&kReadoutD3);
+
 }  /* namespace server */
 }  /* namespace rad */

@@ -46,6 +46,10 @@ enum {
      * 33..512, bf16 cache similar. The windowed rows keep that geometry's non-causal band past
      * q_len 32, and attn_paged_qrow, which no other kernel serves. */
     R4D_PRIO_ATTN_WINDOW  = 50,
+    /* A causal window of at most 93 keys at h64/gqa7 (r4d_attn_window_small_h64.hip) outranks the
+     * windowed row there: at Ming-3.0-tts's vocoder (18 rows, a 65-key window) the windowed kernel
+     * and its merge took ~31 us a layer. */
+    R4D_PRIO_ATTN_WINSMALL = 55,
 
     /* At M<=16 with K%256==0 both bf16 skinny rows match and the m16 (dot2) kernel is taken. The
      * m64 WMMA kernel is faster on every shape measured, so a caller wanting it at low M asks with
@@ -62,6 +66,9 @@ enum {
     /* The skinny m64 row has no upper bound on M, so the tiled bf16 row (M > 64 only) must outrank
      * it, and stays below m16, whose band it never enters. */
     R4D_PRIO_GEMM_BF16_TILED = 55,
+    /* gemm_nt_bias at decode heights (M <= 64): the skinny WMMA body with the biased store, above
+     * gemm_bf16_nt_bias_tiled (R4D_PRIO_ONLY), which keeps every other M. */
+    R4D_PRIO_GEMM_BIAS_M64 = 55,
 
     /* Bands already separate these from the skinny kernels (skinny is M<=64, these unbounded), so
      * this pair only decides M>64. `pf` is the newer kernel and its tuned picks fall back to the
@@ -175,6 +182,9 @@ int64_t r4d_rad_attn_qrow_h128_gqa8_scratch(const RadArgs*);
 /* Paged attention at head_dim 256 and 512, 1/2/4/8 queries per KV head, any window, causal or not
  * (r4d_attn_paged_window.hip): one entry point per geometry and cache dtype, every q_len and any q
  * row pitch, so they serve both attn_paged and attn_paged_qrow. */
+/* h64 gqa7: Ming-3.0-tts's Qwen2 stacks, 14 query heads over 2 KV heads (56-row tiles). */
+int     r4d_rad_attn_window_h64_gqa7_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_window_h64_gqa7_i8 (const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa1_bf16(const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa1_i8 (const RadArgs*, RadStream);
 int     r4d_rad_attn_window_h128_gqa4_bf16(const RadArgs*, RadStream);
@@ -892,6 +902,9 @@ int r4d_shape_router_sigmoid_topk_scatter(const RadParam*, int, int, RadOpdDesc*
 /* Muse's vision-tower coordinate ops (r4d_vit_muse.hip). */
 /* The position table resampled to a grid as its own table (r4d_posemb.hip). */
 int r4d_rad_gemm_nt_bias    (const RadArgs*, RadStream);
+int r4d_rad_gemm_bf16_nt_bias_m64(const RadArgs*, RadStream);
+int r4d_rad_attn_dense_rope_h64(const RadArgs*, RadStream);
+int r4d_rad_attn_window_small_h64_gqa7_bf16(const RadArgs*, RadStream);
 int r4d_rad_kv_store_fp8    (const RadArgs*, RadStream);
 int r4d_rad_kv_store_i4r    (const RadArgs*, RadStream);   /* i4r and i6r */
 int r4d_rad_logits_gemm     (const RadArgs*, RadStream);

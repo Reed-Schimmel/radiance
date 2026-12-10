@@ -145,6 +145,8 @@ struct OaiRequest {
     bool want_logprobs = false;
 
     bool tools_present = false;
+    /* Resolved per-request reasoning_effort (e.g. "low", "medium", "high"), empty if unset. */
+    std::string reasoning_effort;
     /* OpenAI's deprecated functions API: the request sent `functions`, so the reply carries its
      * call as `function_call` (one at most) and ends in finish_reason "function_call". */
     bool legacy_functions = false;
@@ -668,6 +670,7 @@ public:
     std::string first_chunk() override;
     std::string started() override;
     std::string final_chunk(Finish f, const TimingsOut& t, const UsageOut& u) override;
+    std::string error_chunk(const ApiError& e, const TimingsOut& t, const UsageOut& u) override;
 
     /* llama.cpp's `timings_per_token`: the timings the next chunks carry beside `choices`, as the
      * final chunk does. Invalid timings carry nothing. */

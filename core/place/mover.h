@@ -496,8 +496,13 @@ public:
      *
      * Null before init() and on a rank with nothing to move; the caller then uses its own stream.
      * The run phase issues here too, so a sharer's large copy delays transfers the compute stream
-     * waits on; gate the two rather than add a queue. */
-    RadStream transfer_stream() const { return mover_; }
+     * waits on; gate the two rather than add a queue.
+     *
+     * Under the DMA mover this is `stage_stream_` (adopted from the mover's initial stream rather
+     * than creating a fourth hardware queue) so the bulk staging paths (`stage_units`,
+     * `stage_file_units`, `stage_layer_unit`) keep overlapping compute while swaps and prefetches
+     * stay on the DMA ring. */
+    RadStream transfer_stream() const { return stage_stream_ ? stage_stream_ : mover_; }
 
     ResidencyTable* residency() { return &res_; }
     /* For Tier::Mapped weights, which live in the container mapping the load phase holds: the
@@ -852,6 +857,9 @@ private:
 
     RadStream mover_ = nullptr;
     RadStream compute_ = nullptr;
+    /* Dedicated bulk staging stream under the DMA mover so prefill/file staging overlaps compute
+     * instead of serializing on compute_. Null when DMA mode is off or RADIANCE_NO_STAGER_STREAM=1. */
+    RadStream stage_stream_ = nullptr;
     bool      mover_shared_ = false;   /* mover_ is compute_ (DMA mover shares compute stream) */
     /* Copies out of pinned host memory and swap copies go to the card's prefetch DMA queue
      * (dma_copy), which waits for the compute stream via a ride, overlapping compute without a

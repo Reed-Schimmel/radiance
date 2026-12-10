@@ -6,14 +6,17 @@
  * client written for the edits API needs no change. The fields of our own:
  *
  *   scale          the network's factor, for a model serving several (Kandinsky ImageSR: 1, 2 or
- *                  4); default the model's own
+ *                  4); default the smallest that reaches `outscale` or `size` (the largest when
+ *                  none does), else the model's own
  *   creativity     the strength level, 0..levels-1, for a model with levels (`level` the same);
  *                  default the model's
  *   outscale       the result's side over the picture's (default: `scale`), e.g. 2 from a 4x
  *                  model; the network's result is resized to it (Lanczos)
+ *   size           WIDTHxHEIGHT at the picture's aspect, the result's size when `outscale` is
+ *                  absent
  *   output_format  png (default), jpeg or webp; output_compression 0..100 for jpeg and webp
  *
- * The answer is the images API's: `data: [{b64_json}]` with the result's size.
+ * The answer is the images API's: `data: [{b64_json}]` with the model and the result's size.
  */
 #include "server.h"
 #include "media_req.h"
@@ -101,7 +104,8 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
         return json_or_str_num(body[k], out) ? 1 : -1;
     };
     double outscale = 0.0;
-    if (num("outscale", &outscale) < 0 || !(outscale >= 0.0) || outscale > 16.0)
+    const int outscale_set = num("outscale", &outscale);
+    if (outscale_set < 0 || (outscale_set > 0 && !(outscale > 0.0 && outscale <= 16.0)))
         return error_response(err_bad("outscale", "a number in (0, 16], the result's side over "
                                                    "the picture's"), req.peer);
     double sc_d = 0.0, lv_d = -1.0;
@@ -126,6 +130,10 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
     if (num("output_compression", &comp_d) < 0 || !(comp_d >= 0.0 && comp_d <= 100.0))
         return error_response(err_bad("output_compression", "an integer 0..100"), req.peer);
     const int32_t comp = (int32_t)comp_d;
+    int64_t width = 0, height = 0;
+    if (outscale == 0.0 && body.contains("size") && body["size"].is_string() &&
+        body["size"] != "auto" && !parse_size(body["size"].get<std::string>(), &width, &height))
+        return error_response(err_bad("size", "expected WIDTHxHEIGHT"), req.peer);
 
     /* ---- the picture */
     auto r = std::make_unique<gen::FilterRequest>();
@@ -135,7 +143,25 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
                                   &why) < 0)
             return error_response(err_bad("image", why), req.peer);
     }
+    const int32_t pw = r->picture.w, ph = r->picture.h;
+    if (width > 16 * (int64_t)pw || height > 16 * (int64_t)ph)
+        return error_response(err_bad("size", "at most 16 times the picture's size"), req.peer);
+    /* round(k w) x round(k h) leaves |W h - H w| <= (w + h) / 2. */
+    if (width && 2 * std::llabs(width * ph - height * pw) > (int64_t)pw + ph)
+        return error_response(err_bad("size", "the size must keep the picture's aspect ratio"),
+                              req.peer);
+    if (sc_d == 0.0 && (outscale > 0.0 || width)) {
+        const int64_t tw = width ? width : gen::filter_out_side(pw, 1, outscale);
+        const int64_t th = width ? height : gen::filter_out_side(ph, 1, outscale);
+        for (int32_t v : { 1, 2, 4, 8 })
+            if (info.serves(v)) {
+                sc_d = v;
+                if ((int64_t)pw * v >= tw && (int64_t)ph * v >= th) break;
+            }
+    }
     r->outscale = outscale;
+    r->width = (int32_t)width;
+    r->height = (int32_t)height;
     r->scale = (int32_t)sc_d;
     r->level = (int32_t)lv_d;
     r->ticket = std::make_shared<gen::FilterTicket>();
@@ -207,6 +233,11 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
     RAD_INFO("images: upscaled to %dx%d in %.2f s", pic.w, pic.h, secs);
     json out;
     out["created"] = (int64_t)std::time(nullptr);
+    /* The model that made it, as an image generator's response names it: the name the request
+     * reached this server by (a pool's member), else the server's own. */
+    const auto named = body.find("model");
+    out["model"] = named != body.end() && named->is_string() && *named != ""
+                       ? named->get<std::string>() : opt_.model_id;
     out["data"] = json::array({ json{ { "b64_json", base64_encode(file.data(), file.size()) } } });
     out["output_format"] = format;
     out["size"] = std::to_string(pic.w) + "x" + std::to_string(pic.h);

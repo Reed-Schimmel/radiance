@@ -722,3 +722,28 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
         }
     }
 }
+
+/* A decode step issues the fused window-key op (kv_f: the window key's norm, rope and round trip)
+ * right behind the query's second projection (q_b) on every attention layer, so it runs under
+ * that GEMV. Beside the query norm it was ordered ahead of q_b, which waits for every dispatch in
+ * flight, and held it up. Checked on every rank of one and of three. */
+TEST(ds41_fused_window_key_op_is_issued_right_behind_q_b_so_it_runs_under_that_gemv) {
+    for (int world : { 1, 3 }) {
+        int seen = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            StepRun s(rank, world);
+            REQUIRE_EQ(s.rc, RAD_OK);
+            const auto& is = s.steps[0]->issues;
+            for (const auto& L : deepseek41::models[rank]->layers) {
+                if (!L.kv_f) continue;
+                for (size_t i = 0; i < is.size(); ++i) {
+                    if (is[i].op != L.kv_f) continue;
+                    REQUIRE(i > 0);
+                    CHECK_EQ(is[i - 1].op, L.q_b);
+                    ++seen;
+                }
+            }
+        }
+        CHECK(seen > 0);
+    }
+}

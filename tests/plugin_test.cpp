@@ -1677,4 +1677,26 @@ TEST(registry_close_resets_state_for_clean_reuse) {
     CHECK(r.plugin("radtest_base") == nullptr);
 }
 
+TEST(registry_share_preserves_multi_device_code_filter) {
+    Registry base;
+    base.set_device_code_probe([](const Plugin&, int dev, std::string* why) {
+        if (dev == 1) {
+            if (why) *why = "missing gfx1201 on device 1";
+            return false;
+        }
+        return true;
+    });
+    CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
+    base.set_code_devices({ 0, 1 });
+    REQUIRE(!base.plugins().empty());
+    CHECK(!base.plugin_runs_on_device(0));
+
+    auto shared = base.share();
+    CHECK(!shared->plugin_runs_on_device(0));
+
+    base.close();
+    CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
+    CHECK(base.plugin_runs_on_device(0));
+}
+
 RAD_TEST_MAIN()

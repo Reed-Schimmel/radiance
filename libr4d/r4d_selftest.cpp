@@ -84,6 +84,9 @@
 
 #ifdef RAD_HAVE_HIP
 #include <hip/hip_runtime.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
 #endif
 
 static int g_fail = 0;
@@ -7731,21 +7734,21 @@ static void mxd_overlap_case(const Plugin& pl) {
 }
 
 /* gemm_nt_bias at bf16 against an f64 product over the bf16 values the kernel reads, rounded as
- * libref rounds: the biased product, the activation, the residual, each to bf16. The shapes reach
- * the 128 x 128 kernel (32 blocks or more) through its edges: a K tail past whole 64-element tiles
+ * libref rounds: the biased product, the activation, the residual, each to bf16. The tiled row's
+ * shapes reach the 128 x 128 kernel (32 blocks or more) through its edges: a K tail past whole 64-element tiles
  * (or K below one tile), N past whole 128-row tiles and not a multiple of 8 (the per-element
  * store), the residual read from the output it overwrites, and a bf16 bias. The tolerance is two
  * bf16 steps of the element or of the product before its residual (the f32 accumulation order is
  * the kernel's own) and a rel_l2 of 4e-3 over the tensor. */
-static void bias_gemm_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K, int act,
-                              bool res, bool bias_f32, bool uniform = false) {
-    if (!sel("gemm_bf16_nt_bias_tiled")) return;
+static void bias_gemm_numeric(const Plugin& pl, const char* row, int64_t M, int64_t N, int64_t K,
+                              int act, bool res, bool bias_f32, bool uniform = false) {
+    if (!sel(row)) return;
     char nm[192];
-    static const char* acts[] = { "none", "gelu", "gelu_tanh" };
-    std::snprintf(nm, sizeof nm, "gemm_bf16_nt_bias_tiled numeric M=%lld N=%lld K=%lld act=%s%s%s",
+    static const char* acts[] = { "none", "gelu", "gelu_tanh", "lrelu", "mish", "sigmoid", "lrelu001" };
+    std::snprintf(nm, sizeof nm, "%s numeric M=%lld N=%lld K=%lld act=%s%s%s", row,
                   (long long)M, (long long)N, (long long)K, acts[act], res ? " res=out" : "",
                   bias_f32 ? "" : " bias=bf16");
-    const RadKernelInfo* r = require_row(pl, "gemm_bf16_nt_bias_tiled", nm); if (!r) return;
+    const RadKernelInfo* r = require_row(pl, row, nm); if (!r) return;
     std::vector<uint16_t> ha((size_t)(M * K)), hw((size_t)(N * K)), hr((size_t)(M * N));
     for (size_t i = 0; i < ha.size(); ++i) ha[i] = uniform ? h_to_bf16(1.0f) : st_rand_bf16((uint32_t)i);
     for (size_t i = 0; i < hw.size(); ++i) hw[i] = h_to_bf16(0.25f * h_bf16(st_rand_bf16((uint32_t)i + 0x5bd1e995u)));
@@ -7787,6 +7790,10 @@ static void bias_gemm_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K,
             if (act == 1) t = h_bf16(h_to_bf16((float)(0.5 * t * (1.0 + std::erf(t * 0.70710678118654752)))));
             if (act == 2) t = h_bf16(h_to_bf16((float)(0.5 * t * (1.0 + std::tanh(0.7978845608028654 *
                                                                             (t + 0.044715 * t * t * t))))));
+            if (act == 3) t = h_bf16(h_to_bf16(t < 0.0f ? 0.2f * t : t));
+            if (act == 4) t = h_bf16(h_to_bf16((float)(t * std::tanh(t > 20.0f ? (double)t : std::log1p(std::exp((double)t))))));
+            if (act == 5) t = h_bf16(h_to_bf16((float)(1.0 / (1.0 + std::exp(-(double)t)))));
+            if (act == 6) t = h_bf16(h_to_bf16(t < 0.0f ? 0.01f * t : t));
             /* A step of the product before the residual add carries through it unchanged, so the
              * bound scales with the larger of the two. */
             const float u = t;
@@ -12682,6 +12689,170 @@ void attn_dense_h80_cases(const Plugin& pl) {
     check("attn_dense_h80_bf16 16 heads over two images", down_bf16(dout, want.size()), want, 2e-2);
 }
 
+/* attn_dense_rope_h64_bf16: a flow head's 16 heads over a fused [q|k|v] row, entries of three
+ * rows (and of two), each mode and a partial rotary, against libref's definition; q and k are
+ * left as they were. */
+void attn_dense_rope_cases(const Plugin& pl) {
+    const char* name = "attn_dense_rope_h64_bf16";
+    FIND_ROW_OR_RETURN(r, pl, name);
+    const RadKernelInfo* oracle = find_libref_row("attn_dense_rope");
+    if (!oracle) { ok(name, false, "libref attn_dense_rope absent"); return; }
+    const int64_t hd = 64, nh = 16, w = nh * hd, P = 10;
+    struct C { int64_t total, seg, rot; const char* mode; };
+    for (const C& c : { C{ 24, 3, 64, "gptj" }, C{ 16, 2, 64, "gptj" }, C{ 24, 3, 32, "neox" },
+                        C{ 9, 3, 16, "gptj" } }) {
+        const int64_t total = c.total;
+        std::vector<float> qkv = randv((size_t)(total * 3 * w), 1.0f);
+        for (float& x : qkv) x = bfr(x);
+        std::vector<float> cs((size_t)(P * c.rot));
+        for (int64_t p = 0; p < P; ++p)
+            for (int64_t i = 0; i < c.rot / 2; ++i) {
+                const double a = (double)p * std::pow(10000.0, -2.0 * (double)i / (double)c.rot);
+                cs[(size_t)(p * c.rot + i)] = (float)std::cos(a);
+                cs[(size_t)(p * c.rot + c.rot / 2 + i)] = (float)std::sin(a);
+            }
+        std::vector<int32_t> pos((size_t)total), cu;
+        for (int64_t m = 0; m < total; ++m) pos[(size_t)m] = (int32_t)((m * 7 + 3) % P);
+        for (int64_t m = 0; m <= total; m += c.seg) cu.push_back((int32_t)m);
+        const int64_t S = (int64_t)cu.size() - 1;
+        const std::vector<RadParam> ps{ PI("M", total), PI("head_dim", hd), PI("n_head", nh),
+                                        PI("rot", c.rot), PS("mode", c.mode), PS("dtype", "bf16"),
+                                        PF("scale", 0.125), PI("max_seqlen", c.seg) };
+        void* d = up_bf16(qkv);
+        auto col = [&](int k) {
+            RadTensor t = T((char*)d + k * w * 2, RAD_BF16, { total, w });
+            t.stride[0] = 3 * w;
+            return t;
+        };
+        void* dout = dalloc((size_t)(total * w) * 2);
+        const int rc = launch(r, { col(0), col(1), col(2), T(up_f32(cs), RAD_F32, { P, c.rot }),
+                                   T(up_i32(pos), RAD_I32, { total }),
+                                   T(up_i32(cu), RAD_I32, { S + 1 }),
+                                   T(dout, RAD_BF16, { total, w }) }, ps);
+        const std::string tag = fmt("%s %lld rows in %llds, rot %lld %s", name, (long long)total,
+                                    (long long)c.seg, (long long)c.rot, c.mode);
+        if (rc != RAD_OK) { ok(tag.c_str(), false, "rc " + std::to_string(rc)); return; }
+        std::vector<uint16_t> hq((size_t)(total * w)), hk(hq.size()), hv(hq.size()), want(hq.size());
+        for (int64_t i = 0; i < total; ++i)
+            for (int64_t t = 0; t < w; ++t) {
+                hq[(size_t)(i * w + t)] = h_to_bf16(qkv[(size_t)(i * 3 * w + t)]);
+                hk[(size_t)(i * w + t)] = h_to_bf16(qkv[(size_t)(i * 3 * w + w + t)]);
+                hv[(size_t)(i * w + t)] = h_to_bf16(qkv[(size_t)(i * 3 * w + 2 * w + t)]);
+            }
+        std::vector<RadTensor> ts{ T(hq.data(), RAD_BF16, { total, w }),
+                                   T(hk.data(), RAD_BF16, { total, w }),
+                                   T(hv.data(), RAD_BF16, { total, w }),
+                                   T(cs.data(), RAD_F32, { P, c.rot }),
+                                   T(pos.data(), RAD_I32, { total }),
+                                   T(cu.data(), RAD_I32, { S + 1 }),
+                                   T(want.data(), RAD_BF16, { total, w }) };
+        RadArgs oa = make_args(ts, ps);
+        oa.world_size = 1;
+        if (oracle->launch(&oa, nullptr) != RAD_OK) { ok(tag.c_str(), false, "libref refused"); return; }
+        std::vector<float> wf(want.size());
+        for (size_t i = 0; i < want.size(); ++i) wf[i] = h_bf16(want[i]);
+        check(tag, down_bf16(dout, wf.size()), wf, 2e-2);
+        ok((tag + " leaves q, k, v").c_str(), down_bf16(d, qkv.size()) == qkv);
+    }
+}
+
+/* attn_paged over a short causal window (attn_window_small_h64_gqa7_bf16kv) against libref's
+ * attn_paged on the same bytes: Ming-3.0-tts's vocoder (18 rows at position 2050 over a shuffled
+ * block table, q a column view of the fused [q | k | v] row), and the edges its geometry never
+ * reaches -- varlen with cu, k and v descales, an unmapped block, a sequence whose every key is
+ * unmapped (zero rows), windows 1 and 93, a context shorter than the window. */
+void attn_window_small_cases(const Plugin& pl) {
+    const char* name = "attn_window_small_h64_gqa7_bf16kv";
+    FIND_ROW_OR_RETURN(r, pl, name);
+    const RadKernelInfo* oracle = find_libref_row("attn_paged");
+    if (!oracle) { ok(name, false, "libref attn_paged absent"); return; }
+    const int64_t hd = 64, kvh = 2, G = 7, nq = kvh * G, qw = nq * hd, fw = qw + 2 * kvh * hd;
+    struct C { std::vector<int32_t> qlen, ctx; int64_t window; bool cu, des, hole, view; };
+    const std::vector<C> cases = {
+        { { 18 }, { 2050 }, 65, false, false, false, true },     /* the vocoder */
+        { { 30 }, { 1000 }, 65, false, false, false, true },     /* voc-chunk 7 */
+        { { 5, 1, 9, 3 }, { 40, 3, 200, 70 }, 65, true, true, true, false },
+        { { 11 }, { 11 }, 93, false, false, false, false },      /* ctx inside the window */
+        { { 7, 4 }, { 300, 52 }, 1, true, false, false, false },
+        { { 6, 6 }, { 500, 90 }, 93, false, true, false, true },
+    };
+    for (const C& c : cases) {
+        const int64_t S = (int64_t)c.qlen.size();
+        int64_t rows = 0, maxq = 0, maxctx = 0;
+        std::vector<int32_t> cu{ 0 };
+        for (int64_t i = 0; i < S; ++i) {
+            rows += c.qlen[(size_t)i];
+            maxq = std::max<int64_t>(maxq, c.qlen[(size_t)i]);
+            maxctx = std::max<int64_t>(maxctx, c.ctx[(size_t)i]);
+            cu.push_back((int32_t)rows);
+        }
+        if (!c.cu) rows = S * c.qlen[0];
+        const int64_t mb = (maxctx + 15) / 16, nblk = S * mb + 3;
+        /* Each sequence's blocks scattered over the pool; sequence 2's second-to-last block
+         * unmapped with `hole`, and sequence 1 (a single short block) unmapped outright. */
+        std::vector<int32_t> bt((size_t)(S * mb), -1);
+        for (int64_t i = 0; i < S; ++i)
+            for (int64_t b = 0; b * 16 < c.ctx[(size_t)i]; ++b)
+                bt[(size_t)(i * mb + b)] = (int32_t)((i * mb + b) * 7 % nblk);
+        if (c.hole) {
+            const int64_t last2 = (c.ctx[2] - 1) / 16 - 1;
+            bt[(size_t)(2 * mb + last2)] = -1;
+            bt[(size_t)(1 * mb)] = -1;
+        }
+        std::vector<float> kv = randv((size_t)(nblk * kvh * 16 * 2 * hd), 1.0f);
+        std::vector<float> q = randv((size_t)(rows * fw), 1.0f);
+        std::vector<float> kd = { 0.75f, 1.25f, 0.5f, 1.0f, 1.5f, 0.9f, 1.1f, 0.6f };
+        std::vector<float> vd = { 1.5f, 0.8f, 1.0f, 0.7f, 1.2f, 0.95f, 1.3f, 0.65f };
+        kd.resize((size_t)(S * kvh), 1.0f);
+        vd.resize((size_t)(S * kvh), 1.0f);
+        void* dkv = up_bf16(kv);
+        void* dq = up_bf16(q);
+        void* dout = dalloc((size_t)(rows * qw) * 2);
+        std::vector<int32_t> su(c.ctx.begin(), c.ctx.end());
+        RadTensor tq = T(dq, RAD_BF16, { rows, qw });
+        if (c.view) tq.stride[0] = fw;             /* the q columns of a fused [q | k | v] row */
+        std::vector<RadParam> ps = { PI("q_len", maxq), PI("head_dim", hd), PI("gqa", G),
+            PI("block_size", 16), PI("causal", 1), PI("window", c.window), PS("q_dtype", "bf16"),
+            PS("kv_dtype", "bf16"), PI("n_head", nq), PI("max_seqs", S), PI("max_ctx", mb * 16) };
+        const RadTensor none{};
+        const int rc = launch(r, { tq, T(dkv, RAD_BF16, { nblk, kvh, 16, 2 * hd }),
+                                   T(up_i32(bt), RAD_I32, { S, mb }), T(up_i32(su), RAD_I32, { S }),
+                                   c.des ? T(up_f32(kd), RAD_F32, { S * kvh }) : none,
+                                   c.des ? T(up_f32(vd), RAD_F32, { S * kvh }) : none,
+                                   c.cu ? T(up_i32(cu), RAD_I32, { S + 1 }) : none,
+                                   T(dout, RAD_BF16, { rows, qw }) }, ps);
+        const std::string tag = fmt("%s %lld rows over %lld sequence(s), window %lld%s%s%s%s", name,
+                                    (long long)rows, (long long)S, (long long)c.window,
+                                    c.cu ? ", cu" : "", c.des ? ", descales" : "",
+                                    c.hole ? ", unmapped blocks" : "", c.view ? ", q a column view" : "");
+        if (rc != RAD_OK) { ok(tag.c_str(), false, "rc " + std::to_string(rc)); continue; }
+        std::vector<uint16_t> hkv(kv.size()), hq(q.size()), want((size_t)(rows * qw), 0);
+        for (size_t i = 0; i < kv.size(); ++i) hkv[i] = h_to_bf16(kv[i]);
+        for (size_t i = 0; i < q.size(); ++i) hq[i] = h_to_bf16(q[i]);
+        RadTensor hq_t = T(hq.data(), RAD_BF16, { rows, qw });
+        if (c.view) hq_t.stride[0] = fw;
+        std::vector<RadTensor> ts{ hq_t, T(hkv.data(), RAD_BF16, { nblk, kvh, 16, 2 * hd }),
+                                   T(bt.data(), RAD_I32, { S, mb }), T(su.data(), RAD_I32, { S }),
+                                   c.des ? T(kd.data(), RAD_F32, { S * kvh }) : none,
+                                   c.des ? T(vd.data(), RAD_F32, { S * kvh }) : none,
+                                   c.cu ? T(cu.data(), RAD_I32, { S + 1 }) : none,
+                                   T(want.data(), RAD_BF16, { rows, qw }) };
+        RadArgs oa = make_args(ts, ps);
+        oa.world_size = 1;
+        if (oracle->launch(&oa, nullptr) != RAD_OK) { ok(tag.c_str(), false, "libref refused"); continue; }
+        std::vector<float> wf(want.size());
+        for (size_t i = 0; i < want.size(); ++i) wf[i] = h_bf16(want[i]);
+        const std::vector<float> got = down_bf16(dout, wf.size());
+        check(tag, got, wf, 4e-3);
+        if (c.hole) {
+            /* Sequence 1's one block is unmapped: its row sees no key and is zero. */
+            bool zero = true;
+            for (int64_t t = 0; t < qw; ++t) zero = zero && got[(size_t)(cu[1] * qw + t)] == 0.0f;
+            ok((tag + ": a row with no mapped key is zero").c_str(), zero);
+        }
+    }
+}
+
 /* One wide head over every pixel, 384 and 512. */
 void attn_wide_cases(const Plugin& pl) {
     for (const int64_t hd : { 384, 512 }) {
@@ -14575,24 +14746,25 @@ void gemm_f32_cases(const Plugin& pl) {
 }
 
 /* The f32 elementwise rows and the f32 forms of the bf16 rows, as a video decoder and a vocoder
- * issue them. */
+ * issue them; `b16` a bf16 `b` (a bf16 projection added into an f32 residual), widened exactly. */
 void add_f32_cases(const Plugin& pl) {
     FIND_ROW_OR_RETURN(r, pl, "add_f32");
-    struct C { int64_t M, n; double div; int alias; bool bcast; };
-    for (const C& c : { C{ 1000, 8, 3.0, 0, false }, C{ 70000, 8, 1.0, 1, false },
-                        C{ 37, 2048, 1.0, 1, false }, C{ 37, 33, 1.0, 0, true },
-                        C{ 64, 100, 3.0, 1, false } }) {
+    struct C { int64_t M, n; double div; int alias; bool bcast; bool b16; };
+    for (const C& c : { C{ 1000, 8, 3.0, 0, false, false }, C{ 70000, 8, 1.0, 1, false, false },
+                        C{ 37, 2048, 1.0, 1, false, false }, C{ 37, 33, 1.0, 0, true, false },
+                        C{ 64, 100, 3.0, 1, false, false }, C{ 7, 896, 1.0, 1, false, true },
+                        C{ 37, 33, 1.0, 0, true, true }, C{ 1000, 8, 3.0, 0, false, true } }) {
         std::vector<float> a = randv((size_t)(c.M * c.n), 2.0f);
         std::vector<float> b = randv((size_t)(c.bcast ? c.n : c.M * c.n), 2.0f);
-        void* da = up_f32(a), *db = up_f32(b);
+        void* da = up_f32(a), *db = c.b16 ? up_bf16(b) : up_f32(b);
         void* dy = c.alias ? da : dalloc((size_t)(c.M * c.n) * 4);
         std::vector<RadParam> ps = { PI("M", c.M), PI("n", c.n), PS("dtype", "f32") };
         if (c.div != 1.0) ps.push_back(PF("div", c.div));
-        const std::string nm = fmt("add_f32 %lld x %lld%s%s%s", (long long)c.M, (long long)c.n,
+        const std::string nm = fmt("add_f32 %lld x %lld%s%s%s%s", (long long)c.M, (long long)c.n,
                                    c.div != 1.0 ? " div 3" : "", c.alias ? " in place" : "",
-                                   c.bcast ? " broadcast" : "");
+                                   c.bcast ? " broadcast" : "", c.b16 ? " bf16 b" : "");
         const int rc = launch(r, { T(da, RAD_F32, { c.M, c.n }),
-                                   T(db, RAD_F32, { c.bcast ? 1 : c.M, c.n }),
+                                   T(db, c.b16 ? RAD_BF16 : RAD_F32, { c.bcast ? 1 : c.M, c.n }),
                                    T(dy, RAD_F32, { c.M, c.n }) }, ps);
         if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
         std::vector<float> want(a.size());
@@ -38556,7 +38728,20 @@ static void device_phase(const Plugin& pl) {
                  { 1521, 1024, 592, 0, false, false }, { 1521, 1024, 592, 0, false, false, true },
                  { 169, 5120, 9216, 0, false, false },
              })
-            bias_gemm_numeric(pl, s.M, s.N, s.K, s.act, s.bias, s.pitch, s.f32);
+            bias_gemm_numeric(pl, "gemm_bf16_nt_bias_tiled", s.M, s.N, s.K, s.act, s.bias, s.pitch,
+                              s.f32);
+        /* The small-M row: one to four row tiles, a K split of 16 (K 4096 at N 1024), an N tail
+         * past whole 16-column tiles, the residual read from the output it overwrites. */
+        for (const BiasSpec& s : {
+                 BiasSpec{ 1, 896, 896, 0, false, true }, { 4, 130, 896, 0, true, false },
+                 { 24, 1024, 4096, 0, true, true }, { 24, 4096, 1024, 2, false, true },
+                 { 37, 1001, 1024, 1, true, true }, { 64, 3530, 896, 0, false, false },
+                 { 24, 1024, 64, 0, true, true },
+                 { 16, 128, 64, 3, false, true }, { 16, 128, 64, 4, true, false },
+                 { 1, 64, 16, 5, false, true }, { 32, 128, 64, 6, true, true },
+             })
+            bias_gemm_numeric(pl, "gemm_bf16_nt_bias_m64", s.M, s.N, s.K, s.act, s.bias, s.pitch,
+                              s.f32);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 1, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 16, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_tiled", 200, 256, 1024);
@@ -39244,6 +39429,8 @@ static void device_phase(const Plugin& pl) {
         { "attn_dense_gqa", g3::attn_dense_gqa_cases },
         { "attn_dense_ref_h128_bf16", g3::attn_dense_ref_cases },
         { "attn_dense_h80_bf16", g3::attn_dense_h80_cases },
+        { "attn_dense_rope_h64_bf16", g3::attn_dense_rope_cases },
+        { "attn_window_small_h64_gqa7_bf16kv", g3::attn_window_small_cases },
     });
     if (sel("attn_dense_h384_bf16") || sel("attn_dense_h512_bf16")) g3::attn_wide_cases(pl);
     if (sel("rms_mod_bf16")) g3::rms_mod_forms(pl);

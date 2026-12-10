@@ -185,13 +185,18 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         ApiError err;
         if (parse_request_object(req.body, lim_, &body, &err) < 0)
             return error_response(err, req.peer);
-        if (!edit && (body.contains("images") || body.contains("image") || body.contains("mask")))
+        if (!edit && (has_nonnull(body, "images") || has_nonnull(body, "image") ||
+                      has_nonnull(body, "mask")))
             return error_response(err_bad("image", "pictures go to /v1/images/edits"), req.peer);
         /* An edit's pictures as JSON: `images: [{image_url: "data:..."}]` and `mask: {image_url}`
          * (the newer API form), or `image` as one data URL or a list. */
         for (const char* key : { "images", "image" }) {
             auto it = body.find(key);
             if (it == body.end()) continue;
+            if (it->is_null()) {
+                body.erase(it);
+                continue;
+            }
             const json& v = *it;
             const size_t count = v.is_array() ? v.size() : 1;
             if ((int64_t)(files.size() + count) > info.max_refs)
@@ -217,14 +222,18 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             body.erase(it);
         }
         if (auto mit = body.find("mask"); mit != body.end()) {
-            std::string u;
-            if (!extract_image_url(*mit, &u))
-                return error_response(err_bad("mask", "the mask is a data: URL, or an object with "
-                                                      "an image_url"), req.peer);
-            body.erase(mit);
-            if (decode_media_url(u, "mask", &mask_bytes, &err) < 0)
-                return error_response(err, req.peer);
-            have_mask = true;
+            if (mit->is_null()) {
+                body.erase(mit);
+            } else {
+                std::string u;
+                if (!extract_image_url(*mit, &u))
+                    return error_response(err_bad("mask", "the mask is a data: URL, or an object with "
+                                                          "an image_url"), req.peer);
+                body.erase(mit);
+                if (decode_media_url(u, "mask", &mask_bytes, &err) < 0)
+                    return error_response(err, req.peer);
+                have_mask = true;
+            }
         }
     }
 
@@ -658,10 +667,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             } else {
                 rs = f;
             }
-            const int32_t cw = rs.w / mult * mult, ch = rs.h / mult * mult;
+            const int32_t rm = info.ref_multiple > 0 ? (int32_t)info.ref_multiple : mult;
+            const int32_t cw = rs.w / rm * rm, ch = rs.h / rm * rm;
             if (cw <= 0 || ch <= 0)
                 return error_response(err_bad("image", "a picture must be at least " +
-                                                           std::to_string(mult) + " pixels a side"),
+                                                           std::to_string(rm) + " pixels a side"),
                                       req.peer);
             if (cw != rs.w || ch != rs.h) rs = crop_centre(rs, cw, ch);
         } else {
@@ -861,41 +871,60 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     if (auto no = admit(1, req.peer)) return *no;
     AdmissionGuard admission(this);
 
+    std::shared_ptr<gen::Ticket> ticket = g->ticket;
+
     /* ---- the adapters' slot, held until the request is done */
-    std::string lora_note;
-    if (!loras.empty()) {
-        std::string why;
-        std::unique_lock lock(image_adapter_mutex_);
-        auto pos = image_adapter_waiters_.begin();
-        while (pos != image_adapter_waiters_.end() && *pos >= r.priority) ++pos;
-        const auto turn = image_adapter_waiters_.insert(pos, r.priority);
-        auto finish_turn = [&](Server*) {
-            if (!lock.owns_lock()) lock.lock();
-            image_adapter_waiters_.erase(turn);
-            image_adapter_turn_.notify_all();
-        };
-        std::unique_ptr<Server, decltype(finish_turn)> waiting(this, finish_turn);
-        int s;
-        for (;;) {
-            if (req.peer_gone()) return client_closed();
-            if (stopping_.load()) return error_response(err_overloaded("server stopping"), req.peer);
-            if (turn == image_adapter_waiters_.begin()) {
+    struct AdapterTurn {
+        Server* s;
+        std::list<int>::iterator at;
+        AdapterTurn(Server* srv, int priority) : s(srv) {
+            std::lock_guard lock(s->image_adapter_mutex_);
+            auto pos = s->image_adapter_waiters_.begin();
+            while (pos != s->image_adapter_waiters_.end() && *pos >= priority) ++pos;
+            at = s->image_adapter_waiters_.insert(pos, priority);
+        }
+        ~AdapterTurn() {
+            std::lock_guard lock(s->image_adapter_mutex_);
+            s->image_adapter_waiters_.erase(at);
+            s->image_adapter_turn_.notify_all();
+        }
+        /* The slot, tried by the head of the line only; RAD_E_FULL after a short wait otherwise. */
+        int take(const std::vector<std::pair<std::string, double>>& loras, gen::Request* g,
+                 std::string* why) {
+            std::unique_lock lock(s->image_adapter_mutex_);
+            if (at == s->image_adapter_waiters_.begin()) {
                 lock.unlock();
-                s = opt_.gen_lora_acquire(loras, &g->lora_slot, &g->lora_hold, &lora_note, &why);
+                std::string note;
+                const int st = s->opt_.gen_lora_acquire(loras, &g->lora_slot, &g->lora_hold, &note, why);
+                if (st != RAD_E_FULL) return st;
                 lock.lock();
-                if (s != RAD_E_FULL) break;
             }
             // Slot retirement happens in the generator, independently of the HTTP response.
-            image_adapter_turn_.wait_for(lock, std::chrono::milliseconds(50));
+            s->image_adapter_turn_.wait_for(lock, std::chrono::milliseconds(50));
+            return RAD_E_FULL;
         }
-        if (s < 0) {
-            return error_response(err_lora_acquire(s, why), req.peer);
-        }
+    };
+    /* A streamed request still in line when its stream would start waits in the stream. */
+    struct Pending {
+        std::unique_ptr<AdapterTurn>    turn;
+        std::unique_ptr<gen::Request>   g;
+    };
+    auto pending = std::make_shared<Pending>();
+    if (!loras.empty()) {
+        auto turn = std::make_unique<AdapterTurn>(this, r.priority);
+        std::string why;
+        int s;
+        do {
+            if (req.peer_gone()) return client_closed();
+            if (stopping_.load()) return error_response(err_overloaded("server stopping"), req.peer);
+            s = turn->take(loras, g.get(), &why);
+        } while (s == RAD_E_FULL && !r.stream);
+        if (s == RAD_E_FULL) *pending = { std::move(turn), std::move(g) };
+        else if (s < 0) return error_response(err_lora_acquire(s, why), req.peer);
     }
 
     /* ---- queued */
-    std::shared_ptr<gen::Ticket> ticket = g->ticket;
-    {
+    if (!pending->g) {
         std::string why;
         const int s = deps_.images->submit(std::move(g), &why);
         if (s < 0) {
@@ -1062,9 +1091,32 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     auto finished = std::make_shared<bool>(false);
     auto released = std::make_shared<bool>(false);
     const std::string quality = r.quality;
+    auto closed = req.closed;
     res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, log_stages,
-                finished, released](std::string& chunk) mutable -> bool {
+                finished, released, pending, loras, closed](std::string& chunk) mutable -> bool {
         if (*finished) return false;
+        if (pending->g) {
+            chunk.clear();
+            if (closed && closed()) {
+                pending->turn.reset();
+                pending->g.reset();
+                *finished = true;
+                if (!*released) { *released = true; release(1); }
+                return false;
+            }
+            std::string why;
+            int s = RAD_E_STATE;
+            if (stopping_.load()) why = "the server is shutting down";
+            else s = pending->turn->take(loras, pending->g.get(), &why);
+            if (s == RAD_E_FULL) return true;
+            pending->turn.reset();
+            if (s >= 0) s = deps_.images->submit(std::move(pending->g), &why);
+            if (s >= 0) return true;
+            *finished = true;
+            if (!*released) { *released = true; release(1); }
+            chunk = sse_error_event("error", s, why, rad_strerror(s));
+            return true;
+        }
         gen::Image im;
         bool to = false;
         if (ticket->next(&im, 100, &to)) {
@@ -1107,7 +1159,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         chunk.clear();
         return false;
     };
-    res.on_close = [this, ticket, released, finished](bool ok) {
+    res.on_close = [this, ticket, released, finished, pending](bool ok) {
+        pending->turn.reset();
         if (!ok || !*finished) ticket->cancel.store(true);
         if (!*released) { *released = true; release(1); }
     };

@@ -1,6 +1,7 @@
 /* caps_cache_test.cpp -- capabilities remembered across restarts (core/fleet/caps_cache.h): a
- * model's last-open capabilities describe its cold card while its configuration and file are
- * unchanged, and nothing otherwise. No device, no model: a scratch file stands in for the weights. */
+ * model's last-open capabilities describe its cold card while the engine, its configuration and
+ * file are unchanged, and nothing otherwise. No device, no model: a scratch file stands in for the
+ * weights. */
 #include "rad_test.h"
 
 #include "fleet/caps_cache.h"
@@ -10,6 +11,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 using namespace rad;
@@ -24,7 +26,7 @@ void write(const std::string& path, const std::string& text) { std::ofstream(pat
 
 }  // namespace
 
-TEST(remembered_capabilities_follow_the_configuration_and_file) {
+TEST(remembered_capabilities_follow_the_engine_configuration_and_file) {
     const std::string weights = scratch("model"), file = scratch("cache");
     std::remove(file.c_str());
     write(weights, "weights");
@@ -48,6 +50,16 @@ TEST(remembered_capabilities_follow_the_configuration_and_file) {
         fleet::ModelEntry changed = e;
         changed.args = { "--tp", "2" };
         CHECK(cache.recall(changed).empty());
+    }
+    {
+        /* Written by another engine version: its capabilities may differ from this one's. */
+        std::ifstream in(file);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string ours = std::string("\\\"engine\\\":\\\"") + RAD_VERSION + "\\\"";
+        const size_t at = text.find(ours);
+        CHECK(at != std::string::npos);
+        write(file, text.replace(at, ours.size(), "\\\"engine\\\":\\\"0.0.0\\\""));
+        CHECK(fleet::CapsCache(file).recall(e).empty());
     }
     write(weights, "new weights");
     CHECK(fleet::CapsCache(file).recall(e).empty());

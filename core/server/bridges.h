@@ -701,6 +701,7 @@ public:
                 out->think_close       = b.think_close;
                 out->think_frame       = b.think_frame;
                 out->think_starts_open = b.think_starts_open;
+                out->grammar_after_reasoning = b.grammar_after_reasoning;
                 return RAD_OK;
             }
         }
@@ -753,6 +754,7 @@ public:
         out->think_close       = rm.close;
         out->think_frame       = rm.frame;
         out->think_starts_open = rm.starts_open;
+        out->grammar_after_reasoning = rp->holds_calls_in_reasoning();
         out->parser = std::make_shared<ReplyParserBridge>(std::move(rp));
         if (!built_key.empty()) {
             BuiltCall b;
@@ -764,6 +766,7 @@ public:
             b.think_close       = out->think_close;
             b.think_frame       = out->think_frame;
             b.think_starts_open = out->think_starts_open;
+            b.grammar_after_reasoning = out->grammar_after_reasoning;
             size_t entry_bytes = built_key.size() + b.grammar.size() +
                                  b.think_open.size() + b.think_close.size() + b.think_frame.size();
             for (const auto& tr : b.triggers) entry_bytes += tr.value.size();
@@ -818,6 +821,7 @@ private:
         std::shared_ptr<IReplyParser> parser;
         std::string think_open, think_close, think_frame;
         bool think_starts_open = false;
+        bool grammar_after_reasoning = false;
         size_t bytes = 0;
         BuiltLru::iterator lru_it;
     };

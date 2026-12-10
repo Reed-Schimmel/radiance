@@ -177,14 +177,18 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
         meta.set("decision.readout.midloop.blocks", bs);
         meta.set("decision.readout.midloop.passes", std::to_string(ml.value("passes", 1)));
     }
-    /* GLiDE names its prompt; another release's template is given with --set. */
+    /* GLiDE names its prompt in `prompt_format` and d3 its release in `format_id` (or `prompt`
+     * `d3`); another release's template is given with --set. */
     if (!meta.get("decision.readout.template")) {
         const std::string pf = c.value("prompt_format", std::string());
         if (pf == "glide-v1" || pf.rfind("quick-empty-think", 0) == 0)
             meta.set("decision.readout.template", "glide");
+        else if (c.value("format_id", std::string()) == "d3-code-readout-v1" ||
+                 c.value("prompt", std::string()) == "d3")
+            meta.set("decision.readout.template", "d3");
         else
             return bad("names no prompt this converter knows: --set decision.readout.template=NAME, "
-                       "a template the server has (core/server/readout_NAME.cpp)");
+                       "a template the server has (core/server/adapters/readout_NAME.cpp)");
     }
     /* Meteor, Adjudex and pplx-decider save the bare Qwen3_5Model: `language_model.*` and
      * `visual.*` where the qwen35 trunk reads the full model's `model.` names. */
@@ -342,6 +346,43 @@ int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn&
              dir.c_str(), (long long)meta.m.n_layers, (long long)meta.m.n_embd,
              meta.get("decision.laya.head_layers"), meta.get("decision.laya.max_len"),
              meta.get("decision.laya.head_max_len"));
+    return 0;
+}
+
+/* hs-decide-1-flash (decision.type=hsdecide): decision.json beside the checkpoint states the one
+ * input format the release was trained on; any other is refused here, not answered wrongly later. */
+int hsdecide_metadata(const std::string& in, const std::string& config_dir, MetaOwn& meta) {
+    if (meta.arch != "qwen35") {
+        RAD_ERR("%s: decision.type=hsdecide is a Qwen3.5 checkpoint's (the container's architecture is '%s')",
+                in.c_str(), meta.arch.c_str());
+        return -1;
+    }
+    const std::string path = checkpoint_dir(in, config_dir) + "/decision.json";
+    std::ifstream f(path);
+    Json c;
+    if (!f) {
+        RAD_ERR("%s: decision.type=hsdecide reads the release's decision.json", path.c_str());
+        return -1;
+    }
+    try { f >> c; } catch (const std::exception& e) {
+        RAD_ERR("%s: %s", path.c_str(), e.what());
+        return -1;
+    }
+    const Json t = c.is_object() && c.contains("typed") ? c["typed"] : Json();
+    const bool ok = c.is_object() && c.value("prompt_version", 0) == 2 && t.is_object() &&
+                    t.value("codes", std::string()) == "pairs" &&
+                    t.value("question_labels", std::string()) == "positions" &&
+                    t.contains("truncate") && t["truncate"] == false &&
+                    t.contains("plain_text") && t["plain_text"] == true &&
+                    t.contains("max_request_tokens") && t["max_request_tokens"].is_number_integer() &&
+                    t["max_request_tokens"].get<int64_t>() > 0;
+    if (!ok) {
+        RAD_ERR("%s: not hs-decide-1-flash's input format (prompt_version 2; typed: codes pairs, "
+                "question_labels positions, truncate false, plain_text true, max_request_tokens)", path.c_str());
+        return -1;
+    }
+    meta.set("decision.hsdecide.max_request_tokens", std::to_string(t["max_request_tokens"].get<int64_t>()));
+    RAD_INFO("hsdecide %s: max_request_tokens %s", path.c_str(), meta.get("decision.hsdecide.max_request_tokens"));
     return 0;
 }
 

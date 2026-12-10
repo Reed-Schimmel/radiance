@@ -530,6 +530,32 @@ TEST(ernie_moe_expert_window_and_latent_reduce_at_two_four_and_eight_ranks) {
             }
 }
 
+/* The rates as an architecture that owns its router's order must see them: one group when the
+ * layer serves alike, and a new one the first time either projection's encoding differs -- the
+ * code width among the things that differ. */
+TEST(rate_groups_sees_a_layers_rates_through_its_encodings) {
+    RadBuilder b;
+    Names nm;
+    ernie_encs(b);
+    std::vector<int> grp;
+    CHECK_EQ(MoeQ::rate_groups(&b, nm, 1, S::kExperts, &grp), RAD_OK);
+    REQUIRE_EQ(grp.size(), (size_t)S::kExperts);
+    for (int t : grp) CHECK_EQ(t, 0);
+    const auto u3 = rad_enc_affine(RAD_U3, RAD_BF16, 1, 128);
+    b.encs.insert(b.encs.begin(), { "ffn_gate_up_exps.4.weight", u3 });
+    CHECK_EQ(MoeQ::rate_groups(&b, nm, 1, S::kExperts, &grp), RAD_OK);
+    CHECK_EQ(grp[0], 0);
+    CHECK_EQ(grp[4], 1);                 /* its gate_up reads another width */
+    CHECK_EQ(grp[1], 0);
+    b.encs.insert(b.encs.begin(), { "ffn_down_exps.4.weight", u3 });   /* and now its down too */
+    CHECK_EQ(MoeQ::rate_groups(&b, nm, 1, S::kExperts, &grp), RAD_OK);
+    CHECK_EQ(grp[4], 1);
+    /* With no model behind the builder nothing is a rate: the order built on it is unchanged. */
+    RadBuilder none;
+    CHECK_EQ(MoeQ::rate_groups(&none, nm, 1, S::kExperts, &grp), RAD_OK);
+    for (int t : grp) CHECK_EQ(t, 0);
+}
+
 TEST(ernie_moe_takes_mxfp4_experts_only) {
     {
         RadBuilder b;

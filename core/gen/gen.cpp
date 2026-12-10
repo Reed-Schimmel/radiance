@@ -11,6 +11,40 @@ namespace rad {
 namespace gen {
 
 /* ================================================================== the schedule */
+/* The standard normal's quantile in f64, as torch.special.ndtri: Acklam's rational
+ * approximation (relative error 1.2e-9), then one Halley step on erfc, which takes it to the
+ * last few ulps. -inf at 0, +inf at 1. */
+double ndtri(double p) {
+    if (!(p > 0.0)) return -HUGE_VAL;
+    if (!(p < 1.0)) return HUGE_VAL;
+    static const double a[] = { -3.969683028665376e+01, 2.209460984245205e+02,
+                                -2.759285104469687e+02, 1.383577518672690e+02,
+                                -3.066479806614716e+01, 2.506628277459239e+00 };
+    static const double b[] = { -5.447609879822406e+01, 1.615858368580409e+02,
+                                -1.556989798598866e+02, 6.680131188771972e+01,
+                                -1.328068155288572e+01 };
+    static const double c[] = { -7.784894002430293e-03, -3.223964580411365e-01,
+                                -2.400758277161838e+00, -2.549732539343734e+00,
+                                4.374664141464968e+00, 2.938163982698783e+00 };
+    static const double e[] = { 7.784695709041462e-03, 3.224671290700398e-01,
+                                2.445134137142996e+00, 3.754408661907416e+00 };
+    const double lo = 0.02425;
+    double x;
+    if (p < lo || p > 1.0 - lo) {
+        const double q = std::sqrt(-2.0 * std::log(p < lo ? p : 1.0 - p));
+        x = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+            ((((e[0] * q + e[1]) * q + e[2]) * q + e[3]) * q + 1.0);
+        if (p > 1.0 - lo) x = -x;
+    } else {
+        const double q = p - 0.5, r = q * q;
+        x = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q /
+            (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0);
+    }
+    const double err = 0.5 * std::erfc(-x / std::sqrt(2.0)) - p;
+    const double u = err * 2.5066282746310002 /* sqrt(2 pi) */ * std::exp(0.5 * x * x);
+    return x - u / (1.0 + 0.5 * x * u);
+}
+
 /* diffusers' FlowMatchEulerDiscreteScheduler.set_timesteps with explicit sigmas, as the pipeline
  * calls it and at its precision: the sigmas are f32 and every shift is numpy f32 arithmetic, with
  * the Python scalars (exp(mu), the shift, the terminal) taking the array's type. */
@@ -19,6 +53,24 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
     std::vector<float> s;
     if (!fixed.empty()) {
         for (double v : fixed) s.push_back((float)v);
+    } else if (d.ln_std > 0.0) {
+        /* Ideogram46Pipeline's _logit_normal_sigmas at _resolution_aware_mu, in f64, the sigmas
+         * then f32 (the scheduler's unit shift leaves them as they are). Step i reads the
+         * quantile at s = 1 - i / n: sigma = 1 - t, t = 1 - expit(mu + std ndtri(s)), clamped. */
+        const int32_t n = steps > 0 ? steps : (int32_t)d.default_steps;
+        const double px = (double)tokens * (double)(d.latent_scale * d.latent_scale);
+        const double mu = d.ln_mu + d.ln_alpha * std::log(px / (double)d.ln_base_px);
+        const double t_min = 1.0 / (1.0 + std::exp(0.5 * d.ln_logsnr_max));
+        const double t_max = 1.0 / (1.0 + std::exp(0.5 * d.ln_logsnr_min));
+        for (int32_t i = 0; i < n; ++i) {
+            const double sk = (double)(n - i) / (double)n;
+            const double y = mu + d.ln_std * ndtri(sk);
+            double t = 1.0 - 1.0 / (1.0 + std::exp(-y));
+            t = t < t_min ? t_min : t > t_max ? t_max : t;
+            s.push_back((float)(1.0 - t));
+        }
+        s.push_back(0.0f);
+        return s;
     } else if (d.sigma_grid > 0) {
         /* ComfyUI's `simple` scheduler: the model's table holds t = k / N for k = 1..N (an f32
          * quotient), and step i reads entry N - 1 - floor(i N / n), the floor of a Python float. */
@@ -205,14 +257,29 @@ void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, 
         }
 }
 
+void qwen_grid_rope_f(float base, int32_t h, int32_t w, float* planes, int64_t n_total) {
+    int64_t k = 0;
+    for (int32_t r = 0; r < h; ++r)
+        for (int32_t c = 0; c < w; ++c, ++k) {
+            planes[k] = base;
+            planes[n_total + k] = base + (float)r;
+            planes[2 * n_total + k] = base + (float)c;
+            planes[3 * n_total + k] = 0.0f;
+        }
+}
+
 int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, bool text_l,
                        const std::vector<std::pair<int32_t, int32_t>>& ref_hw, Layout* out,
                        std::string* why, bool grounded, int32_t target_h, int32_t target_w,
-                       const Request::Outfill& outfill) {
+                       const Request::Outfill& outfill, int32_t rope_scheme) {
     *out = Layout{};
     const int64_t T = (int64_t)b.tokens.size();
     if (b.n_drop < 0 || b.n_drop >= T) {
         if (why) *why = "the conditioning prompt is no longer than its fixed prefix";
+        return RAD_E_INVAL;
+    }
+    if (rope_scheme == RAD_GEN_ROPE_QWEN && (grounded || outfill.w)) {
+        if (why) *why = "Qwen-VL positions place no grounded or outfilled pictures";
         return RAD_E_INVAL;
     }
     if (b.media && !grounded) {
@@ -234,18 +301,30 @@ int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, b
     out->n_pad = (int32_t)(padded - text);
     out->src.resize((size_t)rows);
     out->rope_f.assign((size_t)(4 * rows), 0.0f);
+    const bool qwen = rope_scheme == RAD_GEN_ROPE_QWEN;
     for (int64_t i = 0; i < padded; ++i) {
         out->src[(size_t)i] = (int32_t)(b.n_drop + i);
-        if (text_l) out->rope_f[(size_t)(3 * rows + i)] = (float)i;
+        if (qwen)
+            for (int cc = 0; cc < 3; ++cc) out->rope_f[(size_t)(cc * rows + i)] = (float)i;
+        else if (text_l)
+            out->rope_f[(size_t)(3 * rows + i)] = (float)i;
     }
     out->seg.push_back(0);
     out->bidi.push_back(0);
     int64_t row = padded, lat = 0;
+    /* Qwen-VL: each picture's grid starts one past the previous one's block (its vision_start
+     * token's position), the first right after the text. */
+    int64_t qbase = padded;
     for (size_t k = 0; k < ref_hw.size(); ++k) {
         const int32_t h = ref_hw[k].first, w = ref_hw[k].second;
         const int64_t n = (int64_t)h * w;
         std::vector<float> pl((size_t)(4 * n));
-        grid_rope_f(hw_scale, grounded ? 0.0f : -(float)(1 + k), h, w, pl.data(), n);
+        if (qwen) {
+            qwen_grid_rope_f((float)qbase, h, w, pl.data(), n);
+            qbase += 1 + std::max(h, w);
+        } else {
+            grid_rope_f(hw_scale, grounded ? 0.0f : -(float)(1 + k), h, w, pl.data(), n);
+        }
         if (grounded) {
             const float dy = (float)(hw_scale * (target_h - h) / 2.0);
             const float dx = (float)(hw_scale * (target_w - w) / 2.0);

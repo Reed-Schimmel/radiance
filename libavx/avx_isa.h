@@ -133,6 +133,7 @@ int         avx_par_force(int threads);
     X(lora_shrink)          X(lora_expand)          X(lora_expand_mm)                             \
     /* ---- attention */                                                                          \
     X(attn_paged)           X(attn_paged_sink)       X(attn_paged_rel)      X(attn_dense)          \
+    X(attn_dense_rope)                                                                            \
     X(attn_dense_ref)       X(attn_cross)            X(attn_na3d)           X(table_add)           \
     X(mix_rows)             X(chan_stats)            X(kv_store)            X(kv_store_streamed)   \
     X(kv_resolve)           X(rope)                  X(rmsnorm_kv_store)    X(rope_table)          \
@@ -184,11 +185,14 @@ int         avx_par_force(int threads);
     X(win_finish)           X(chan_split)           X(interleave2)          X(iota)               \
     X(cu_repeat)            X(snake_aa)             X(int_affine)           X(sub_i32)            \
     X(ras_pick)             X(vq_encode)            X(vq_euclidean)         X(elu)                \
+    X(stop_status)          X(spec_polar)           X(istft_ola)            X(irfft)              \
+    X(kaldi_fbank)          X(gauss_sample)         X(stats_pool)                                 \
     /* ---- sampling, and the drafter's token walk */                                             \
     X(sample_penalties)     X(sample_dry)           X(sample_temp)          X(sample_topk)        \
     X(sample_topp)          X(sample_minp)          X(sample_typical)       X(sample_xtc)         \
-    X(sample_merge_topk)    X(sample_mask)          X(sample_pick)          X(sample_argmax)      \
-    X(sample_ngram_ban)     X(sample_logprobs)      X(dflash_select)        X(dflash_conv)          \
+    X(sample_merge_topk)    X(sample_mask)          X(sample_logit_bias)    X(sample_pick)        \
+    X(sample_argmax)        X(sample_ngram_ban)     X(sample_logprobs)      X(dflash_select)      \
+    X(dflash_conv)                                                                                \
     X(dflash_tree)          X(attn_paged_tree)      X(attn_paged_anchor_window)                   \
     X(dflash_markov_greedy) X(dflash_markov_greedy_f32) \
     X(attn_kv_sink) X(dfly_sel) X(dsa_query_i8) X(engram_gate) X(engram_gate_ihc_attn) X(engram_ids) X(engram_ids_multi) X(engram_norm) X(gate_mul) X(grid_embed_sf) X(idx_pool_gated) X(idx_pool_gated_fp8) X(idx_pool_gated_i8) X(idx_score) X(ihc_post) X(ihc_pre) X(mla_attn_paged_sink) X(mla_attn_sel_sink) X(mla_expand_gate) X(mla_expand_gate_had_quant_i8g) X(mla_kv_split) X(mla_project_kv) X(rmsnorm_ihc_junction) X(swiglu_clamped_had_quant_i8g)

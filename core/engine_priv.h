@@ -90,6 +90,16 @@ struct Engine::Rank {
     float*    score_host = nullptr;
     int64_t   score_rows_cap = 0;
     rad_buf   tok_buf = 0;      /* where the chain writes the sampled ids */
+    /* CAST think_exit single-token logit bias (op `sample_logit_bias`): declared beside the
+     * sampler so GPU ranks dispatch to libgeneric and host ranks to libref with zero sync.
+     * Double-buffered pinned staging avoids races with issue_ahead. */
+    rad_op    op_think_exit_bias = 0;
+    rad_buf   buf_te_cols = 0;
+    rad_buf   buf_te_boosts = 0;
+    int32_t*  te_cols_stage[2] = {};
+    float*    te_boosts_stage[2] = {};
+    int       te_stage_wr = 0;
+    int64_t   te_rows_cap = 0;
     /* The card's step state (sched/advance.h): one StepSlot per scheduler slot, and the sorted
      * end-of-generation ids acceptance stops at. Every rank keeps its own and computes the same
      * values from the same sampled ids. */

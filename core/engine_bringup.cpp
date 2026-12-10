@@ -8,10 +8,12 @@
 #include <dlfcn.h>
 #include "rad_internal.h"
 #include "engine_hostmem.h"
+#include "gpu_family.h"
 #include "kld.h"
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
+#include "gen/restoration_driver.h"
 #include "gen/shape_driver.h"
 #include "gen/filter_driver.h"
 
@@ -77,8 +79,9 @@ namespace rad {
  *     refusing constraint.
  *   - A device miss a host kernel stands in for is not a hole: the planner runs the op on the host
  *     with its weights in the container's mapping (how `embed_lookup_q` serves a table too large
- *     for VRAM). An op with no weights has nothing to place, so on a card its host kernel cannot
- *     stand in (paged attention reads a VRAM cache).
+ *     for VRAM). An op with no weights has nothing to place, and one whose buffers are in the
+ *     card's arena cannot be read from the host, so on a card its host kernel cannot stand in
+ *     (paged attention reads a VRAM cache; an image filter's convolutions read its arena).
  *   - A host miss only removes one placement option and is normal for a GPU library: one line for
  *     all of them.
  *
@@ -114,9 +117,15 @@ static MissReport miss_report(const Program& p, bool host_backend) {
             p.ops[(size_t)m->index].base.get_i("exact", &exact) && exact == 0)
             r.lossy_wire = true;
         r.device.push_back(m->line());
-        if (!no_host.count(std::make_pair(m->index, m->span)))
-            r.device.back() += " (its host kernel cannot stand in: the op has no weights for "
-                               "the planner to place on the host)";
+        if (!no_host.count(std::make_pair(m->index, m->span))) {
+            const bool weightless = m->index > 0 && (size_t)m->index < p.ops.size() &&
+                                    p.ops[(size_t)m->index].weights.empty();
+            r.device.back() += weightless
+                ? " (its host kernel cannot stand in: the op has no weights for the planner to "
+                  "place on the host)"
+                : " (its host kernel cannot stand in: the op reads or writes buffers in the "
+                  "card's memory, which the host cannot reach)";
+        }
     }
 
     std::vector<std::string> host_only_ops;
@@ -163,6 +172,9 @@ static MissReport miss_report(const Program& p, bool host_backend) {
 }
 
 /* ================================================================== 1. devices */
+/* The GPU family a gfx target name belongs to (gpu_family.h, shared with the fleet): chips of one
+ * family share the instruction set, so one engine's ranks may span gfx1200 and gfx1201. */
+
 /* Enumerate usable devices for an engine or fleet.
  *
  * When `all_arches` is true (fleet discovery), every readable device across architectures —
@@ -170,22 +182,24 @@ static MissReport miss_report(const Program& p, bool host_backend) {
  * pinning (`models.NAME.cards`) onto an iGPU while keeping automatic placement on discrete cards
  * whenever discrete cards exist.
  *
- * When `all_arches` is false (one engine), all ranks of an engine must share one architecture.
+ * When `all_arches` is false (one engine), all ranks of an engine must share one GPU family
+ * (gfx_family): chips of one family share the instruction set, so a rank set may span gfx1200 and
+ * gfx1201 (a 9060 XT beside a 9070 XT), each rank running the code objects built for its own card.
  * Integrated GPUs are skipped beside discrete cards unless `prefer` explicitly names an iGPU
- * (pinned via `models.NAME.cards` or `ROCR_VISIBLE_DEVICES`). Otherwise `prefer` selects its architecture when
- * listed, else the first kept discrete card's architecture. ROCR_VISIBLE_DEVICES /
+ * (pinned via `models.NAME.cards` or `ROCR_VISIBLE_DEVICES`). Otherwise `prefer` selects its
+ * family when listed, else the first kept discrete card's family. ROCR_VISIBLE_DEVICES /
  * HIP_VISIBLE_DEVICES control what the runtime exposes.
  *
  * `names` receives every device's product name by index ("" if unreadable), for
  * Engine::identify_devices, so the properties are read only once. */
 static int usable_devices(std::vector<int>* out, std::string* inventory, std::string* note,
                           std::vector<std::string>* names, int prefer = -1,
-                          bool all_arches = false) {
+                          bool all_arches = false, bool allow_explicit_igpu = false) {
     const int n = rad_dev_count();
     if (n <= 0) return RAD_E_DEVICE;
     names->assign((size_t)n, std::string());
 
-    struct D { int i; std::string arch; bool igpu; };
+    struct D { int i; std::string arch, fam; bool igpu; };
     std::vector<D> all;
     bool any_discrete = false;
     std::string inv;
@@ -195,45 +209,61 @@ static int usable_devices(std::vector<int>* out, std::string* inventory, std::st
         (*names)[(size_t)i] = p.name;
         const bool igpu = dev_integrated(i);
         inv += fmt("%s%d:%s%s", i ? " " : "", i, p.arch, igpu ? "(integrated)" : "");
-        all.push_back({ i, p.arch, igpu });
+        all.push_back({ i, p.arch, gfx_family(p.arch), igpu });
         any_discrete |= !igpu;
     }
 
-    std::string want;              /* the arch every taken device has when !all_arches */
-    bool allow_igpu = all_arches || !any_discrete;
+    /* The first taken device's family (or exact arch, for a name with no known family); all ranks
+     * must share it. `prefer`, when it names a device the first rule keeps, chooses the family. */
+    std::string want;              /* the family every taken device has when !all_arches */
+    bool allow_igpu = all_arches || !any_discrete || allow_explicit_igpu;
     if (!all_arches && prefer >= 0) {
         for (const D& d : all) {
             if (d.i == prefer) {
-                want = d.arch;
+                want = d.fam.empty() ? d.arch : d.fam;
                 if (d.igpu) allow_igpu = true;
                 break;
             }
         }
     }
     std::string use, skip;
+    std::vector<std::string> taken_arch;
     for (const D& d : all) {
+        const std::string key = d.fam.empty() ? d.arch : d.fam;
         const bool take = (allow_igpu || !d.igpu) &&
-                          (all_arches || want.empty() || want == d.arch);
-        if (take && !all_arches && want.empty()) want = d.arch;
+                          (all_arches || want.empty() || want == key);
+        if (take && !all_arches && want.empty()) want = key;
         std::string& into = take ? use : skip;
         into += fmt("%s%d:%s", into.empty() ? "" : " ", d.i, d.arch.c_str());
-        if (take) out->push_back(d.i);
+        if (take) {
+            out->push_back(d.i);
+            if (!all_arches &&
+                std::find(taken_arch.begin(), taken_arch.end(), d.arch) == taken_arch.end())
+                taken_arch.push_back(d.arch);
+        }
     }
     *inventory = fmt("%s backend, %d device(s) [%s]", device_backend_name(), n, inv.c_str());
 
     /* The backend already printed the inventory (core/device/dispatch.cpp); note only devices
-     * skipped by the filter. */
+     * skipped by the filter, and a mixed-architecture set the filter accepted. */
     if (skip.empty()) {
         *note = std::string();
     } else {
-        *note = fmt("using %zu of %d [%s], ignoring [%s]: %s; each engine serves one architecture "
-                    "(pin a card explicitly via `cards:` or ROCR_VISIBLE_DEVICES)",
+        *note = fmt("using %zu of %d [%s], ignoring [%s]: integrated graphics beside a discrete "
+                    "card, or a different GPU family from the %s, and a rank placed on one would "
+                    "have no kernels behind it there. A process serves one family; the first card "
+                    "`cards` lists chooses it, and ROCR_VISIBLE_DEVICES chooses the devices "
+                    "explicitly",
                     out->size(), n, use.c_str(), skip.c_str(),
-                    allow_igpu ? "a different architecture from the card selected"
-                               : (prefer >= 0 ? "integrated graphics beside a discrete card, or a "
-                                                "different architecture from the first card listed"
-                                              : "integrated graphics beside a discrete card, or a "
-                                                "different architecture from the first card used"));
+                    prefer >= 0 ? "first card listed" : "first card used");
+    }
+    if (taken_arch.size() > 1) {
+        std::string arches;
+        for (const std::string& a : taken_arch) arches += (arches.empty() ? "" : ", ") + a;
+        if (!note->empty()) *note += ". ";
+        *note += fmt("mixing architectures [%s]: one GPU family, and each rank runs the code "
+                     "objects built for its own card, but a collective step waits for the "
+                     "slowest card", arches.c_str());
     }
     return out->empty() ? RAD_E_DEVICE : RAD_OK;
 }
@@ -573,9 +603,9 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     if (emb_max == 0) {
         if (emb == TablePlacement::Ram && emb_asked) {
             RAD_ERR("--embedding-placement ram: this model has no token embedding table that only "
-                    "a token gather (embed_lookup, embed_tq, embed_exl3i) reads. An output head "
-                    "tied to the table reads it too, and would stream it over the link every "
-                    "step.");
+                    "a token gather (embed_lookup, embed_tq, embed_exl3i, embed_lookup_ggml) reads. "
+                    "An output head tied to the table reads it too, and would stream it over the "
+                    "link every step.");
             return RAD_E_INVAL;
         }
         emb = TablePlacement::Vram;
@@ -660,6 +690,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
         share_note = fmt("a file in %s that other engines share", cfg_.ngram_share_dir.c_str());
         if (file_ && !ranks_.empty()) {
             const Program& prog = ranks_.front()->program;
+            int64_t ready_bytes = 0;
             for (size_t i = 1; i < prog.weights.size(); ++i) {
                 const WeightInfo& w = prog.weights[i];
                 if (!is_ngram_table(prog, (rad_weight)i) || w.n_sel < 1) continue;
@@ -669,14 +700,16 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                 if ((int64_t)p0.bytes < kTableShareMin) continue;
                 const std::string id =
                     table_share_id(file_->path(), (int64_t)p0.offset, (int64_t)p0.bytes);
-                if (table_share_is_ready(cfg_.ngram_share_dir, id, (int64_t)p0.bytes)) {
-                    need = align_up(std::max<int64_t>(ngram_bytes - (int64_t)p0.bytes, 0),
-                                    (int64_t)2 << 20);
-                    share_note = fmt("a complete shared file in %s already holds it, which "
-                                     "takes no memory of this engine's own for the table",
-                                     cfg_.ngram_share_dir.c_str());
-                }
-                break;
+                if (table_share_is_ready(cfg_.ngram_share_dir, id, (int64_t)p0.bytes))
+                    ready_bytes += (int64_t)p0.bytes;
+            }
+            if (ready_bytes > 0) {
+                need = align_up(std::max<int64_t>(ngram_bytes - ready_bytes, 0),
+                                (int64_t)2 << 20);
+                share_note = fmt("complete shared file(s) in %s already hold %.2f GiB of it, which "
+                                 "takes no memory of this engine's own for the table",
+                                 cfg_.ngram_share_dir.c_str(),
+                                 (double)ready_bytes / (double)(1ull << 30));
             }
         }
     }
@@ -1641,13 +1674,17 @@ int Engine::declare() {
             if (row.info && reg_->row_runs_on_device(row) && row.chain && !row.chain_fenced)
                 fenced = false;
         rad_dev_chain_infer(pays ? (fenced ? 2 : 1) : 0);
-        const bool on = rad_dev_chain_enabled() != 0;
-        const char* why = on     ? (always ? "the model's plugin measured a gain with them"
-                                           : "the model's plugin measured a gain with its "
-                                             "speculative drafter")
-                          : pays ? "the device backend does not chain"
-                                 : "no drafter whose plugin measured a gain with them decodes "
-                                   "speculatively";
+        const bool env_off = aql::chain_env_off();
+        const char* blocked = aql::chain_blocked_why();
+        const bool on = rad_dev_chain_enabled() != 0 && !env_off && !blocked;
+        const char* why = on      ? (always ? "the model's plugin measured a gain with them"
+                                            : "the model's plugin measured a gain with its "
+                                              "speculative drafter")
+                          : !pays ? "no drafter whose plugin measured a gain with them decodes "
+                                    "speculatively"
+                          : env_off ? "disabled by RADIANCE_AQL_CHAIN=0"
+                          : blocked ? blocked
+                                    : "the device backend does not chain";
         RAD_INFO("chained launches: %s -- %s%s", on ? "on" : "off", why,
                  !on ? ""
                  : rad_dev_chain_unfenced() ? "; their packets take no acquire from the packet processor"
@@ -1737,8 +1774,7 @@ int Engine::declare() {
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
         const char* bad = nullptr;
         if (cfg_.n_spec <= 0)                         bad = "speculation is off (this container carries no draft head)";
-        else if (draft_tree_)                         bad = "it needs the head's chain, not a block drafter's tree";
-        else if (pb.draft_depth_fixed)                bad = "this drafter is a block drafter, not a serial head";
+        else if (draft_tree_)                         bad = "it needs a drafter's chain, not a block drafter's tree";
         else if (cfg_.draft_window == DraftWindow::Adaptive)
                                                       bad = "it needs the fixed window (--draft-window fixed)";
         else if (cfg_.draft_verify_block)             bad = "it cannot be combined with --draft-verify block "
@@ -1746,6 +1782,15 @@ int Engine::declare() {
         if (bad) {
             RAD_ERR("--draft-suffix on: %s", bad);
             return RAD_E_UNSUPPORTED;
+        }
+        /* A block drafter (DFlash2): its pass and its buffers are declared for the block the
+         * verify window names (num-speculative-tokens picks it), so the window stays the block's
+         * and a suffix chain is cut to it. Its context pass mirrors every row the trunk verified,
+         * so a suffix step leaves no hole in its cache. */
+        if (pb.draft_depth_fixed && cfg_.draft_suffix_max > cfg_.n_spec) {
+            RAD_WARN("--draft-suffix-max %d: a block drafter's verify window is its block, %d draft(s); "
+                     "a suffix step verifies at most that many", cfg_.draft_suffix_max, cfg_.n_spec);
+            cfg_.draft_suffix_max = cfg_.n_spec;
         }
         const int window = std::max(cfg_.n_spec, cfg_.draft_suffix_max);
         if (window > (int)RAD_SCHED_MAX_SPEC) {
@@ -1859,7 +1904,11 @@ int Engine::declare() {
         if (!cfg_.control_vector_file.empty()) {
             proj_path = cfg_.control_vector_file;
         } else {
-            (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path, &tried);
+            /* Keyed by the model's structural identity — the very fields the engine read from
+             * the container header and validates any vector against. No name to stamp, parse
+             * or trust: the same knowledge the run itself is built on. */
+            (void) control_vector_discover(cfg_.model, arch, cfg_.radiance_home, &proj_path,
+                                           &tried, meta_.n_embd, meta_.n_layers);
         }
         std::string why;
         if (cfg_.control_vector_slots > 0) {
@@ -1886,7 +1935,8 @@ int Engine::declare() {
         cvec_default_.store(default_on);
         if (cvec_.is_cast() || cvec_.has_token_gates()) {
             cvec_set_cast_mode(&cvec_cast_, true, cvec_.cast_think_after, cvec_.is_cast(),
-                               control_vector_cast_trace_enabled());
+                               control_vector_cast_trace_enabled(),
+                               cvec_.cast_skip_answer_on_tools);
         } else {
             cvec_set_cast_mode(&cvec_cast_, false);
         }
@@ -2443,6 +2493,7 @@ int Engine::plan() {
                       : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
                       : r->program.is_image_filter() ? gen::FilterDriver::device_bytes(r->program)
                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
+                      : r->program.is_restoration()    ? gen::RestorationDriver::device_bytes(r->program, rad_tools_encode_geom(plugins_))
                                                         : BatchBuilder::device_bytes(r->program, cfg_, kg);
             if (f.staging < 0) return RAD_E_INVAL;
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
@@ -2490,9 +2541,10 @@ int Engine::plan() {
             int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
             if (cfg_.weights_disk_tier)
                 room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
-            int64_t floor = expert_vram_floor(wfs[i], std::max<int64_t>(room, 0));
-            if (cfg_.weights_disk_tier) floor = std::min(floor, file_stage_vram(wfs[i]));
-            facts[i].expert_floor = floor;
+            const int64_t eff_room = std::max<int64_t>(room, 0);
+            facts[i].expert_floor = cfg_.weights_disk_tier
+                                        ? expert_vram_floor_disk(wfs[i], eff_room)
+                                        : expert_vram_floor(wfs[i], eff_room);
         }
         /* Capped well below overflow, so the sums it joins stay defined: a store that large is
          * refused by name in configure_kv. Under --checkpoint-slots auto the store is sized in
@@ -2504,7 +2556,7 @@ int Engine::plan() {
         const int64_t ck_store =
             !cfg_.prefix_cache || ck_slot <= 0 || ck_n == 0 ? 0
             : !cfg_.checkpoint_dir.empty()
-                ? std::min(CheckpointStore::staging_bytes_for(ck_slot), ck_cap)
+                ? std::min(CheckpointStore::staging_bytes_for(ck_slot, (int)cfg_.checkpoint_staging_slots), ck_cap)
             : ck_n > ck_cap / ck_slot ? ck_cap : ck_slot * ck_n;
         /* A prefill end's handoff pool is pinned in configure_kv too: its blocks, and a snapshot
          * for each parcel it may have out (docs/DISAGG.md). */
@@ -2641,10 +2693,12 @@ int Engine::plan() {
                     int64_t room = cfg_.host_pool_mib * MiB;
                     if (cfg_.weights_disk_tier)
                         room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
-                    int64_t floor = expert_vram_floor_draft_hosted(
-                        wfs[i], std::max<int64_t>(room - align_up(wfs[i].draft_experts, MiB), 0));
-                    if (cfg_.weights_disk_tier) floor = std::min(floor, file_stage_vram(wfs[i]));
-                    facts[i].expert_floor = floor;
+                    const int64_t eff_room =
+                        std::max<int64_t>(room - align_up(wfs[i].draft_experts, MiB), 0);
+                    facts[i].expert_floor =
+                        cfg_.weights_disk_tier
+                            ? expert_vram_floor_draft_hosted_disk(wfs[i], eff_room)
+                            : expert_vram_floor_draft_hosted(wfs[i], eff_room);
                     facts[i].experts = std::max<int64_t>(wfs[i].experts - wfs[i].draft_experts, 0);
                 }
                 RAD_INFO("placement: --draft-expert-placement host pins %s of drafter experts a "
@@ -3074,15 +3128,16 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     };
     int64_t room = room_with(margin, &limit);
     if (!cfg_.checkpoint_dir.empty()) {
-        /* Disk-backed checkpoint store: only the 2-slot pinned staging ring counts against
+        /* Disk-backed checkpoint store: only the pinned staging ring counts against
          * lockable_bytes / amdgpu_pin_cap; the N slots themselves live in the sparse backing file
          * on disk. */
-        const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot);
+        const int64_t stage_bytes =
+            CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
         if (const int64_t keep = host_reserve_for_floor(stage_bytes, room, margin); keep < margin) {
             const int64_t wider = room_with(keep, &limit);
             gave_way = fmt("; the host reserve gave back %s of its %s for the %d-slot staging ring, "
                            "holding %s", humanb(margin - keep).c_str(), humanb(asked).c_str(),
-                           CheckpointStore::kDefaultStagingSlots, humanb(keep).c_str());
+                           (int)cfg_.checkpoint_staging_slots, humanb(keep).c_str());
             room = wider;
         }
         if (room < stage_bytes) {
@@ -3215,8 +3270,12 @@ int Engine::start() {
     log_rank_tags(cfg_.tp > 1);
 
     std::vector<std::string> dev_names;
+    bool allow_explicit_igpu = false;
+    for (int d : cfg_.devices)
+        if (dev_integrated(d)) allow_explicit_igpu = true;
     int s = usable_devices(&devs, &inventory, &devnote, &dev_names,
-                           cfg_.devices.empty() ? -1 : cfg_.devices.front());
+                           cfg_.devices.empty() ? -1 : cfg_.devices.front(),
+                           false, allow_explicit_igpu);
     /* Before any refusal, so a failed startup's report still identifies the cards. */
     identify_devices(dev_names);
     if (!devnote.empty()) RAD_WARN("device: %s", devnote.c_str());
@@ -3233,7 +3292,7 @@ int Engine::start() {
         devs = cfg_.devices;
     }
     if ((int)devs.size() < cfg_.tp) {
-        RAD_ERR("--tp %d needs %d devices of one architecture; %zu are usable [%s]",
+        RAD_ERR("--tp %d needs %d devices of one GPU family; %zu are usable [%s]",
                 cfg_.tp, cfg_.tp, devs.size(), inventory.c_str());
         return RAD_E_DEVICE;
     }
@@ -3285,7 +3344,8 @@ int Engine::start() {
     if (vocab_st < 0) return vocab_st;
     if (plugins_st < 0) return plugins_st;
     if (!device_is_host()) {
-        reg_->set_code_device(devs[0]);
+        const size_t n_ranks = std::min<size_t>((size_t)std::max(cfg_.tp, 1), devs.size());
+        reg_->set_code_devices(std::vector<int>(devs.begin(), devs.begin() + (ptrdiff_t)n_ranks));
         const std::string key = rad_machine_key_for(devs[0]);
         const std::string rel = TuneCache::rel_path(key);
         const std::string tune = rad_home_file(cfg_.radiance_home, rel);
@@ -3973,7 +4033,9 @@ int Engine::load_vocab() {
         /* With tokenizer_config.json and chat_template.jinja: beside config.json in a model
          * repository, in a diffusers pipeline's processor/ or tokenizer/ folder. */
         const std::string tj = ckpt_->tok_dir() + "/tokenizer.json";
-        if (parse_tokenizer_json(tj.c_str(), vb, uses_qwen3_embedding_tokenizer(meta_)) < 0) {
+        if (parse_tokenizer_json(tj.c_str(), vb,
+                                 uses_qwen3_embedding_tokenizer(meta_) ||
+                                 uses_modernbert_tokenizer(meta_)) < 0) {
             RAD_ERR("%s: no readable tokenizer.json in %s", cfg_.model.c_str(),
                     ckpt_->tok_dir().c_str());
             return RAD_E_FORMAT;

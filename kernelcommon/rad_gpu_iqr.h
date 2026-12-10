@@ -160,6 +160,12 @@ RAD_GPU_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) 
     return ((r / 16) * nkb + kb) * 16 + r % 16;
 }
 
+/* IQR-V1 scalar table forms (2..5 bits, bf16 scale per (row, 128)): used by DFlash2 drafters and
+ * small quantised linears alongside IQR-V4 trunks. */
+#define RAD_GPU_IQR_V1_TABLE_FORMS(X)                                                             \
+    X(kTable, 2, 0, 0, 0, kBf16) X(kTable, 3, 0, 0, 0, kBf16)                                     \
+    X(kTable, 4, 0, 0, 0, kBf16) X(kTable, 5, 0, 0, 0, kBf16)
+
 /* The IQR-V4 forms built by libhalo and libr3d (and included in libr4d's full list below):
  * the computed trellis under one scale a row and a factor a 128-K block, and under a bf16 scale
  * a (row, 128). */
@@ -175,8 +181,7 @@ RAD_GPU_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) 
 /* All IQR forms built by libr4d's kernels, as (kind, B, log2 V, L, log2 rb, scale). */
 #define RAD_GPU_IQR_ALL_FORMS(X)                                                                  \
     /* IQR-V1: scalar tables, vector grids, 6-bit codes under a zero */                           \
-    X(kTable, 2, 0, 0, 0, kBf16) X(kTable, 3, 0, 0, 0, kBf16) X(kTable, 4, 0, 0, 0, kBf16)        \
-    X(kTable, 5, 0, 0, 0, kBf16)                                                                  \
+    RAD_GPU_IQR_V1_TABLE_FORMS(X)                                                                 \
     X(kGrid, 8, 2, 0, 0, kBf16) X(kGrid, 9, 2, 0, 0, kBf16) X(kGrid, 10, 2, 0, 0, kBf16)          \
     X(kGrid, 12, 2, 0, 0, kBf16)                                                                  \
     X(kZero, 6, 0, 0, 0, kBf16)                                                                   \
@@ -213,6 +218,12 @@ RAD_GPU_IQR_HD constexpr bool built_v4(uint32_t w) {
 #define RAD_GPU_IQR_IS(k, b, lv, l, lrb, sc) \
     kernel_word(w) == word(Form{ k, b, lv, l, lrb, sc, 0 }) ||
     return RAD_GPU_IQR_V4_FORMS(RAD_GPU_IQR_IS) false;
+#undef RAD_GPU_IQR_IS
+}
+RAD_GPU_IQR_HD constexpr bool built_v1_table(uint32_t w) {
+#define RAD_GPU_IQR_IS(k, b, lv, l, lrb, sc) \
+    kernel_word(w) == word(Form{ k, b, lv, l, lrb, sc, 0 }) ||
+    return RAD_GPU_IQR_V1_TABLE_FORMS(RAD_GPU_IQR_IS) false;
 #undef RAD_GPU_IQR_IS
 }
 

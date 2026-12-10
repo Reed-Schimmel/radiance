@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -109,7 +110,7 @@ struct CtState {
 
 /* One worker of the pool (cputail.cpp): `id` 0 waits for the mailbox and lays out the layer, all
  * of them compute it; returns once `stop` is set. Ctx::ct_post starts them; tests drive the pool
- * on a state of their own. Needs AVX-512 VNNI for non-empty layers (rows > 0 or n_jobs > 0). */
+ * on a state of their own. Needs ct_isa() > 0 for non-empty layers (rows > 0 or n_jobs > 0). */
 void ct_worker(CtState& x, int id);
 
 /* Stops and joins all workers in `x`, waking sleeping threads without waiting for idle timeouts. */
@@ -118,6 +119,16 @@ void ct_stop_workers(CtState& x);
 /* CPU core to pin worker `id` of `rank` (`nthr` workers per rank) to, or -1 to leave unpinned.
  * `base >= 0` reflects RADIANCE_CPU_TAIL_CPU0; `ncpus > 0` is the host's online CPU count. */
 int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus);
+
+/* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 1 AVX2 + FMA + AVX-VNNI (256-bit), 0 neither
+ * (the tail stays off). RADIANCE_CPU_TAIL_ISA=avx2 or avx512 asks for one (0 if the host lacks it). */
+int ct_isa();
+
+/* "0-3,8,10-11" -> {0,1,2,3,8,10,11}; stops at the first malformed entry. */
+std::vector<int> ct_parse_cpulist(const std::string& s);
+
+/* Worker `id` of `rank` on `cpus` (a hybrid host's core list), or -1 past its end. */
+int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id);
 
 /* Converts watchdog milliseconds (clamped to [1, 5000]) and device wall-clock kHz (fallback 100000
  * when <= 0) into device wall-clock ticks, returning the effective kHz via `*eff_khz` if non-null. */

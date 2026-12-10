@@ -93,9 +93,9 @@ Every `RAD_E_UNSUPPORTED` a libavx kernel returns, beside libref's answer to the
 Everything but the last two rows refuses exactly where libref does, so the selector never
 resolves a geometry to libavx that libref would have served. The per-entry image ops
 (`lane_gather`, `lane_store`, `randn_lanes`, `flow_euler`) and the audio generator's
-(`frame_mix_store`, `end_status`, `frame_store`, `win_input`, `win_prep`, `win_finish`, and
-`cfg_topk_sample` with a lane history or a suppressed id range) check every entry before writing
-any, where libref writes the entries before a bad one; they return libref's code, and refuse (with
+(`frame_mix_store`, `end_status`, `stop_status`, `frame_store`, `win_input`, `win_prep`,
+`win_finish`, and `cfg_topk_sample` with a lane history or a suppressed id range) check every
+entry before writing any, where libref writes the entries before a bad one; they return libref's code, and refuse (with
 `RAD_E_SHAPE`) the entries libref would read or write past an operand for.
 
 `moe_gemm_q` and `moe_gemm_q_mod4` carry layout hooks for Qwen3.8-Flash-Next's codebook experts

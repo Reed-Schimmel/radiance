@@ -88,10 +88,17 @@ template <> struct Geo<256> { static constexpr int R = 32, BK = 32; };
 template <> struct Geo<512> { static constexpr int R = 16, BK = 16; };
 /* The rows a workgroup takes at a GQA: Geo's when it splits over the heads, else the largest whole
  * number of (waves x heads) below it -- 24 at h128 for gqa 3 (Inkling 2's DSpark drafter, 24 query
- * heads over 8). */
+ * heads over 8) -- or, when none fits below it, one group of heads a wave: 56 at h64 for gqa 7
+ * (Ming-3.0-tts's Qwen2 stacks, 14 query heads over 2), eight positions a tile. */
 template <int HD, int GQA> struct RowsG {
+    static constexpr int kBelow = (Geo<HD>::R / (GQA * kWaves)) * GQA * kWaves;
     static constexpr int R = Geo<HD>::R % GQA == 0 ? Geo<HD>::R
-                                                   : (Geo<HD>::R / (GQA * kWaves)) * GQA * kWaves;
+                                                   : (kBelow > 0 ? kBelow : GQA * kWaves);
+};
+/* The most rows any instantiated GQA's tile holds at a head_dim, which sizes the split partials:
+ * Geo's, or gqa 7's 56 at h64. */
+template <int HD> struct RowsCap {
+    static constexpr int R = HD == 64 ? RowsG<64, 7>::R : Geo<HD>::R;
 };
 
 /* ------------------------------------------------------------------ device helpers */
@@ -1178,7 +1185,7 @@ static bool head_view(const RadTensor* t, int64_t heads, int64_t hd, int64_t* ro
 
 template <int HD>
 static constexpr int64_t part_bytes() {
-    return (int64_t)kPartBudget * Geo<HD>::R * (HD + 4) * (int64_t)sizeof(float);
+    return (int64_t)kPartBudget * RowsCap<HD>::R * (HD + 4) * (int64_t)sizeof(float);
 }
 template <int HD>
 static constexpr int64_t scratch_need() {
@@ -1209,6 +1216,7 @@ __global__ __launch_bounds__(kThreads) void r4dchain_merge_window(AttnArgs A) {
 template <int HD, int GQA, int KV8, bool TREE = false, bool SHARED = false, bool FWD = false>
 static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
     constexpr int R = RowsG<HD, GQA>::R, BK = Geo<HD>::BK, BQ = R / GQA, ESZ = KV8 ? 1 : 2;
+    static_assert(R <= RowsCap<HD>::R, "the split partials are sized for RowsCap's rows");
     /* A slot's elements: K then V, and for the int8 cache its four bytes of scales
      * (abi/rad_builder.h, rad_kv_row_elems). */
     constexpr int SLOT_E = 2 * HD + (KV8 == 2 ? 4 : 0);
@@ -1437,6 +1445,7 @@ extern "C" {
     }
 /* h128 gqa16: Muse Glimmer's sliding layers, 32 query heads over 2 KV heads; the same
  * launch_attn the sink variant below already runs at this geometry. */
+R4D_WIN_DEF(64, 7)  /* Ming-3.0-tts: 14 query heads over 2, full and a 65-key sliding window */
 R4D_WIN_DEF(128, 1) R4D_WIN_DEF(128, 4) R4D_WIN_DEF(128, 16)
 R4D_WIN_DEF(256, 1) R4D_WIN_DEF(256, 2) R4D_WIN_DEF(256, 4) R4D_WIN_DEF(256, 8)
 R4D_WIN_DEF(512, 1) R4D_WIN_DEF(512, 2) R4D_WIN_DEF(512, 4) R4D_WIN_DEF(512, 8) R4D_WIN_DEF(512, 16)

@@ -107,6 +107,9 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
                    appended one step at a time, uncapped, and chained repetitions multiply past
                    any bound -- so a repetition whose result passes 64 MiB throws the same
                    exception, at any step of the chain.
+                   Added 2026-12: positional `str.format` (`{}`, `{0}`, `{{`/`}}`) in value.cpp and
+                   `None in [...]` / `None not in [...]` membership over arrays in runtime.cpp
+                   (required by Hy4-Flash's chat_template.jinja).
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h
@@ -589,6 +592,9 @@ headings name the removed patch files, whose diffs are in git history.
       not stand for `number`, so a `not` is only read as `never` when it is. Every other `not` is
       refused as 0004 refuses it. The comment of 0012 above is_unsatisfiable, which 0013 had left
       above _schema_count, is back beside the function it describes.
+      Added 2026-12: array schemas read minItems/maxItems before visiting `items` and emit an
+      empty-array rule directly when minItems == 0 && maxItems == 0, so always-empty arrays with
+      `never` (`{"not": {}}`) items do not reject the request.
 
   patches/0015-jinja-print-a-list-or-a-dict-as-its-repr.patch
 
@@ -732,3 +738,29 @@ headings name the removed patch files, whose diffs are in git history.
       unchanged. tests/chat_test.cpp (dict_builds_a_mapping_as_python_does,
       a_template_that_cannot_render_is_refused_at_load_and_not_thrown now calls a function
       that does not exist, since dict() does).
+
+  patches/0025-chat-mixed-union-parameter-types.patch
+
+      common_schema_info::resolves_to_string() returned true whenever any branch of a schema
+      permitted "string", so tagged/XML tool-call parsers (chat-auto-parser-generator.cpp,
+      chat.cpp, and outside this tree core/text/chatparse.cpp and core/text/chatfmt.cpp) sent
+      mixed unions such as anyOf: [string, array] or type: ["string", "null"] down the
+      unconditional raw-string path and stringified structured JSON values (e.g. ["light"] became
+      "[\"light\"]", null became "null"). common_schema_info::allowed_types() now returns a
+      common_schema_type bitmask across type, type-arrays, anyOf/oneOf/allOf, $ref (with sibling
+      intersection), const, enum, boolean schemas, unsatisfiable schemas, and structural keywords.
+      Pure strings remain raw text; pure non-strings and unconstrained schemas (ALL, such as `{}`
+      or `{"description": "..."}`) keep the JSON path with Python/text fallback; mixed unions parse
+      only valid JSON matching the schema's allowed non-string types (confirmed to end at the value
+      suffix) and keep raw strings, quoted strings, and Python-style literals/containers (e.g.
+      `None`, `['a']`) as text. Typed-tag formats (chat.cpp) allow either tag on a mixed union.
+      tests/chatparse_test.cpp covers mixed unions, unconstrained schemas, leading-newline values,
+      streaming, truncation, and declared-vs-derived grammar parity.
+
+  patches/0026-schema-relax-huge-max-bounds.patch
+
+      Legal tool schemas frequently declare large finite upper bounds such as maxLength: 1048576
+      (1 MiB) or maxItems: 200000. Linearly unrolling those bounds blew past GBNF's 32 MiB compile
+      budget even though Number.MAX_SAFE_INTEGER succeeded as unbounded. Keep exact enforcement for
+      maxLength/maxItems up to 65536 (and keep minLength/minItems exact) while relaxing larger
+      finite upper bounds (when max >= min) to unbounded so legal tool schemas compile cleanly.

@@ -16,9 +16,11 @@
 #include <immintrin.h>
 #include <x86intrin.h>   /* _mm_monitorx / _mm_mwaitx: clang declares them here, not in immintrin.h */
 #include <linux/futex.h>
+#include <fstream>
 #include <mutex>
 #include <pthread.h>
 #include <sched.h>
+#include <string>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -63,6 +65,20 @@ __attribute__((target("mwaitx"))) void ct_arm(const volatile void* line) {
 }
 __attribute__((target("mwaitx"))) void ct_nap() { _mm_mwaitx(2, 0, kNapCycles); }
 
+/* Intel's form of the same nap (WAITPKG: Tremont, Alder Lake and later): UMONITOR on the line,
+ * UMWAIT in C0.2 until a store there or the TSC deadline. */
+bool ct_have_waitpkg() {
+    static const bool have = [] {
+        unsigned a, b, c, d;
+        return __get_cpuid_count(7, 0, &a, &b, &c, &d) && ((c >> 5) & 1u);
+    }();
+    return have;
+}
+__attribute__((target("waitpkg"))) void ct_arm_u(const volatile void* line) {
+    _umonitor(const_cast<void*>(line));
+}
+__attribute__((target("waitpkg"))) void ct_nap_u() { (void)_umwait(0, __rdtsc() + kNapCycles); }
+
 void futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) {
     timespec ts{ ms / 1000, (ms % 1000) * 1000000L };
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
@@ -82,13 +98,13 @@ bool ct_wait(const volatile void* line, Done done, Idle idle, const std::atomic<
         _mm_pause();
     }
     if (stop.load(std::memory_order_acquire)) return false;
-    const bool nap = ct_have_mwaitx();
+    const int nap = ct_have_mwaitx() ? 1 : ct_have_waitpkg() ? 2 : 0;
     for (uint32_t k = 1;; ++k) {
         if (nap) {
-            ct_arm(line);
+            if (nap == 1) ct_arm(line); else ct_arm_u(line);
             if (done()) return true;
             if (stop.load(std::memory_order_acquire)) return false;
-            ct_nap();
+            if (nap == 1) ct_nap(); else ct_nap_u();
         } else {
             _mm_pause();
         }
@@ -176,6 +192,81 @@ __attribute__((target("avx512f,avx512bw,avx512vnni"))) void dot_any(
     }
 }
 
+/* The same three on AVX-VNNI (VEX-encoded VPDPBUSD at 256 bits: Intel Alder Lake and later client
+ * parts, Arrow Lake, Sierra Forest, and Zen 5 without AVX-512), for hosts without AVX-512 VNNI. A
+ * 128-block is four 32-byte loads; its per-lane bias is 8 lanes, kept in the first half of the same
+ * 16-lane slot so the buffers keep one layout. The arithmetic is the same exact u8 x s8 trick. */
+__attribute__((target("avx2,fma,avxvnni"))) void prep_row_256(const int8_t* q, int n,
+                                                              int8_t* dst_q, int32_t* bias) {
+    const __m256i c128 = _mm256_set1_epi8((char)0x80);
+    for (int i = 0; i < n; i += 128) {
+        __m256i bsum = _mm256_setzero_si256();
+        for (int k = 0; k < 4; ++k) {
+            const __m256i a = _mm256_loadu_si256((const __m256i*)(q + i + 32 * k));
+            _mm256_storeu_si256((__m256i*)(dst_q + i + 32 * k), a);
+            bsum = _mm256_dpbusd_avx_epi32(bsum, c128, a);
+        }
+        _mm256_storeu_si256((__m256i*)(bias + (i / 128) * 16), bsum);
+    }
+}
+
+__attribute__((target("avx2,fma"))) inline float hsum_256(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_movehdup_ps(s));
+    return _mm_cvtss_f32(s);
+}
+
+template <int R>
+__attribute__((target("avx2,fma,avxvnni"))) inline void dot_rows_256(
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int32_t* const* abias, const float* const* asc, int ash, float* out) {
+    __m256 f[R];
+    for (int r = 0; r < R; ++r) f[r] = _mm256_setzero_ps();
+    const __m256i c80 = _mm256_set1_epi8((char)0x80);
+    for (int b = 0; b < nb; ++b) {
+        __m256i wv[4];
+        for (int k = 0; k < 4; ++k)
+            wv[k] = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + b * 128 + 32 * k)), c80);
+        const float wsc = rad_bf16_to_f32(ws[b]);
+        for (int r = 0; r < R; ++r) {
+            __m256i acc = _mm256_setzero_si256();
+            for (int k = 0; k < 4; ++k)
+                acc = _mm256_dpbusd_avx_epi32(
+                    acc, wv[k], _mm256_loadu_si256((const __m256i*)(aq[r] + b * 128 + 32 * k)));
+            acc = _mm256_sub_epi32(acc, _mm256_loadu_si256((const __m256i*)(abias[r] + b * 16)));
+            f[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), _mm256_set1_ps(asc[r][b >> ash] * wsc),
+                                   f[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum_256(f[r]);
+}
+
+__attribute__((target("avx2,fma,avxvnni"))) void dot_any_256(
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+    const int32_t* const* abias, const float* const* asc, int ash, int nr, float* out) {
+    int r = 0;
+    for (; r + 4 <= nr; r += 4) dot_rows_256<4>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r);
+    switch (nr - r) {
+    case 3: dot_rows_256<3>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 2: dot_rows_256<2>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    case 1: dot_rows_256<1>(w, ws, nb, aq + r, abias + r, asc + r, ash, out + r); break;
+    default: break;
+    }
+}
+
+/* The kernels the host runs (ct_isa()). */
+inline void prep_sel(int isa, const int8_t* q, int n, int8_t* dst_q, int32_t* bias) {
+    if (isa == 2) prep_row(q, n, dst_q, bias);
+    else prep_row_256(q, n, dst_q, bias);
+}
+inline void dot_sel(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
+                    const int32_t* const* abias, const float* const* asc, int ash, int nr,
+                    float* out) {
+    if (isa == 2) dot_any(w, ws, nb, aq, abias, asc, ash, nr, out);
+    else dot_any_256(w, ws, nb, aq, abias, asc, ash, nr, out);
+}
+
 struct CtGroupRegistry {
     std::mutex mu;
     std::unordered_map<const void*, std::weak_ptr<std::atomic<int>>> map;
@@ -185,6 +276,68 @@ CtGroupRegistry& ct_groups() {
     return *reg;
 }
 
+}  // namespace
+
+int ct_isa() {
+    static const int isa = [] {
+        const bool v512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                          __builtin_cpu_supports("avx512vnni");
+        unsigned a0 = 0, b0 = 0, c0 = 0, d0 = 0;
+        const bool has_7_1 = __get_cpuid_count(7, 0, &a0, &b0, &c0, &d0) && a0 >= 1u;
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        const bool v256 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+                          has_7_1 && __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 4) & 1u);
+        const char* want = std::getenv("RADIANCE_CPU_TAIL_ISA");
+        if (want && std::strcmp(want, "avx2") == 0) return v256 ? 1 : 0;
+        if (want && std::strcmp(want, "avx512") == 0) return v512 ? 2 : 0;
+        return v512 ? 2 : v256 ? 1 : 0;
+    }();
+    return isa;
+}
+
+std::vector<int> ct_parse_cpulist(const std::string& s) {
+    std::vector<int> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ',' || s[i] == ' ' || s[i] == '\n')) ++i;
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') break;
+        long lo = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') lo = lo * 10 + (s[i++] - '0');
+        long hi = lo;
+        if (i < s.size() && s[i] == '-') {
+            ++i;
+            hi = 0;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') hi = hi * 10 + (s[i++] - '0');
+        }
+        if (hi < lo || hi >= CPU_SETSIZE) break;
+        for (long c = lo; c <= hi; ++c) out.push_back((int)c);
+    }
+    return out;
+}
+
+int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id) {
+    if (rank < 0 || nthr <= 0 || id < 0 || id >= nthr) return -1;
+    const int64_t k = (int64_t)rank * nthr + id;
+    return k < (int64_t)cpus.size() ? cpus[(size_t)k] : -1;
+}
+
+namespace {
+/* A hybrid Intel host lists its core types under /sys/devices/cpu_core (P) and cpu_atom (E). The
+ * tail's workers go on one type (RADIANCE_CPU_TAIL_CORES=e, the default, or p), the engine's own
+ * host threads keep the other; empty on a host with one core type. */
+std::vector<int> ct_hybrid_cpus() {
+    auto rd = [](const char* p) {
+        std::ifstream f(p);
+        std::string s;
+        std::getline(f, s);
+        return ct_parse_cpulist(s);
+    };
+    const std::vector<int> pc = rd("/sys/devices/cpu_core/cpus");
+    const std::vector<int> ec = rd("/sys/devices/cpu_atom/cpus");
+    if (pc.empty() || ec.empty()) return {};
+    const char* want = std::getenv("RADIANCE_CPU_TAIL_CORES");
+    return want && (want[0] == 'p' || want[0] == 'P') ? pc : ec;
+}
 }  // namespace
 
 int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus) {
@@ -251,7 +404,10 @@ void ct_worker(CtState& x, int id) {
         const int base = env_int("RADIANCE_CPU_TAIL_CPU0", -1);
         const long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
         const int ncpus = ncpu_l > 0 ? (int)std::min<long>(ncpu_l, INT_MAX) : 0;
-        const int cpu = ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
+        static const std::vector<int> hybrid = ct_hybrid_cpus();
+        const int cpu = base < 0 && !hybrid.empty()
+                            ? ct_worker_cpu_list(hybrid, x.rank, x.nthr, id)
+                            : ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
         if (cpu >= 0) {
             cpu_set_t s;
             CPU_ZERO(&s);
@@ -262,6 +418,7 @@ void ct_worker(CtState& x, int id) {
     uint32_t last = 0;
     uint64_t epoch = 0;
     const int n_thr = x.nthr;
+    const int isa = ct_isa();
     auto barrier = [&] {
         const uint64_t target = (++epoch) * (uint64_t)n_thr;
         x.bar.fetch_add(1, std::memory_order_acq_rel);
@@ -340,7 +497,7 @@ void ct_worker(CtState& x, int id) {
             /* The activation rows, once: signed codes, per-lane bias, and scales. */
             const int nas = x.n_embd / x.a_group;
             for (int r = 0; r < x.rows; ++r) {
-                prep_row(b->aq + (size_t)r * x.n_embd, x.n_embd,
+                prep_sel(isa, b->aq + (size_t)r * x.n_embd, x.n_embd,
                          x.a_q.data() + (size_t)r * kCtMaxEmbd,
                          x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
                 for (int s = 0; s < nas; ++s)
@@ -405,7 +562,7 @@ void ct_worker(CtState& x, int id) {
             const int nb = n_embd / 128;
             float out[kCtMaxSlots];
             for (int64_t n = n0; n < n1; ++n) {
-                dot_any(W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
+                dot_sel(isa, W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
                 const int64_t col = (n / fc) * wmax + (n % fc);
                 for (int r = 0; r < nr; ++r)
                     x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
@@ -438,7 +595,7 @@ void ct_worker(CtState& x, int id) {
                 }
                 x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128] = sc;
             }
-            prep_row(q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
+            prep_sel(isa, q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
                      x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
         }
         barrier();
@@ -468,7 +625,7 @@ void ct_worker(CtState& x, int id) {
             const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
             float out[kCtMaxSlots];
             for (int64_t n = n0; n < n1; ++n) {
-                dot_any(W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
+                dot_sel(isa, W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
                 for (int r = 0; r < nr; ++r)
                     x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] = rad_f32_to_bf16(out[r]);
             }
@@ -514,11 +671,12 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     /* The post/merge kernels are HIP-only. */
     (void)lo; (void)hi; (void)n;
 #else
-    if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512bw") ||
-        !__builtin_cpu_supports("avx512vnni")) {
-        RAD_WARN("rank %d: cpu tail off: the host has no AVX-512 VNNI", rank_);
+    if (ct_isa() == 0) {
+        RAD_WARN("rank %d: cpu tail off: the host has neither AVX-512 VNNI nor AVX-VNNI", rank_);
         return;
     }
+    RAD_INFO("rank %d: cpu tail: %s kernels", rank_,
+             ct_isa() == 2 ? "AVX-512 VNNI" : "AVX-VNNI (256-bit)");
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", 7), 1, 32);

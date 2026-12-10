@@ -89,9 +89,9 @@ a number that is absent says so in the artifact itself and never reads as a zero
 host-buildable and its arithmetic is tested on the host; the numbers it writes on a card are the
 measurement, and belong with the hardware they came from.
 
-## Automated correctness mode (`--autodiagnose`)
+## Automated correctness mode (`autodiagnose`)
 
-Setting `autodiagnose: true` under a model entry (or passing `--autodiagnose`) runs
+Setting `autodiagnose: true` under a model entry in the config YAML runs
 `Engine::run_autodiagnose()` and exits with a pass/fail status without opening the HTTP listener.
 It runs four automated correctness checks against the loaded model:
 

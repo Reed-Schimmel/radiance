@@ -67,11 +67,13 @@ std::vector<uint8_t> slurp(const std::string& path) {
 
 bool exists(const std::string& path) { return ::access(path.c_str(), F_OK) == 0; }
 
-/* The test container's two encodings: plain bf16, and int4 codes with an f16 scale per [1 x 32]
- * group. For the expert shape below the int4 codes plane ends off a 256-byte boundary, so the
- * scale plane's alignment is actually exercised. */
+/* The test container's encodings: plain bf16, and int4 or int2 codes with an f16 scale per
+ * [1 x 32] group. For the expert shape below the int4 codes plane ends off a 256-byte boundary, so
+ * the scale plane's alignment is actually exercised, and the two code widths differ in size, so a
+ * layer that mixes them has no fixed stride. */
 RadEncoding plain_bf16() { return rad_enc_plain(RAD_BF16); }
 RadEncoding int4_g32() { return rad_enc_affine(RAD_I4, RAD_F16, 1, 32); }
+RadEncoding int2_g32() { return rad_enc_affine(RAD_I2, RAD_F16, 1, 32); }
 
 RadWriter::Weight mkw(const char* name, const RadEncoding& enc, int64_t rows, int64_t cols,
                       int32_t layer, int32_t expert, int32_t slot) {
@@ -146,7 +148,7 @@ Built write_model(const char* stem) {
     whole(mkw("output.weight", plain_bf16(), 128, 64, -1, -1, 0), SEED_OUT);
 
     /* Per layer: the dense weight first, so the expert run is contiguous in the directory as
-     * index_experts() requires to derive the stride. */
+     * index_experts() requires. */
     for (int32_t layer = 0; layer < 2; ++layer) {
         const std::string blk = "blk." + std::to_string(layer);
         whole(mkw((blk + ".attn_qkv.weight").c_str(), plain_bf16(), 64, 64, layer, -1, 0),
@@ -180,6 +182,45 @@ Built write_model(const char* stem) {
         w.add_profile(layer, 3, 0.1f);
     }
 
+    CHECK_OK(w.finish());
+    return b;
+}
+
+/* A layer whose experts are at two code widths -- the shape a mixed-rate table serves (docs/IQR.md:
+ * one rate for the hot experts of a layer, a cheaper one for the cold). Experts 0 and 1 take two
+ * bits a code, 2 and 3 four, all with one f16 scale a group of 32 and the same three slots.
+ * MIX_ROWS x MIX_COLS is wide enough that the two rates land on different offsets within an expert
+ * as well as different sizes: at the small test table's shape every slot still rounds up to one
+ * RAD_ALIGN_UNIT and the layout is one layout after all. */
+constexpr int64_t MIX_ROWS = 360, MIX_COLS = 640;
+
+Built write_mixed_model(const char* stem) {
+    Built b;
+    b.path = radtest::tmp_path(stem);
+
+    RadWriter w;
+    CHECK_OK(w.begin(b.path.c_str()));
+    w.set_arch("radtest");
+    w.set_model_name("format-test");
+    w.meta_i("n_layers", 1);
+
+    auto whole = [&](const RadWriter::Weight& x, uint8_t seed) {
+        const Planes p = planes_of(x, seed);
+        CHECK(w.add_weight(x, p.ptr.data()) >= 0);
+    };
+    whole(mkw("token_embd.weight", plain_bf16(), 128, 64, -1, -1, 0), SEED_EMB);
+    for (int32_t e = 0; e < 4; ++e) {
+        const RadEncoding codes = e < 2 ? int2_g32() : int4_g32();
+        for (int32_t s = 0; s < 2; ++s) {
+            const std::string nm = std::string("blk.0.ffn_") + (s ? "up." : "gate.") +
+                                   std::to_string(e);
+            RadWriter::Weight q = mkw(nm.c_str(), codes, MIX_ROWS, MIX_COLS, 0, e, s);
+            q.quantizer = "rtn";
+            whole(q, (uint8_t)(SEED_GATE + s));
+        }
+        whole(mkw(("blk.0.ffn_down." + std::to_string(e)).c_str(), plain_bf16(), 64, 32, 0, e, 2),
+              SEED_DOWN);
+    }
     CHECK_OK(w.finish());
     return b;
 }
@@ -377,8 +418,7 @@ TEST(fixed_stride_expert_addressing) {
         CHECK(g->stride >= g->unit_bytes);
         CHECK_EQ((int64_t)(g->stride % RAD_ALIGN_UNIT), (int64_t)0);
 
-        /* base + id*stride must equal the directory's offset for every expert and slot; the mover
-         * and expert kernels rely on this without a bounds test. */
+        /* base + id*stride must equal the directory's offset for every expert and slot. */
         for (int32_t e = 0; e < g->n_expert; ++e)
             for (int32_t s = 0; s < g->n_slot; ++s) {
                 const RadFileEntry& row = f.expert_entry(*g, e, s);
@@ -388,6 +428,7 @@ TEST(fixed_stride_expert_addressing) {
                 CHECK_EQ((const void*)f.expert_ptr(*g, e, s), (const void*)f.data(row));
                 CHECK_EQ((int64_t)(row.offset - g->base - (uint64_t)e * g->stride),
                          (int64_t)g->slot_off[s]);
+                CHECK_EQ(g->expert_off[(size_t)e], row.offset - g->slot_off[s]);
                 /* A plane has the same displacement in every expert's slot, so a scale plane is
                  * addressed by the same arithmetic as its codes. */
                 const RadFileEntry& row0 = f.expert_entry(*g, 0, s);
@@ -403,6 +444,62 @@ TEST(fixed_stride_expert_addressing) {
         CHECK(std::memcmp(a, c, (size_t)g->slot_bytes[0]) == 0);
     }
 
+    f.close();
+}
+
+/* ------------------------------------------------------------------ mixed-width experts */
+/* One layer's experts at two code widths, read back: the shape write_mixed_model builds. What the
+ * format promises about such a layer is radfile.h's expert-run contract; this case walks it. */
+TEST(a_layer_may_mix_expert_widths) {
+    Built b = write_mixed_model("mixedrate");
+    const std::string path = b.path;
+
+    RadFile f;
+    REQUIRE_OK(f.open(path.c_str()));
+    CHECK_EQ(f.group_count(), (int64_t)1);
+    const RadFile::ExpertGroup* g = f.group_for_layer(0);
+    REQUIRE(g != nullptr);
+    CHECK_EQ((int)g->n_expert, 4);
+    CHECK_EQ((int)g->n_slot, 3);
+    /* Two layouts a layer, so the layer has no stride -- and says so. */
+    CHECK(!g->uniform());
+    CHECK_EQ((int64_t)g->stride, (int64_t)0);
+    CHECK_EQ((int64_t)g->expert_off.size(), (int64_t)g->n_expert);
+    CHECK(g->expert_unit[0] < g->expert_unit[2]);   /* the 2-bit experts really are the small ones */
+    /* The step changes where the rates do, and by exactly what they cost. */
+    CHECK(g->expert_off[2] - g->expert_off[1] == g->expert_off[1] - g->expert_off[0]);
+    CHECK(g->expert_off[3] - g->expert_off[2] != g->expert_off[2] - g->expert_off[1]);
+
+    for (int32_t e = 0; e < g->n_expert; ++e) {
+        for (int32_t s = 0; s < g->n_slot; ++s) {
+            const RadFileEntry& row = f.expert_entry(*g, e, s);
+            CHECK_EQ((int)row.layer, (int)0);
+            CHECK_EQ((int)row.expert, (int)e);
+            CHECK_EQ((int)row.slot, (int)s);
+            /* What the reader hands out is the row's own bytes: the arithmetic this used to do,
+             * base + id*stride + slot_off, reads a different expert's weights here. */
+            CHECK_EQ((const void*)f.expert_ptr(*g, e, s), (const void*)f.data(row));
+        }
+        CHECK_EQ(g->expert_off[(size_t)e], f.expert_entry(*g, e, 0).offset);
+        /* Units do not overlap: each one's payload is its own, and it ends before the next begins. */
+        if (e > 0) CHECK(g->expert_off[(size_t)e] >= g->expert_off[(size_t)(e - 1)] +
+                                                 g->expert_unit[(size_t)(e - 1)]);
+    }
+    /* Expert 0's slot table describes expert 0 alone: the wide experts' second slot sits further
+     * along, because their codes are twice the bytes. */
+    CHECK(g->slot_off[1] == f.expert_entry(*g, 0, 1).offset - g->base);
+    CHECK(g->slot_off[1] != f.expert_entry(*g, 2, 1).offset - g->expert_off[2]);
+
+    /* Both rates read back as written. */
+    const RadWriter::Weight narrow = mkw("blk.0.ffn_gate.0", int2_g32(), MIX_ROWS, MIX_COLS, 0, 0, 0);
+    const RadWriter::Weight wide   = mkw("blk.0.ffn_gate.2", int4_g32(), MIX_ROWS, MIX_COLS, 0, 2, 0);
+    const RadFileEntry* e0 = f.find("blk.0.ffn_gate.0");
+    const RadFileEntry* e2 = f.find("blk.0.ffn_gate.2");
+    REQUIRE(e0 != nullptr);
+    REQUIRE(e2 != nullptr);
+    CHECK(planes_match(f, *e0, narrow, SEED_GATE));
+    CHECK(planes_match(f, *e2, wide, SEED_GATE));
+    CHECK(e0->bytes < e2->bytes);   /* i2 beside i4 over one scale a group */
     f.close();
 }
 
@@ -1063,7 +1160,7 @@ TEST(a_container_extended_in_place_keeps_every_old_weight_where_it_was) {
     CHECK(slurp(b.path) == before);
 }
 
-/* A layer the container holds no expert of takes its whole table past the end, at a fixed stride
+/* A layer the container holds no expert of takes its whole table past the end, a run of experts
  * like a layer written with the file; the layers it had keep theirs. */
 TEST(an_in_place_extension_takes_a_whole_new_layer_of_experts) {
     Built b = write_model("append_layer");
@@ -1116,6 +1213,68 @@ TEST(an_in_place_extension_takes_a_whole_new_layer_of_experts) {
                      (int64_t)g->slot_off[sl]);
             CHECK(planes_match(f, row, made[(size_t)(2 * e + sl)],
                                (uint8_t)((sl ? 60 : 40) + e)));
+        }
+    f.close();
+}
+
+/* A mixed-rate layer is a movement unit like any other: an --in-place run keeps it whole where it
+ * sits and writes the next layer's mixed table past the end. */
+TEST(an_in_place_extension_keeps_a_mixed_layer_whole) {
+    Built b = write_mixed_model("append_mixed");
+    RadFile old;
+    REQUIRE_OK(old.open(b.path.c_str()));
+    const RadFile::ExpertGroup* was = old.group_for_layer(0);
+    REQUIRE(was != nullptr);
+    const std::vector<uint64_t> off0 = was->expert_off, unit0 = was->expert_unit;
+    const int64_t size_old = old.size(), n_old = old.entry_count();
+
+    RadWriter w;
+    REQUIRE_OK(w.begin_append(b.path.c_str(), old));
+    carry_over(w, old);
+    std::vector<RadWriter::Weight> made;
+    for (int32_t e = 0; e < 2; ++e) {
+        const std::string qn = "blk.1.ffn_gate." + std::to_string(e);
+        const RadWriter::Weight q = mkw(qn.c_str(), e ? int4_g32() : int2_g32(), MIX_ROWS,
+                                        MIX_COLS, 1, e, 0);
+        CHECK(w.add_weight(q, planes_of(q, (uint8_t)(40 + e)).ptr.data()) >= 0);
+        const std::string dn = "blk.1.ffn_down." + std::to_string(e);
+        const RadWriter::Weight d = mkw(dn.c_str(), plain_bf16(), 64, 32, 1, e, 1);
+        CHECK(w.add_weight(d, planes_of(d, (uint8_t)(60 + e)).ptr.data()) >= 0);
+        made.push_back(q);
+        made.push_back(d);
+    }
+    REQUIRE_OK(w.finish());
+    old.close();
+
+    RadFile f;
+    REQUIRE_OK(f.open(b.path.c_str()));
+    CHECK_EQ(f.entry_count(), n_old + 4);
+    CHECK_EQ(f.group_count(), (int64_t)2);
+    const RadFile::ExpertGroup* g = f.group_for_layer(0);
+    REQUIRE(g != nullptr);
+    /* The kept layer moved by nothing: the fresh tables name its rows at the offsets they had. */
+    CHECK(!g->uniform());
+    for (int32_t e = 0; e < g->n_expert; ++e) {
+        CHECK_EQ(g->expert_off[(size_t)e], off0[(size_t)e]);
+        CHECK_EQ(g->expert_unit[(size_t)e], unit0[(size_t)e]);
+        for (int32_t s = 0; s < g->n_slot; ++s)
+            CHECK_EQ((const void*)f.expert_ptr(*g, e, s),
+                     (const void*)f.data(f.expert_entry(*g, e, s)));
+    }
+    /* The new layer is a run of its own past the old file's end, at two rates like the first. */
+    const RadFile::ExpertGroup* g1 = f.group_for_layer(1);
+    REQUIRE(g1 != nullptr);
+    CHECK_EQ((int)g1->n_expert, 2);
+    CHECK_EQ((int)g1->n_slot, 2);
+    CHECK(!g1->uniform());
+    CHECK((int64_t)g1->base >= size_old);
+    CHECK(g1->expert_unit[0] < g1->expert_unit[1]);
+    for (int32_t e = 0; e < 2; ++e)
+        for (int32_t s = 0; s < 2; ++s) {
+            const RadFileEntry& row = f.expert_entry(*g1, e, s);
+            CHECK_EQ((int)row.expert, (int)e);
+            CHECK_EQ((int)row.slot, (int)s);
+            CHECK(planes_match(f, row, made[(size_t)(2 * e + s)], (uint8_t)((s ? 60 : 40) + e)));
         }
     f.close();
 }
@@ -1460,29 +1619,17 @@ TEST(an_entry_whose_planes_are_not_its_encodings_is_refused) {
     }
 }
 
-TEST(a_layer_with_no_fixed_stride_is_refused) {
-    /* Experts within a layer must share shape and format, or the hot path's unchecked
-     * `base + id*stride` reads the wrong bytes. Both writer and reader refuse it. */
-    const std::string p = radtest::tmp_path("nostride");
+TEST(an_expert_run_must_be_a_run) {
+    /* What a layer's experts still owe the container now that they need not share a size: the run
+     * is walked in directory order, so it must be a run. The writer refuses one that is not while
+     * the checkpoint is still at hand; the reader re-walks it at open, because a .rad may come
+     * from anywhere. A layer of two widths opening, and two experts sharing bytes being refused,
+     * are a_layer_may_mix_expert_widths and the corruption table in the test below this one. */
+    const std::string p = radtest::tmp_path("norun");
     const RadWriter::Weight small = mkw("e", plain_bf16(), 32, 64, 0, 0, 0);
     const Planes ps = planes_of(small, 1);
 
-    /* (a) The writer refuses the offending weight by name, while the checkpoint is still at hand.
-     * Expert 0 defines the unit shape and expert 1 does not match it slot for slot.
-     *
-     * The size check is not redundant with the offset check: an oversized last expert lands at the
-     * right base and passes every offset test, yet base + id*stride runs off the end. */
-    {
-        RadWriter w;
-        CHECK_OK(w.begin(p.c_str()));
-        w.set_arch("radtest");
-        CHECK(w.add_weight(mkw("e0", plain_bf16(), 32, 64, 0, 0, 0), ps.ptr.data()) >= 0);
-        const RadWriter::Weight big = mkw("e1", plain_bf16(), 128, 64, 0, 1, 0);
-        CHECK(w.add_weight(big, planes_of(big, 2).ptr.data()) < 0);
-        w.abort();
-    }
-
-    /* (b) Out of order, which no stride can address; refused on the first weight. */
+    /* (b) Out of order: expert 1 before expert 0. Refused on the first weight. */
     {
         RadWriter w;
         CHECK_OK(w.begin(p.c_str()));
@@ -1491,39 +1638,18 @@ TEST(a_layer_with_no_fixed_stride_is_refused) {
         w.abort();
     }
 
-    /* (c) The reader, on a container RadWriter did not produce: a .rad may come from anywhere,
-     * so the reader re-derives the stride from the directory at open and refuses a group without
-     * one.
-     *
-     * A well-formed file whose directory is then edited: expert 1 and its plane move one 4 KiB
-     * unit onto expert 2. Every per-entry check still holds, but the experts sit at base,
-     * base + 8K and base + 8K, which no single stride describes. */
+    /* (c) An expert with fewer slots than expert 0: the directory addresses an expert by its
+     * neighbours, so a short one would pull the next expert's rows into it. */
     {
         RadWriter w;
         CHECK_OK(w.begin(p.c_str()));
         w.set_arch("radtest");
-        for (int e = 0; e < 3; ++e)
-            CHECK(w.add_weight(mkw(("e" + std::to_string(e)).c_str(), plain_bf16(), 32, 64, 0, e,
-                                   0), ps.ptr.data()) >= 0);
-        CHECK_OK(w.finish());
-
-        /* It opens as written. */
-        { RadFile f; CHECK_OK(f.open(p.c_str())); }
-
-        const std::string bad = patched(p, "moved", [&](std::vector<uint8_t>& all,
-                                                        const RadFileHeader& h) {
-            const uint64_t at = h.dir_off + sizeof(RadFileEntry);
-            RadFileEntry e = get<RadFileEntry>(all, at);
-            e.offset += RAD_ALIGN_UNIT;
-            put(all, at, e);
-            const uint64_t pat = h.plane_off + e.plane_first * sizeof(RadFilePlane);
-            RadFilePlane pl = get<RadFilePlane>(all, pat);
-            pl.offset += RAD_ALIGN_UNIT;
-            put(all, pat, pl);
-        });
-        RadFile f;
-        CHECK_EQ(f.open(bad.c_str()), (int)RAD_E_FORMAT);
-        CHECK(!f.is_open());
+        for (int32_t e = 0; e < 2; ++e)
+            for (int32_t s = 0; s < (e == 1 ? 2 : 3); ++s)
+                CHECK(w.add_weight(mkw(("e" + std::to_string(e) + "." + std::to_string(s)).c_str(),
+                                       plain_bf16(), 32, 64, 0, e, s), ps.ptr.data()) >= 0);
+        CHECK(w.add_weight(mkw("e2.0", plain_bf16(), 32, 64, 0, 2, 0), ps.ptr.data()) < 0);
+        w.abort();
     }
 }
 
@@ -1560,6 +1686,17 @@ RadFileEntry dir_entry(const std::vector<uint8_t>& all, const RadFileHeader& h, 
 void set_dir_entry(std::vector<uint8_t>& all, const RadFileHeader& h, uint64_t i,
                    const RadFileEntry& e) {
     put(all, h.dir_off + i * sizeof(RadFileEntry), e);
+}
+
+/* Moves a row's bytes with the row, so a corruption can put an entry somewhere its planes are not. */
+void shift_entry_bytes(std::vector<uint8_t>& all, const RadFileHeader& h, const RadFileEntry& e,
+                       int64_t delta) {
+    for (uint32_t k = 0; k < e.n_planes; ++k) {
+        const uint64_t at = h.plane_off + (e.plane_first + k) * sizeof(RadFilePlane);
+        RadFilePlane p = get<RadFilePlane>(all, at);
+        p.offset = (uint64_t)((int64_t)p.offset + delta);
+        put(all, at, p);
+    }
 }
 
 /* A container with a vocab section that has every array: three tokens with text and types, one
@@ -1708,8 +1845,14 @@ TEST(every_expert_layout_check_refuses_its_own_corruption) {
               for (uint64_t i = 6; i < 9; ++i) { RadFileEntry e = dir_entry(all, h, i); e.expert = 2; set_dir_entry(all, h, i, e); } } },
         { "a later expert without expert 0's slots", "does not have the same 3 slots", [&](std::vector<uint8_t>& all, const RadFileHeader& h) {
               RadFileEntry e = dir_entry(all, h, 8); e.slot = 1; set_dir_entry(all, h, 8, e); } },
-        { "a later expert's slot of another size", "must share a shape and format", [&](std::vector<uint8_t>& all, const RadFileHeader& h) {
-              RadFileEntry e = dir_entry(all, h, 6); e.bytes += RAD_ALIGN_SUB; set_dir_entry(all, h, 6, e); } },
+        { "two experts sharing bytes", "inside or before", [&](std::vector<uint8_t>& all, const RadFileHeader& h) {
+              /* Expert 1's first slot, planes and all, steps back a unit onto expert 0's bytes.
+               * A slot of another size is no corruption -- a mixed-rate layer is one -- but two
+               * experts reading the same bytes is. */
+              RadFileEntry e = dir_entry(all, h, 6);
+              e.offset -= RAD_ALIGN_UNIT;
+              shift_entry_bytes(all, h, e, -(int64_t)RAD_ALIGN_UNIT);
+              set_dir_entry(all, h, 6, e); } },
         { "a layer's experts split by another weight", "not contiguous in the directory", [&](std::vector<uint8_t>& all, const RadFileHeader& h) {
               for (uint64_t i = 16; i < 28; ++i) { RadFileEntry e = dir_entry(all, h, i); e.layer = 0; set_dir_entry(all, h, i, e); } } },
         { "more slots than the directory supports", "has 9 slots", [&](std::vector<uint8_t>& all, const RadFileHeader& h) {

@@ -139,6 +139,7 @@ public:
     int         route_table(rad_buf table);
     int         declare_encoder(const RadEncoderDecl* d);
     int         declare_generator(const RadGeneratorDecl* d);
+    int         declare_restoration(const RadRestorationDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
     int         declare_video_generator(const RadVideoGenDecl* d);
     int         declare_shape_generator(const RadShapeGenDecl* d);

@@ -1,0 +1,11 @@
+# ideogram-4.6-bf16.recipe -- Ideogram 4.6 [dev] as the release holds it, bf16.
+#
+#   rad-convert <Ideogram-4.6-dev pipeline directory> --recipe data/recipes/ideogram-4.6-bf16.recipe \
+#       -o ideogram-4.6-dev-bf16.rad
+#
+# Every linear stays the checkpoint bf16. The q/k norms are cast to f32, as the attention kernel
+# reads them; the VAE (and its f32 BatchNorm statistics) to bf16.
+
+dit.blk.*.q_norm.weight              cast dtype=f32
+dit.blk.*.k_norm.weight              cast dtype=f32
+vae.*                                cast dtype=bf16

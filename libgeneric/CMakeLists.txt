@@ -56,8 +56,10 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_pair_argmax_f32.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_situ.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gemm_f32_nt_bias.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_gemm_bf16_nt_bias.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_gdn_conv_w4_h128_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_video.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_filter.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_image.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_audio.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_rowtopk_bf16.hip

@@ -281,8 +281,8 @@ void read_columns(std::vector<const Run*> rs, std::string* out, int depth) {
 }
 
 /* The page's text in reading order, worked out from where it sits (--text-order layout). For a
- * page whose drawing order is not its reading order: a table printed from a web page can draw a
- * row's cells apart, so in drawing order a charge's amount and its card member land lines apart.
+ * page whose drawing order is not its reading order: a web page printed to PDF can draw a table a
+ * column at a time, so in drawing order the cells of one row land lines apart.
  * pdfium's own lines are cut where the text steps back, leaves the line, turns, or jumps ahead
  * more than one and a half times its height; sideways pieces come first, each on its own line; the
  * rest are gathered into lines by height, columns of prose are read one after another

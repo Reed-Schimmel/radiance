@@ -97,6 +97,10 @@ struct Verdict {
     bool strict = false;        /* the streaming parser read the reply within the grammar */
     bool old_clean = false;     /* the legacy strict parse matched and nothing was lifted */
     bool bare_lift = false;     /* the legacy path lifted a call written without the call opener */
+    /* The parser held a call opener in an open reasoning block that later closed, and read it as
+     * reasoning (ReplyParser::holds_calls_in_reasoning); the legacy grammar ends the block at the
+     * opener (vendor patch 0002) and then fails on what follows. */
+    bool held_quote = false;
     /* The legacy content still carries a wrapped format's call syntax: a call written without
      * its wrapper, which the legacy lifter takes only when nothing else parses as a call and the
      * streaming parser always reads as one. */

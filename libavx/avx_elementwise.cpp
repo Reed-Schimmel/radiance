@@ -284,11 +284,13 @@ AVX_KERNEL(conv2d) {
     const int64_t W = p_int(a, "width", 0), cin = p_int(a, "cin", 0), cout = p_int(a, "cout", 0);
     const int64_t kh = p_int(a, "kh", 0), kw = p_int(a, "kw", 0);
     const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
+    const int64_t sw = p_int(a, "stride_w", st);
     const int64_t cdiv = p_int(a, "cu_div", 1), vst = p_int(a, "valid_stride", 1);
-    if (W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 || cdiv <= 0 ||
+    if (W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || sw <= 0 || pad < 0 ||
+        cdiv <= 0 ||
         vst <= 0)
         return RAD_E_SHAPE;
-    const int64_t Wo = (W + 2 * pad - kw) / st + 1;
+    const int64_t Wo = (W + 2 * pad - kw) / sw + 1;
     if (Wo <= 0 || numel(Wt) < cout * cin * kh * kw) return RAD_E_SHAPE;
     if (B && numel(B) < cout) return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
@@ -334,7 +336,7 @@ AVX_KERNEL(conv2d) {
                 for (int64_t wo = 0; wo < Wo; ++wo) {
                     float* ar = acc + wo * cout;
                     for (int64_t j = 0; j < kw; ++j) {
-                        const int64_t wi = wo * st - pad + j;
+                        const int64_t wi = wo * sw - pad + j;
                         if (wi < 0 || wi >= W) continue;
                         const float* xv = xr + wi * cin;
                         const float* wb = wt + (i * kw + j) * cin * cout;

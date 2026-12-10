@@ -670,81 +670,235 @@ int tile_body(const RadArgs* a, RadStream stream) {
  * rows through the sequence's page table, expanded by kv_b into the scratch page, page first:
  * [pages, heads, block_size, 512], one block of 16 rows a page, so the prefill reads the scratch
  * as a paged cache with the identity page table. K = [K_nope 128 | rope 64 | 0 64],
- * V = [V 128 | 0 128]. K_nope and V are the absorb and expand halves of project_expand_rows over
- * kv_b's key and value rows, F32 accumulation; the rope is the cache row's rotated key, copied
- * per head. A row past the sequence's live rows, or on a missing page, expands to zero, so a
- * partial block leaves no stale bytes in a reused scratch page. */
+ * V = [V 128 | 0 128].
+ *
+ * Each workgroup runs 256 threads (8 wave32 waves) covering all 256 GEMM output columns of one
+ * head (waves 0-3 -> K_nope[0..127], waves 4-7 -> V[0..127], two 16-col tiles per wave) across
+ * 16*MB tokens using gfx12 BF16 WMMA with XOR-swizzled LDS X staging (zero bank conflicts) and
+ * fuses the RoPE copy and zero-pad stores into the same launch. A row past the sequence's live
+ * rows, or on a missing page, expands to zero, so a partial block leaves no stale bytes in a
+ * reused scratch page. */
 struct ExpandMeta {
     long kp, kt, wp, spg, hs, rr, bp;  /* cache page/row, weight, scratch and block-table row strides */
-    int rows, heads, bs, pages, bt_blocks, bc, offset, ngroups, seq;
+    int rows, heads, bs, pages, bt_blocks, bc, offset, seq;
     int pps;                       /* the pages one sequence slot owns of the scratch */
     int* eo;                       /* the per-sequence block extent, written by one thread each */
 };
-template <int R>
-__global__ void expand_kv(const uint16_t* kv, const int* bt, const int* su, const uint16_t* w,
-                          uint16_t* out, ExpandMeta m) {
-    const int lane = threadIdx.x & 31, col = blockIdx.z * 4 + (threadIdx.x >> 5), head = blockIdx.y;
-    const int x = blockIdx.x, seq = x / m.ngroups, group = x - seq * m.ngroups, r0 = group * R;
-    const int* bt_s = bt + (long)seq * m.bp;
-    const int su_s = su[seq];
-    /* The out's base for this sequence and head: the slot's pages, then the head's slice. */
-    const long ob = (long)seq * m.pps * m.spg + (long)head * m.hs;
-    /* One wave a column, as in project_expand_rows: columns 0-127 through kv_b's key rows to
-     * K_nope, 128-255 through its value rows to V, the latter's out column +256. */
-    const bool v = col >= 128;
-    const int c = v ? col - 128 : col;
-    const uint16_t* const wr = w + ((long)head * 256 + (v ? 128 : 0) + c) * m.wp;
-    const uint16_t* xr[R];
-    bool ok[R];
+
+__device__ __forceinline__ v8f expand_wmma_bf16(v8s a, v8s b, v8f c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+
+template <bool VEC>
+__device__ __forceinline__ v8s expand_ld8(const uint16_t* p) {
+    if constexpr (VEC) {
+        return *(const v8s*)p;
+    } else {
+        v8s v;
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int srow = m.offset + min(r0 + r, m.rows - 1);
-        const int blk = srow / m.bs;
-        const int page = (srow < su_s && blk < m.bt_blocks) ? bt_s[(long)blk * m.bc] : -1;
-        ok[r] = srow < su_s && page >= 0 && page < m.pages;
-        xr[r] = kv + (long)(ok[r] ? page : 0) * m.kp + (ok[r] ? srow % m.bs : 0) * m.kt;
-    }
-    /* The block's live rows for this sequence, written once so the scratch's seqused is exact;
-     * 0 for a sequence whose history ends at or before the block, so the partial stays empty. */
-    if (col == 0 && lane == 0 && head == 0 && group == 0)
-        m.eo[seq] = su_s > m.offset ? (su_s - m.offset < m.rows ? su_s - m.offset : m.rows) : 0;
-    float sum[R];
-#pragma unroll
-    for (int r = 0; r < R; ++r) sum[r] = 0;
-    for (int j = lane; j < D; j += 32) {
-        const float wv = bf16_to_f32(wr[j]);
-#pragma unroll
-        for (int r = 0; r < R; ++r) sum[r] = fmaf(ok[r] ? bf16_to_f32(xr[r][j]) : 0.0f, wv, sum[r]);
-    }
-    float mine = 0;
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        sum[r] = r4d_xor_sum<32>(sum[r]);
-        if (lane == r) mine = sum[r];
-    }
-    if (lane < R && r0 + lane < m.rows) {
-        const int r = r0 + lane;  /* the block row's page and row in the page */
-        out[ob + (long)(r / m.bs) * m.spg + (long)(r % m.bs) * m.rr + (v ? 256 : 0) + c] =
-            f32_to_bf16(mine);
+        for (int e = 0; e < 8; ++e) v[e] = (short)p[e];
+        return v;
     }
 }
-/* The rope and the two pads of each expanded row: the rope is the cache row's rotated key,
- * copied per head; the pads stay zero. */
-__global__ void expand_fill(const uint16_t* kv, const int* bt, const int* su, uint16_t* out,
-                            ExpandMeta m) {
-    const int head = blockIdx.x, row = blockIdx.y, t = threadIdx.x, seq = blockIdx.z;
-    const int* bt_s = bt + (long)seq * m.bp;
+
+template <bool VEC>
+__device__ __forceinline__ void expand_st8(uint16_t* p, r4d_u32x4 v) {
+    if constexpr (VEC) {
+        *(r4d_u32x4*)p = v;
+    } else {
+        p[0] = (uint16_t)(v[0] & 0xffffu);
+        p[1] = (uint16_t)(v[0] >> 16);
+        p[2] = (uint16_t)(v[1] & 0xffffu);
+        p[3] = (uint16_t)(v[1] >> 16);
+        p[4] = (uint16_t)(v[2] & 0xffffu);
+        p[5] = (uint16_t)(v[2] >> 16);
+        p[6] = (uint16_t)(v[3] & 0xffffu);
+        p[7] = (uint16_t)(v[3] >> 16);
+    }
+}
+
+template <int MB>
+struct ExpandShared {
+    static constexpr int kTok = 16 * MB;
+    alignas(16) v8s xs[kTok][16];
+    const uint16_t* xptr[kTok];
+    long ooff[kTok];
+    uint8_t ok[kTok];
+    uint8_t write[kTok];
+};
+
+/* Shared WMMA contraction + coalesced store + fused RoPE copy and zero-pad store.
+ * Caller populates sm.{xptr, ooff, ok, write} and executes lds_barrier() before entry.
+ * Ascending k = 0..511 in 32 WMMA steps keeps rounding batch-invariant across MB=1 and MB=4. */
+template <int MB, bool VEC>
+__device__ __forceinline__ void expand_wmma_core(const uint16_t* __restrict__ w, long wp,
+                                                 uint16_t* __restrict__ ob, int head,
+                                                 ExpandShared<MB>& sm) {
+    constexpr int kTok = 16 * MB;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int l16 = lane & 15;
+    const int lhi = lane >> 4;
+
+    const uint16_t* const wb = w + ((long)head * 256 + (long)wave * 32) * wp;
+    const uint16_t* const wp0 = wb + (long)l16 * wp + 8 * lhi;
+    const uint16_t* const wp1 = wb + (long)(16 + l16) * wp + 8 * lhi;
+    const int out_col0 = (wave < 4) ? (wave * 32) : (256 + (wave - 4) * 32);
+
+    v8f acc[2][MB];
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+        for (int r = 0; r < MB; ++r) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[n][r][e] = 0.0f;
+        }
+    }
+
+#pragma unroll 1
+    for (int kt = 0; kt < 4; ++kt) {
+        const int k_base = kt * 128;
+
+#pragma unroll
+        for (int i = 0; i < MB; ++i) {
+            const int idx = i * 256 + tid;
+            const int t = idx >> 4;
+            const int p = idx & 15;
+            const uint16_t* const xp = sm.xptr[t];
+            v8s v = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            if (xp) v = expand_ld8<VEC>(xp + k_base + 8 * p);
+            sm.xs[t][p ^ (t & 15)] = v;
+        }
+
+        v8s a0[2];
+        a0[0] = expand_ld8<VEC>(wp0 + k_base);
+        a0[1] = expand_ld8<VEC>(wp1 + k_base);
+        lds_barrier();
+
+#pragma unroll
+        for (int s = 0; s < 8; s += 2) {
+            const int k0 = k_base + 16 * s;
+
+            v8s a1[2];
+            a1[0] = expand_ld8<VEC>(wp0 + k0 + 16);
+            a1[1] = expand_ld8<VEC>(wp1 + k0 + 16);
+
+            v8s b0[MB];
+#pragma unroll
+            for (int r = 0; r < MB; ++r) b0[r] = sm.xs[16 * r + l16][(2 * s + lhi) ^ l16];
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+#pragma unroll
+                for (int r = 0; r < MB; ++r) acc[n][r] = expand_wmma_bf16(a0[n], b0[r], acc[n][r]);
+            }
+
+            if (s + 2 < 8) {
+                a0[0] = expand_ld8<VEC>(wp0 + k0 + 32);
+                a0[1] = expand_ld8<VEC>(wp1 + k0 + 32);
+            }
+
+            v8s b1[MB];
+#pragma unroll
+            for (int r = 0; r < MB; ++r) b1[r] = sm.xs[16 * r + l16][(2 * s + 2 + lhi) ^ l16];
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+#pragma unroll
+                for (int r = 0; r < MB; ++r) acc[n][r] = expand_wmma_bf16(a1[n], b1[r], acc[n][r]);
+            }
+        }
+
+        if (kt < 3) lds_barrier();
+    }
+
+    const r4d_u32x4 zero4 = { 0u, 0u, 0u, 0u };
+#pragma unroll
+    for (int r = 0; r < MB; ++r) {
+        const int t = 16 * r + l16;
+        if (!sm.write[t]) continue;
+        const bool ok = (sm.ok[t] != 0);
+        uint16_t* const orow = ob + sm.ooff[t] + out_col0 + 8 * lhi;
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            r4d_u32x4 v = zero4;
+            if (ok) {
+                v[0] = bf16x2_rne_nan(acc[n][r][0], acc[n][r][1]);
+                v[1] = bf16x2_rne_nan(acc[n][r][2], acc[n][r][3]);
+                v[2] = bf16x2_rne_nan(acc[n][r][4], acc[n][r][5]);
+                v[3] = bf16x2_rne_nan(acc[n][r][6], acc[n][r][7]);
+            }
+            expand_st8<VEC>(orow + 16 * n, v);
+        }
+    }
+
+    /* Fused RoPE copy [128..191] and zero-pad stores [192..255], [384..511]. */
+    const int v_idx = tid & 7;
+    const int r_lane = tid >> 3;
+#pragma unroll
+    for (int t = r_lane; t < kTok; t += 32) {
+        if (!sm.write[t]) continue;
+        uint16_t* const orow = ob + sm.ooff[t];
+        const uint16_t* const xp = sm.xptr[t];
+        r4d_u32x4 rv = zero4;
+        if (xp) {
+            const v8s r8 = expand_ld8<VEC>(xp + D + 8 * v_idx);
+            rv = __builtin_bit_cast(r4d_u32x4, r8);
+        }
+        expand_st8<VEC>(orow + 128 + 8 * v_idx, rv);
+        expand_st8<VEC>(orow + 192 + 8 * v_idx, zero4);
+        expand_st8<VEC>(orow + 384 + 8 * v_idx, zero4);
+        expand_st8<VEC>(orow + 448 + 8 * v_idx, zero4);
+    }
+}
+
+template <int MB, bool VEC>
+__global__ __launch_bounds__(256) void expand_kv_wmma(const uint16_t* __restrict__ kv,
+                                                      const int* __restrict__ bt,
+                                                      const int* __restrict__ su,
+                                                      const uint16_t* __restrict__ w,
+                                                      uint16_t* __restrict__ out, ExpandMeta m) {
+    constexpr int kTok = 16 * MB;
+    __shared__ ExpandShared<MB> sm;
+
+    const int tid = (int)threadIdx.x;
+    const int r0 = (int)blockIdx.x * kTok;
+    const int head = (int)blockIdx.y;
+    const int seq = (int)blockIdx.z;
+
+    const int* const bt_s = bt + (long)seq * m.bp;
     const int su_s = su[seq];
-    const int srow = m.offset + row;
-    const int blk = srow / m.bs;
-    const int page = (srow < su_s && blk < m.bt_blocks) ? bt_s[(long)blk * m.bc] : -1;
-    const bool ok = srow < su_s && page >= 0 && page < m.pages;
-    const uint16_t* cr = kv + (long)(ok ? page : 0) * m.kp + (ok ? srow % m.bs : 0) * m.kt;
-    uint16_t* o = out + (long)seq * m.pps * m.spg + (long)head * m.hs
-                   + (long)(row / m.bs) * m.spg + (long)(row % m.bs) * m.rr;
-    if (t < RD) o[128 + t] = ok ? cr[D + t] : (uint16_t)0;
-    else if (t < 2 * RD) o[192 + (t - RD)] = 0;
-    else o[384 + (t - 2 * RD)] = 0;
+
+    /* The block's live rows for this sequence, written once so the scratch's seqused is exact;
+     * 0 for a sequence whose history ends at or before the block, so the partial stays empty. */
+    if (tid == 0 && blockIdx.x == 0 && blockIdx.y == 0)
+        m.eo[seq] = su_s > m.offset ? (su_s - m.offset < m.rows ? su_s - m.offset : m.rows) : 0;
+
+    if (tid < kTok) {
+        const int row = r0 + tid;
+        const bool bs16 = (m.bs == 16);
+        if (row < m.rows) {
+            const int srow = m.offset + row;
+            const int blk = bs16 ? (srow >> 4) : (srow / m.bs);
+            const int in_blk = bs16 ? (srow & 15) : (srow % m.bs);
+            const int page = (srow < su_s && blk < m.bt_blocks) ? bt_s[(long)blk * m.bc] : -1;
+            const bool ok = (srow < su_s && page >= 0 && page < m.pages);
+            const int opg = bs16 ? (row >> 4) : (row / m.bs);
+            const int orw = bs16 ? (row & 15) : (row % m.bs);
+            sm.write[tid] = 1;
+            sm.ok[tid] = ok ? 1 : 0;
+            sm.xptr[tid] = ok ? (kv + (long)page * m.kp + (long)in_blk * m.kt) : nullptr;
+            sm.ooff[tid] = (long)opg * m.spg + (long)orw * m.rr;
+        } else {
+            sm.write[tid] = 0;
+            sm.ok[tid] = 0;
+            sm.xptr[tid] = nullptr;
+            sm.ooff[tid] = 0;
+        }
+    }
+    lds_barrier();
+
+    uint16_t* const ob = out + (long)seq * m.pps * m.spg + (long)head * m.hs;
+    expand_wmma_core<MB, VEC>(w, m.wp, ob, head, sm);
 }
 /* Operands: kv [pages, 1, block_size, >= 576], block_table [seq, blocks], seqused [seq], w
  * [heads*256, 512], out the scratch page, page first: [pages, heads, block_size, 512], the
@@ -787,7 +941,7 @@ int expand_body(const RadArgs* a, RadStream stream) {
     pps = P / slots;
     if (M < 1 || M > 65535 || rows < 1 || rows > M || r4d_geti_or(a, "latent_dim", 0) != D ||
         r4d_geti_or(a, "rope_dim", 0) != RD || heads < 1 || heads > 64 || bs < 1 || bs > 256 ||
-        offset < 0 || ns > 65535 ||
+        offset < 0 || offset > (long)INT_MAX - rows || ns > 65535 ||
         kv.rank != 4 || kv.shape[0] < 1 || kv.shape[0] > INT_MAX || kv.shape[1] != 1 ||
         kv.shape[2] != bs || kv.shape[3] < D + RD || kv.stride[3] != 1 || kv.stride[2] < D + RD ||
         kv.stride[0] < bs * kv.stride[2] || bt.rank != 2 || bt.shape[1] < 1 ||
@@ -800,30 +954,30 @@ int expand_body(const RadArgs* a, RadStream stream) {
         rr < 512 || hs < bs * rr || spg < (int64_t)heads * hs ||
         pps < (rows + bs - 1) / bs || pps > INT_MAX)
         return RAD_E_SHAPE;
-    ExpandMeta m{ kv.stride[0], kv.stride[2], w.stride[0], spg, hs, rr, bt.stride[0],
-                  (int)rows, (int)heads, (int)bs, (int)kv.shape[0], (int)bt.shape[1],
-                  (int)bt.stride[1], (int)offset, 0, (int)ns, (int)pps, (int*)eo.data };
-    /* The largest of 8, 4, 2 and 1 rows a group that the batch fills. */
-    const int R = m.rows >= 8 ? 8 : m.rows >= 4 ? 4 : m.rows >= 2 ? 2 : 1;
-#define EXPAND_LAUNCH(RR)                                                                           \
-    do {                                                                                             \
-        const unsigned groups = (unsigned)((m.rows + RR - 1) / RR);                                  \
-        ExpandMeta mm = m;                                                                           \
-        mm.ngroups = (int)groups;                                                                    \
-        const int rc = R4D_EMIT(stream, (expand_kv<RR>),                                             \
-                                dim3((unsigned)m.seq * groups, m.heads, 64), dim3(128), 0,          \
-                                (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data, \
-                                (const uint16_t*)w.data, (uint16_t*)o.data, mm);                    \
-        if (rc != RAD_OK) return rc;                                                                 \
-        return R4D_EMIT(stream, expand_fill, dim3(m.heads, m.rows, m.seq), dim3(256), 0,            \
-                        (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,         \
-                        (uint16_t*)o.data, mm);                                                      \
-    } while (0)
-    if (R == 8) EXPAND_LAUNCH(8);
-    if (R == 4) EXPAND_LAUNCH(4);
-    if (R == 2) EXPAND_LAUNCH(2);
-    EXPAND_LAUNCH(1);
-#undef EXPAND_LAUNCH
+    const ExpandMeta m{ kv.stride[0], kv.stride[2], w.stride[0], spg, hs, rr, bt.stride[0],
+                        (int)rows, (int)heads, (int)bs, (int)kv.shape[0], (int)bt.shape[1],
+                        (int)bt.stride[1], (int)offset, (int)ns, (int)pps, (int*)eo.data };
+    const bool vec = r4d_aligned(kv.data, 16) && (kv.stride[0] % 8 == 0) &&
+                     (kv.stride[2] % 8 == 0) && r4d_aligned(w.data, 16) &&
+                     (w.stride[0] % 8 == 0) && r4d_aligned(o.data, 16) && (spg % 8 == 0) &&
+                     (hs % 8 == 0) && (rr % 8 == 0);
+    if (vec && rows >= 48) {
+        const unsigned ng = (unsigned)((rows + 63) / 64);
+        return R4D_EMIT(stream, (expand_kv_wmma<4, true>),
+                        dim3(ng, (unsigned)heads, (unsigned)ns), dim3(256), 0,
+                        (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                        (const uint16_t*)w.data, (uint16_t*)o.data, m);
+    }
+    const unsigned ng = (unsigned)((rows + 15) / 16);
+    if (vec)
+        return R4D_EMIT(stream, (expand_kv_wmma<1, true>),
+                        dim3(ng, (unsigned)heads, (unsigned)ns), dim3(256), 0,
+                        (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                        (const uint16_t*)w.data, (uint16_t*)o.data, m);
+    return R4D_EMIT(stream, (expand_kv_wmma<1, false>),
+                    dim3(ng, (unsigned)heads, (unsigned)ns), dim3(256), 0,
+                    (const uint16_t*)kv.data, (const int*)bt.data, (const int*)su.data,
+                    (const uint16_t*)w.data, (uint16_t*)o.data, m);
 }
 /* The gate + slice op of the decompressed prefill (the note's 1.2): the paged_store rounding
  * chain on the prefill row's output, its first 128 columns. The value is already rounded to
@@ -926,69 +1080,62 @@ struct ExpandRowsMeta {
 };
 /* The scratch's identity page table, entry (s, p) the physical page s's slot owns (s * pps + p),
  * or -1 past the slot so an out-of-slot lookup is masked rather than aliasing another slot. */
-__global__ void pages_fill(int* tbl, long n, long P, int pps) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
+__global__ __launch_bounds__(256) void pages_fill(int* __restrict__ tbl, long n, long P, int pps) {
+    const long i = (long)blockIdx.x * 256 + (long)threadIdx.x;
     if (i < n) {
         const long p = i % P;
         tbl[i] = p < pps ? (int)((i / P) * pps + p) : -1;
     }
 }
-template <int R>
-__global__ void expand_rows_kv(const uint16_t* x, const uint16_t* w, uint16_t* out,
-                               ExpandRowsMeta m) {
-    const int lane = threadIdx.x & 31, col = blockIdx.x * 4 + (threadIdx.x >> 5), head = blockIdx.y,
-              r0 = blockIdx.z * R;
-    /* One wave a column, as in expand_kv: columns 0-127 through kv_b's key rows to K_nope,
-     * 128-255 through its value rows to V, the latter's out column +256. */
-    const bool v = col >= 128;
-    const int c = v ? col - 128 : col;
-    const uint16_t* const wr = w + ((long)head * 256 + (v ? 128 : 0) + c) * m.wp;
-    const uint16_t* xr[R];
-    long oa[R];
-    bool on[R];
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int t = min(r0 + r, m.rows - 1);
-        /* The batch row's sequence (cu's row offsets) and its row within the slot; a row past
-         * the slot is clamped to the slot's last row and left unwritten. */
-        int s = 0;
-        while (s + 1 < m.nslot && t >= m.cu[s + 1]) ++s;
-        const long j = (long)t - m.cu[s];
-        on[r] = j >= 0 && j < m.rps;
-        xr[r] = x + (long)t * m.xr;
-        oa[r] = on[r] ? (long)s * m.pps * m.spg + (j / m.bs) * m.spg + (j % m.bs) * m.rr : 0;
+template <int MB, bool VEC>
+__global__ __launch_bounds__(256) void expand_rows_wmma(const uint16_t* __restrict__ x,
+                                                        const uint16_t* __restrict__ w,
+                                                        uint16_t* __restrict__ out,
+                                                        ExpandRowsMeta m) {
+    constexpr int kTok = 16 * MB;
+    __shared__ ExpandShared<MB> sm;
+
+    const int tid = (int)threadIdx.x;
+    const int r0 = (int)blockIdx.x * kTok;
+    const int head = (int)blockIdx.y;
+
+    if (tid < kTok) {
+        const int row = r0 + tid;
+        const bool bs16 = (m.bs == 16);
+        if (row < m.rows) {
+            /* Binary search for the last sequence s in [0, nslot) with cu[s] <= row,
+             * matching a linear scan even across empty sequences (cu[s] == cu[s + 1]). */
+            int lo = 0;
+            int hi = m.nslot;
+            while (hi - lo > 1) {
+                const int mid = (lo + hi) >> 1;
+                if (m.cu[mid] <= row) lo = mid;
+                else hi = mid;
+            }
+            const int s = lo;
+            const long j = (long)row - (long)m.cu[s];
+            const bool on = (j >= 0 && j < m.rps);
+            sm.write[tid] = on ? 1 : 0;
+            sm.ok[tid] = on ? 1 : 0;
+            sm.xptr[tid] = on ? (x + (long)row * m.xr) : nullptr;
+            if (on) {
+                const long opg = bs16 ? (j >> 4) : (j / m.bs);
+                const long orw = bs16 ? (j & 15) : (j % m.bs);
+                sm.ooff[tid] = (long)s * m.pps * m.spg + opg * m.spg + orw * m.rr;
+            } else {
+                sm.ooff[tid] = 0;
+            }
+        } else {
+            sm.write[tid] = 0;
+            sm.ok[tid] = 0;
+            sm.xptr[tid] = nullptr;
+            sm.ooff[tid] = 0;
+        }
     }
-    float sum[R];
-#pragma unroll
-    for (int r = 0; r < R; ++r) sum[r] = 0;
-    for (int j = lane; j < D; j += 32) {
-        const float wv = bf16_to_f32(wr[j]);
-#pragma unroll
-        for (int r = 0; r < R; ++r) sum[r] = fmaf(bf16_to_f32(xr[r][j]), wv, sum[r]);
-    }
-    float mine = 0;
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        sum[r] = r4d_xor_sum<32>(sum[r]);
-        if (lane == r) mine = sum[r];
-    }
-    if (lane < R && r0 + lane < m.rows && on[lane])
-        out[oa[lane] + (long)head * m.hs + (v ? 256 : 0) + c] = f32_to_bf16(mine);
-}
-/* The rope and the two pads of each expanded row: the rope is the row's rotated key, copied
- * per head; the pads stay zero, so a reused page's rows hold no stale bytes. */
-__global__ void expand_rows_fill(const uint16_t* x, uint16_t* out, ExpandRowsMeta m) {
-    const int head = blockIdx.x, t = blockIdx.y, th = threadIdx.x;
-    int s = 0;
-    while (s + 1 < m.nslot && t >= m.cu[s + 1]) ++s;
-    const long j = (long)t - m.cu[s];
-    if (j < 0 || j >= m.rps) return;
-    const uint16_t* cr = x + (long)t * m.xr;
-    uint16_t* o = out + (long)s * m.pps * m.spg + (long)head * m.hs
-                   + (j / m.bs) * m.spg + (j % m.bs) * m.rr;
-    if (th < RD) o[128 + th] = cr[D + th];
-    else if (th < 2 * RD) o[192 + (th - RD)] = 0;
-    else o[384 + (th - 2 * RD)] = 0;
+    lds_barrier();
+
+    uint16_t* const ob = out + (long)head * m.hs;
+    expand_wmma_core<MB, VEC>(w, m.wp, ob, head, sm);
 }
 /* Operands: x [M, >= latent + rope] bf16 (the arch's row buffer, the batch's rows), w
  * [heads*256, 512], cu [seq+1] i32 (the batch row of each sequence's first row), out the
@@ -1034,27 +1181,27 @@ int expand_rows_body(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     const ExpandRowsMeta m{ x.stride[0], w.stride[0], spg, hs, rr, (int)M, (int)heads, (int)bs,
                             (int)ns, (int)pps, (long)pps * bs, (const int*)cu.data };
-    /* The largest of 8, 4, 2 and 1 rows a group that the batch fills. */
-    const int R = m.rows >= 8 ? 8 : m.rows >= 4 ? 4 : m.rows >= 2 ? 2 : 1;
-#define EXPAND_ROWS_LAUNCH(RR)                                                                      \
-    do {                                                                                             \
-        const unsigned groups = (unsigned)((m.rows + RR - 1) / RR);                                  \
-        int rc = R4D_EMIT(stream, (expand_rows_kv<RR>), dim3(64, m.heads, groups), dim3(128),    \
-                                0, (const uint16_t*)x.data, (const uint16_t*)w.data,                \
-                                (uint16_t*)o.data, m);                                               \
-        if (rc != RAD_OK) return rc;                                                                 \
-        rc = R4D_EMIT(stream, expand_rows_fill, dim3(m.heads, m.rows), dim3(256), 0,                \
-                      (const uint16_t*)x.data, (uint16_t*)o.data, m);                               \
-        if (rc != RAD_OK) return rc;                                                                 \
-        return tbl ? R4D_EMIT(stream, pages_fill, dim3((unsigned)((ns * P + 255) / 256)),          \
-                              dim3(256), 0, (int*)tbl->data, (long)ns * P, P, (int)pps)            \
-                   : RAD_OK;                                                                         \
-    } while (0)
-    if (R == 8) EXPAND_ROWS_LAUNCH(8);
-    if (R == 4) EXPAND_ROWS_LAUNCH(4);
-    if (R == 2) EXPAND_ROWS_LAUNCH(2);
-    EXPAND_ROWS_LAUNCH(1);
-#undef EXPAND_ROWS_LAUNCH
+    const bool vec = r4d_aligned(x.data, 16) && (x.stride[0] % 8 == 0) &&
+                     r4d_aligned(w.data, 16) && (w.stride[0] % 8 == 0) &&
+                     r4d_aligned(o.data, 16) && (spg % 8 == 0) && (hs % 8 == 0) && (rr % 8 == 0);
+    int rc = RAD_OK;
+    if (vec && M >= 48) {
+        const unsigned ng = (unsigned)((M + 63) / 64);
+        rc = R4D_EMIT(stream, (expand_rows_wmma<4, true>), dim3(ng, (unsigned)heads), dim3(256), 0,
+                      (const uint16_t*)x.data, (const uint16_t*)w.data, (uint16_t*)o.data, m);
+    } else if (vec) {
+        const unsigned ng = (unsigned)((M + 15) / 16);
+        rc = R4D_EMIT(stream, (expand_rows_wmma<1, true>), dim3(ng, (unsigned)heads), dim3(256), 0,
+                      (const uint16_t*)x.data, (const uint16_t*)w.data, (uint16_t*)o.data, m);
+    } else {
+        const unsigned ng = (unsigned)((M + 15) / 16);
+        rc = R4D_EMIT(stream, (expand_rows_wmma<1, false>), dim3(ng, (unsigned)heads), dim3(256),
+                      0, (const uint16_t*)x.data, (const uint16_t*)w.data, (uint16_t*)o.data, m);
+    }
+    if (rc != RAD_OK) return rc;
+    return tbl ? R4D_EMIT(stream, pages_fill, dim3((unsigned)((ns * P + 255) / 256)), dim3(256), 0,
+                          (int*)tbl->data, (long)ns * P, P, (int)pps)
+               : RAD_OK;
 }
 /* Heads are the matrix rows, so all sixteen share each latent load even when
  * each query selected different pages. Splitting P into BF16 high/low parts

@@ -583,4 +583,51 @@ TEST(the_mask_encodes_two_slot_stack_in_two_rows_and_preserves_single_row_fallba
     CHECK_EQ(std::memcmp(h.data(), want.data(), (size_t) (2 * n_embd) * sizeof(float)), 0);
 }
 
+TEST(tree_speculation_cast_phase_follows_draft_parent_ancestors) {
+    /* Verify CAST phase tracking under tree speculation walks e.draft_parent rather than flat
+     * 0..k-1: a </think> token on branch 1 (node 1) must transition node 2 (child of node 1) to
+     * answer phase 4, while sibling node 3 (child of root 0) stays in think phase 2. */
+    Step s(1, 4);
+    rad::Request& r = s.reqs[0];
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open = 100;
+    r.sp.reasoning.close = 101;
+    r.sp.reasoning.starts_open = true;
+    r.prompt = { 1, 2, 3, 4 };
+    r.output = { 10 };
+
+    const int32_t draft[3] = { 101, 20, 30 };       /* node 1=</think>, node 2=ans, node 3=think */
+    const int32_t parents[3] = { 0, 1, 0 };         /* 0 -> 1 -> 2, and 0 -> 3 */
+    s.plan.e[0].is_prefill = false;
+    s.plan.e[0].dev = false;
+    s.plan.e[0].ctx_len = 4;                        /* prompt_len */
+    s.plan.e[0].n_tokens = 4;
+    s.plan.e[0].n_spec = 3;
+    s.plan.e[0].draft = draft;
+    s.plan.e[0].n_draft = 3;
+    s.plan.e[0].draft_parent = parents;
+    s.plan.spec_is_tree = true;
+
+    rad::CvecCastState st;
+    rad::cvec_set_cast_mode(&st, true, /*think_after=*/24, /*has_router=*/true);
+
+    const int idx = rad::derive_index("projection_on_rows");
+    REQUIRE(idx >= 0);
+    rad::DeriveInput in;
+    in.plan = &s.plan;
+    in.cu_seqlens = s.cu.data();
+    in.n_tok = 4;
+    in.n_seq = 1;
+    in.cvec_cast = &st;
+
+    int32_t mask[4] = {};
+    int64_t n = 0;
+    CHECK_OK(rad::derive_row(idx)->fn(in, mask, 4, &n));
+    CHECK_EQ(n, (int64_t)4);
+    CHECK_EQ(mask[0] & 0xF, 2);   /* root 0: thinking */
+    CHECK_EQ(mask[1] & 0xF, 4);   /* node 1: </think> -> answer phase 4 */
+    CHECK_EQ(mask[2] & 0xF, 4);   /* node 2 (child of node 1): answer phase 4 */
+    CHECK_EQ(mask[3] & 0xF, 2);   /* node 3 (child of root 0): still thinking phase 2! */
+}
+
 RAD_TEST_MAIN()

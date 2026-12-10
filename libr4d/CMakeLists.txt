@@ -108,6 +108,10 @@ set(R4D_UNITS
   # Vision tower ops: layer norm, the learned-grid position embedding, and the biased GEMM with
   # activation and residual fused into its store.
   "r4d_vit_bf16|"
+  # The rotary and the attention of segments of at most 8 rows in one launch (a flow head's).
+  "r4d_attn_dense_rope_h64|"
+  # A causal window of at most 93 keys at head_dim 64, staged in LDS, no split (Ming's vocoder).
+  "r4d_attn_window_small_h64|"
   "r4d_gdn_chunk_scan_k128_v128_c64_bf16|-mcumode"
   "r4d_gdn_kkt_solve_k128_c64_bf16|"
   "r4d_gdn_recurrent_update_k128_v128_bf16_fp32state|"

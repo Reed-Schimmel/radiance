@@ -443,6 +443,7 @@ __global__ __launch_bounds__(kThreads) void clamp_kernel(
 
 struct ConvGeom {
     int W, cin, cout, kh, kw, st, pad, cdiv, vst, Wo, S;
+    int sw;     /* the width's stride: `stride_w`, else `stride` */
     int tl;     /* the weight is [cout, cin, kw, kh]: time last */
     int gelu;   /* the epilogue's activation */
 };
@@ -504,7 +505,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_kernel(
             if (valid && valid[(size_t)tg * g.vst] == 0) continue;
             const uint16_t* xr = x + (size_t)tg * x_ld;
             for (int j = 0; j < g.kw; ++j) {
-                const int wi = wo * g.st - g.pad + j;
+                const int wi = wo * g.sw - g.pad + j;
                 if (wi < 0 || wi >= g.W) continue;
                 const uint16_t* xv = xr + (size_t)wi * g.cin;
                 const uint16_t* wv = w + conv_w(g, co, 0, i, j);
@@ -529,7 +530,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_unfold_kernel(
         int ci, i, j;
         if (g.tl) { i = k % g.kh; j = (k / g.kh) % g.kw; ci = k / (g.kh * g.kw); }
         else      { j = k % g.kw; i = (k / g.kw) % g.kh; ci = k / (g.kh * g.kw); }
-        const int ti = to * g.st - g.pad + i, wi = wo * g.st - g.pad + j;
+        const int ti = to * g.st - g.pad + i, wi = wo * g.sw - g.pad + j;
         uint16_t v = 0;
         if (ti >= 0 && ti < T && wi >= 0 && wi < g.W) {
             const int tg = t0 + ti;
@@ -578,7 +579,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_lds_kernel(
             const int wo = e / g.cout, co = e % g.cout;
             float a = acc[q];
             for (int j = 0; j < g.kw; ++j) {
-                const int wi = wo * g.st - g.pad + j;
+                const int wi = wo * g.sw - g.pad + j;
                 if (wi < 0 || wi >= g.W) continue;
                 const uint16_t* xv = xs + wi * g.cin;
                 const uint16_t* wv = ws + (size_t)j * g.cin * g.cout + co;
@@ -1047,6 +1048,7 @@ static int parse_conv2d_geom(const RadArgs* a, const RadTensor* cu, ConvGeom* g,
     g->kh   = (int)gen_geti_or(a, "kh", 0);
     g->kw   = (int)gen_geti_or(a, "kw", 0);
     g->st   = (int)gen_geti_or(a, "stride", 1);
+    g->sw   = (int)gen_geti_or(a, "stride_w", g->st);
     g->pad  = (int)gen_geti_or(a, "pad", 0);
     g->cdiv = (int)gen_geti_or(a, "cu_div", 1);
     g->vst  = (int)gen_geti_or(a, "valid_stride", 1);
@@ -1058,9 +1060,9 @@ static int parse_conv2d_geom(const RadArgs* a, const RadTensor* cu, ConvGeom* g,
         if (!g->gelu && std::strcmp(act, "none")) return RAD_E_UNSUPPORTED;
     }
     if (g->W <= 0 || g->cin <= 0 || g->cout <= 0 || g->kh <= 0 || g->kw <= 0 || g->st <= 0 ||
-        g->pad < 0 || g->cdiv <= 0 || g->vst <= 0)
+        g->sw <= 0 || g->pad < 0 || g->cdiv <= 0 || g->vst <= 0)
         return RAD_E_SHAPE;
-    g->Wo = (g->W + 2 * g->pad - g->kw) / g->st + 1;
+    g->Wo = (g->W + 2 * g->pad - g->kw) / g->sw + 1;
     g->S  = (int)(gen_numel(cu) - 1);
     return g->Wo > 0 ? RAD_OK : RAD_E_SHAPE;
 }

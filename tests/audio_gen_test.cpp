@@ -152,6 +152,69 @@ TEST(a_chunked_request_vocodes_each_chunk_as_its_frames_are_made) {
     CHECK_EQ(t->windows, (int64_t)3);
 }
 
+/* With a lookahead of one frame, a chunk waits for the frame after it and reads it without playing
+ * it (voc_right); the piece's last chunk has none left to read. The samples still come back once
+ * each, in order. A model ending early leaves a last chunk of what remains, right 0. */
+TEST(a_chunk_reads_its_lookahead_frames_and_the_last_has_none) {
+    for (int early = 0; early < 2; ++early) {
+        AudioFixture f;
+        f.build();
+        f.prog.audio_gen.voc_context = 0;
+        f.prog.audio_gen.voc_lookahead = 1;
+        CHECK_OK(f.start());
+        std::string why;
+        auto r = f.req(1.0f);
+        auto t = r->ticket;
+        CHECK_OK(f.drv.submit(std::move(r), &why));
+        std::string kinds;
+        std::vector<std::vector<int32_t>> voc;   /* frame0, latents, left, right per VOCODE */
+        float next_sample = 0.0f;
+        int frames = 0;
+        for (int i = 0; i < 20; ++i) {
+            const RadBatch* b = f.drv.next(i);
+            if (!b) break;
+            const RadAudioGenBatch* A = b->agen_b;
+            REQUIRE(A != nullptr);
+            int32_t st = 0;
+            if (b->gen == RAD_GEN_PASS_PROMPT) kinds += 'P';
+            if (b->gen == RAD_GEN_PASS_FRAME) {
+                kinds += 'F';
+                if (early && ++frames == 4) st = -1;     /* three frames kept, then the end */
+            }
+            if (b->gen == RAD_GEN_PASS_VOCODE) {
+                kinds += 'V';
+                voc.push_back({ (int32_t)A->voc_frame0, A->voc_latents, A->voc_left,
+                                A->voc_right });
+                CHECK_EQ(b->n_tok, (int64_t)A->voc_latents);
+            }
+            f.answer(b, st, next_sample);
+            if (b->gen == RAD_GEN_PASS_VOCODE)
+                next_sample += (float)((A->voc_latents - A->voc_left - A->voc_right) * 4);
+            CHECK_OK(f.drv.done());
+        }
+        std::vector<float> all;
+        gen::AudioChunk c;
+        bool to = false;
+        while (t->next(&c, 0, &to)) all.insert(all.end(), c.samples.begin(), c.samples.end());
+        CHECK_EQ(t->status(), (int)RAD_OK);
+        if (!early) {
+            CHECK_EQ(kinds, std::string("PFFFVFFVV"));
+            REQUIRE_EQ(voc.size(), (size_t)3);
+            CHECK(voc[0] == std::vector<int32_t>({ 0, 3, 0, 1 }));   /* 0, 1; reads 2 */
+            CHECK(voc[1] == std::vector<int32_t>({ 2, 3, 0, 1 }));   /* 2, 3; reads 4 */
+            CHECK(voc[2] == std::vector<int32_t>({ 4, 1, 0, 0 }));   /* 4, the last */
+            REQUIRE_EQ(all.size(), (size_t)20);
+        } else {
+            CHECK_EQ(kinds, std::string("PFFFVFV"));
+            REQUIRE_EQ(voc.size(), (size_t)2);
+            CHECK(voc[0] == std::vector<int32_t>({ 0, 3, 0, 1 }));
+            CHECK(voc[1] == std::vector<int32_t>({ 2, 1, 0, 0 }));
+            REQUIRE_EQ(all.size(), (size_t)12);
+        }
+        for (size_t i = 0; i < all.size(); ++i) CHECK_EQ(all[i], (float)i);
+    }
+}
+
 /* The model ending the piece right after a chunk was played leaves nothing owed: the request ends
  * at that FRAME pass, with no empty vocode. Ending it before the first frame fails the request. */
 TEST(a_chunked_request_ends_with_the_model_and_fails_before_its_first_frame) {
@@ -239,6 +302,42 @@ TEST(breeze_reference_rows_are_repeated_with_the_guidance_one_prompt) {
         CHECK_EQ(A->ref_frame_h[5], cfg == 1.0f ? 0 : -1);
         for (int64_t i = 0; i < b->n_tok; ++i) CHECK_EQ(A->ref_frame[i], A->ref_frame_h[i]);
         CHECK_EQ(A->ref_samples, (int64_t)4);
+        /* No length given: the clip is all its own. */
+        REQUIRE(A->ref_len_h != nullptr);
+        CHECK_EQ(A->ref_len_h[0], 4);
+        f.answer(b, 0, 0);
+        CHECK_OK(f.drv.done());
+    }
+}
+
+/* A clip's own length goes to the plugin on the host; one longer than its clip, or a count that
+ * is not the clips', is refused. */
+TEST(a_reference_clips_own_length_reaches_the_plugin) {
+    for (int bad = 0; bad < 3; ++bad) {
+        AudioFixture f;
+        f.build();
+        f.prog.audio_gen.ref_max = 1;
+        f.prog.audio_gen.ref_rate = 50;
+        f.prog.audio_gen.ref_hop = 4;
+        f.prog.audio_gen.ref_max_samples = 8;
+        CHECK_OK(f.start());
+        auto r = f.req(1.0f);
+        r->ref_audio.assign(8, 0.25f);
+        r->ref_cu = {0, 8};
+        r->ref_frame = {-1, 0, 1, -1};
+        r->ref_len = bad == 1 ? std::vector<int32_t>{9}
+                   : bad == 2 ? std::vector<int32_t>{3, 3} : std::vector<int32_t>{5};
+        std::string why;
+        if (bad) {
+            CHECK_EQ(f.drv.submit(std::move(r), &why), RAD_E_INVAL);
+            continue;
+        }
+        CHECK_OK(f.drv.submit(std::move(r), &why));
+        const RadBatch* b = f.drv.next(0);
+        REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT && b->agen_b->ref_len_h);
+        CHECK_EQ(b->agen_b->ref_len_h[0], 5);
+        /* A hop of zeros follows the clips. */
+        for (int i = 8; i < 12; ++i) CHECK_EQ(b->agen_b->ref_audio[i], 0.0f);
         f.answer(b, 0, 0);
         CHECK_OK(f.drv.done());
     }
@@ -337,6 +436,31 @@ TEST(a_hybrid_model_of_one_branch_stages_its_state_groups) {
     state_rows(b, &st1, &cv1);
     CHECK_EQ(st1, st0);
     CHECK_EQ(cv1, cv0);
+}
+
+/* A request reserves its prompt and every frame, but no more than the context the cache is sized
+ * for: two requests of 40 frames, two branches each, fit a pool that holds four sequences at that
+ * context (16 rows) though not one request's two branches at 45 rows each, and are admitted
+ * together. */
+TEST(a_request_reserves_no_more_kv_than_the_context_holds) {
+    AudioFixture f;
+    f.build();
+    f.prog.audio_gen.max_frames = 40;
+    f.prog.audio_gen.voc_chunk = 0;
+    f.prog.audio_gen.voc_context = 0;
+    f.prog.ctx.max_ctx = 16;
+    f.kv.setup(f.prog.kv_groups, 16, 64, 4);
+    CHECK_OK(f.start());
+    std::string why;
+    auto r1 = f.req(1.0f, 40), r2 = f.req(1.0f, 40);
+    const auto t1 = r1->ticket, t2 = r2->ticket;
+    CHECK_OK(f.drv.submit(std::move(r1), &why));
+    CHECK_OK(f.drv.submit(std::move(r2), &why));
+    const RadBatch* b = f.drv.next(0);
+    REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_PROMPT);
+    /* Both admitted at once: admission stamps a ticket's prompt length. */
+    CHECK_EQ(t1->in_tokens, (int64_t)4);
+    CHECK_EQ(t2->in_tokens, (int64_t)4);
 }
 
 /* The driver stages one paged group beside state groups: a second paged group is refused at init,

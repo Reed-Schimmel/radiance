@@ -667,6 +667,15 @@ TEST(a_pooled_entry_is_a_virtual_id_not_a_model) {
     CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
                    "  one: {pool: [a, b]}\n  two: {pool: [b, a]}\n", &o), RAD_OK);
     CHECK_EQ(o.virtuals.size(), 2u);
+    /* pool-spill is off unless set, and belongs to a pool alone. */
+    CHECK_EQ(v.spill, 0);
+    fleet::FleetConfig sp;
+    CHECK_EQ(yload("models:\n  a: {model: /m/a.rad}\n  b: {model: /m/b.rad}\n"
+                   "  v: {pool: [a, b], pool-spill: 2}\n", &sp), RAD_OK);
+    if (!sp.virtuals.empty()) CHECK_EQ(sp.virtuals[0].spill, 2);
+    CHECK(refused("models:\n  a: {model: /m/a.rad, pool-spill: 2}\n"));
+    CHECK(refused("defaults: {pool-spill: 2}\nmodels:\n  a: {model: /m/a.rad}\n"));
+    CHECK(refused("models:\n  a: {model: /m/a.rad}\n  v: {pool: [a], pool-spill: -1}\n"));
 }
 
 TEST(virtual_ids_that_could_never_route_are_refused) {

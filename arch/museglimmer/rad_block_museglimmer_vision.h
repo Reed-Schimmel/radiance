@@ -276,8 +276,6 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
     temporal = rad_meta_geti(m, "vision_config.patch_temporal", 2);
     merge    = rad_meta_geti(m, "vision_config.merge_size", 2);
     side     = rad_meta_geti(m, "vision_config.pos_emb_height", 0);
-    npos     = rad_meta_geti(m, "vision_config.pos_emb_height", 0) *
-               rad_meta_geti(m, "vision_config.pos_emb_width", 0);
     eps      = rad_meta_getf(m, "vision_config.layer_norm_eps", 1e-5);
     theta    = (float)rad_meta_getf(m, "vision_config.rope_parameters.rope_theta", 10000.0);
     proj_ff    = rad_meta_geti(m, "projector_hidden_size", 4096);
@@ -308,6 +306,7 @@ inline int MuseTower::declare(RadBuilder* b, const RadModelMeta* m, const RadBui
                 (long long)proj_ff, (long long)out_hidden);
         return RAD_E_INVAL;
     }
+    npos = side * side;
     /* The merge is `pixtral_merge`, whose kernels fold a 2x2 block: the only factor Muse Glimmer
      * ships and the only one the op serves. */
     if (merge != 2) {

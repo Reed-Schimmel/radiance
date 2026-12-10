@@ -31,12 +31,14 @@ template <class CH>
 __global__ __launch_bounds__(64) void propose(
     int32_t* idx, const float* val, const int32_t* card, const uint32_t* draw, uint32_t* state,
     int64_t M, int64_t vocab, int64_t ld_idx, int64_t ld_val, int64_t ld_draw, int64_t st_round,
-    int64_t st_row, int round) {
+    int64_t st_row, int round, float q_temp, int32_t* tokens, int32_t* prev, int64_t ld_tok,
+    int64_t ld_prev) {
     if (CH::on) r4d_chain_wait();
     const int64_t row = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (row < M) {
         RadMtpCoupleProposeCall c{ idx, val, card, draw, state, M, vocab,
-                                   ld_idx, ld_val, ld_draw, st_round, st_row, round };
+                                   ld_idx, ld_val, ld_draw, st_round, st_row, round, q_temp,
+                                   tokens, prev, ld_tok, ld_prev };
         rad_mtp_couple_propose_row(c, row);
     }
     if (CH::on) r4d_chain_done();
@@ -635,7 +637,8 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
     return R4D_EMIT(stream, (ch ? propose<r4dchain> : propose<R4dUnchained>),
                     dim3((unsigned)((c.M + 63) / 64)), dim3(64), 0,
                     c.idx, c.val, c.card, c.draw, c.state, c.M, c.vocab,
-                    c.ld_idx, c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round);
+                    c.ld_idx, c.ld_val, c.ld_draw, c.st_round, c.st_row, c.round, c.q_temp,
+                    c.tokens, c.prev, c.ld_tok, c.ld_prev);
 }
 
 /* ------------------------------------------------------------------ traversal verification

@@ -114,7 +114,8 @@ extern "C" int r4d_shape_qsa_work_bkey_tail(const RadParam* p, int n_p, int oper
     if (work < seqs) work = (M + ratio - 1) / ratio + seqs;
     const int64_t blocks = std::max<int64_t>(work, M);
     const char* mode = r4d_pgets(p, n_p, "mode");
-    const bool mc = mode && (std::strcmp(mode, "mrope") == 0 || std::strcmp(mode, "imrope") == 0);
+    const bool mc = mode && (std::strcmp(mode, "mrope") == 0 || std::strcmp(mode, "imrope") == 0 ||
+                             std::strcmp(mode, "imrope_gptj") == 0);
     const uint32_t D = dt_act(p, n_p, "dtype");
     const RadOpdDesc list[] = {
         opd(D, M, n),

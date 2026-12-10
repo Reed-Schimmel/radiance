@@ -193,6 +193,12 @@ Verdict compare(const Bench& b, const std::string& text) {
     v.old_clean = !o.strict_failed && o.lifted == 0;
     v.bare_lift = !o.strict_failed && o.lifted > 0;
     const ChatFormat& f = b.format();
+    if (b.parser().holds_calls_in_reasoning() && !f.call_open.empty()) {
+        size_t a = 0, e = f.call_open.size();
+        while (a < e && (unsigned char)f.call_open[a] <= ' ') ++a;
+        while (e > a && (unsigned char)f.call_open[e - 1] <= ' ') --e;
+        v.held_quote = m.reasoning.find(f.call_open.substr(a, e - a)) != std::string::npos;
+    }
     if (!f.call_open.empty()) {
         size_t a = 0, e = f.call_open.size();
         while (a < e && (unsigned char)f.call_open[a] <= ' ') ++a;
@@ -247,7 +253,7 @@ std::string judge(const Verdict& v) {
     if (v.strict) {
         if (v.old_clean && !v.same && !v.old_raw_control && !v.held_suffix)
             return "both read the reply within the grammar and disagree";
-        if (!v.old_clean && !v.bare_lift && !v.held_suffix)
+        if (!v.old_clean && !v.bare_lift && !v.held_suffix && !v.held_quote)
             return "the new parser read within the grammar a reply the old grammar rejected";
         return std::string();
     }

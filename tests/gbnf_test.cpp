@@ -1401,16 +1401,28 @@ TEST(gbnf_a_length_bound_past_two_thousand_is_held_exactly) {
         CHECK(err.find("must be a non-negative number") != std::string::npos);
     }
 
-    /* A bound beyond the compile budget is refused naming the property's rule and the count, so
-     * a client can find it in its tool list. */
+    /* Large finite upper bounds past 65536 (e.g. 1 MiB file-content tool fields) relax to
+     * unbounded instead of blowing past the 32 MiB compile budget, while preserving minLength. */
+    {
+        std::shared_ptr<const GbnfProgram> p;
+        std::string err;
+        const std::string g = from_schema(R"({"type":"object","properties":{"content":)"
+                                          R"({"type":"string","minLength":1,"maxLength":1048576},)"
+                                          R"("lines":{"type":"array","items":{"type":"string"},)"
+                                          R"("maxItems":200000}}})");
+        CHECK(gbnf_compile(g, "root", &bv->v, &p, &err) >= 0);
+        CHECK(whole(g, R"({"content":"hello","lines":["a","b"]})"));
+        CHECK(!whole(g, R"({"content":"","lines":[]})"));
+    }
+    /* An excessive minLength still exceeds the compile budget and is refused naming the rule. */
     {
         std::shared_ptr<const GbnfProgram> p;
         std::string err;
         CHECK(gbnf_compile(from_schema(R"({"type":"object","properties":{"content":)"
-                                       R"({"type":"string","maxLength":1000000}}})"),
+                                       R"({"type":"string","minLength":10000000}}})"),
                            "root", &bv->v, &p, &err) < 0);
         CHECK(err.find("rule 'content'") != std::string::npos);
-        CHECK(err.find("{0,1000000}") != std::string::npos);
+        CHECK(err.find("{10000000,}") != std::string::npos);
     }
 
     /* What exceeds the budget is refused by rule, and so is a count past 2^64 - 2; none wraps into
@@ -1799,6 +1811,8 @@ TEST(json_schema_grammars_admit_exactly_their_instances) {
           { R"("a.b@c.io")", R"("x-y@d-e.org")" }, { R"("a@b")", R"("a b@c.io")" } },
         { R"({"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3})",
           { "[1]", "[1,2,3]", "[-4,0]" }, { "[]", "[1,2,3,4]", R"(["a"])" } },
+        { R"({"$defs":{"n":{"not":{}}},"type":"array","minItems":0,"maxItems":0,"items":{"$ref":"#/$defs/n"}})",
+          { "[]", "[ ]" }, { "[1]", R"(["a"])" } },
         { R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},)"
           R"("required":["a"]})",
           { R"({"a":1})", R"({"a":1,"b":"x"})" }, { R"({"b":"x"})", "{}", R"({"a":"1"})" } },

@@ -798,6 +798,38 @@ int ref_seg_mean(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ stats_pool */
+/* Statistics pooling (x-vector, CAM++): y[s] = [mean | std] of x's rows [cu[s], cu[s+1]) column by
+ * column, the mean summed in f64 and the std the unbiased one, sqrt(sum (x - mean)^2 / (T - 1)) in
+ * f64 (0 for a segment of one row), each rounded once to y's dtype. y is [S, 2n]. */
+int ref_stats_pool(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *cu = &a->t[1], *Y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0);
+    const int64_t S = numel(cu) - 1;
+    if (n <= 0 || S <= 0 || rows_of(Y, 2 * n) < S) return RAD_E_SHAPE;
+    const int64_t total = cu_at(cu, S);
+    if (total <= 0 || rows_of(X, n) < total) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r0 = cu_at(cu, s), r1 = cu_at(cu, s + 1), T = r1 - r0;
+        if (r0 < 0 || T <= 0) return RAD_E_SHAPE;
+        const int64_t yb = rowoff(Y, s, 2 * n), ys = laststride(Y), xs = laststride(X);
+        for (int64_t c = 0; c < n; ++c) {
+            double sum = 0.0;
+            for (int64_t r = r0; r < r1; ++r) sum += ldt(X, rowoff(X, r, n) + c * xs);
+            const double mean = sum / (double)T;
+            double ss = 0.0;
+            for (int64_t r = r0; r < r1; ++r) {
+                const double d = (double)ldt(X, rowoff(X, r, n) + c * xs) - mean;
+                ss += d * d;
+            }
+            stt(Y, yb + c * ys, (float)mean);
+            stt(Y, yb + (n + c) * ys, T > 1 ? (float)std::sqrt(ss / (double)(T - 1)) : 0.0f);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ seg_softmax_pool */
 /* y[s, :] = sum over the segment's rows r of softmax(score)[r] * v[r, :]: one row a cu_seqlens
  * segment, the weights a softmax over the segment's own scores (f32, the maximum subtracted), the
@@ -966,7 +998,8 @@ int ref_clamp(const RadArgs* a, RadStream) {
  * x is [M, W * cin]: row t is time t, element (t, w, c) at column w * cin + c. Each cu_seqlens
  * segment [cu[s] / cu_div, cu[s+1] / cu_div) is convolved separately, zero-padded by `pad` on both
  * axes, so clips in one pass do not see each other; its output rows start at
- * cu[s] / (cu_div * stride). `w` is PyTorch's [cout, cin, kh, kw], kh over time; with `t_last` it
+ * cu[s] / (cu_div * stride). `stride` steps both axes unless `stride_w` steps the width apart
+ * (a frequency-only stride over a spectrogram). `w` is PyTorch's [cout, cin, kh, kw], kh over time; with `t_last` it
  * is [cout, cin, kw, kh], time last (a model that convolves a [mel, time] spectrogram, whose
  * kernel's first spatial axis is the one this op calls width). With the optional `valid` operand,
  * input row t (pass-global) reads as zeros unless valid[t * valid_stride] != 0: Gemma 4's
@@ -983,15 +1016,17 @@ int ref_conv2d(const RadArgs* a, RadStream) {
     const int64_t W = p_int(a, "width", 0), cin = p_int(a, "cin", 0), cout = p_int(a, "cout", 0);
     const int64_t kh = p_int(a, "kh", 0), kw = p_int(a, "kw", 0);
     const int64_t st = p_int(a, "stride", 1), pad = p_int(a, "pad", 0);
+    const int64_t sw = p_int(a, "stride_w", st);
     const int64_t cdiv = p_int(a, "cu_div", 1), vst = p_int(a, "valid_stride", 1);
     const bool tlast = p_int(a, "t_last", 0) != 0;
     const char* act = p_str(a, "act", "none");
     const bool gelu = !std::strcmp(act, "gelu");
     if (!gelu && std::strcmp(act, "none")) return RAD_E_UNSUPPORTED;
-    if (W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || pad < 0 || cdiv <= 0 ||
+    if (W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 || st <= 0 || sw <= 0 || pad < 0 ||
+        cdiv <= 0 ||
         vst <= 0)
         return RAD_E_SHAPE;
-    const int64_t Wo = (W + 2 * pad - kw) / st + 1;
+    const int64_t Wo = (W + 2 * pad - kw) / sw + 1;
     if (Wo <= 0 || numel(Wt) < cout * cin * kh * kw) return RAD_E_SHAPE;
     if (B && numel(B) < cout) return RAD_E_SHAPE;
     const int64_t S = numel(cu) - 1;
@@ -1028,7 +1063,7 @@ int ref_conv2d(const RadArgs* a, RadStream) {
                         if (V && ld_int(V->dtype, V->data, offlin(V, tg * vst)) == 0) continue;
                         const int64_t xb = rowoff(X, tg, rin);
                         for (int64_t j = 0; j < kw; ++j) {
-                            const int64_t wi = wo * st - pad + j;
+                            const int64_t wi = wo * sw - pad + j;
                             if (wi < 0 || wi >= W) continue;
                             for (int64_t ci = 0; ci < cin; ++ci)
                                 acc += ldt(X, xb + (wi * cin + ci) * xs) * ldt(Wt,

@@ -74,6 +74,13 @@ struct ImagePass {
 };
 }  /* namespace detail */
 
+/* The reference pictures a request at the model's own guidance can bring within --max-model-len
+ * `max_ctx`, at most `d.max_refs`. A request's conditioning branches hold the KV cache at once,
+ * which keeps two --max-model-len sequences for them (Engine's KV floor for a generator); each
+ * picture takes up to its `ref_area` in rows, beside 1024 rows of prompt. The joint layout keeps
+ * no cache, so its bound stays the declared one. */
+int64_t refs_within(const RadGeneratorDecl& d, int64_t max_ctx);
+
 class Driver final
     : public DriverBase<Driver, detail::ImageJob, Request, detail::ImagePass, detail::I_REG_N> {
     using Base = DriverBase<Driver, detail::ImageJob, Request, detail::ImagePass, detail::I_REG_N>;

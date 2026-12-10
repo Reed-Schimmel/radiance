@@ -1,8 +1,8 @@
 /* fleet/caps_cache.h -- what each model did when it last opened (Server::capabilities_json),
  * kept in one file across restarts so a cold model's card can describe it before it loads again
- * (server.capabilities-cache). An entry is trusted only while its configuration and file are
- * unchanged: the key is the model's flag list (args), its cards, and the model file's size and
- * modification time. */
+ * (server.capabilities-cache). An entry is trusted only while the engine, its configuration and
+ * its file are unchanged: the key is the engine's version, the model's flag list (args), its cards,
+ * and the model file's size and modification time. */
 #pragma once
 #include <map>
 #include <mutex>

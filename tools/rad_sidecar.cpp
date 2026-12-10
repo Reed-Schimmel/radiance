@@ -12,8 +12,8 @@
  * in for the container's entry of the same name and logical shape (core/engine_bringup.cpp,
  * Engine::open_weight_sidecar). The container is only read.
  *
- * Refused: a matched entry that is a routed expert's (the container's expert directory addresses
- * those at a fixed stride), or one whose planes are not plain floats (a quantised weight is not
+ * Refused: a matched entry that is a routed expert's (a layer's experts are the container's own
+ * expert directory's run), or one whose planes are not plain floats (a quantised weight is not
  * quantised again here). A rule its quantiser declines (a norm under a matrix glob) leaves that
  * entry in the container, as rad-convert keeps it. The sidecar records the container's size and
  * entry count (sidecar.container_bytes / sidecar.container_entries), which the engine checks,
@@ -169,9 +169,9 @@ int main(int argc, char** argv) {
         if (!r) continue;
         const RadEncoding& se = f.encoding(e);
         if (e.expert >= 0) {
-            RAD_ERR("%s (%s) matches '%s', a routed expert's weight: the container's expert "
-                    "directory addresses those at a fixed stride, so a sidecar does not replace "
-                    "them", r->origin.c_str(), r->pattern.c_str(), name.c_str());
+            RAD_ERR("%s (%s) matches '%s', a routed expert's weight: a layer's experts are the "
+                    "container's own expert directory's run, so a sidecar does not replace them",
+                    r->origin.c_str(), r->pattern.c_str(), name.c_str());
             return 2;
         }
         const uint32_t dt = se.n_planes == 1 ? se.plane[0].dtype : (uint32_t)RAD_DT_INVALID;

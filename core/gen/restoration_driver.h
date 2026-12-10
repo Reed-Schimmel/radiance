@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "filter.h"
+#include "gen.h"
+#include "pass.h"
+#include "restoration_tiles.h"
+#include "video.h"
+
+#include <algorithm>
+#include <array>
+#include <deque>
+#include <memory>
+#include <optional>
+
+namespace rad::gen {
+
+/* The most output pixels a restored picture may have. */
+inline constexpr int64_t restoration_max_pixels = 16 * 1024 * 1024;
+/* A clip is upscaled RadRestorationDecl::clip_frames frames at a time and held whole in host
+ * memory: at most this many output pixels over all its frames, stated in frames at the tile side. */
+inline constexpr int64_t restoration_max_clip_pixels = int64_t(1) << 28;
+inline int32_t restoration_max_frames(const RadRestorationDecl& d) {
+    if (!d.clip_frames) return 0;
+    return int32_t(std::max<int64_t>(d.clip_frames, restoration_max_clip_pixels / (int64_t(d.tile_side) * d.tile_side)));
+}
+
+/* A clip to upscale (/v1/videos): its decoded frames, the factor, the noise seed and the frame
+ * rate, out through a video ticket. */
+struct ClipRestorationRequest {
+    std::vector<mm::Frame> frames;
+    int factor = 1;
+    uint64_t seed = 0;
+    double fps = 0;
+    std::shared_ptr<VideoTicket> ticket;
+};
+
+/* A native restoration engine (rad_declare_restoration) served as an image filter: requests in
+ * through submit() as the filter's, run one at a time in tiles of RadRestorationDecl::tile_side
+ * through the COND, DENOISE and DECODE passes, and out through their FilterTicket. A model that
+ * declares clips also takes one through submit(ClipRestorationRequest), in windows of
+ * RadRestorationDecl::clip_frames through the video passes. */
+class RestorationDriver final : public IPassDriver {
+public:
+    ~RestorationDriver() override;
+    using EncodeGeometry = decltype(&rad_arch_encode_geom);
+    static int64_t device_bytes(const Program&, EncodeGeometry = nullptr);
+    int init(const Program&, int device, RadStream, EncodeGeometry = nullptr);
+
+    int submit(std::unique_ptr<FilterRequest>, std::string* why);
+    int submit(ClipRestorationRequest, std::string* why);
+    /* As an image filter states it: scales 1, 2 and 4, the default 4, no levels. */
+    const FilterInfo& info() const { return info_; }
+    const RadRestorationDecl& decl() const { return decl_; }
+    void shutdown(const char* why, int status) override;
+    const RadBatch* next(int step) override;
+    const RadBatch* batch_for(int) const override { return clip_ ? &clip_batch_ : &batch_; }
+    const std::vector<Readback>& readbacks() const override { return readbacks_; }
+    int done() override;
+    int64_t queued() const override;
+    int64_t running() const override;
+
+private:
+    void finish(int status, const char* why = "");
+    void publish();
+    const RadBatch* next_clip(int step);
+    int done_clip();
+
+    EncodeGeometry clip_geometry_ = nullptr;
+    int64_t clip_capacity_ = 0;
+    std::optional<ClipRestorationRequest> clip_;
+    std::vector<int> clip_starts_;
+    size_t clip_window_ = 0;
+    std::vector<uint8_t> clip_rgb_;
+    std::array<int32_t, 25> clip_dims_{};
+    RadVideoGenBatch video_{};
+    RadBatch clip_batch_{};
+
+    int device_ = 0;
+    RadStream stream_ = nullptr;
+    int64_t bytes_ = 0;
+    uint16_t* input_ = nullptr;
+    uint16_t* output_ = nullptr;
+    uint16_t* staged_ = nullptr;
+
+    int geometry_[3]{};
+    RadGenBatch tile_{};
+    RadBatch batch_{};
+    std::vector<Readback> readbacks_;
+
+    RadRestorationDecl decl_{};
+    FilterInfo info_;
+    mutable std::mutex mutex_;
+    std::deque<std::unique_ptr<FilterRequest>> waiting_;
+    std::unique_ptr<FilterRequest> request_;
+    std::vector<uint8_t> rgb_;
+    int factor_ = 1;
+    std::unique_ptr<RestorationTiles> tiles_;
+    size_t tile_index_ = 0;
+    int pass_ = RAD_GEN_PASS_COND;
+    bool input_in_flight_ = false;
+    bool closed_ = false;
+};
+
+} // namespace rad::gen

@@ -873,12 +873,25 @@ int Engine::run_autodiagnose() {
         record("op_oracle", ok, detail);
     }
 
-    /* 4. Prefix-cache consistency: cold vs warm cached greedy run must agree token-for-token. */
+    /* 4. Prefix-cache consistency: cold vs warm cached greedy run must agree token-for-token.
+     * On hybrid/window models with periodic state checkpoints, extend the prompt past one
+     * checkpoint interval so the warm run exercises an actual prefix hit. */
     if (cfg_.prefix_cache) {
+        std::vector<int32_t> pc_prompt = prompt;
+        const int64_t ckpt = sched_.geometry().checkpoint_interval;
+        if (ckpt > 0 && cfg_.max_ctx > ckpt + 32 && (int64_t)pc_prompt.size() < ckpt + 32 &&
+            !prompt.empty()) {
+            const size_t body_off = prompt.size() > 1 ? 1 : 0;
+            const size_t target = (size_t)(ckpt + 32);
+            pc_prompt.reserve(target + prompt.size());
+            while (pc_prompt.size() < target)
+                pc_prompt.insert(pc_prompt.end(), prompt.begin() + (ptrdiff_t)body_off, prompt.end());
+            pc_prompt.resize(target);
+        }
         std::vector<int32_t> cold_toks, warm_toks;
         int64_t cached = 0;
-        const int rc1 = run_greedy(prompt, 8, /*reset_cache=*/true, &cold_toks);
-        const int rc2 = rc1 == RAD_OK ? run_greedy(prompt, 8, /*reset_cache=*/false, &warm_toks, &cached) : rc1;
+        const int rc1 = run_greedy(pc_prompt, 8, /*reset_cache=*/true, &cold_toks);
+        const int rc2 = rc1 == RAD_OK ? run_greedy(pc_prompt, 8, /*reset_cache=*/false, &warm_toks, &cached) : rc1;
         const bool ok = rc1 == RAD_OK && rc2 == RAD_OK && !cold_toks.empty() && cold_toks == warm_toks;
         const std::string detail = rc1 != RAD_OK || rc2 != RAD_OK
             ? std::string("forward failed: ") + rad_strerror(rc1 != RAD_OK ? rc1 : rc2)

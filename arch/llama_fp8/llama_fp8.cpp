@@ -56,6 +56,7 @@
 #include <arch/rad_arch.h>
 #include <arch/rad_block_attn_q.h>
 #include <arch/rad_block_dflash1.h>
+#include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_mlp_q.h>
 
 namespace LLAMA_NS {
@@ -104,10 +105,13 @@ struct Model {
     /* The drafter, declared only when the container carries one and this serve speculates. Its
      * layers get absolute indices after the trunk's, so the KV group's layer_slot lookup finds
      * them and its weights land in layer groups of their own. */
-    Dspark       ds{};
-    Dspark::Wire dsw{};
-    rad_kvgroup  kv_draft = 0;
-    bool         have_ds = false;
+    Dspark        ds{};
+    Dspark::Wire  dsw{};
+    Dflash2       df{};
+    Dflash2::Wire dfw{};
+    rad_kvgroup   kv_draft = 0;
+    bool          have_ds = false;
+    bool          have_df = false;
 
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
@@ -328,6 +332,34 @@ static int declare_dspark(RadBuilder* b, const RadModelMeta* meta, const RadBuil
     return RAD_OK;
 }
 
+/* The DFlash2 drafter (rad_block_dflash2.h): grouped convolutions + low-rank candidate selector
+ * over a block of 1 anchor + (block_size - 1) mask tokens, tapping the trunk's residual stream. */
+static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                           Model& m, int base_layer) {
+    Dflash2MetaOpts o{};
+    o.tag          = "llama DFlash2";
+    o.log_prefix   = "radiance: llama";
+    o.ck_head      = rad_meta_geti(meta, "tie_word_embeddings", 0)
+                         ? "model.embed_tokens.weight" : "lm_head.weight";
+    o.base_layer   = base_layer;
+    o.n_taps       = m.n_taps;
+    o.trained_blk  = dflash_block(meta);
+    o.src_buf      = m.b_dfsrc;
+    o.tok_embd     = m.w_tok;
+    o.head_w       = m.w_lm_head;
+    o.rerank_bf16  = true;
+    o.kv_repl_ok   = true;
+    o.check_embd   = true;
+    o.probe_i8     = true;
+    o.short_block  = true;
+    o.allow_couple = true;
+    o.allow_logits = true;
+    RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df, &m.dfw,
+                                           &m.kv_draft));
+    m.have_df = true;
+    return RAD_OK;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
@@ -538,8 +570,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * before the clobber) but every draft is rejected. The op oracle cannot see it, since device
      * and host compute the same wrong answer from a clobbered input. It can also depend on world
      * size, because sharding changes buffer sizes and so the packer's offsets. */
-    if (m.n_taps > 0)
-        RAD_ARCH_TRY(declare_dspark(b, meta, ctx, m, (int)m.n_main));
+    if (m.n_taps > 0) {
+        if (dflash_kind(meta) == 2)
+            RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m, (int)m.n_main));
+        else
+            RAD_ARCH_TRY(declare_dspark(b, meta, ctx, m, (int)m.n_main));
+    }
 
     rad_note(b, "rank %d/%d: %lld layers, all full attention; n_head=%lld n_head_kv=%lld "
                 "head_dim=%lld rot=%lld n_ff=%lld vocab=[%lld,%lld)",
@@ -585,13 +621,18 @@ static void step(RadCtx* c, const RadBatch* batch) {
      * block at once; negative is the context pass, turning the tokens the trunk just committed
      * into the drafter's own K and V. Zero is a trunk step. */
     if (batch->draft_pass != 0) {
-        if (!m.have_ds) {
-            rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
-                             "container carries no `draft.` block, or declare ran at max_spec 0");
+        if (m.have_df) {
+            if (batch->draft_pass > 0) m.df.step(c, batch);
+            else                       m.df.context(c, batch);
             return;
         }
-        if (batch->draft_pass > 0) m.ds.step(c, batch);
-        else                       m.ds.context(c, batch);
+        if (m.have_ds) {
+            if (batch->draft_pass > 0) m.ds.step(c, batch);
+            else                       m.ds.context(c, batch);
+            return;
+        }
+        rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
+                         "container carries no `draft.` block, or declare ran at max_spec 0");
         return;
     }
 
@@ -628,10 +669,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 /* The speculation depth this container supports: zero for a plain llama container (no MTP head
- * in this family), or the trained block length of a DSpark drafter added with `--draft-model`.
+ * in this family), or the trained depth of a drafter added with `--draft-model`:
  *
- * `draft_depth` is `block_size`, not `block_size - 1` as in arch/qwen35_fp8: DSpark's anchor row
- * predicts too. `draft_depth_fixed` forbids any other depth, since the drafter was trained for
+ *   DFlash2  `block_size - 1` (the anchor row conditions the block and predicts nothing).
+ *   DSpark   `block_size` (the anchor row predicts too).
+ *
+ * `draft_depth_fixed` forbids any other depth, since a block-diffusion drafter is trained for
  * exactly one block length. */
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
@@ -640,9 +683,17 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
         /* Chained launches pay on an IQ8R trunk with and without its drafter. */
         out->chain_pays = RAD_CHAIN_ALWAYS;
     }
+    if (dflash_kind(meta) == 2) {
+        const long long bs = dflash_block(meta);
+        if (bs > 1) {
+            out->draft_depth       = (int)(bs - 1);
+            out->draft_depth_fixed = 1;
+        }
+        return RAD_OK;
+    }
     const char* da = rad_meta_gets(meta, "draft.architectures", "");
     if (da && (std::strstr(da, "DSpark") || std::strstr(da, "DFlash"))) {
-        const long long bs = rad_meta_geti(meta, "draft.block_size", 0);
+        const long long bs = dflash_block(meta);
         if (bs > 1) {
             out->draft_depth       = (int)bs;
             out->draft_depth_fixed = 1;

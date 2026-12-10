@@ -13,7 +13,7 @@ namespace {
 
 #define PI(k) { k, RAD_P_INT, RAD_REQUIRED, 0 }
 const RadParamSpec kProposeParams[] = {
-    PI("M"), PI("n_vocab"), PI("round"), PI("max_rounds"),
+    PI("M"), PI("n_vocab"), PI("round"), PI("max_rounds"), { "q_temp", RAD_P_F64, RAD_OPTIONAL, 0 },
 };
 const RadParamSpec kVerifyParams[] = { PI("M"), PI("n_cand"), PI("n_vocab") };
 const RadParamSpec kDflashParams[] = {
@@ -22,13 +22,16 @@ const RadParamSpec kDflashParams[] = {
 };
 #undef PI
 
-/* `idx` is INOUT: the round's proposal IS the head's column 0, and a sampled row overwrites it. */
+/* `idx` is INOUT: the round's proposal IS the head's column 0, and a sampled row overwrites it.
+ * Optional `tokens` and `prev` mirror `s.x` directly so the caller needs no trailing `cast` copies. */
 const RadOperandSpec kProposeOperands[] = {
     { "idx",     RAD_OPD_INOUT, 0 },
     { "val",     RAD_OPD_IN,    0 },
     { "seq_ids", RAD_OPD_IN,    0 },
     { "draw",    RAD_OPD_IN,    0 },
     { "state",   RAD_OPD_INOUT, 0 },
+    { "tokens",  RAD_OPD_OUT,   1 },
+    { "prev",    RAD_OPD_OUT,   1 },
 };
 
 /* The verify runs after the ordinary pick over the SAME final candidate plane, so its operands are
@@ -68,9 +71,9 @@ const RadOperandSpec kDflashOperands[] = {
 };
 
 const RadOpSchema kSchemas[] = {
-    { "mtp_couple_propose", kProposeParams, 4, kProposeOperands, 5,
-      "Linear MTP round `round`: x~Q, Q = FP64 T1 softmax of the final top8 scores; x into idx "
-      "column 0 and the state into state[round-1][row]. mode0 rows keep column 0 (status 0); bad "
+    { "mtp_couple_propose", kProposeParams, 5, kProposeOperands, 7,
+      "Linear MTP round `round`: x~Q, Q = FP64 softmax of the final top8 scores / q_temp (default 1); x into idx "
+      "column 0 (and optional tokens/prev outputs) and the state into state[round-1][row]. mode0 rows keep column 0 (status 0); bad "
       "ids/scores or seq_ids != draw.card keep it too (status -1)." },
     { "mtp_couple_verify", kVerifyParams, 3, kVerifyOperands, 5,
       "Maximal coupling of a bound mtp_couple state after sample_pick over all surviving target "
@@ -151,7 +154,7 @@ int span(const RadTensor& t, const RadOpdDesc& d, uint64_t* bytes) {
 }  /* namespace */
 
 int rad_mtp_couple_propose_shape(const RadParam* p, int n, int i, RadOpdDesc* out) {
-    if (!out || i < 0 || i >= 5) return RAD_E_INVAL;
+    if (!out || i < 0 || i >= 7) return RAD_E_INVAL;
     int64_t M, v, nc;
     int rc = couple_geometry(p, n, 0, true, &M, &v, &nc);
     if (rc != RAD_OK) return rc;
@@ -174,6 +177,17 @@ int rad_mtp_couple_propose_shape(const RadParam* p, int n, int i, RadOpdDesc* ou
         d.shape[0] = rounds;
         d.shape[1] = M;
         d.shape[2] = RAD_MTP_COUPLE_STATE_WORDS;
+    }
+    if (i == 5) {
+        d.rank = 2;
+        d.shape[1] = 1;
+        d.fill = RAD_FILL_INDEX;
+        d.idx_max = (int32_t)v;
+    }
+    if (i == 6) {
+        d.rank = 1;
+        d.fill = RAD_FILL_INDEX;
+        d.idx_max = (int32_t)v;
     }
     *out = d;
     return RAD_OK;
@@ -205,15 +219,17 @@ int rad_mtp_couple_verify_shape(const RadParam* p, int n, int i, RadOpdDesc* out
  * operand's extent is checked, the wire planes must be eight-byte aligned with an even row stride,
  * and separate storage is part of the contract: an aliased pair would let a write land on a read. */
 int rad_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* vocab, int64_t* n_cand) {
-    if (!a || !a->t || a->n_t != 5) return RAD_E_INVAL;
+    if (!a || !a->t || (op ? (a->n_t != 5) : (a->n_t < 5 || a->n_t > 7))) return RAD_E_INVAL;
     int rc = couple_geometry(a->p, a->n_p, op, false, M, vocab, n_cand);
     if (rc != RAD_OK) return rc;
     const int64_t live = a->t[0].rank ? a->t[0].shape[0] : 0;
     if (live < 1 || live > *M) return RAD_E_SHAPE;
     *M = live;
     const int64_t rounds = op ? 1 : rad_param_geti(a->p, a->n_p, "max_rounds", 1);
-    uint64_t bytes[5] = {};
-    for (int i = 0; i < 5; ++i) {
+    const int n_t = op ? 5 : a->n_t;
+    uint64_t bytes[7] = {};
+    for (int i = 0; i < n_t; ++i) {
+        if (!op && i >= 5 && !a->t[i].data) continue;
         RadOpdDesc d{};
         rc = op ? rad_mtp_couple_verify_shape(a->p, a->n_p, i, &d)
                 : rad_mtp_couple_propose_shape(a->p, a->n_p, i, &d);
@@ -223,6 +239,16 @@ int rad_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* vocab, in
          * below rather than against the live row count. */
         if (!op && i == 2) d.shape[0] = 0;
         if (!op && i == 4) { d.shape[0] = rounds; d.shape[1] = 0; }
+        /* Optional `tokens`/`prev` accept both flat [M] and strided column [M, 1]. */
+        if (!op && i >= 5) {
+            if (a->t[i].rank == 1) {
+                d.rank = 1;
+                d.shape[1] = 0;
+            } else {
+                d.rank = 2;
+                d.shape[1] = 1;
+            }
+        }
         /* The sampler exposes a flat token plane and its production [M, 1] one. */
         if (op && i == 4 && a->t[i].rank == 2) { d.rank = 2; d.shape[1] = 1; }
         if ((rc = span(a->t[i], d, &bytes[i])) != RAD_OK) return rc;
@@ -235,11 +261,14 @@ int rad_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* vocab, in
     }
     /* An even ROW stride keeps every shortlist row 8-byte aligned; the innermost stride is 1. */
     if (!op && a->t[0].stride[0] % 2) return RAD_E_STRIDE;
-    for (int i = 0; i < 5; ++i)
-        for (int j = i + 1; j < 5; ++j) {
+    for (int i = 0; i < n_t; ++i) {
+        if (!a->t[i].data) continue;
+        for (int j = i + 1; j < n_t; ++j) {
+            if (!a->t[j].data) continue;
             const uintptr_t x = (uintptr_t)a->t[i].data, y = (uintptr_t)a->t[j].data;
             if (x < y + bytes[j] && y < x + bytes[i]) return RAD_E_INVAL;
         }
+    }
     return RAD_OK;
 }
 
@@ -252,6 +281,8 @@ int rad_mtp_couple_propose_args(const RadArgs* a, RadMtpCoupleProposeCall* out) 
     c.M = M;
     c.vocab = v;
     c.round = (int)rad_param_geti(a->p, a->n_p, "round", 0);
+    c.q_temp = (float)rad_param_getf(a->p, a->n_p, "q_temp", 1.0);
+    if (!(c.q_temp > 0.0f) || c.q_temp > 1e6f) return RAD_E_INVAL;
     c.idx   = (int32_t*)a->t[0].data;
     c.val   = (const float*)a->t[1].data;
     c.card  = (const int32_t*)a->t[2].data;
@@ -262,6 +293,14 @@ int rad_mtp_couple_propose_args(const RadArgs* a, RadMtpCoupleProposeCall* out) 
     c.ld_draw  = a->t[3].stride[0];
     c.st_round = a->t[4].stride[0];
     c.st_row   = a->t[4].stride[1];
+    if (a->n_t > 5 && a->t[5].data) {
+        c.tokens = (int32_t*)a->t[5].data;
+        c.ld_tok = a->t[5].stride[0];
+    }
+    if (a->n_t > 6 && a->t[6].data) {
+        c.prev = (int32_t*)a->t[6].data;
+        c.ld_prev = a->t[6].stride[0];
+    }
     *out = c;
     return RAD_OK;
 }
@@ -408,7 +447,7 @@ int rad_dflash_couple_args(const RadArgs* a, RadDflashCoupleCall* out) {
     RadDflashCoupleCall c{};
     c.M = M; c.steps = steps; c.K = K; c.R = R; c.vocab = v; c.anchor_stride = astr;
     c.q_temp = (float)rad_param_getf(a->p, a->n_p, "q_temp", 1.0);
-    if (!(c.q_temp > 0.0f) || c.q_temp != c.q_temp || c.q_temp > 1e6f) return RAD_E_INVAL;
+    if (!(c.q_temp > 0.0f) || c.q_temp > 1e6f) return RAD_E_INVAL;
     if ((c.ld_cand  = plane2(t[0], RAD_I32, M * steps, K)) < 0) return RAD_E_SHAPE;
     if ((c.ld_unary = plane2(t[1], RAD_F32, M * steps, K)) < 0) return RAD_E_SHAPE;
     if (t[2].data && (c.ld_hp = plane2(t[2], RAD_BF16, M * steps, R)) < 0) return RAD_E_SHAPE;

@@ -112,6 +112,19 @@ int64_t expert_vram_floor(const WeightFootprint& wf, int64_t host_room) {
     return std::min(all, std::max<int64_t>(all + 2 * wf.expert_unit_max - host_room, 0));
 }
 
+int64_t expert_vram_floor_disk(const WeightFootprint& wf, int64_t host_room) {
+    if (wf.experts <= 0) return 0;
+    const int64_t plain = expert_vram_floor(wf, host_room);
+    int64_t no_file = 0;
+    if (wf.experts_no_file > 0) {
+        WeightFootprint nf = wf;
+        nf.experts = wf.experts_no_file;
+        no_file = expert_vram_floor(nf, host_room);
+    }
+    const int64_t stage = wf.experts_no_file < wf.experts ? file_stage_vram(wf) : 0;
+    return std::min(plain, no_file + stage);
+}
+
 /* A draft head's routed experts, pinned in the host pool before any strategy runs, leave the trunk
  * the whole of `host_room`. The card then holds only the trunk's floor against that room. The
  * drafter's units share the trunk's slab classes, so the spare the trunk's floor already reserves
@@ -125,6 +138,18 @@ int64_t expert_vram_floor_draft_hosted(const WeightFootprint& wf, int64_t host_r
     t.experts = trunk;
     t.draft_experts = 0;
     return expert_vram_floor(t, host_room);
+}
+
+int64_t expert_vram_floor_draft_hosted_disk(const WeightFootprint& wf, int64_t host_room) {
+    if (wf.draft_experts <= 0) return expert_vram_floor_disk(wf, host_room);
+    const int64_t trunk = wf.experts - wf.draft_experts;
+    if (trunk <= 0) return 0;
+    WeightFootprint t = wf;
+    t.experts = trunk;
+    t.experts_no_file = std::max<int64_t>(wf.experts_no_file - wf.draft_experts_no_file, 0);
+    t.draft_experts = 0;
+    t.draft_experts_no_file = 0;
+    return expert_vram_floor_disk(t, host_room);
 }
 
 int plan_check_weights_pool(const Plan& p, int64_t pool_bytes) {
@@ -178,7 +203,8 @@ static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
 /* Planner::build_units and pin_mapped replayed without a Plan, for the budget resolver that runs
  * before a Planner exists. Keep in step with those two; resolve_sites is shared. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
-                      TablePlacement ngram, bool host_backend, bool container) {
+                      TablePlacement ngram, bool host_backend, bool container,
+                      bool file_relayout) {
     if (!out) return;
     *out = WeightFootprint{};
 
@@ -188,7 +214,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     /* build_units: a model-level weight is its own unit, everything else groups by the declared
      * (layer, expert). */
     struct U { int32_t layer = -1, expert = -1; int64_t bytes = 0; bool mapped = false;
-               bool emb = false, ngram = false, host = true, direct = true;
+               bool emb = false, ngram = false, host = true, direct = true, file_ok = true;
                int access = -1; };
     std::map<std::pair<int32_t, int32_t>, size_t> by_group;
     std::vector<U> units;
@@ -220,6 +246,11 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         /* pin_mapped: the whole unit is mapped, not the one weight. */
         if (w < device_ok.size() && !device_ok[w]) mu.mapped = true;
         if (!weight_file_direct(wi, prog.ctx.world_size)) mu.direct = false;
+        if (!container ||
+            !(weight_file_direct(wi, prog.ctx.world_size) ||
+              (file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
+               weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
+            mu.file_ok = false;
         if (w < host_ok.size() && !host_ok[w]) mu.host = false;
         /* build_units: the group's strongest access class, which says whether it is a tower's. */
         if (mu.access < 0 || access_strength(wi.decl.access) > access_strength(mu.access))
@@ -256,6 +287,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         else if (mu.emb && embedding == TablePlacement::Ram) out->hosted += b;
         else if (mu.expert >= 0) {
             out->experts += b;
+            if (!mu.file_ok) out->experts_no_file += b;
             layer_experts[mu.layer] += b;
             out->expert_unit_max = std::max(out->expert_unit_max, b);
             expert_strides.insert(b);
@@ -265,6 +297,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
             if (prog.drafter.kind != RAD_DRAFT_NONE && prog.meta.n_layers > 0 &&
                 mu.layer >= (int32_t)prog.meta.n_layers) {
                 out->draft_experts += b;
+                if (!mu.file_ok) out->draft_experts_no_file += b;
                 out->draft_unit_max = std::max(out->draft_unit_max, b);
             }
         }
@@ -304,8 +337,9 @@ std::string weight_class_key(const std::string& name) {
  * host-only op, so the unit's other members are normally that op's scales and constants. A plugin
  * that groups a host-only weight with a device one collapses the group onto the host, and gets a
  * warning. */
-void Planner::pin_mapped(const Program& prog, Plan* p) {
+int Planner::pin_mapped(const Program& prog, Plan* p) {
     const TablePlacement ng = in_.config->ngram_resolved;
+    int rc = RAD_OK;
     for (MoveUnit& mu : p->units) {
         /* `stored`: every weight is in the container exactly as its kernel reads it. */
         bool host_only = false, stored = true;
@@ -335,9 +369,11 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
         } else {
             mu.site = Site::Host;
             mu.reason = "--ngram-placement disk: the host gather reads it from the container";
-            if (!host_kernel(mu))
+            if (!host_kernel(mu)) {
                 note_unfit(p, mu, "--ngram-placement disk needs a host kernel for its gather, "
                                   "and none was loaded");
+                rc = RAD_E_UNSUPPORTED;
+            }
         }
         /* --ngram-placement ram: the load phase copies the table out of the mapping into locked
          * memory (host gather) or pinned memory (device gather). Pools still see the mapped tier;
@@ -349,12 +385,15 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
         }
         /* Only a weight stored in the container exactly as its kernel reads it can be read from,
          * or copied out of, the mapping; a load-time relayout or a shard cannot (spec §5.1). */
-        if (!in_.container)
+        if (!in_.container) {
             note_unfit(p, mu, "it must be read from a container's mapping, and a checkpoint served "
                               "directly has none; convert it to a container");
-        else if (!stored)
+            rc = RAD_E_UNSUPPORTED;
+        } else if (!stored) {
             note_unfit(p, mu, "it must be read from the container's mapping, and its stored form "
                               "is not the container's (a relayout, a dtype conversion or a shard)");
+            rc = RAD_E_UNSUPPORTED;
+        }
         if (host_only)
             for (rad_weight w : mu.weights)
                 if (w < device_ok_.size() && device_ok_[w])
@@ -362,6 +401,7 @@ void Planner::pin_mapped(const Program& prog, Plan* p) {
                              "read, so the whole group stays in the container's mapping",
                              prog.weights[w].name.c_str());
     }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ units */
@@ -723,6 +763,9 @@ int Planner::assign_expert_tiered(Plan* p) {
      * spare count is an upper bound for the second. */
     HostFall fall{host_spent, p->host_budget, ssd_};
     int rc = RAD_OK;
+    /* Preserve unfit entries already recorded before expert filling (e.g. pin_mapped or a
+     * dense layer_offload fallback); each fill pass resets only its own entries. */
+    const std::vector<Plan::Unfit> unfit_before = p->unfit;
 
     /* One fill: conditional units in rank order, at most `cap` resident within `room`, the rest
      * to the host pool or file tier. Returns the VRAM cost: residents, shadow slots and staging
@@ -742,7 +785,7 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.reason = "fits in vram";
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
-        p->unfit.clear();
+        p->unfit = unfit_before;
         fall = HostFall{host_spent, p->host_budget, ssd_};
         rc = RAD_OK;
 
@@ -903,12 +946,13 @@ void Planner::note_unfit(Plan* p, const MoveUnit& mu, const char* why) const {
  * cannot read VRAM and a device kernel cannot read pageable memory. A disagreement collapses to
  * the device side, staged, since staging works from every tier. The repair is logged; it usually
  * means a plugin put a per-layer weight in a model-level group. */
-void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
+int Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
     /* On the host backend the weights pool is host memory and every op runs its host kernel, which
      * reads the pool and the container's mapping alike: an op reading a mapped weight beside a
      * converted one in the pool (hc_read's norm gain and its joined E4M3 mixing matrices) has no
      * disagreement to repair. */
-    if (in_.host_backend) return;
+    if (in_.host_backend) return RAD_OK;
+    int rc = RAD_OK;
     for (const OpInfo& o : prog.ops) {
         bool any_host = false, any_dev = false;
         for (rad_weight w : o.weights) {
@@ -933,6 +977,7 @@ void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
                                        o.op.c_str()));
                 RAD_ERR("placement: op '%s' mixes a mapped weight with a device one. The mapped "
                         "weight has no device kernel to be staged for.", o.op.c_str());
+                rc = RAD_E_UNSUPPORTED;
                 continue;
             }
             mu.site = Site::DeviceStaged;
@@ -943,6 +988,7 @@ void Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
                      "%d demoted to staged", o.op.c_str(), (int)mu.layer);
         }
     }
+    return rc;
 }
 
 /* ------------------------------------------------------------------ prefetch */
@@ -1097,7 +1143,7 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
      * finding none means the plan and the budget saw different programs. */
     if (!found) {
         RAD_ERR("placement: --embedding-placement ram found no model-level weight that only a "
-                "token gather (embed_lookup, embed_tq, embed_exl3i) reads");
+                "token gather (embed_lookup, embed_tq, embed_exl3i, embed_lookup_ggml) reads");
         p->notes.push_back("--embedding-placement ram: no token embedding table to place");
         rc = RAD_E_STATE;
     }
@@ -1264,7 +1310,7 @@ int Planner::plan(Plan* out) {
     resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
     build_units(prog, out);
     /* Before build_classes and assign: mapped units get no class and no budget. */
-    pin_mapped(prog, out);
+    const int mrc = pin_mapped(prog, out);
     build_classes(out);
 
     /* After build_classes: a unit's slot_bytes is its class's stride, and the pins below charge
@@ -1308,12 +1354,13 @@ int Planner::plan(Plan* out) {
     }
 
     int rc = assign(out);
-    enforce_op_site_agreement(prog, out);
+    const int arc = enforce_op_site_agreement(prog, out);
+    if (rc >= 0) rc = arc;
     schedule_prefetch(out);
     /* After the strategy: it has put the hot set in VRAM, and pinning marks those resident. */
     pin_hot(cfg, out);
     finish(prog, out);
-    return hrc < 0 ? hrc : rc;
+    return mrc < 0 ? mrc : (hrc < 0 ? hrc : rc);
 }
 
 int Planner::assign(Plan* p) {

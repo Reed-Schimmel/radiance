@@ -516,6 +516,7 @@ TEST(yaml_checkpoint_dir_key_parses_under_defaults_and_models) {
 defaults:
   checkpoint-dir: /mnt/nvme/default-ckpts
   checkpoint-io: buffered
+  checkpoint-staging-slots: 8
 models:
   m1:
     model: /models/m1.rad
@@ -523,14 +524,17 @@ models:
     model: /models/m2.rad
     checkpoint-dir: /mnt/nvme/m2-ckpts
     checkpoint-io: direct
+    checkpoint-staging-slots: 4
 )";
     fleet::FleetConfig fc;
     REQUIRE_EQ(fleet::parse(yaml, "ckpt_store_test.yaml", &fc), RAD_OK);
     REQUIRE_EQ(fc.models.size(), 2u);
     CHECK_EQ(fc.models[0].cfg.checkpoint_dir, std::string("/mnt/nvme/default-ckpts"));
     CHECK_EQ(fc.models[0].cfg.checkpoint_io, std::string("buffered"));
+    CHECK_EQ(fc.models[0].cfg.checkpoint_staging_slots, 8);
     CHECK_EQ(fc.models[1].cfg.checkpoint_dir, std::string("/mnt/nvme/m2-ckpts"));
     CHECK_EQ(fc.models[1].cfg.checkpoint_io, std::string("direct"));
+    CHECK_EQ(fc.models[1].cfg.checkpoint_staging_slots, 4);
 
     const std::string bad_yaml = R"(
 models:
@@ -540,6 +544,15 @@ models:
 )";
     fleet::FleetConfig bad_fc;
     CHECK_EQ(fleet::parse(bad_yaml, "bad_ckpt_io.yaml", &bad_fc), RAD_E_INVAL);
+
+    const std::string bad_staging_yaml = R"(
+models:
+  m1:
+    model: /models/m1.rad
+    checkpoint-staging-slots: 1
+)";
+    fleet::FleetConfig bad_staging_fc;
+    CHECK_EQ(fleet::parse(bad_staging_yaml, "bad_ckpt_staging.yaml", &bad_staging_fc), RAD_E_INVAL);
 }
 
 TEST(free_during_active_restore_defers_recycling_until_finish_restore) {
@@ -805,6 +818,30 @@ TEST(free_during_save_building_defers_recycling_until_abort_or_commit) {
     CHECK_EQ(store.disk_writes(), 0ull);
 
     store.close();
+}
+
+TEST(concurrent_open_disk_in_same_dir_preserves_every_live_backing_file) {
+    TempDir td;
+    REQUIRE(!td.path.empty());
+
+    constexpr int kThreads = 6;
+    std::vector<CheckpointStore> stores(kThreads);
+    std::vector<int> rcs(kThreads, RAD_E_IO);
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            rcs[(size_t)t] = stores[(size_t)t].open_disk(td.path.c_str(), 4096, 2, 2);
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    for (int t = 0; t < kThreads; ++t) {
+        REQUIRE_EQ(rcs[(size_t)t], RAD_OK);
+        struct stat st{};
+        CHECK_EQ(::stat(stores[(size_t)t].disk_path().c_str(), &st), 0);
+        stores[(size_t)t].close();
+    }
 }
 
 }  /* namespace */

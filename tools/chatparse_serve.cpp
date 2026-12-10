@@ -372,7 +372,16 @@ int serve_main(int argc, char** argv) {
             } else {
                 std::vector<uint32_t> mask((size_t)grammar_mask_words(view.n_tokens()));
                 int64_t refused = -1;
+                /* A lazy grammar gated to the answer is offered none of the reasoning while it
+                 * waits for its trigger (SamplingParams::grammar_after_reasoning). */
+                ReasoningCount rc;
+                rc.start(r.sp.reasoning);
                 for (size_t i = 0; i < n && refused < 0; ++i) {
+                    if (r.sp.grammar_after_reasoning) {
+                        const bool before = rc.inside();
+                        rc.push(r.sp.reasoning, ids[i]);
+                        if ((before || rc.inside()) && g->awaiting_trigger()) continue;
+                    }
                     if (g->fill_mask(mask.data(), (int64_t)mask.size()) < 0 ||
                         !(mask[(size_t)ids[i] / 32] >> ((size_t)ids[i] % 32) & 1u) ||
                         g->accept_token(ids[i]) < 0)

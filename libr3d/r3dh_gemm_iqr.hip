@@ -91,13 +91,20 @@ __global__ __launch_bounds__(KW * kWave) __attribute__((amdgpu_waves_per_eu(VG =
 void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restrict__ XS,
                      uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld) {
     using D = Dec<F, true>;
-    static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || (F::SC == kBf16 && MT == 1)),
-                  "the computed trellis under a scale a row, or a bf16 scale a (row, 128) at one token");
+    static_assert((D::MAD || F::KIND == kTable) && F::LRB == 0 &&
+                      (F::SC == kRowF32 || (F::SC == kBf16 && MT == 1)),
+                  "computed trellis or IQR-V1 table under a row scale or bf16 per-(row,128) scale at M=1");
     constexpr bool ROWF = F::SC == kRowF32;
+    __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     __shared__ float s_red[KW][16 * MT];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const Ctx c = c0;
+    Ctx c = c0;
+    if constexpr (!D::MAD) {
+        c.tab = s_tab;
+        D::stage(s_tab, c, tid, KW * kWave);
+        __syncthreads();
+    }
     const uint32_t rt = blockIdx.x;
 
     float acc[16][MT];
@@ -124,6 +131,18 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             xv[m] = *(const uint32_t*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane);
             as[m] = XS[(size_t)m * xs_ld + kb];
         }
+        if constexpr (!D::MAD) {
+            uint32_t w[16];
+            D::rows(cur, c, 1.0f, w);
+            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
+#pragma unroll
+            for (uint32_t q = 0; q < 16; ++q) {
+                const int d = __builtin_amdgcn_sudot4(true, (int)w[q], true, (int)xv[0], 0, false);
+                acc[q][0] = fmaf((float)d, bscale(sp[q]) * as[0], acc[q][0]);
+            }
+            cur = nxt;
+            continue;
+        } else {
         uint32_t h[16][4];
         D::hashes(cur, c, h);
         if constexpr (!ROWF) {
@@ -173,6 +192,7 @@ void iqr_gemv_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
             }
             nflush = 0;
         }
+        }
         cur = nxt;
     }
     float rv[MT];
@@ -208,16 +228,23 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                      uint32_t xs_ld) {
     if (CH::on) r3dh_chain_wait();
     using D = Dec<F>;
-    static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || F::SC == kBf16),
-                  "the computed trellis under a scale a row or a bf16 scale a (row, 128)");
+    static_assert((D::MAD || F::KIND == kTable) && F::LRB == 0 &&
+                      (F::SC == kRowF32 || F::SC == kBf16),
+                  "computed trellis or IQR-V1 table under a row scale or bf16 per-(row,128) scale");
     /* Under one f32 scale a row a unit's sums start biased and one fma folds them (BIAS); a bf16
      * scale a (row, 128) folds each converted sum with its row's scale. */
     constexpr bool BIAS = F::SC == kRowF32;
+    __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[KW * kTrBytes];
     __shared__ float s_red[KW][NT][8u * kWave];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const Ctx c = c0;
+    Ctx c = c0;
+    if constexpr (!D::MAD) {
+        c.tab = s_tab;
+        D::stage(s_tab, c, tid, KW * kWave);
+        __syncthreads();
+    }
     uint8_t* const tr = s_tr + wave * kTrBytes;
     const uint32_t rt = blockIdx.x, row0 = rt * 16u;
     const uint32_t m0 = blockIdx.y * 16u * NT;
