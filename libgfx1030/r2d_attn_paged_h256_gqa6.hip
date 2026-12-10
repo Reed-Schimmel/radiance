@@ -49,8 +49,8 @@ extern "C" void r2d_attn_dims(int* head_dim, int* gqa, int* block_size, int* max
 // ---- prefill ---------------------------------------------------------------------------------
 // LDS at head_dim 256, 16-bit K and V: sK = TILE*264*2, sV = 256*(TILE+8)*2. TILE 64 would need
 // 68096 B > 65536, so TILE is 48.
-#define P_NWARPS 24
-#define P_TILE   48
+#define P_NWARPS 12
+#define P_TILE   16
 // K prefetch 2, not 4: four fragments in flight make the m-tile loop spill at six waves per SIMD.
 #define P_OPT    3954187
 

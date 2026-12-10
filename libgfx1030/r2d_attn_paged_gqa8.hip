@@ -93,6 +93,13 @@ using std::max;
 #define G8_P_NWARPS 24
 #endif
 #define G8_P_TILE   48
+#if (256 % R2D_ATTN_GQA) == 0
+#define G8_P_NWARPS_256 16
+#define G8_P_TILE_256   32
+#else
+#define G8_P_NWARPS_256 12
+#define G8_P_TILE_256   16
+#endif
 // K prefetch 2 at head_dim 256, as in the h256/gqa6 prefill (P_OPT there): 4 spills the m-tile
 // loop. The head_dim-128 set keeps prefetch 4, which fits.
 #define G8_P_OPT_256 3954187
@@ -105,17 +112,20 @@ static int g8_prefill_launch(const R2dArgs* a, hipStream_t s) {
     if (a->head_dim != HEAD_DIM || a->block_size != G8_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != G8_GQA) return -2;
     // Split-KV when the caller set a->splits > 1 with scratch (r2d_prefill_split_setup).
-    return r2d_prefill_launch<G8_P_NWARPS, G8_P_TILE, HEAD_DIM, G8_GQA, G8_BLOCK_SIZE, KVP, OPT>(
-        a, s);
+    constexpr int NW = (HEAD_DIM == 256) ? G8_P_NWARPS_256 : G8_P_NWARPS;
+    constexpr int TL = (HEAD_DIM == 256) ? G8_P_TILE_256   : G8_P_TILE;
+    return r2d_prefill_launch<NW, TL, HEAD_DIM, G8_GQA, G8_BLOCK_SIZE, KVP, OPT>(a, s);
 }
-#define G8_SPLIT(HD, a, r) r2d_prefill_split_setup<G8_P_NWARPS, G8_P_TILE, HD, G8_GQA>((a), (r))
+#define G8_SPLIT(HD, a, r)                                                                         \
+    r2d_prefill_split_setup<((HD) == 256 ? G8_P_NWARPS_256 : G8_P_NWARPS),                         \
+                            ((HD) == 256 ? G8_P_TILE_256   : G8_P_TILE), HD, G8_GQA>((a), (r))
 
 // ============================================================== the plugin ABI entry points
 
 /* The split-KV partials of the prefill rows (r2d_prefill_scratch in the body). */
 #if R2D_ATTN_H256
 extern "C" int64_t GQ_SYM(r2d_rad_attn_prefill_h256_gqa, _scratch)(const RadArgs* a) {
-    return r2d_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, G8_GQA>(a);
+    return r2d_prefill_scratch<G8_P_NWARPS_256, G8_P_TILE_256, 256, G8_GQA>(a);
 }
 #endif
 #if R2D_ATTN_H128
@@ -191,7 +201,7 @@ extern "C" int GQ_SYM(r2d_rad_attn_prefill_h256_gqa, _##TAG)(const RadArgs* a, R
     return g8_prefill_launch<256, G8_P_OPT_256 | (XOPT), 0>(&r, (hipStream_t)s);               \
 }                                                                                              \
 extern "C" int64_t GQ_SYM(r2d_rad_attn_prefill_h256_gqa, _##TAG##_scratch)(const RadArgs* a) {\
-    return r2d_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, G8_GQA>(a, ROWB);                 \
+    return r2d_prefill_scratch<G8_P_NWARPS_256, G8_P_TILE_256, 256, G8_GQA>(a, ROWB);         \
 }
 G8_V4_ENTRIES(fp8v4, 400, O_V4)
 G8_V4_ENTRIES(k6v4, 352, O_V4 | O_K6)
@@ -1942,7 +1952,7 @@ static inline int g8_maybe_prefill_i8_fdot2_launch(const R2dArgs* a, RadStream s
 
 #define G8_I8_ENTRIES(TAG, ROWB, XOPT)                                                         \
 extern "C" int64_t GQ_SYM(r2d_rad_attn_prefill_h256_gqa, _##TAG##_scratch)(const RadArgs* a) {\
-    return r2d_prefill_scratch<G8_P_NWARPS, G8_P_TILE, 256, G8_GQA>(a, ROWB);                 \
+    return r2d_prefill_scratch<G8_P_NWARPS_256, G8_P_TILE_256, 256, G8_GQA>(a, ROWB);         \
 }                                                                                              \
 extern "C" int GQ_SYM(r2d_rad_attn_prefill_h256_gqa, _##TAG)(const RadArgs* a, RadStream s) { \
     R2dArgs r;                                                                                \
