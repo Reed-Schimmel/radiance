@@ -94,6 +94,8 @@ struct R2dArgs {
     // row, -2 for an ordinary causal row, else the row's parent's index within its sequence's rows
     // (-1 for the block's first). Read only by the O_TREE instances; null elsewhere.
     const int* spec_parent;
+    // Rotated KV cache (i4r / i6r) mask from rad_kv_i4r_rot_mask(): bit 0 = K, bit 1 = V.
+    int  i4r_rot;
 };
 
 // Rows of q and out. The split-KV scratch is laid out by dense query row, so the host sizing hook

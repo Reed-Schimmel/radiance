@@ -378,7 +378,25 @@ int     r2d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
 int     r2d_rad_attn_decode_gq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
 int     r2d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
 int64_t r2d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs*);
+/* Rotated int4 (i4r) and int6 (i6r) paged attention at head_dim 256, block_size 4, GQA 4/6/8/12. */
+#define R2D_ROT_DECL(G, TAG)                                                                     \
+int     r2d_rad_attn_prefill_h256_gqa##G##_##TAG(const RadArgs*, RadStream);                     \
+int64_t r2d_rad_attn_prefill_h256_gqa##G##_##TAG##_scratch(const RadArgs*);                      \
+int     r2d_rad_attn_decode_h256_gqa##G##_##TAG(const RadArgs*, RadStream);                      \
+int     r2d_rad_attn_decode_gq_h256_gqa##G##_##TAG(const RadArgs*, RadStream);                   \
+int     r2d_rad_attn_decode_ghq_h256_gqa##G##_##TAG(const RadArgs*, RadStream);                  \
+int64_t r2d_rad_attn_decode_h256_gqa##G##_##TAG##_scratch(const RadArgs*);
+R2D_ROT_DECL(4_bs4, i4r)
+R2D_ROT_DECL(4_bs4, i6r)
+R2D_ROT_DECL(6, i4r)
+R2D_ROT_DECL(6, i6r)
+R2D_ROT_DECL(8_bs4, i4r)
+R2D_ROT_DECL(8_bs4, i6r)
+R2D_ROT_DECL(12, i4r)
+R2D_ROT_DECL(12, i6r)
+#undef R2D_ROT_DECL
 int     r2d_rad_kv_store_i8(const RadArgs*, RadStream);
+int     r2d_rad_kv_store_i4r(const RadArgs*, RadStream);
 /* The top-1 of a row of all-gathered (id, value) pairs, written one id a row: the vocab-sharded
  * draft head's merge (r2d_pair_argmax_f32.hip). */
 int     r2d_rad_pair_argmax_f32(const RadArgs*, RadStream);

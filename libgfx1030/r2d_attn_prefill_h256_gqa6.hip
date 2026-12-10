@@ -73,6 +73,7 @@
 #include "r2d.h"
 #include "r2d_common.h"
 #include "r2d_dt16.h"
+#include "r2d_kv_i4r.h"
 
 #include <algorithm>
 #include <cmath>
@@ -118,6 +119,11 @@
 #define O_I8    1073741824
 // The int8 cache's bits together, for a launcher's option set.
 #define O_KVI8  (O_V4 | O_K6 | O_I8)
+// O_I4R / O_R6: rotated int4 / int6 caches (abi/rad_kv_i4r.h).
+#define O_I4R   128
+#define O_R6    256
+#define O_KVI4R (O_V4 | O_K6 | O_I4R)
+#define O_KVI6R (O_V4 | O_K6 | O_I4R | O_R6)
 
 // One f32 through an e4m3 round trip: the value an e4m3 code holds after pk_fp8x4's rounding.
 __device__ __forceinline__ float r2d_e4m3_rt(float x) {
@@ -258,13 +264,20 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
     constexpr int V4    = ((OPT & O_V4) && !KVP) ? 1 : 0;
     constexpr int K6    = ((OPT & O_K6) && V4) ? 1 : 0;
     constexpr int I8    = ((OPT & O_I8) && K6) ? 1 : 0;
+    constexpr int I4R   = ((OPT & O_I4R) && K6 && !I8) ? 1 : 0;
     static_assert(!I8 || !(OPT & (O_QK8 | O_PV8)), "the i8 cache has no e4m3 legs");
-    // A token's row in a page, and where in it V's codes, V's scales and K's scales start.
-    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4
+    static_assert(!I4R || !(OPT & (O_QK8 | O_PV8)), "the i4r cache has no e4m3 legs");
+    static_assert(!I4R || HEAD_DIM == 256, "the rotated cache's transforms are 256 wide");
+    constexpr int R6    = (I4R && (OPT & O_R6)) ? 1 : 0;
+    // A token's row in a page, and where in it V's codes, high pairs (i6r), and scales start.
+    constexpr int ROWB  = I8 ? 2 * HEAD_DIM + 4 : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 + 4
                         : K6 ? HEAD_DIM * 22 / 16 : V4 ? HEAD_DIM * 25 / 16 : 2 * HEAD_DIM;
-    constexpr int VOFF  = I8 ? HEAD_DIM : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
-    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
-    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : HEAD_DIM * 5 / 4;
+    constexpr int VOFF  = I8 ? HEAD_DIM : I4R ? HEAD_DIM / 2 : K6 ? HEAD_DIM * 3 / 4 : HEAD_DIM;
+    constexpr int KHOFF = HEAD_DIM;
+    constexpr int VHOFF = HEAD_DIM + HEAD_DIM / 4;
+    constexpr int KSOFF = I8 ? 2 * HEAD_DIM : I4R ? HEAD_DIM * (R6 ? 6 : 4) / 4 : HEAD_DIM * 5 / 4;
+    constexpr int VSOFF = I8 ? 2 * HEAD_DIM + 2 : I4R ? KSOFF + 2
+                        : K6 ? HEAD_DIM * 21 / 16 : HEAD_DIM * 3 / 2;
     constexpr int GPREV = (OPT & O_GPREV) ? 1 : 0;
     constexpr int LDSB  = (OPT & O_LDSB)  ? 1 : 0;
     constexpr int KWIDE = (OPT & O_KWIDE) ? 1 : 0;
@@ -304,12 +317,12 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
     constexpr float PSHIFT = D::SHIFT;
     constexpr float PGROW  = PV8 ? 8.0f : D::GROW;   // e4m3 max is 448 = 2^8.8
     static_assert(!KWIDE || KPASS == 1, "the wide K fetch is one straight-line pass");
-    static_assert(!K6 || I8 || KWIDE, "k6_v4 K is staged sixteen dims a thread");
+    static_assert(!K6 || I8 || I4R || KWIDE, "k6_v4 K is staged sixteen dims a thread");
 
     __shared__ __align__(16) uint16_t sK[TILE * KSTR];
     __shared__ __align__(16) uint16_t sV16[HEAD_DIM * VSTR];
-    __shared__ uint16_t sKsc[I8 ? TILE : 1];
-    __shared__ uint16_t sVsc[I8 ? TILE : 1];
+    __shared__ uint16_t sKsc[(I8 || I4R) ? TILE : 1];
+    __shared__ uint16_t sVsc[(I8 || I4R) ? TILE : 1];
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     // The launch is NTHR threads. Stated, so the wide K fetch's `key >= TILE` test (never true:
@@ -369,6 +382,19 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
     {
         const uint16_t* qp = (const uint16_t*)a.q
                            + ((size_t)(qoff + qrow) * a.q_heads + qhead) * HEAD_DIM;
+        bool q_loaded = false;
+        if constexpr (I4R) {
+            if (a.i4r_rot & 1) {
+                static_assert(QX && NQF == 8 && F16 && FOLDQ && !QK8,
+                              "the rotated query is the QX wave's packed f16 half");
+                uint32_t qw[8][8];
+                r2d_i4r::rot256_q_runs<32, 16>(qp, h, mul, qw);
+                #pragma unroll
+                for (int i = 0; i < NQF; ++i) qf[i] = D::mk(qw[i]);
+                q_loaded = true;
+            }
+        }
+        if (!q_loaded) {
         #pragma unroll
         for (int i = 0; i < NQF; ++i) {
             const int t = QX ? 2 * i + h : i;       // QX: fragment 2i + h in this half
@@ -383,6 +409,7 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
                                      r2d_qcvt<D, FOLDQ, F16, QK8>(u1.z, mul),
                                      r2d_qcvt<D, FOLDQ, F16, QK8>(u1.w, mul) };
             qf[i] = D::mk(w8);
+        }
         }
     }
 
@@ -426,24 +453,13 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
     // The split lets GPREV move the fetch out from between the barriers.
     const int vg = lane >> 3, vj = lane & 7;
     uint4 kreg[KREGS], vreg[VREGS];
-    // i8: the K scale of the key a pass stages.
-    uint32_t ksc8[I8 ? KPASS : 1];
+    // i8 / i4r / i6r: the K scale of the key a pass stages.
+    uint32_t ksc8[(I8 || I4R) ? KPASS : 1];
 
-    // ---- fp8_v4 / k6_v4: V is int4 in groups of 32 with an f16 scale (absmax / 7): 16 bytes of
-    // codes a group at VOFF (dim d at bits 4*(d%8) of word d/8), the group scales at VSOFF. A thread
-    // stages one key pair's 8 dims: two code words and the pair's scale, fetched a tile ahead like
-    // GPREV's V, so the loads are in flight across the m-tile loop. They widen into sV16 ([dim][key])
-    // as a dword per dim holding both keys: with u = code ^ 8 (offset binary), 0x6400 | u is the f16
-    // 1024 + u, so (x - 1032) * s is the value times s, rounded once. Key pairs run fastest across
-    // lanes, which keeps the dword stores of one dim row in distinct banks.
     static_assert(!V4 || F16, "fp8_v4 widens V to f16");
     constexpr int NP4 = (TILE / 2) * (HEAD_DIM / 8);
     constexpr int U4  = V4 ? (NP4 + NTHR - 1) / NTHR : 1;
-    // The pair's two scales stay apart until storeV4 packs them: packed here, the prefetch a tile
-    // ahead would be waited on right after it is issued (fp8_v4 packs here, see KLATE).
-    // i8: V's codes are bytes, two words a key's 8 dims, and a key has one scale; the rest is the
-    // same with u = code ^ 0x80 and (x - 1152) * s.
-    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2];
+    uint32_t v4c[U4][I8 ? 4 : 2], v4s[U4][2], v4h[R6 ? U4 : 1][2];
     auto fetchV4 = [&](int k0, const int* blks) {
         #pragma unroll
         for (int r = 0; r < U4; ++r) {
@@ -463,16 +479,17 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
                         v4c[r][2 * j + 1] = cw.y;
                     } else {
                         v4c[r][j] = *(const uint32_t*)(base + VOFF + o * 4);
-                        sc[j]     = *(const uint16_t*)(base + VSOFF + (o >> 2) * 2);
+                        if constexpr (!I4R) sc[j] = *(const uint16_t*)(base + VSOFF + (o >> 2) * 2);
+                        if constexpr (R6) v4h[r][j] = *(const uint32_t*)(base + VHOFF + (o >> 1) * 4);
                     }
                 }
-                if constexpr (!I8) {
+                if constexpr (!I8 && !I4R) {
                     if constexpr (OLDV4) { v4s[r][0] = sc[0] | (sc[1] << 16); v4s[r][1] = 0; }
                     else                 { v4s[r][0] = sc[0]; v4s[r][1] = sc[1]; }
                 }
             }
         }
-        if constexpr (I8) {
+        if constexpr (I8 || I4R) {
             if (tid < TILE) {
                 const int kk = min(k0 + tid, ctx - 1);
                 const int bk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
@@ -482,6 +499,11 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
             }
         }
     };
+    auto r6b = [](uint32_t c, uint32_t hb, int half, int od) -> uint32_t {
+        const uint32_t n = od ? (c >> 4) & 0x0F0F0F0Fu : c & 0x0F0F0F0Fu;
+        const uint32_t p = od ? (half ? hb >> 2 : hb << 2) : (half ? hb : hb << 4);
+        return (n | (p & 0x30303030u)) ^ 0x20202020u;
+    };
     auto storeV4 = [&]() {
         typedef _Float16 h2 __attribute__((ext_vector_type(2)));
         #pragma unroll
@@ -489,40 +511,40 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
             const int u = tid + r * NTHR;
             if (NP4 % NTHR == 0 || u < NP4) {
                 const int kp = u % (TILE / 2), o = u / (TILE / 2);
-                // Codes are two's complement nibbles; ^ 8 makes them offset binary (value + 8). i8:
-                // bytes, ^ 0x80; `n` is a key's dims 0-3 of the octet and `m` its dims 4-7.
                 const uint32_t n0 = I8 ? v4c[r][0] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][0], v4h[R6 ? r : 0][0], o & 1, 0)
                                        : (v4c[r][0] & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t m0 = I8 ? v4c[r][1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][0], v4h[R6 ? r : 0][0], o & 1, 1)
                                        : ((v4c[r][0] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t n1 = I8 ? v4c[r][I8 ? 2 : 1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][1], v4h[R6 ? r : 0][1], o & 1, 0)
                                        : (v4c[r][1] & 0x0F0F0F0Fu) ^ 0x08080808u;
                 const uint32_t m1 = I8 ? v4c[r][I8 ? 3 : 1] ^ 0x80808080u
+                                  : R6 ? r6b(v4c[r][1], v4h[R6 ? r : 0][1], o & 1, 1)
                                        : ((v4c[r][1] >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
-                const uint32_t s_pk = I8
+                const uint32_t s_pk = (I8 || I4R)
                     ? ((uint32_t)sVsc[2 * kp] | ((uint32_t)sVsc[2 * kp + 1] << 16))
                     : (OLDV4 ? v4s[r][0] : (v4s[r][0] | (v4s[r][1] << 16)));
                 const h2 s2 = __builtin_bit_cast(h2, s_pk);
-                const h2 bias = { (_Float16)(I8 ? 1152.0f : 1032.0f), (_Float16)(I8 ? 1152.0f : 1032.0f) };
+                constexpr float VB = I8 ? 1152.0f : R6 ? 544.0f : I4R ? 520.0f : 1032.0f;
+                const h2 bias = { (_Float16)VB, (_Float16)VB };
                 uint16_t* dst = &sV16[(o * 8) * VSTR + 2 * kp];
                 #pragma unroll
                 for (int b = 0; b < 4; ++b) {
-                    // Byte b of the first key's word low, of the second key's word in the high half:
-                    // perm selects source bytes 0-3 from its second operand, 4-7 from its first,
-                    // and 0x0c is a zero byte.
                     const uint32_t sel = (uint32_t)b | 0x0c00u | ((uint32_t)(4 + b) << 16) | 0x0c000000u;
-                    const uint32_t lo = __builtin_amdgcn_perm(n1, n0, sel) | 0x64006400u;   // dim 2b
-                    const uint32_t hi = __builtin_amdgcn_perm(m1, m0, sel) | 0x64006400u;   // dim 2b+1
+                    const uint32_t lo = I4R ? (__builtin_amdgcn_perm(n1, n0, sel) << 1) | 0x60016001u
+                                            : __builtin_amdgcn_perm(n1, n0, sel) | 0x64006400u;
+                    const uint32_t hi = I4R ? (__builtin_amdgcn_perm(m1, m0, sel) << 1) | 0x60016001u
+                                            : __builtin_amdgcn_perm(m1, m0, sel) | 0x64006400u;
                     const h2 vl = (__builtin_bit_cast(h2, lo) - bias) * s2;
                     const h2 vh = (__builtin_bit_cast(h2, hi) - bias) * s2;
                     if constexpr (PV8) {
-                        // V as e4m3 bytes on gfx12: the widened value, rounded once
                         *(uint32_t*)(dst + (2 * b) * VSTR) =
                             D::pk(r2d_e4m3_rt((float)vl[0]), r2d_e4m3_rt((float)vl[1]));
                         *(uint32_t*)(dst + (2 * b + 1) * VSTR) =
                             D::pk(r2d_e4m3_rt((float)vh[0]), r2d_e4m3_rt((float)vh[1]));
                     } else {
-                        // The octet's rows: nibbles interleave the dims (2b, 2b+1), bytes run b, 4+b.
                         *(uint32_t*)(dst + (I8 ? b : 2 * b) * VSTR)         = __builtin_bit_cast(uint32_t, vl);
                         *(uint32_t*)(dst + (I8 ? 4 + b : 2 * b + 1) * VSTR) = __builtin_bit_cast(uint32_t, vh);
                     }
@@ -548,6 +570,16 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
                     #pragma unroll
                     for (int q = 0; q < (KVP ? (KEL / 8) : 1); ++q)
                         kreg[p * (KEL / 8) + q] = *(const uint4*)(g + 8 * q);
+                } else if (I4R) {
+                    static_assert(!R6 || KWIDE, "i6r K is staged sixteen dims a thread");
+                    const uint8_t* rp = (const uint8_t*)a.kv + o;
+                    if constexpr (KWIDE) {
+                        const uint2 r = *(const uint2*)(rp + ch * 8);
+                        kreg[p] = make_uint4(r.x, r.y, R6 ? *(const uint32_t*)(rp + KHOFF + ch * 4) : 0u, 0);
+                    } else {
+                        kreg[p] = make_uint4(*(const uint32_t*)(rp + ch * 4), 0, 0, 0);
+                    }
+                    if constexpr (!KLATE) ksc8[p] = *(const uint16_t*)(rp + KSOFF);
                 } else if (I8) {
                     // i8: the chunk's codes (sixteen, or eight without the wide fetch) and the
                     // key's scale.
@@ -573,7 +605,7 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
                 }
             }
         }
-        if constexpr (I8 && KLATE) {
+        if constexpr ((I8 || I4R) && KLATE) {
             if (tid < TILE) {
                 const int kk = min(k0 + tid, ctx - 1);
                 const int blk = BTS ? blks[(kk - k0) / BS] : bt[kk / BS];
@@ -626,6 +658,10 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
                             const uint16_t ks = KLATE ? sKsc[key] : (uint16_t)ksc8[p];
                             i8x8_to_f16x4w(q ? make_uint2(r.z, r.w) : make_uint2(r.x, r.y),
                                            (uint32_t)ks | ((uint32_t)ks << 16), w4);
+                        } else if constexpr (I4R) {
+                            const uint16_t ks = KLATE ? sKsc[key] : (uint16_t)ksc8[p];
+                            rq_x8_to_f16x4w_mr<R6 ? 6 : 4>(q ? r.y : r.x, r.z, q,
+                                                           (uint32_t)ks | ((uint32_t)ks << 16), w4);
                         } else if constexpr (K6) {
                             k6x8_to_f16x4w(q ? r.y : r.x, r.z, q, r.w | (r.w << 16), w4);
                             // QK8 over k6_v4: the byte staging rounds the widened int6 to e4m3
@@ -866,6 +902,9 @@ void r2d_attn_prefill_kernel(const R2dArgs a)
         return;
     }
     const float inv = (l_i > 0.0f) ? (vdesc / l_i) : 0.0f;
+    if constexpr (I4R) {
+        if (a.i4r_rot & 2) r2d_i4r::unrot256_acc(acc, h);
+    }
     uint16_t* op = (uint16_t*)a.out
                  + ((size_t)(qoff + qpos) * a.q_heads + qhead) * HEAD_DIM;
     // gfx1151: accumulator element e is head dim 2*e + (lane >> 4), one value a lane, so the store
@@ -954,11 +993,11 @@ static inline int64_t r2d_prefill_scratch(const RadArgs* a, long long row = 0) {
 // at cu_q[0]), and the scratch is shared with the decode launch that just ran, so their (m, l) pairs
 // are the decode launch's stale partials; merging them overwrote the decode rows' attention output
 // with those bytes read as f32 partials. Rows outside the range are left alone.
-template <int HEAD_DIM>
+template <int HEAD_DIM, int ROT = 0>
 __global__ __launch_bounds__(256)
 void r2d_attn_prefill_merge(const float* __restrict__ part, uint16_t* __restrict__ out,
                              int rows, int nsplit, const int* __restrict__ cu_q, int num_seqs,
-                             int q_heads)
+                             int q_heads, int i4r_rot = 0)
 {
     constexpr int DPL = HEAD_DIM / 32;
     const int row = (int)blockIdx.x * 8 + (int)(threadIdx.x >> 5);
@@ -987,9 +1026,12 @@ void r2d_attn_prefill_merge(const float* __restrict__ part, uint16_t* __restrict
         for (int i = 0; i < DPL; ++i) o[i] += w * src[i];
     }
     const float inv = (l > 0.0f) ? 1.0f / l : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < DPL; ++i) o[i] *= inv;
+    if constexpr (ROT) if (i4r_rot & 2) r2d_i4r::unrot_wave<HEAD_DIM>(o, lane);
     uint16_t* dst = out + (size_t)row * HEAD_DIM + lane * DPL;
     #pragma unroll
-    for (int i = 0; i < DPL; ++i) dst[i] = f32_to_bf16(o[i] * inv);
+    for (int i = 0; i < DPL; ++i) dst[i] = f32_to_bf16(o[i]);
 }
 
 // The launch every prefill geometry shares: the attention kernel over q tiles x KV heads x
@@ -997,6 +1039,7 @@ void r2d_attn_prefill_merge(const float* __restrict__ part, uint16_t* __restrict
 template <int NWARPS, int TILE, int HEAD_DIM, int GQA, int BS, int KVP, int OPT, int WIN = 0>
 static int r2d_prefill_launch(const R2dArgs* a, hipStream_t s) {
     constexpr int BQ = (NWARPS * 16) / GQA;
+    constexpr int ROT = (OPT & O_I4R) ? 1 : 0;
     R2dArgs r = *a;
     if (!(r.splits > 1 && r.scratch)) r.splits = 1;
     dim3 grid((r.q_len + BQ - 1) / BQ, r.kv_heads, r.num_seqs * r.splits);
@@ -1006,9 +1049,9 @@ static int r2d_prefill_launch(const R2dArgs* a, hipStream_t s) {
     if (e != hipSuccess) return -100 - (int)e;
     if (r.splits > 1) {
         const int rows = r2d_q_total(r) * r.q_heads;
-        hipLaunchKernelGGL((r2d_attn_prefill_merge<HEAD_DIM>), dim3((rows + 7) / 8), dim3(256),
+        hipLaunchKernelGGL((r2d_attn_prefill_merge<HEAD_DIM, ROT>), dim3((rows + 7) / 8), dim3(256),
                            0, s, (const float*)r.scratch, (uint16_t*)r.out, rows, r.splits,
-                           r.cu_q, r.num_seqs, r.q_heads);
+                           r.cu_q, r.num_seqs, r.q_heads, r.i4r_rot);
         e = hipGetLastError();
         if (e != hipSuccess) return -100 - (int)e;
     }
