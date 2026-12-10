@@ -264,19 +264,21 @@ int FilterDriver::submit(std::unique_ptr<FilterRequest> r, std::string* why) {
     if (r->level >= 0 && r->level >= std::max(info_.levels, 1))
         return no(info_.levels ? "level must be 0.." + std::to_string(info_.levels - 1)
                                : std::string("this model has no strength levels"));
+    if (r->width < 0 || r->height < 0 || (r->width == 0) != (r->height == 0))
+        return no("the output size must name both sides");
     constexpr int64_t kMaxFilterSide = 32768;
     constexpr int64_t kMaxFilterArea = kMaxFilterSide * kMaxFilterSide;
     constexpr int64_t kMaxHannPixels = 16384LL * 16384LL;  /* 4 GiB for float3 acc + float wsum */
     const double fscale = r->outscale > 0.0 ? r->outscale : (double)sc;
-    const double ow_d = std::round((double)p.w * fscale);
-    const double oh_d = std::round((double)p.h * fscale);
+    const double ow_d = r->width ? (double)r->width : std::round((double)p.w * fscale);
+    const double oh_d = r->width ? (double)r->height : std::round((double)p.h * fscale);
     if (p.w > kMaxFilterSide || p.h > kMaxFilterSide ||
         (int64_t)p.w * sc > kMaxFilterSide || (int64_t)p.h * sc > kMaxFilterSide ||
         !std::isfinite(ow_d) || !std::isfinite(oh_d) ||
         ow_d > (double)kMaxFilterSide || oh_d > (double)kMaxFilterSide)
         return no("the picture or result side would be past 32768 pixels");
-    const int32_t ow = filter_out_side(p.w, sc, r->outscale);
-    const int32_t oh = filter_out_side(p.h, sc, r->outscale);
+    int32_t ow = 0, oh = 0;
+    filter_out_size(*r, sc, &ow, &oh);
     if ((int64_t)ow * oh > kMaxFilterArea ||
         (int64_t)p.w * sc * (int64_t)p.h * sc > kMaxFilterArea)
         return no("the result would be past 32768 x 32768 pixels");
@@ -471,8 +473,8 @@ void FilterDriver::finish_locked(Job& j) {
         mm::resize_lanczos_rgba(in, up.w, up.h, &a);
         for (size_t i = 3; i < up.rgba.size(); i += 4) up.rgba[i] = a.rgba[i];
     }
-    const int32_t ow = filter_out_side(in.w, s, j.req->outscale);
-    const int32_t oh = filter_out_side(in.h, s, j.req->outscale);
+    int32_t ow = 0, oh = 0;
+    filter_out_size(*j.req, s, &ow, &oh);
     FilterTicket& t = *j.req->ticket;
     if (ow != up.w || oh != up.h) {
         mm::FrameRGBA r;

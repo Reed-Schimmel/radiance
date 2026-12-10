@@ -271,6 +271,11 @@ private:
          * newly committed tokens only. Read only when the request carries a thinking budget. */
         ReasoningCount                  think;
         size_t                          think_seen = 0;
+        /* SamplingParams::grammar_after_reasoning: the reasoning block over the tokens the grammar
+         * was offered, kept beside it by accept_token, and the span it is read by. */
+        bool                            gate = false;
+        ReasoningSpan                   span;
+        ReasoningCount                  gthink;
         /* --draft-coupling: the linear draft's per-round states for the window the scheduler
          * published, bound by set_mtp_couple and consumed by build_step. `couple_n` is how many of
          * `couple` are live; 0 for a request whose drafts carry no coupled proposal. */

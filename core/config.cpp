@@ -1106,6 +1106,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "I/O mode for --checkpoint-dir: direct (default, O_DIRECT)\n"
                 "                                    or buffered (Linux page cache)",
                 &Config::checkpoint_io, { "direct", "buffered" }, "direct or buffered"),
+        opt_int("--checkpoint-staging-slots", "N",
+                "pinned staging ring depth for --checkpoint-dir (2..32,\n"
+                "                                    default 2); larger rings prevent dropped checkpoints under\n"
+                "                                    fast prefill or concurrent requests",
+                &Config::checkpoint_staging_slots, 2, 32),
         opt_flag("--no-prefix-cache", "disable prefix caching", &Config::prefix_cache, false,
                 [](const Config& c) { return std::string(c.prefix_cache ? "not given: prefix caching on" : "prefix caching off"); }),
         opt_flag("--checkpoint-draft-window",
@@ -1261,7 +1266,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::draft_depth_load, "on", "off", "off or on"),
         opt_int("--draft-depth-load-from", "N",
                 "--draft-depth-load: the fewest drafting sequences of a step the\nload-aware rule decides (default 5)",
-                &Config::draft_depth_load_from, 2, 64),
+                &Config::draft_depth_load_from, 1, 64),
         opt_int("--draft-depth-load-min", "N",
                 "--draft-depth-load: rounds a load-aware step always runs (default 2)",
                 &Config::draft_depth_load_min, 1, 16),
@@ -1390,6 +1395,11 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_str("--override-chat-template", "PATH",
                 "a Jinja chat template file, used in place of the one the container carries",
                 &Config::override_chat_template, "none (the container's)"),
+        opt_str("--voice-dir", "PATH",
+                "a speech model's voice library: <name>.wav clips and a prompt_text file\n"
+                "                                    of <name>|<transcript> lines. A request's `voice` naming one\n"
+                "                                    clones it; GET /v1/audio/voices lists them",
+                &Config::voice_dir, "none"),
         opt_samp_f("--temp", "F", "default temperature for requests that do not set one",
                 "temperature", &Config::sample_temp),
         opt_custom("--top-k", "N",

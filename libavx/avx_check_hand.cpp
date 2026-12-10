@@ -274,8 +274,9 @@ struct Hand {
             bool same = true;
             for (const Buf& bf : bufs)
                 same = same && bf.a.guard_hit() == 0 && bf.b.guard_hit() == 0 &&
-                       std::memcmp(bf.a.data(), bf.orig.data(), bf.orig.size()) == 0 &&
-                       std::memcmp(bf.b.data(), bf.orig.data(), bf.orig.size()) == 0;
+                       (bf.orig.empty() ||
+                        (std::memcmp(bf.a.data(), bf.orig.data(), bf.orig.size()) == 0 &&
+                         std::memcmp(bf.b.data(), bf.orig.data(), bf.orig.size()) == 0));
             if (rr != want_rc || ra != want_rc || !same)
                 return fail("expected both to refuse with " + std::to_string(want_rc) +
                             " and write nothing: libref " + std::to_string(rr) + ", " + who +
@@ -3315,11 +3316,11 @@ void kv_cases(std::vector<Hand>& hs) {
      * next. Nothing is validated about a stamp, and both implementations must read it the same
      * way. */
     {
-        Hand h = pool("a stamp equal to the new epoch is passed", 1, 8, 4, 2, 4, { 0 }, { 1 },
+        Hand h = pool("a stamp equal to the new epoch is passed", 1, 8, 4, 2, 4, { 0, -1 }, { 1 },
                       { -1, -1, -1, -1, -1, -1, -1, -1 }, { 3, -1, -1, -1 },
                       { 2, 1, 0, 0, 0, 0, 2, 0 }, { 1, 0, 0, 0, 0, 0, 0, 0,
                                                    0, 0, 0, 0, 0, 0, 0, 0 });
-        h.expect(0, { 1 });
+        h.expect(0, { 1, -1 });
         hs.push_back(std::move(h));
     }
 

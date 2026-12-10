@@ -118,7 +118,7 @@ int Engine::configure_kv() {
             for (auto& r : ranks_) slot += r->kv.checkpoint_bytes();
             still += cfg_.checkpoint_dir.empty()
                          ? slot * cfg_.checkpoint_slots
-                         : CheckpointStore::staging_bytes_for(slot);
+                         : CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
         }
         RAD_TRY(kvstream_host_gate(stream_host, (int)ranks_.size(), still, host_headroom_bytes()));
     }
@@ -218,7 +218,8 @@ int Engine::configure_kv() {
             if (!cfg_.checkpoint_dir.empty()) {
                 const int64_t stride = align_up(slot, DirectFile::alignment());
                 const bool sized = n <= INT64_MAX / stride;
-                const int64_t stage_bytes = CheckpointStore::staging_bytes_for(slot);
+                const int64_t stage_bytes =
+                    CheckpointStore::staging_bytes_for(slot, (int)cfg_.checkpoint_staging_slots);
                 auto refuse_disk = [&](const std::string& reason, int err = RAD_E_NOMEM) {
                     RAD_ERR("checkpoint slots: %lld %s snapshot(s)%s of %s in %s (%s on disk, "
                             "%s pinned staging): %s", (long long)n, what,
@@ -237,7 +238,7 @@ int Engine::configure_kv() {
                     return refuse_disk("staging ring does not fit in pinned host memory: " + why);
                 const bool force_buffered = cfg_.checkpoint_io == "buffered";
                 const int drc = ck_store_.open_disk(cfg_.checkpoint_dir.c_str(), slot, n,
-                                                    CheckpointStore::kDefaultStagingSlots,
+                                                    (int)cfg_.checkpoint_staging_slots,
                                                     /*allow_buffered=*/true, force_buffered);
                 if (drc != RAD_OK)
                     return refuse_disk(std::string("could not open disk checkpoint store: ") +

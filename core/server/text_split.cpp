@@ -191,5 +191,69 @@ std::vector<std::string> take_text_units(std::string* pending, TextSplit mode, b
     return out;
 }
 
+namespace {
+
+bool latin_letter(uint32_t c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0xC0 && c <= 0xD6) ||
+           (c >= 0xD8 && c <= 0xF6) || (c >= 0xF8 && c <= 0x24F) || (c >= 0x1E00 && c <= 0x1EFF);
+}
+
+/* An ideograph, a kana or a Hangul syllable: a word each. */
+bool cjk_word(uint32_t c) {
+    return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3041 && c <= 0x3096) ||
+           (c >= 0x309D && c <= 0x309F) || (c >= 0x30A1 && c <= 0x30FA) ||
+           (c >= 0x30FC && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7A3);
+}
+
+}  /* namespace */
+
+int64_t text_words(const std::string& text) {
+    int64_t n = 0;
+    bool in_word = false;
+    for (size_t i = 0; i < text.size();) {
+        size_t len = 1;
+        const uint32_t c = cp_at(text, i, &len);
+        if (latin_letter(c)) {
+            if (!in_word) ++n;
+            in_word = true;
+        } else if ((c == '\'' || c == 0x2019) && in_word) {
+            /* Inside a word only when a letter follows ("don't"); a closing quote ends it. */
+            size_t m = 1;
+            in_word = i + len < text.size() && latin_letter(cp_at(text, i + len, &m));
+        } else {
+            in_word = false;
+            if (cjk_word(c)) ++n;
+        }
+        i += len;
+    }
+    return n;
+}
+
+std::vector<std::string> pack_text_units(const std::vector<std::string>& units, int64_t budget) {
+    std::vector<std::string> out;
+    int64_t words = 0;
+    for (const std::string& u : units) {
+        const int64_t w = text_words(u);
+        if (!out.empty() && budget > 0 && words + w <= budget) {
+            if (!u.empty() && !out.back().empty() && out.back().back() != ' ') {
+                size_t len = 1;
+                const uint32_t cp = cp_at(u, 0, &len);
+                const unsigned char c = (unsigned char)u[0];
+                const bool need_space =
+                    !space_cp(cp) && !cjk_word(cp) && !ends_sentence(cp) && !ends_clause(cp) &&
+                    (std::isalnum(c) || c == '"' || c == '\'' || c == '(' || c == '[' || c == '{' ||
+                     (cp >= 0x80 && !closes(cp)));
+                if (need_space) out.back() += ' ';
+            }
+            out.back() += u;
+            words += w;
+            continue;
+        }
+        out.push_back(u);
+        words = w;
+    }
+    return out;
+}
+
 }  /* namespace server */
 }  /* namespace rad */

@@ -15,6 +15,8 @@
 
 #include "cvec.h"
 #include "rad_core.h"
+#include "sched/advance_impl.h"
+#include "sched/derive.h"
 
 #include <atomic>
 #include <chrono>
@@ -235,11 +237,11 @@ TEST(discovery_finds_the_sidecar_then_the_directory_then_the_home) {
     const std::string dir   = radtest::tmpdir();
     const std::string model = dir + "/model.gguf";
     const std::string home  = dir + "/home";
-    const std::string hvec  = home + "/vectors/qwen4exp-control-vector.gguf";
+    const std::string hvec  = home + "/vectors/qwen4exp-2560-48-control-vector.gguf";
     std::string found, tried;
 
     /* Nothing anywhere: no answer, and the candidates are named for the log line. */
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK(found.empty());
     CHECK(tried.find(dir + "/model.control-vector.gguf") != std::string::npos);
 
@@ -247,27 +249,106 @@ TEST(discovery_finds_the_sidecar_then_the_directory_then_the_home) {
      * loader would refuse it), so discovery keeps looking rather than reporting it. */
     std::filesystem::create_directories(home + "/vectors");
     std::ofstream(hvec, std::ios::binary).close();
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK(found.empty());
-    make_vector(2560, 47).write(hvec);
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    make_vector(2560, 48).write(hvec);
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, hvec);
 
     /* The container's directory beats every home; the sidecar beats the directory. */
-    make_vector(2560, 47).write(dir + "/control-vector.gguf");
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    make_vector(2560, 48).write(dir + "/control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, dir + "/control-vector.gguf");
-    make_vector(2560, 47).write(dir + "/model.control-vector.gguf");
-    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried));
+    make_vector(2560, 48).write(dir + "/model.control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(model, "qwen4exp", home, &found, &tried, 2560, 48));
     CHECK_EQ(found, dir + "/model.control-vector.gguf");
 
     /* Homes separated by `:` are searched in order: one without a vector defers to the next. */
     const std::string dir2 = dir + "/two";
     std::filesystem::create_directories(dir2 + "/vectors");
-    make_vector(2560, 47).write(dir2 + "/vectors/qwen4exp-control-vector.gguf");
+    make_vector(2560, 48).write(dir2 + "/vectors/qwen4exp-2560-48-control-vector.gguf");
     CHECK_OK(rad::control_vector_discover(dir2 + "/m.gguf", "qwen4exp", dir + "/none:" + dir2,
-                                          &found, &tried));
-    CHECK_EQ(found, dir2 + "/vectors/qwen4exp-control-vector.gguf");
+                                          &found, &tried, 2560, 48));
+    CHECK_EQ(found, dir2 + "/vectors/qwen4exp-2560-48-control-vector.gguf");
+}
+
+/* The shipped home is keyed by the model's structural identity — architecture, width, depth —
+ * exactly as the engine read them from the container header. The architecture ALONE could not
+ * key it: qwen4exp ships models 2560 and 2048 wide, and one arch-named file can only be one
+ * of theirs — which is how a 2560-wide Flash-Next projection came to be offered to a
+ * 2048-wide model and refuse its boot. A filename appears nowhere in this: a `puppy.rad`
+ * that is a Qwen4-35B-A3B asks for what it IS, not for what it is called. */
+TEST(the_home_key_is_the_models_fingerprint_not_its_architecture_or_name) {
+    const std::string dir = radtest::tmpdir() + "/fp";
+    const std::string home = dir + "/home";
+    std::filesystem::create_directories(home + "/vectors");
+    const std::string own = home + "/vectors/qwen4exp-2048-40-control-vector.gguf";
+    const std::string sib = home + "/vectors/qwen4exp-2560-48-control-vector.gguf";
+    std::string found, tried;
+
+    /* The sibling's file — same architecture, different model — does not answer. */
+    make_vector(2560, 48).write(sib);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
+    CHECK(tried.find(sib) == std::string::npos);
+
+    /* The file for its OWN fingerprint does, under whatever filename the download landed with. */
+    make_vector(2048, 40).write(own);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, own);
+
+    /* And the same file answers under a totally different path — the key is the model, not
+     * where it sits. A model whose header recorded no dimensions gets no home candidate. */
+    CHECK_OK(rad::control_vector_discover("/elsewhere/renamed-yet-again.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, own);
+    CHECK_OK(rad::control_vector_discover("/elsewhere/renamed-yet-again.rad", "qwen4exp", home,
+                                          &found, &tried, 0, 0));
+    CHECK(found.empty());
+
+    /* The shipped files lead with the model's name — qwen4-35b-a3b-qwen4exp-2048-40-… — for
+     * the person browsing vectors/. The engine searches the fingerprint ending it knows, so a
+     * name in front is found WITH its name and never checked against anything: even a wrong
+     * name before a right fingerprint answers (the name is decoration; the header is the
+     * authority). */
+    const std::string named = home + "/vectors/qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf";
+    std::filesystem::remove(own);
+    make_vector(2048, 40).write(named);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, named);
+
+    /* The '-' anchoring the key is what keeps 40 from matching 400. */
+    make_vector(2048, 64).write(home + "/vectors/some-model-qwen4exp-2048-400-control-vector.gguf");
+    std::filesystem::remove(named);
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
+
+    /* Where two files share one fingerprint the first in name order wins among those that
+     * exist and are non-empty — deterministic, and the chosen path is the one the boot log
+     * prints. An empty a-model (a partial download) must not mask the good b-model: every
+     * match is a candidate, and discovery takes the first real one. */
+    make_vector(2048, 40).write(home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+    make_vector(2048, 40).write(home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf");
+    std::ofstream(home + "/vectors/a-model-qwen4exp-2048-40-control-vector.gguf",
+                  std::ios::binary).close();
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK_EQ(found, home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+
+    /* A DIRECTORY wearing the ending is not a vector: it is skipped, not "found". */
+    std::filesystem::remove(home + "/vectors/b-model-qwen4exp-2048-40-control-vector.gguf");
+    std::filesystem::create_directory(
+        home + "/vectors/stray-dir-qwen4exp-2048-40-control-vector.gguf");
+    CHECK_OK(rad::control_vector_discover(dir + "/puppy.rad", "qwen4exp", home,
+                                          &found, &tried, 2048, 40));
+    CHECK(found.empty());
 }
 
 /* The range is the package's, and it must lie inside the container. Twenty directions fit a
@@ -1336,6 +1417,169 @@ TEST(audit27_cast_tgate_c_subnormal_overflow_is_refused) {
     })";
     const Loaded bad = load(w, n, n_layers, "v3-subnormal-tgate.gguf", json, "qwen35");
     CHECK(bad.rc < 0);
+}
+
+TEST(cast_think_exit_pid_and_hard_close_reserve) {
+    rad::CastThinkExitConfig cfg;
+    cfg.enabled               = true;
+    cfg.min_think_tokens      = 512;
+    cfg.pid_gate_index        = 0;
+    cfg.pid_threshold         = 0.20f;
+    cfg.pid_full              = 1.00f;
+    cfg.max_think_tokens      = 2048;
+    cfg.reserve_output_tokens = 256;
+    cfg.ramp_tokens           = 256;
+    cfg.bias_start            = 2.0f;
+    cfg.bias_max              = 15.0f;
+    cfg.sanitize();
+
+    /* Below min_think_tokens with ample remaining budget: never fires, even with high pid_u. */
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 100, 1.0f, 1.0f, 100, 4096), 0.0f, 1e-6);
+
+    /* Past min_think_tokens: live pid_u triggers proportional ramp between bias_start and bias_max. */
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 600, 0.10f, 1.0f, 600, 4096), 0.0f, 1e-6);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 600, 0.20f, 1.0f, 600, 4096), 2.0f, 1e-5);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 600, 0.60f, 1.0f, 600, 4096), 8.5f, 1e-5);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 600, 1.00f, 1.0f, 600, 4096), 15.0f, 1e-5);
+
+    /* Soft ramp approaches reserve_output_tokens before hard close. */
+    /* req_max_tokens=4096, reserve=256, ramp=256 => rstart=3584, hard-close at 3840. */
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 1000, 0.0f, 1.0f, 3583, 4096), 0.0f, 1e-6);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 1000, 0.0f, 1.0f, 3584, 4096), 2.0f, 1e-5);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, true, 1000, 0.0f, 1.0f, 3712, 4096), 8.5f, 1e-5);
+
+    /* Hard-close fallback at remaining == reserve_output_tokens (gen >= 3840). */
+    const float hc = rad::cast_think_exit_boost(cfg, true, 1000, 0.0f, 1.0f, 3840, 4096);
+    CHECK(hc >= rad::kCastThinkExitHardCloseBias);
+
+    /* Hard-close also protects small max_tokens (< min_think_tokens) from empty-answer exhaustion. */
+    const float hc_small = rad::cast_think_exit_boost(cfg, true, 300, 0.0f, 1.0f, 768, 1024);
+    CHECK(hc_small >= rad::kCastThinkExitHardCloseBias);
+
+    /* Clamped eff_reserve = min(reserve_output_tokens, max(1, req_max_tokens / 2)) removes
+     * discontinuity around req_max_tokens <= reserve_output_tokens (e.g. reserve=1024). */
+    rad::CastThinkExitConfig cfg_big_res = cfg;
+    cfg_big_res.reserve_output_tokens = 1024;
+    cfg_big_res.min_think_tokens      = 0;
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 255, 0.0f, 1.0f, 255, 512) < rad::kCastThinkExitHardCloseBias);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 256, 0.0f, 1.0f, 256, 512) >= rad::kCastThinkExitHardCloseBias);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg_big_res, true, 255, 0.0f, 1.0f, 255, 1024), 0.0f, 1e-6);
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg_big_res, true, 256, 0.0f, 1.0f, 256, 1024), 2.0f, 1e-5);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 511, 0.0f, 1.0f, 511, 1024) < rad::kCastThinkExitHardCloseBias);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 512, 0.0f, 1.0f, 512, 1024) >= rad::kCastThinkExitHardCloseBias);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 512, 0.0f, 1.0f, 512, 1025) < rad::kCastThinkExitHardCloseBias);
+    CHECK(rad::cast_think_exit_boost(cfg_big_res, true, 513, 0.0f, 1.0f, 513, 1025) >= rad::kCastThinkExitHardCloseBias);
+
+    /* Never fires once out of think. */
+    CHECK_NEAR(rad::cast_think_exit_boost(cfg, false, 1000, 1.0f, 1.0f, 3900, 4096), 0.0f, 1e-6);
+}
+
+TEST(per_request_reasoning_effort_and_tools_answer_bypass) {
+    /* 1. Per-request reasoning_effort selects matching think_exit_by_effort entry,
+     * including xhigh/max -> high and minimal -> low aliases, falling back when unset. */
+    rad::ControlVector cv;
+    cv.n_layers = 4;
+    cv.n_embd   = 16;
+    cv.cast_think_exit.enabled          = true;
+    cv.cast_think_exit.min_think_tokens = 2048;
+    cv.cast_think_exit.max_think_tokens = 4096;
+
+    rad::CastThinkExitConfig low_cfg = cv.cast_think_exit;
+    low_cfg.min_think_tokens = 256;
+    low_cfg.max_think_tokens = 512;
+    cv.cast_think_exit_by_effort["low"] = low_cfg;
+
+    rad::CastThinkExitConfig high_cfg = cv.cast_think_exit;
+    high_cfg.min_think_tokens = 4096;
+    high_cfg.max_think_tokens = 8192;
+    cv.cast_think_exit_by_effort["high"] = high_cfg;
+
+    rad::Request req;
+    const std::string server_effort = "high";
+    const std::string& eff_fallback = !req.reasoning_effort.empty() ? req.reasoning_effort : server_effort;
+    CHECK_EQ(cv.think_exit_for_effort(eff_fallback).max_think_tokens, 8192);
+    req.reasoning_effort = "LOW";
+    const std::string& eff_req = !req.reasoning_effort.empty() ? req.reasoning_effort : server_effort;
+    CHECK_EQ(cv.think_exit_for_effort(eff_req).max_think_tokens, 512);
+    CHECK_EQ(cv.think_exit_for_effort(eff_req).min_think_tokens, 256);
+    CHECK_EQ(cv.think_exit_for_effort("xhigh").max_think_tokens, 8192);
+    CHECK_EQ(cv.think_exit_for_effort("max").max_think_tokens, 8192);
+    CHECK_EQ(cv.think_exit_for_effort("minimal").max_think_tokens, 512);
+
+    /* 2. Opt-in tools-present Answer-phase bypass: disabled by default so agentic/TER vectors
+     * and Answer-phase token gates stay active; enabled via cast.skip_answer_on_tools = true. */
+    rad::CvecCastState st;
+    rad::cvec_set_cast_mode(&st, true, 2, true, false, /*skip_answer_on_tools=*/false);
+
+    rad::Request r;
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.open     = 100;
+    r.sp.reasoning.close    = 101;
+    r.sp.reasoning.starts_open = false;
+    r.prompt = { 1, 2, 3, 4 };
+    r.output = { 100, 10, 11, 12, 101, 20, 21 };
+
+    /* Default (skip_answer_on_tools=false): phase 4 remains active even with tools present. */
+    r.has_tools = true;
+    CHECK_EQ(rad::cvec_cast_phase(&r, 8, st), 4);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 9, st), 4);
+    {
+        rad::StepEntry e0{};
+        e0.req = &r; e0.card = 7; e0.ctx_len = 4; e0.n_tokens = 1;
+        rad::AdvCvecInit init0{};
+        rad::cvec_fill_init(e0, st, &init0);
+        CHECK_EQ(init0.skip_answer, 0);
+    }
+
+    /* Opt-in (skip_answer_on_tools=true): phase 4 bypassed on tools, phase 1/2/3 stay active. */
+    rad::cvec_set_cast_mode(&st, true, 2, true, false, /*skip_answer_on_tools=*/true);
+
+    r.has_tools = false;
+    CHECK_EQ(rad::cvec_cast_phase(&r, 3, st), 1);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 5, st), 2);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 6, st), 3);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 8, st), 4);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 9, st), 4);
+
+    r.has_tools = true;
+    CHECK_EQ(rad::cvec_cast_phase(&r, 3, st), 1);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 5, st), 2);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 6, st), 3);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 8, st), 0);
+    CHECK_EQ(rad::cvec_cast_phase(&r, 9, st), 0);
+
+    rad::Request r_nothink = r;
+    r_nothink.sp.reasoning.open  = -1;
+    r_nothink.sp.reasoning.close = -1;
+    CHECK_EQ(rad::cvec_cast_phase(&r_nothink, 3, st), 1);
+    CHECK_EQ(rad::cvec_cast_phase(&r_nothink, 4, st), 0);
+    r_nothink.has_tools = false;
+    CHECK_EQ(rad::cvec_cast_phase(&r_nothink, 4, st), 4);
+
+    rad::StepEntry e{};
+    e.req = &r;
+    e.card = 7;
+    e.ctx_len = 4;
+    e.n_tokens = 1;
+    rad::AdvCvecInit init{};
+    rad::cvec_fill_init(e, st, &init);
+    CHECK_EQ(init.skip_answer, 1);
+
+    rad::StepSlot S{};
+    S.cvec_active      = init.active;
+    S.cvec_slot        = init.slot;
+    S.cvec_prompt_len  = init.prompt_len;
+    S.cvec_think_after = init.think_after;
+    S.cvec_open        = init.open;
+    S.cvec_close       = init.close;
+    S.cvec_known       = init.known;
+    S.cvec_skip_answer = init.skip_answer;
+
+    CHECK_EQ(rad::adv_cvec_flag(S, 5, 1 /* Think */, 1) & 0xF, 2);
+    CHECK_EQ(rad::adv_cvec_flag(S, 6, 1 /* Think */, 2) & 0xF, 3);
+    CHECK_EQ(rad::adv_cvec_flag(S, 8, 2 /* Done */,  3), 0);
+    S.cvec_skip_answer = 0;
+    CHECK_EQ(rad::adv_cvec_flag(S, 8, 2 /* Done */,  3) & 0xF, 4);
 }
 
 RAD_TEST_MAIN()

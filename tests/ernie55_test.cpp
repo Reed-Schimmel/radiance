@@ -586,6 +586,186 @@ TEST(ernie55_tp3_hot_first_split_relabels_router_and_expert_names_from_the_profi
     }
 }
 
+/* The deal ep_order makes for two-rate layers: rate-first, the rate with the greater summed
+ * share at the head, the attention-free rank taking it whole; a one-rate layer deals exactly as
+ * its heat order alone describes. Why each rate must be one run of labels: rad_block_moe_q.h's
+ * RATES block. */
+TEST(ernie55_ep_order_puts_each_rate_in_one_run_of_labels) {
+    auto share_of = [](int l, int e) { return (float)(((e * 167 + l * 31) % 512) + 1) / 512.0f; };
+    auto cold_of = [](int e) { return e % 8 == 3; };          /* 64 experts, an even count */
+    std::map<int, std::vector<float>> prof;
+    for (int l = 1; l < 43; ++l) {
+        if (l == 5) continue;                                  /* left uncovered, as in the split */
+        std::vector<float> v(512);
+        for (int e = 0; e < 512; ++e)
+            v[(size_t)e] = cold_of(e) ? 2.0f + share_of(l, e) : 0.1f * share_of(l, e);
+        prof[l] = v;
+    }
+    const int64_t base[3] = { 0, 204, 408 }, cnt[3] = { 204, 204, 104 };
+    RadBuilder b;
+    b.expert_profile = prof;
+    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto u3 = rad_enc_affine(RAD_U3, RAD_BF16, 1, 128);
+    /* The cold experts first: the fakes answer with the first entry whose key the name contains,
+     * so the two general keys would shadow them. */
+    for (int e = 3; e < 512; e += 8) {
+        char n[96];
+        std::snprintf(n, sizeof n, "ffn_gate_up_exps.%d.weight", e);
+        b.encs.push_back({ n, u3 });
+        std::snprintf(n, sizeof n, "ffn_down_exps.%d.weight", e);
+        b.encs.push_back({ n, u3 });
+    }
+    b.encs.push_back({ "ffn_gate_up_exps", mx });
+    b.encs.push_back({ "ffn_down_exps", mx });
+    auto mp = std::make_unique<ernie55::Model>();   /* heap: g++-14 ICEs on this aggregate
+                                                       as a local (gimplify_var_or_parm_decl) */
+    ernie55::Model& m = *mp;
+    m.g.attn_world = 2;
+    std::vector<std::vector<int32_t>> order;
+    CHECK_EQ(ernie55::ep_order(&b, m, 3, "204,204,104", &order), RAD_OK);
+    REQUIRE_EQ(order.size(), (size_t)43);
+    for (int l = 1; l < 43; ++l) {
+        REQUIRE_EQ(order[(size_t)l].size(), (size_t)512);
+        int cold = 0;
+        for (int j = 0; j < 512; ++j) cold += cold_of(order[(size_t)l][(size_t)j]);
+        CHECK_EQ(cold, 64);
+        /* One run a rank window: each window's cold labels are one interval, so its rank serves
+         * them as one cohort. The hot rate leads the stream, so rank 2 -- which takes the head --
+         * holds the cold-rate set whole wherever the profile says it is the hot one. */
+        for (int r = 0; r < 3; ++r) {
+            int first = -1, last = -1, n = 0;
+            for (int64_t j = base[r]; j < base[r] + cnt[r]; ++j)
+                if (cold_of(order[(size_t)l][(size_t)j])) {
+                    if (first < 0) first = (int)j;
+                    last = (int)j;
+                    ++n;
+                }
+            if (n > 1) CHECK_EQ(last - first + 1, n);
+        }
+        if (l == 5) continue;                       /* uncovered: rates still run-contiguous */
+        int first = -1, last = -1, n = 0;
+        for (int j = 408; j < 512; ++j)
+            if (cold_of(order[(size_t)l][(size_t)j])) {
+                if (first < 0) first = j;
+                last = j;
+                ++n;
+            }
+        CHECK_EQ(n, 64);                            /* the whole hot rate, on rank 2 */
+        CHECK_EQ(first, 408);
+        CHECK_EQ(last, 471);
+    }
+    /* The same profile over a layer at one rate: the hot-first deal this split always made,
+     * and the layer the profile does not cover keeps its numbering. */
+    RadBuilder u;
+    u.expert_profile = prof;
+    u.encs = { { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx } };
+    auto ump = std::make_unique<ernie55::Model>();
+    ernie55::Model& um = *ump;
+    um.g.attn_world = 2;
+    std::vector<std::vector<int32_t>> uorder;
+    CHECK_EQ(ernie55::ep_order(&u, um, 3, "204,204,104", &uorder), RAD_OK);
+    REQUIRE(!uorder.empty());
+    CHECK(uorder[5].empty());
+    std::vector<int32_t> hot(512);
+    for (int32_t e = 0; e < 512; ++e) hot[(size_t)e] = e;
+    const std::vector<float>& sh = prof.at(1);   /* the deal reads the profile's own numbers */
+    std::stable_sort(hot.begin(), hot.end(), [&](int32_t a, int32_t c) {
+        return sh[(size_t)a] > sh[(size_t)c];
+    });
+    for (int j = 0; j < 104; ++j)
+        CHECK_EQ(uorder[1][(size_t)(408 + j)], hot[(size_t)j]);   /* the 104 hottest, in order */
+
+    /* The same two rates at TP1, where no rank is free of attention: the runs are what the
+     * grouped GEMMs read, not what a split needs, so they are dealt here too -- one rate's whole
+     * run of labels ahead of the other's, the hotter rate first. This is the declare rad-convert
+     * runs, which is where refusing it instead asked for an order that would never come. */
+    m.g.attn_world = um.g.attn_world = 1;      /* TP1: the one rank attends */
+    std::vector<std::vector<int32_t>> o1;
+    CHECK_EQ(ernie55::ep_order(&b, m, 1, nullptr, &o1), RAD_OK);
+    REQUIRE_EQ(o1.size(), (size_t)43);
+    for (int l : { 1, 5, 42 }) {
+        REQUIRE_EQ(o1[(size_t)l].size(), (size_t)512);
+        int cold = 0;
+        for (int j = 0; j < 512; ++j) cold += cold_of(o1[(size_t)l][(size_t)j]);
+        CHECK_EQ(cold, 64);
+        /* One interval a rate over the whole layer. Where the profile speaks, the hotter rate
+         * holds labels 0..63; where it does not (layer 5), the tie keeps the order the labels
+         * appear in, which puts the 448-strong rate first -- contiguous either way. */
+        int first = -1, last = -1, n = 0;
+        for (int j = 0; j < 512; ++j)
+            if (cold_of(o1[(size_t)l][(size_t)j])) {
+                if (first < 0) first = j;
+                last = j;
+                ++n;
+            }
+        CHECK_EQ(n, 64);
+        CHECK_EQ(last - first + 1, n);
+        if (l == 5) continue;                        /* uncovered: heat unknown, runs still hold */
+        CHECK_EQ(first, 0);
+        CHECK_EQ(last, 63);
+        const std::vector<float>& sh = prof.at(l);
+        for (int j = 1; j < 64; ++j)
+            CHECK(sh[(size_t)o1[(size_t)l][(size_t)(j - 1)]] >=
+                  sh[(size_t)o1[(size_t)l][(size_t)j]]);
+    }
+    /* One rate at TP1 stays the checkpoint's numbering: no order, every shipped model included. */
+    std::vector<std::vector<int32_t>> u1;
+    CHECK_EQ(ernie55::ep_order(&u, um, 1, nullptr, &u1), RAD_OK);
+    CHECK(u1.empty());
+}
+
+/* The parity the #1069 review found: two rates with even totals and even rank counts still
+ * landed ODD cohorts on the attention ranks when the deal dealt one expert at a time -- 38 hot
+ * experts at TP2 read 19,19, and MoeQ::declare() refuses an odd parity cohort, so the model
+ * refused to boot. The pair of one rate is the deal's unit precisely so that a cohort can only
+ * ever be cut in even pieces. */
+TEST(ernie55_ep_order_deals_even_cohorts_to_even_ranks) {
+    const auto in_hot = [](int e) { return e < 38; };   /* 38 experts at the hot rate */
+    std::map<int, std::vector<float>> prof;
+    for (int l = 1; l < 43; ++l) {
+        std::vector<float> v(512);
+        for (int e = 0; e < 512; ++e) v[(size_t)e] = in_hot(e) ? 2.0f : 0.1f;
+        prof[l] = v;
+    }
+    RadBuilder b;
+    b.expert_profile = prof;
+    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const auto u3 = rad_enc_affine(RAD_U3, RAD_BF16, 1, 128);
+    for (int e = 0; e < 38; ++e) {
+        char n[96];
+        std::snprintf(n, sizeof n, "ffn_gate_up_exps.%d.weight", e);
+        b.encs.push_back({ n, u3 });
+        std::snprintf(n, sizeof n, "ffn_down_exps.%d.weight", e);
+        b.encs.push_back({ n, u3 });
+    }
+    b.encs.push_back({ "ffn_gate_up_exps", mx });
+    b.encs.push_back({ "ffn_down_exps", mx });
+    auto mp = std::make_unique<ernie55::Model>();   /* heap: g++-14 ICEs as a local */
+    ernie55::Model& m = *mp;
+    m.g.attn_world = 2;                             /* TP2: both ranks attend, none is free */
+    std::vector<std::vector<int32_t>> order;
+    CHECK_EQ(ernie55::ep_order(&b, m, 2, nullptr, &order), RAD_OK);
+    REQUIRE_EQ(order.size(), (size_t)43);
+    for (int l = 1; l < 43; ++l) {
+        REQUIRE_EQ(order[(size_t)l].size(), (size_t)512);
+        int all = 0;
+        for (int j = 0; j < 512; ++j) all += in_hot(order[(size_t)l][(size_t)j]);
+        CHECK_EQ(all, 38);
+        for (int r = 0; r < 2; ++r) {
+            int first = -1, last = -1, n = 0;
+            for (int j = r * 256; j < (r + 1) * 256; ++j)
+                if (in_hot(order[(size_t)l][(size_t)j])) {
+                    if (first < 0) first = j;
+                    last = j;
+                    ++n;
+                }
+            CHECK_EQ(n % 2, 0);                     /* the parity MoeQ::declare() demands */
+            if (n > 1) CHECK_EQ(last - first + 1, n);
+        }
+    }
+}
+
+
 TEST(ernie55_tp3_attn_zero_shards_attn_outputs_and_zeros_rank2) {
     /* TP3 is always an attention world of 2: rank 2 is attention-zero. */
     MetaKV mk = ernie55_meta();

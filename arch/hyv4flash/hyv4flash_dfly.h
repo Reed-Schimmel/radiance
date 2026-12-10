@@ -753,11 +753,17 @@ struct Dfly {
             d.op_k_rope = decl_rope_gptj(b, Md, 1, RO, s.theta_sparse, row, sec);
             RAD_ARCH_TRY(d.t_row.declare(b, nm, Md, "dfly.attn_kv_row", li, RAD_BF16, L + RO, row));
             /* the draft rows go into the trunk's sparse group, so they take its row form. */
-            d.op_store = mk(b, "kv_store",
-                            { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
-                              RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
-                              RAD_STR("kv_dtype", "bf16") },
-                            {}, { row }, {});
+            d.op_store = s.kv_i8
+                ? mk(b, "kv_store",
+                     { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
+                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
+                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", RO) },
+                     {}, { row }, {})
+                : mk(b, "kv_store",
+                     { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
+                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
+                       RAD_STR("kv_dtype", "bf16") },
+                     {}, { row }, {});
             /* The row's front in one launch (mla_row_norm_rope_store): the latent norm, the key's
              * rotary and the store, byte-identical to the three. It is not the streamed store's,
              * nor the debug taps' (t_row reads the row between the norm and the store), nor the
@@ -779,11 +785,17 @@ struct Dfly {
                              { d.kv_norm }, { row }, { row });
             }
             if (rad_op_declared(b, "kv_store_streamed"))
-                d.op_store_stream = mk(b, "kv_store_streamed",
-                                       { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
-                                         RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
-                                         RAD_STR("kv_dtype", "bf16") },
-                                       {}, { row }, {});
+                d.op_store_stream = s.kv_i8
+                    ? mk(b, "kv_store_streamed",
+                         { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
+                           RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
+                           RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", RO) },
+                         {}, { row }, {})
+                    : mk(b, "kv_store_streamed",
+                         { RAD_RANGE("M", 1, Md), RAD_INT("head_dim", half),
+                           RAD_INT("n_head_kv", 1), RAD_INT("block_size", s.ix_pool),
+                           RAD_STR("kv_dtype", "bf16") },
+                         {}, { row }, {});
             RAD_ARCH_TRY(linear(d.p_gate, ln + ".attn_gate", gi, Md, H * VD, E, d.gate, xn, gt, RAD_SHARD_ROW, {}));
             RAD_ARCH_TRY(d.t_gate.declare(b, nm, Md, "dfly.attn_gate_logits", li, RAD_BF16, H * VD, gt));
             auto proj = [&](const char* mode, rad_buf in_, rad_buf out_) {

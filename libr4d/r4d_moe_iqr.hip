@@ -361,12 +361,14 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
      * part), the launch's, so the wave's part and tile cost a multiply, not two divisions. */
     const uint32_t fc = C.fc, ft = fy / 16u;
 
-    /* ---- the run's activation rows, the same for every weight tile of the wave. A run of one or
-     * two rows takes the dot path, whose rows are the wave's (drow); a longer one the tile path:
-     * token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
+    /* ---- the run's activation rows, the same for every weight tile of the wave. In the decode
+     * band (!MAP), a run of one or two rows takes the dot path (drow); in the prefill run-map grid
+     * (MAP), every run takes the tile path so a token's output is invariant to how many other
+     * tokens in the chunk route to the same expert (required for prefix-cache KV exactness).
+     * Token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
      * column's sorted row, the run's last row past the run (those columns are not stored).
      * gate_up gathers the token's row, down reads the sorted row. */
-    const bool dot = nrows <= kDotRows;
+    const bool dot = !MAP && nrows <= kDotRows;
     const uint32_t col = frag_c(lane);
     const int8_t* drow[kDotRows];
     const float* dsr[kDotRows];
@@ -620,16 +622,12 @@ void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
 
 /* The packed map: the run map at CAP rows an entry for a block of CAP / 16 token tiles, built by
  * one workgroup as r4d_moe.hip's moe_blockmap_kernel builds the run map. An entry is
- * (expert | rows << 16, first row).
- *
- * The run map's grid at FM rows (64) gives a run's remainder of one or two rows an entry of its
- * own, which takes the dot path, and the dot path's sums are not the tile path's to the last bit.
- * So that a pass's bytes do not depend on the grid, the same rows keep an entry of their own here:
- * a run is its rows less that remainder, CAP an entry, then the remainder. CAP is a multiple of
- * FM, so no other entry is one or two rows. The dropped slots' tail is an entry (kTail) every CAP
- * rows. Offsets are clamped to T, where the kernel clamps a run's end. */
+ * (expert | rows << 16, first row). Every entry on the run-map grid takes the tile path regardless
+ * of row count, so packed-map and run-map passes agree bit-for-bit without special remainder splits.
+ * The dropped slots' tail is an entry (kTail) every CAP rows. Offsets are clamped to T, where the
+ * kernel clamps a run's end. */
 __global__ __launch_bounds__(256) void moe_iqr_packmap_kernel(
-    const int32_t* __restrict__ off, uint32_t n_expert, uint32_t T, uint32_t FM, uint32_t CAP,
+    const int32_t* __restrict__ off, uint32_t n_expert, uint32_t T, uint32_t CAP,
     uint32_t cap, uint32_t* __restrict__ map, const int32_t* __restrict__ sorted,
     const int32_t* __restrict__ split, uint32_t top_k) {
     constexpr uint32_t NT = 256, NW = NT / kWave, kTiles = (kMaxExpert + NT) / NT;
@@ -637,13 +635,12 @@ __global__ __launch_bounds__(256) void moe_iqr_packmap_kernel(
     __shared__ int32_t  s_wt[kTiles][NW];
     const uint32_t tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
     /* `split` (a checkpoint inside the step): the rows of tokens below *split, which lead each
-     * expert's run in the stable sort, are a run of their own and the rest another, each cut as a
-     * whole run is -- so those rows take the entries, and the paths, a pass of them alone gives
-     * them. Null: one run an expert. */
+     * expert's run in the stable sort, are a run of their own and the rest another. Null: one run
+     * an expert. */
     const uint32_t cslot = split ? (uint32_t)split[0] * top_k : 0u;
-    /* a thread's experts (tid, tid + NT, ..): first row, the first run's rows and the dot path's
-     * remainder, then the second run's (none without a split) */
-    uint32_t lo[kTiles], n[kTiles], dr[kTiles], n2[kTiles], dr2[kTiles];
+    /* a thread's experts (tid, tid + NT, ..): first row, the first run's rows, then the second
+     * run's (none without a split) */
+    uint32_t lo[kTiles], n[kTiles], n2[kTiles];
 #pragma unroll
     for (uint32_t i = 0; i < kTiles; ++i) {
         const uint32_t e = tid + i * NT;
@@ -664,10 +661,6 @@ __global__ __launch_bounds__(256) void moe_iqr_packmap_kernel(
             n2[i] = lo[i] + n[i] - l;
             n[i] = l - lo[i];
         }
-        const uint32_t rem = n[i] % FM;
-        dr[i] = rem >= 1u && rem <= kDotRows ? rem : 0u;
-        const uint32_t rem2 = n2[i] % FM;
-        dr2[i] = rem2 >= 1u && rem2 <= kDotRows ? rem2 : 0u;
     }
     const uint32_t live0 = (uint32_t)off[n_expert];
     const uint32_t live = live0 < T ? live0 : T;
@@ -675,8 +668,7 @@ __global__ __launch_bounds__(256) void moe_iqr_packmap_kernel(
     for (uint32_t i = 0; i < kTiles; ++i) {
         const uint32_t e = tid + i * NT;
         if (e < n_expert)
-            s_cnt[e] = (n[i] - dr[i] + CAP - 1) / CAP + (dr[i] ? 1u : 0u) +
-                       (n2[i] - dr2[i] + CAP - 1) / CAP + (dr2[i] ? 1u : 0u);
+            s_cnt[e] = (n[i] + CAP - 1) / CAP + (n2[i] + CAP - 1) / CAP;
     }
     /* the tail of dropped slots, carried as one more "expert" so the scan places it too */
     if (tid == 0) s_cnt[n_expert] = T > live ? (T - live + CAP - 1) / CAP : 0u;
@@ -706,27 +698,18 @@ __global__ __launch_bounds__(256) void moe_iqr_packmap_kernel(
         const uint32_t e = tid + i * NT;
         if (e >= n_expert) continue;
         uint32_t o = s_cnt[e];
-        const uint32_t m = n[i] - dr[i];
+        const uint32_t m = n[i];
         for (uint32_t r = 0; r < m; r += CAP, ++o) {
             if (o >= cap) break;
             map[1 + 2 * o + 0] = e | (m - r < CAP ? m - r : CAP) << 16;
             map[1 + 2 * o + 1] = lo[i] + r;
         }
-        if (dr[i] && o < cap) {
-            map[1 + 2 * o + 0] = e | dr[i] << 16;
-            map[1 + 2 * o + 1] = lo[i] + m;
-            ++o;
-        }
         /* the second run, after the first */
-        const uint32_t lo2 = lo[i] + n[i], m2 = n2[i] - dr2[i];
+        const uint32_t lo2 = lo[i] + n[i], m2 = n2[i];
         for (uint32_t r = 0; r < m2; r += CAP, ++o) {
             if (o >= cap) break;
             map[1 + 2 * o + 0] = e | (m2 - r < CAP ? m2 - r : CAP) << 16;
             map[1 + 2 * o + 1] = lo2 + r;
-        }
-        if (dr2[i] && o < cap) {
-            map[1 + 2 * o + 0] = e | dr2[i] << 16;
-            map[1 + 2 * o + 1] = lo2 + m2;
         }
     }
     if (tid == 0) {
@@ -787,6 +770,12 @@ constexpr uint32_t kOneWaveMinRows = 20;
 #define R4D_MOEIQR_FORMS(X)                                                                       \
     X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
 
+/* The forms the packed map's grid is built for: the 4-bit, 2^16-state one (Qwen3.8-Flash-Next's
+ * gate_up) and the 3-bit one (Hy4-flash's gate_up, 1536 rows by K 1536 at TP2). */
+constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
+    return L == 16u && (bits == 3u || bits == 4u);
+}
+
 struct Launch {
     const int8_t* x;
     const float* xs;
@@ -843,9 +832,9 @@ int launch_form(const Launch& g, RadStream stream) {
     const bool dot_wide = g.dot_wide && !g.map && g.nkb >= 8u && g.T >= kOneWaveMinRows;
     const bool rtb2 = (g.N % 32u) == 0u;
     if (g.map && g.packed) {
-        /* the packed map's grid, the one form built with it (see moe_iqr_launch) */
+        /* the packed map's grid, the forms built with it (see moe_iqr_launch) */
         rc = R4D_NO(RAD_E_UNSUPPORTED);
-        if constexpr (F::B == 4 && F::L == 16)
+        if constexpr (pack_map_form(F::B, F::L))
             rc = R4D_EMIT(stream, (moe_iqr_kernel<F, 1u, 4u, true, kPackTiles, 1u, R4dUnchained, true>),
                           dim3(g.gx, g.N / 64u), dim3(4u * kWave), 0, g.x, g.xs, g.c[0], g.c[1],
                           g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,
@@ -997,16 +986,16 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         if (!a->scratch || a->scratch_bytes < r4d_moe_blockmap_bytes(cap))
             return R4D_NO(RAD_E_SCRATCH);
         g.map = (uint32_t*)a->scratch;
-        /* The packed map: the one form built with it (the 4-bit, 2^16-state one, Flash-Next's), from
-         * kPackMinRowsPerExpert rows an expert or as pinned, where the rows' 32-bit offsets reach
-         * all of the activation and the scratch holds its entries (an expert at most one per
-         * 128 rows begun and one for its dot remainder, and the tail). */
+        /* The packed map: the forms built with it (the 3-bit and 4-bit 2^16-state ones, see
+         * pack_map_form), from kPackMinRowsPerExpert rows an expert or as pinned, where the rows'
+         * 32-bit offsets reach all of the activation and the scratch holds its entries (an expert
+         * at most one per 128 rows begun and one for its dot remainder, and the tail). */
         const uint32_t pin = map_tiles_pin();
         /* A split takes the packed map whatever the rows: its entries carry their row counts, and
          * its bytes are the run map's. */
         const bool split_on = split && split->data && split->dtype == RAD_I32;
         const long long capp = split_on ? pack_cap_split(T, n_expert) : pack_cap(T, n_expert);
-        g.packed = fm.bits == 4 && fm.L == 16 &&
+        g.packed = pack_map_form(fm.bits, fm.L) &&
                    (split_on || (pin ? pin == kPackTiles : T >= kPackMinRowsPerExpert * n_expert)) &&
                    (unsigned long long)M * (unsigned long long)a_ld + (unsigned long long)K <
                        (1ull << 32) &&
@@ -1016,7 +1005,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
         if (g.packed) {
             cap = capp;
             rc = R4D_EMIT(stream, moe_iqr_packmap_kernel, dim3(1), dim3(256), 0, g.off, g.n_expert,
-                          g.T, kRows * kMapTiles, kRows * kPackTiles, (uint32_t)cap, g.map, g.sorted,
+                          g.T, kRows * kPackTiles, (uint32_t)cap, g.map, g.sorted,
                           split_on ? (const int32_t*)split->data : nullptr, (uint32_t)top_k);
         } else {
             rc = r4d_moe_blockmap_emit(stream, g.off, g.n_expert, g.T, kRows * kMapTiles,

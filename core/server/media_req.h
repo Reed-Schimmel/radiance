@@ -6,6 +6,8 @@
 #include "http.h"
 #include "oai.h"
 
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -31,12 +33,26 @@ inline int opt_media_str(const json& body, const char* k, std::string* out) {
 
 /* A JSON number, or a string holding one (multipart form fields arrive as text). */
 inline bool json_or_str_num(const json& v, double* out) {
-    if (v.is_number()) { *out = v.get<double>(); return true; }
+    if (v.is_number()) { *out = v.get<double>(); return std::isfinite(*out); }
     if (!v.is_string()) return false;
     const std::string& s = v.get_ref<const std::string&>();
     char* e = nullptr;
+    errno = 0;
     *out = std::strtod(s.c_str(), &e);
-    return !s.empty() && e && *e == '\0';
+    return !s.empty() && e && *e == '\0' && errno != ERANGE && std::isfinite(*out);
+}
+
+/* "1344x768" -> (1344, 768); false for anything else. */
+inline bool parse_size(const std::string& s, int64_t* w, int64_t* h) {
+    const size_t x = s.find_first_of("xX");
+    if (x == std::string::npos || x == 0 || x + 1 >= s.size()) return false;
+    char* e = nullptr;
+    errno = 0;
+    *w = std::strtoll(s.c_str(), &e, 10);
+    if (errno == ERANGE || e != s.c_str() + x) return false;
+    errno = 0;
+    *h = std::strtoll(s.c_str() + x + 1, &e, 10);
+    return errno != ERANGE && *e == '\0' && *w > 0 && *h > 0;
 }
 
 /* Bounded JSON parse for a multipart form field holding JSON text. */

@@ -122,6 +122,7 @@ RAD_ADV_FN void adv_rc_push(int32_t open, int32_t close, int32_t known,
 RAD_ADV_FN int32_t adv_cvec_flag(const StepSlot& S, int32_t pos, int32_t st, int32_t body) {
     const int32_t phase = (!S.cvec_known || st == 2 /* Done */) ? 4
                         : (body < S.cvec_think_after ? 2 : 3);
+    if (phase == 4 && S.cvec_skip_answer != 0) return 0;
     const int32_t reset = (pos == S.cvec_prompt_len) ? 0x10 : 0;
     return (1 << 20) | ((S.cvec_slot & 0xFFF) << 8) | reset | (phase & 0xF);
 }
@@ -206,6 +207,7 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                 S.cvec_known       = init.known;
                 S.cvec_rc_st       = init.rc_st;
                 S.cvec_rc_body     = init.rc_body;
+                S.cvec_skip_answer = init.skip_answer;
                 if (init.is_prefill) return;
             }
             if (S.cvec_active) {

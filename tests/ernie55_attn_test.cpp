@@ -345,8 +345,39 @@ TEST(ernie_dsa_declares_caches_split_kva_neox_before_wht_and_chunked_scoring) {
     RadCtx c2;
     c2.b = &b;
     c2.batch = &k2->b;
+    ti.issue(&c2, 768);
+    const size_t base2 = c2.issues.size();
     dsa.step(&c2, &k2->b);
-    CHECK(!c2.step_fail.empty());
+    CHECK(c2.step_fail.empty());
+    CHECK_LINT(b, &c2);
+    check_schemas(b, c2);
+    const auto ops2 = issued_ops(b, c2);
+    int n_score2 = 0, n_select2 = 0, n_fill2 = 0, n_add2 = 0;
+    for (size_t i = base2; i < ops2.size(); ++i) {
+        n_score2 += (ops2[i] == "dsa_token_score");
+        n_select2 += (ops2[i] == "dsa_token_select");
+        n_fill2 += (ops2[i] == "fill");
+        n_add2 += (ops2[i] == "add");
+    }
+    CHECK_EQ(n_score2, 2);
+    CHECK_EQ(n_select2, 2);
+    CHECK_EQ(n_fill2, 1);
+    CHECK_EQ(n_add2, 1);
+
+    /* A sizing declare at a smaller max_tok, given the real one, declares the same graph. */
+    RadBuilder bs;
+    ernie_attn_encs(bs);
+    const Geom gs = attn_geom(2, 0, 256, 131072);
+    TestInput tis = make_in(bs, nm, gs, 4096);
+    ErnieDsa::Wire ws{};
+    ws.in = tis.in;
+    ws.out = decl_b(&bs, "out", RAD_BF16, { gs.max_tok, 4096 });
+    REQUIRE_EQ(ErnieDsa::declare_wire(&bs, nm, gs, &ws, g.max_tok), RAD_OK);
+    ErnieDsa dsas{};
+    ErnieDsa::Caches cs{};
+    REQUIRE_EQ(dsas.declare(&bs, nm, gs, 7, ws, "model.layers.7.self_attn", &cs, false, g.max_tok),
+               RAD_OK);
+    CHECK(op_names(bs) == op_names(b));
 }
 
 RAD_TEST_MAIN()

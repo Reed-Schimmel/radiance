@@ -647,6 +647,209 @@ int ref_end_status(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ stop_status */
+/* A frame's status per lane from a two-way stop head whose stop frame is kept (Ming-3.0-tts): a
+ * lane that stopped at its previous frame ends now (-1), else the frame is made; then the lane
+ * stops here when its head's softmax gives index 1 more than half -- computed in f32 and rounded to
+ * the logits' dtype, as torch's softmax over bf16 logits is -- from frame `min_frame` on, or when
+ * the frame's row is the context's last (`cap`). */
+int ref_stop_status(const RadArgs* a, RadStream) {
+    if (!have(a, 6)) return RAD_E_INVAL;
+    const RadTensor *lg = &a->t[0], *lane = &a->t[1], *fr = &a->t[2], *pos = &a->t[3];
+    const RadTensor *ended = &a->t[4], *st = &a->t[5];
+    const int64_t min_frame = p_int(a, "min_frame", 0), cap = p_int(a, "cap", 0);
+    const int64_t n = numel(lane);
+    if (n <= 0 || numel(lg) < 2 * n || numel(fr) < n || numel(pos) < n) return RAD_E_SHAPE;
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t ln = ldi(lane, i), f = ldi(fr, i);
+        if (ln < 0 || ln >= numel(st) || ln >= numel(ended)) return RAD_E_SHAPE;
+        const int64_t rb = rowoff(lg, i, 2), cs = laststride(lg);
+        const float l0 = ldt(lg, rb), l1 = ldt(lg, rb + cs);
+        const float mx = std::fmax(l0, l1);
+        const float e0 = std::exp(l0 - mx), e1 = std::exp(l1 - mx);
+        const float p1 = round_dt(lg->dtype, e1 / (e0 + e1));
+        const bool was = f > 0 && ldi(ended, ln) != 0;
+        st_int(st->dtype, st->data, offlin(st, ln), was ? -1 : f);
+        const bool stop = (f >= min_frame && p1 > 0.5f) || (cap > 0 && ldi(pos, i) + 1 >= cap);
+        st_int(ended->dtype, ended->data, offlin(ended, ln), stop ? 1 : 0);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ spec_polar */
+/* A spectrum from a head's [log-magnitude | phase] rows (Vocos' ISTFTHead; Ming's AudioVAE):
+ * y f32 [M, 2n] = [re | im], re = mag * rd(cos p), im = mag * rd(sin p), mag = min(exp(m), clip)
+ * in f32, the cosine and sine computed in f32 and rounded to x's dtype (torch's cos of a bf16
+ * tensor), each product one f32 multiply. */
+int ref_spec_polar(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0);
+    const float clip = p_f32(a, "clip", 100.0f);
+    const int64_t M = rows_of(y, 2 * n);
+    if (n <= 0 || M <= 0 || rows_of(x, 2 * n) < M) return RAD_E_SHAPE;
+    const int64_t xs = laststride(x), ys = laststride(y);
+    for (int64_t r = 0; r < M; ++r) {
+        const int64_t xb = rowoff(x, r, 2 * n), yb = rowoff(y, r, 2 * n);
+        for (int64_t k = 0; k < n; ++k) {
+            const float mag = std::fmin(ref_exp(ldt(x, xb + k * xs)), clip);
+            const float p = ldt(x, xb + (n + k) * xs);
+            stt(y, yb + k * ys, mag * round_dt(x->dtype, ref_cos(p)));
+            stt(y, yb + (n + k) * ys, mag * round_dt(x->dtype, ref_sin(p)));
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ irfft */
+/* An inverse real DFT a row, windowed (docs/OPS.md): bins 0 .. n_fft/2 from x's [re | im] (the
+ * imaginary parts of DC and Nyquist ignored), y[m, n] = w[n] (re0 + (-1)^n re_{N/2} + 2 sum over
+ * the bins between of (re_k cos - im_k sin)(2 pi k n / N)) / N, every step in f64 with each
+ * angle's (k n mod N) exact, rounded once to f32. The definition: an f32 FFT answers within its
+ * error, not its bits. */
+int ref_irfft(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *y = &a->t[2];
+    const int64_t N = p_int(a, "n_fft", 0), K = N / 2 + 1;
+    if (N < 2 || (N & 1)) return RAD_E_SHAPE;
+    const int64_t M = rows_of(y, N);
+    if (M <= 0 || rows_of(x, 2 * K) < M || numel(w) < N) return RAD_E_SHAPE;
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
+    std::vector<double> cs((size_t)(2 * N));
+    for (int64_t n = 0; n < N; ++n) {
+        const double t = 6.283185307179586476925 * (double)n / (double)N;
+        cs[(size_t)(2 * n)] = std::cos(t);
+        cs[(size_t)(2 * n + 1)] = std::sin(t);
+    }
+    const int64_t xs = laststride(x), ys = laststride(y);
+    for (int64_t m = 0; m < M; ++m) {
+        std::vector<double> re((size_t)K), im((size_t)K);
+        const int64_t xb = rowoff(x, m, 2 * K), yb = rowoff(y, m, N);
+        for (int64_t k = 0; k < K; ++k) {
+            re[(size_t)k] = ldt(x, xb + k * xs);
+            im[(size_t)k] = (k == 0 || k == N / 2) ? 0.0 : ldt(x, xb + (K + k) * xs);
+        }
+        for (int64_t n = 0; n < N; ++n) {
+            double h = 0.0;
+            for (int64_t k = 1; k < N / 2; ++k) {
+                const int64_t j = (k * n) % N;
+                h += re[(size_t)k] * cs[(size_t)(2 * j)] - im[(size_t)k] * cs[(size_t)(2 * j + 1)];
+            }
+            const double v = re[0] + ((n & 1) ? -re[(size_t)(N / 2)] : re[(size_t)(N / 2)]) + 2.0 * h;
+            stt(y, yb + n * ys, (float)(v * (double)ldt(w, offlin(w, n)) / (double)N));
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ istft_ola */
+/* An inverse STFT's overlap-add and window envelope: frames f32 [R, n_fft] are windowed frames,
+ * row r starting at sample r * hop; output sample s sits at t = lead + s and is the sum over the
+ * rows covering t (0 <= t - r hop < n_fft, r ascending) of frames[r, t - r hop], divided by the
+ * sum over the same rows of w[t - r hop]^2 (f32), or 0 where that is not above 1e-11. "Same"
+ * padding is a lead of (n_fft - hop) / 2; a later chunk's lead counts from its first row. */
+int ref_istft_ola(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *fr = &a->t[0], *w = &a->t[1], *y = &a->t[2];
+    const int64_t nf = p_int(a, "n_fft", 0), hop = p_int(a, "hop", 0), lead = p_int(a, "lead", 0);
+    const int64_t R = rows_of(fr, nf), M = numel(y);
+    if (nf <= 0 || hop <= 0 || hop > nf || lead < 0 || R <= 0 || M <= 0 || numel(w) < nf)
+        return RAD_E_SHAPE;
+    const int64_t fs = laststride(fr);
+    for (int64_t s = 0; s < M; ++s) {
+        const int64_t t = lead + s;
+        const int64_t lo = t < nf ? 0 : (t - nf) / hop + 1, hi = std::min<int64_t>(R - 1, t / hop);
+        float num = 0.0f, env = 0.0f;
+        for (int64_t r = lo; r <= hi; ++r) {
+            const int64_t j = t - r * hop;
+            num += ldt(fr, rowoff(fr, r, nf) + j * fs);
+            const float wv = ldt(w, offlin(w, j));
+            env += wv * wv;
+        }
+        stt(y, offlin(y, s), env > 1e-11f ? num / env : 0.0f);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ kaldi_fbank */
+/* Kaldi-style log-mel filterbank frames (torchaudio.compliance.kaldi.fbank, snip_edges): frame m
+ * is samples [m shift, m shift + frame) of x f32; its spectrum is basis f32 [2 bins, frame] times
+ * the frame (rows [0, bins) the real parts, [bins, 2 bins) the imaginary; whatever is linear in the
+ * frame -- DC removal, pre-emphasis, the window, zero padding, the DFT -- folded in), each sum in
+ * f32 in order; power re^2 + im^2; mel f32 [n_mel, bins] times the power; log(max(e, FLT_EPSILON)).
+ * With `cmn` 1 each column's mean over the M frames (summed in f64) is subtracted in f32. y [M,
+ * n_mel] is rounded once to its dtype. */
+int ref_kaldi_fbank(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *B = &a->t[1], *mel = &a->t[2], *y = &a->t[3];
+    const int64_t fr = p_int(a, "frame", 0), sh = p_int(a, "shift", 0);
+    const int64_t K = p_int(a, "bins", 0), nm = p_int(a, "n_mel", 0);
+    const bool cmn = p_int(a, "cmn", 0) != 0;
+    const int64_t M = rows_of(y, nm);
+    if (fr <= 0 || sh <= 0 || K <= 0 || nm <= 0 || M <= 0 || numel(B) < 2 * K * fr ||
+        numel(mel) < nm * K || numel(x) < (M - 1) * sh + fr)
+        return RAD_E_SHAPE;
+    std::vector<float> l((size_t)(M * nm));
+    REF_PAR_FOR(M * K * fr)
+    for (int64_t m = 0; m < M; ++m) {
+        std::vector<float> p((size_t)K);
+        for (int64_t k = 0; k < K; ++k) {
+            float re = 0.0f, im = 0.0f;
+            for (int64_t j = 0; j < fr; ++j) {
+                const float v = ldt(x, offlin(x, m * sh + j));
+                re += ldt(B, offlin(B, k * fr + j)) * v;
+                im += ldt(B, offlin(B, (K + k) * fr + j)) * v;
+            }
+            p[(size_t)k] = re * re + im * im;
+        }
+        for (int64_t b = 0; b < nm; ++b) {
+            float e = 0.0f;
+            for (int64_t k = 0; k < K; ++k) e += ldt(mel, offlin(mel, b * K + k)) * p[(size_t)k];
+            l[(size_t)(m * nm + b)] = ref_log(std::fmax(e, 1.1920928955078125e-7f));
+        }
+    }
+    for (int64_t b = 0; b < nm; ++b) {
+        float mean = 0.0f;
+        if (cmn) {
+            double sum = 0.0;
+            for (int64_t m = 0; m < M; ++m) sum += l[(size_t)(m * nm + b)];
+            mean = (float)(sum / (double)M);
+        }
+        for (int64_t m = 0; m < M; ++m)
+            stt(y, rowoff(y, m, nm) + b * laststride(y), l[(size_t)(m * nm + b)] - mean);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ gauss_sample */
+/* A diagonal Gaussian's sample (Stable Audio's Oobleck posterior): x [M, 2n] is [mean | scale];
+ * y [M, n] = mean + std z, std = softplus(scale) + min_std, z element m n + c of the normal stream
+ * (seed, `stream`) (abi/rad_philox.h). Every step is rounded to y's dtype, as the reference's
+ * tensors of that dtype hold it: rd(mean + rd(rd(rd(softplus) + min_std) rd(z))). */
+int ref_gauss_sample(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *seed = &a->t[1], *y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0), stream = p_int(a, "stream", 0);
+    const float min_std = p_f32(a, "min_std", 0.0f);
+    const int64_t M = rows_of(y, n);
+    if (n <= 0 || M <= 0 || stream < 0 || rows_of(x, 2 * n) < M || numel(seed) < 2)
+        return RAD_E_SHAPE;
+    const uint64_t sd = (uint64_t)(uint32_t)ld_int(seed->dtype, seed->data, offlin(seed, 0)) |
+                        ((uint64_t)(uint32_t)ld_int(seed->dtype, seed->data, offlin(seed, 1)) << 32);
+    const uint32_t dt = y->dtype;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t xb = rowoff(x, m, 2 * n), yb = rowoff(y, m, n);
+        for (int64_t c = 0; c < n; ++c) {
+            const float mu = ldt(x, xb + c * laststride(x));
+            const float sc = ldt(x, xb + (n + c) * laststride(x));
+            const float sd_ = round_dt(dt, round_dt(dt, act_softplus(sc, 20.0f)) + min_std);
+            const float z = round_dt(dt, rad_philox_normal_s(sd, (uint64_t)stream, (uint64_t)(m * n + c)));
+            stt(y, yb + c * laststride(y), mu + round_dt(dt, sd_ * z));
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ frame_store */
 /* A frame's codes into its lane's history: dst[(lane[i] n_codes + k) stride + frame[i] - skip] =
  * codes[k, rep i] for every k, when frame[i] >= skip and status[lane[i]] >= 0. codes is code-major

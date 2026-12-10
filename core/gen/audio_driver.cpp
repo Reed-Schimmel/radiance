@@ -41,7 +41,8 @@ Sizes sizes_of(const Program& prog, int64_t block_size) {
     z.L  = d.max_lanes;
     z.NB = block_size > 0 ? (AudioDriver::max_seq_rows(d) + block_size - 1) / block_size : 0;
     full_group(prog, &z.NG);
-    z.RS = d.ref_max_samples;
+    /* The clips, and a hop of zeros after them (RadAudioGenBatch::ref_audio). */
+    z.RS = d.ref_max_samples > 0 ? d.ref_max_samples + d.ref_hop : 0;
     z.RN = d.ref_max;
     return z;
 }
@@ -142,6 +143,7 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
     nb_ = decl_.branches == 1 ? 1 : 2;
     const Sizes z = sizes_of(prog, block_size_);
     max_tok_    = z.T;
+    max_ctx_    = prog.ctx.max_ctx;
     max_seqs_   = z.S;
     max_blocks_ = z.NB;
     neg_own_ = !prog.agen_str.neg_tmpl.empty();
@@ -153,7 +155,7 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
     }
     /* A FRAME pass carries both branches of every lane; a window's step at least one window, a
      * chunk's vocode its frames and their context, and a whole prompt both its branches. */
-    const int64_t step_rows = chunked() ? decl_.voc_context + decl_.voc_chunk
+    const int64_t step_rows = chunked() ? decl_.voc_context + decl_.voc_chunk + decl_.voc_lookahead
                                         : 2 * (decl_.win_lead + win_latents(decl_.win_frames));
     const int64_t prompt_rows = decl_.prompt_whole ? nb_ * decl_.max_prompt : nb_;
     if (max_seqs_ < nb_ * decl_.max_lanes || max_tok_ < nb_ * decl_.max_lanes ||
@@ -192,6 +194,14 @@ void AudioDriver::fini_extra() {
 }
 
 /* ================================================================== requests */
+/* A branch's rows for the whole piece: its prompt and every frame, but never past the context the
+ * cache is sized for (RadArchProbe::gen_ctx), which a model whose prompt and frames share one cap
+ * (Ming-3.0-tts) ends the piece at. */
+int64_t AudioDriver::seq_rows(int64_t prompt, int64_t frames) const {
+    const int64_t rows = prompt + frames + std::max<int64_t>(decl_.first_frame, 0) + 1;
+    return max_ctx_ > 0 ? std::min(rows, max_ctx_) : rows;
+}
+
 int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
     if (!r || !r->ticket) return RAD_E_INVAL;
     const RadAudioGenDecl& d = decl_;
@@ -200,7 +210,7 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
         return RAD_E_INVAL;
     };
     const int64_t T = (int64_t)r->tokens.size(), Tn = (int64_t)r->neg_tokens.size();
-    if (nb_ == 1 && r->cfg != 0.0f && r->cfg != 1.0f)
+    if (nb_ == 1 && d.default_cfg == 1.0 && r->cfg != 0.0f && r->cfg != 1.0f)
         return no("this model runs without guidance; guidance_scale must be 1");
     if (nb_ == 2 && !neg_own_ && T <= d.neg_keep_head + d.neg_keep_tail)
         return no("the prompt is " + std::to_string(T) + " tokens, too short to hold its own "
@@ -228,6 +238,14 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
                   (int64_t)r->ref_frame.size() == T;
         for (int64_t i = 0; ok && i < n_ref; ++i)
             ok = r->ref_cu[(size_t)i + 1] > r->ref_cu[(size_t)i] && r->ref_cu[(size_t)i + 1] % hop == 0;
+        /* Each clip's own length: all of it when the caller gives none. */
+        if (ok && r->ref_len.empty())
+            for (int64_t i = 0; i < n_ref; ++i)
+                r->ref_len.push_back(r->ref_cu[(size_t)i + 1] - r->ref_cu[(size_t)i]);
+        ok = ok && (int64_t)r->ref_len.size() == n_ref;
+        for (int64_t i = 0; ok && i < n_ref; ++i)
+            ok = r->ref_len[(size_t)i] > 0 &&
+                 r->ref_len[(size_t)i] <= r->ref_cu[(size_t)i + 1] - r->ref_cu[(size_t)i];
         const int64_t frames = ok ? r->ref_cu.back() / hop : 0;
         for (int64_t t = 0; ok && t < T; ++t)
             ok = r->ref_frame[(size_t)t] >= -1 && r->ref_frame[(size_t)t] < frames;
@@ -241,8 +259,7 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
                                           std::to_string(d.ref_max_samples) + " samples together"
                                     : std::string("this model takes no reference audio"));
     }
-    const int64_t lead_frames = std::max<int64_t>(d.first_frame, 0);
-    if (!kv_->can_ever_fit(std::max(T, Tn) + r->max_frames + lead_frames + 1))
+    if (!kv_->can_ever_fit(seq_rows(std::max(T, Tn), r->max_frames)))
         return no("a piece of " + std::to_string(r->max_frames) + " frames after a " +
                   std::to_string(T) + "-token prompt does not fit the KV cache even when it is "
                   "empty; ask for a shorter piece");
@@ -285,9 +302,8 @@ int AudioDriver::admit_locked() {
         /* Every branch for the whole piece, so nothing in flight ever waits for KV. */
         bool ok = true;
         bool waiting_for_fleet = false;
-        const int64_t lead_frames = std::max<int64_t>(decl_.first_frame, 0);
         for (int b = 0; b < nb_ && ok; ++b) {
-            const int64_t rows = (b ? (int64_t)neg.size() : j.T) + r.max_frames + lead_frames + 1;
+            const int64_t rows = seq_rows(b ? (int64_t)neg.size() : j.T, r.max_frames);
             j.seq[b] = ((uint64_t)1 << 61) | next_seq_++;
             if (kv_->add_sequence(j.seq[b]) < 0) {
                 ok = false;
@@ -347,7 +363,8 @@ bool AudioDriver::window_ready(const Job& j) const {
 
 bool AudioDriver::chunk_due(const Job& j) const {
     const int64_t ready = j.kept - j.played;
-    return !j.finished && (ready >= decl_.voc_chunk || (j.ar_done && ready > 0));
+    return !j.finished &&
+           (ready >= decl_.voc_chunk + decl_.voc_lookahead || (j.ar_done && ready > 0));
 }
 
 int AudioDriver::window_last(const Job& j, int32_t k) const {
@@ -573,12 +590,15 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
     const int64_t n_ref = q.ref_cu.empty() ? 0 : (int64_t)q.ref_cu.size() - 1;
     h_rcu_.clear();
     h_rfrm_.clear();
+    h_rlen_.clear();
     if (n_ref > 0) {
         std::memcpy(hptr<float>(R_RAUD), q.ref_audio.data(), q.ref_audio.size() * 4);
+        std::memset(hptr<float>(R_RAUD) + q.ref_audio.size(), 0, (size_t)decl_.ref_hop * 4);
         std::memcpy(hptr<int32_t>(R_RCU), q.ref_cu.data(), q.ref_cu.size() * 4);
-        reg_[R_RAUD].used = (int64_t)q.ref_audio.size() * 4;
+        reg_[R_RAUD].used = ((int64_t)q.ref_audio.size() + decl_.ref_hop) * 4;
         reg_[R_RCU].used = (int64_t)q.ref_cu.size() * 4;
         h_rcu_ = q.ref_cu;
+        h_rlen_ = q.ref_len;
         h_rfrm_.assign(q.ref_frame.begin() + p0, q.ref_frame.begin() + p0 + cb[0]);
         /* At guidance 1 the driver runs the conditional prompt in both branches. Its audio
          * rows must be duplicated too, not silently turned into text in the second branch. */
@@ -615,6 +635,7 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
             A.ref_cu_h = h_rcu_.data();
             A.ref_frame = dptr<int32_t>(ri, R_RFRM);
             A.ref_frame_h = h_rfrm_.data();
+            A.ref_len_h = h_rlen_.data();
         }
     }
     pass_.kind = RAD_GEN_PASS_PROMPT;
@@ -833,13 +854,14 @@ const RadBatch* AudioDriver::build_vocode(Job& j, int step) {
     return &out_[0];
 }
 
-/* A chunk of a lane's kept frames, after the frames it reads again for context. Its rows are
- * the frames, at their positions in the piece. */
+/* A chunk of a lane's kept frames, after the frames it reads again for context and before the
+ * ones it looks ahead to. Its rows are the frames, at their positions in the piece. */
 const RadBatch* AudioDriver::build_chunk(Job& j, int step) {
     for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
     const int64_t n = std::min<int64_t>(decl_.voc_chunk, j.kept - j.played);
     const int64_t ctx = std::min<int64_t>(decl_.voc_context, j.played);
-    const int64_t f0 = j.played - ctx, nl = ctx + n;
+    const int64_t right = std::min<int64_t>(decl_.voc_lookahead, j.kept - j.played - n);
+    const int64_t f0 = j.played - ctx, nl = ctx + n + right;
     int32_t* cu = hptr<int32_t>(R_CU);
     int32_t* pos = hptr<int32_t>(R_POS);
     cu[0] = 0;
@@ -856,7 +878,7 @@ const RadBatch* AudioDriver::build_chunk(Job& j, int step) {
         A.voc_window = j.windows_played;
         A.voc_latents = (int32_t)nl;
         A.voc_left = (int32_t)ctx;
-        A.voc_right = 0;
+        A.voc_right = (int32_t)right;
         A.voc_frame0 = f0;
     }
     const int64_t samples = n * decl_.samples_per_latent;

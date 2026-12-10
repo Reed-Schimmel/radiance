@@ -117,11 +117,22 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
         return frc;
     }
 
+    const std::string path_key = ckpt_path_key(path);
+    {
+        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+        g_open_ckpt_paths.insert(path_key);
+    }
+    auto release_open_path = [&]() {
+        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
+        g_open_ckpt_paths.erase(path_key);
+    };
+
     const int64_t stage_total = stride * (int64_t)staging_slots;
     staging_base_ = rad_dev_alloc(stage_total, RAD_MEM_HOST_PINNED);
     if (!staging_base_) {
         file_.close();
         ::unlink(path.c_str());
+        release_open_path();
         return RAD_E_NOMEM;
     }
     if (((uintptr_t)staging_base_ % (uintptr_t)DirectFile::alignment()) != 0) {
@@ -131,16 +142,13 @@ int CheckpointStore::open_disk(const char* dir, int64_t slot_bytes, int64_t n_sl
         staging_base_ = nullptr;
         file_.close();
         ::unlink(path.c_str());
+        release_open_path();
         return RAD_E_INVAL;
     }
     std::memset(staging_base_, 0, (size_t)stage_total);
 
     disk_path_     = std::move(path);
-    open_path_key_ = ckpt_path_key(disk_path_);
-    {
-        std::lock_guard<std::mutex> lk(g_open_ckpt_mu);
-        g_open_ckpt_paths.insert(open_path_key_);
-    }
+    open_path_key_ = path_key;
     disk_mode_    = true;
     slot_bytes_   = slot_bytes;
     stride_bytes_ = stride;

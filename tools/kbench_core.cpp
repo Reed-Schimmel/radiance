@@ -990,7 +990,7 @@ bool RefCache::get(uint64_t key, std::vector<Digest>* outs) const {
     size_t o = 0;
     auto take = [&](void* dst, size_t n) {
         if (o + n > body) return false;
-        std::memcpy(dst, b.data() + o, n);
+        if (n > 0) std::memcpy(dst, b.data() + o, n);
         o += n;
         return true;
     };

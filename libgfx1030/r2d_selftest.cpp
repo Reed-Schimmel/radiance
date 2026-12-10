@@ -4266,7 +4266,9 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
 
     /* The two ratios the fused rows exist at: gqa 12 over 4-token pages, and gqa 6 (the TP4 leg's
      * ratio) over the same pages. */
-    const int64_t nq = !std::strcmp(geom, "gqa12") ? 12 : !std::strcmp(geom, "gqa8") ? 8 : 6;
+    const int64_t nq = !std::strcmp(geom, "gqa12") ? 12
+                     : !std::strcmp(geom, "gqa8") ? 8
+                     : !std::strcmp(geom, "gqa2_bs4") ? 2 : 6;
     /* gqa 8 is the int8 cache's 16-token-page geometry (Qwen3.6-35B-A3B). */
     const int64_t nkv = 1, hd = 256, bs = !std::strcmp(geom, "gqa8") ? 16 : 4, nb = 96, maxb = 40;
     uint32_t st = 0x2545f491u ^ (uint32_t)S;
@@ -36070,6 +36072,12 @@ static void device_phase(const Plugin& pl) {
     attn_numeric_case(pl, "attn_prefill_h256_gqa6_bs4_i8", 256, 6, 100, "i8", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i8", 256, 6, 1, "i8", 0, 1024, 4);
     attn_numeric_case(pl, "attn_decode_h256_gqa6_bs4_i8", 256, 6, 10, "i8", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa2_bs4_i8", 256, 2, 100, "i8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa2_bs4_i8", 256, 2, 1, "i8", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa2_bs4_i8", 256, 2, 16, "i8", 0, 2048, 4);
+    attn_numeric_case(pl, "attn_prefill_h256_gqa2_bs4_bf16kv", 256, 2, 100, "bf16", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa2_bs4_bf16kv", 256, 2, 1, "bf16", 0, 1024, 4);
+    attn_numeric_case(pl, "attn_decode_h256_gqa2_bs4_bf16kv", 256, 2, 16, "bf16", 0, 2048, 4);
     attn_numeric_case(pl, "attn_prefill_h256_gqa8_i8", 256, 8, 100, "i8", 0, 1024);
     attn_numeric_case(pl, "attn_decode_h256_gqa8_i8", 256, 8, 1, "i8", 0, 1024);
     attn_numeric_case(pl, "attn_decode_h256_gqa8_i8", 256, 8, 8, "i8", 0, 2048);
@@ -36375,7 +36383,7 @@ static void device_phase(const Plugin& pl) {
     /* The int8 cache at the three ratios its gated rows exist at, E4M3 and int8 codes, and the
      * rotated quantiser (attn_paged_gate_had_quant) at the int8 cache and, at the QSA ratios, the
      * bf16 one: 3 rows the LDS merge, 24 the vectorised one. */
-    for (const char* geom : { "gqa12", "gqa6_bs4", "gqa8" }) {
+    for (const char* geom : { "gqa12", "gqa6_bs4", "gqa8", "gqa2_bs4" }) {
         for (const bool i8c : { false, true }) {
             attn_gq_fold_case(pl, 3, false, i8c, 3, geom);
             attn_gq_fold_case(pl, 24, false, i8c, 3, geom);
@@ -36387,6 +36395,12 @@ static void device_phase(const Plugin& pl) {
             attn_gq_fold_case(pl, 3, true, true, 0, geom, true);
             attn_gq_fold_case(pl, 24, true, true, 0, geom, true);
             attn_gq_fold_case(pl, 300, true, true, 0, geom, true);
+            if (!std::strcmp(geom, "gqa2_bs4")) {
+                attn_gq_fold_case(pl, 3, true, false, 0, geom);
+                attn_gq_fold_case(pl, 24, true, false, 0, geom);
+                attn_gq_fold_case(pl, 3, true, true, 0, geom);
+                attn_gq_fold_case(pl, 24, true, true, 0, geom);
+            }
         }
     }
     attn_gq_refuse_case(pl);
@@ -38429,6 +38443,9 @@ static void device_phase(const Plugin& pl) {
             { "decode gate/up", 6, 16, 128, 32, 4, 2, 256, 256, 1280, 1280, 2, false, 0 },
             { "prefill down", 6, 16, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
             { "prefill down", 2, 15, 256, 8, 2, 96, 512, 512, 256, 256, 1, true, 0 },
+            /* odd n_expert (EP8 with 1 protected BF16 expert on a 32-expert shard) */
+            { "decode gate/up, odd n_expert", 4, 16, 128, 31, 8, 3, 1024, 1024, 2048, 2048, 2, false, 0 },
+            { "prefill down, odd n_expert", 4, 16, 256, 31, 8, 32, 2048, 2048, 512, 512, 1, true, 0 },
         };
         for (const MoeIqrShape& sh : kIqr) moe_iqr_case(pl, sh);
     }

@@ -1593,4 +1593,45 @@ TEST(rad_map_pad_writes_zero_padded_weights_to_radfile) {
     }
 }
 
+/* decision.type=hsdecide reads the release's decision.json beside the checkpoint: the one input
+ * format hs-decide-1-flash was trained on, refused when it is not that, and its request limit
+ * carried into the header for the engine (server/hsdecide.h). */
+TEST(decision_type_hsdecide_carries_the_releases_decision_json_into_the_header) {
+    tiny::TempDir d("convert_hsd");
+    const std::string ck = d / "qwen35";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(tiny::write_qwen35(ck, tiny::Qwen35{}));
+    REQUIRE(tiny::write_text(
+        ck + "/decision.json",
+        R"({"prompt_version": 2, "typed": {"codes": "pairs", "question_labels": "positions",)"
+        R"( "truncate": false, "plain_text": true, "max_request_tokens": 131072}})"));
+    std::string log;
+    const int st = convert(ck, { "-o", d / "hsd.rad", "--set", "decision.type=hsdecide" }, &log);
+    if (st != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, log.c_str());
+    REQUIRE_EQ(st, 0);
+    RadFile f;
+    REQUIRE_EQ(f.open((d / "hsd.rad").c_str()), RAD_OK);
+    const char* v = f.get_s("decision.hsdecide.max_request_tokens");
+    int64_t i = -1;
+    CHECK((v && std::string(v) == "131072") || (f.get_i("decision.hsdecide.max_request_tokens", &i) && i == 131072));
+}
+
+/* A decision.json of another format is refused at convert, naming the file, not answered wrongly
+ * later: the model would read a prompt it was never trained on. */
+TEST(decision_type_hsdecide_refuses_a_decision_json_of_another_format) {
+    tiny::TempDir d("convert_hsdr");
+    const std::string ck = d / "qwen35";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(tiny::write_qwen35(ck, tiny::Qwen35{}));
+    REQUIRE(tiny::write_text(
+        ck + "/decision.json",
+        R"({"prompt_version": 2, "typed": {"codes": "letters", "question_labels": "positions",)"
+        R"( "truncate": false, "plain_text": true, "max_request_tokens": 131072}})"));
+    std::string log;
+    const int st = convert(ck, { "-o", d / "bad.rad", "--set", "decision.type=hsdecide" }, &log);
+    CHECK(st != 0);
+    CHECK(log.find("decision.json") != std::string::npos);
+    CHECK(!exists(d / "bad.rad"));
+}
+
 RAD_TEST_MAIN()

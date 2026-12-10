@@ -6,6 +6,9 @@
 #include "plugin_loader.h"
 
 #include <hip/hip_runtime.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
 
 #include <cstdint>
 #include <cstdio>

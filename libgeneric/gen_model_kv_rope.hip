@@ -4,6 +4,7 @@
 #include "gen_common.h"
 #include <hip/hip_fp16.h>
 #include "gen_chain.h"
+#include "gen_fwht.h"
 #include "rad_yarn.h"
 #include <algorithm>
 #include <cmath>
@@ -354,6 +355,83 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     if (sl >= 0 && (uint32_t)sl < slots) kv_i8_put(kv + (size_t)sl * brow + o, head_dim, q);
 }
 
+// ---- Rotated int8 latent row (X-07): [L int8 codes][L/128 f32 scales][R bf16 rope].
+struct KvRowI8 {
+    uint32_t L, R;
+    uint32_t half;
+    uint32_t row_bytes;
+    uint32_t k_ld, v_ld;
+};
+constexpr uint32_t kv_row_i8_threads() { return 128u; }
+constexpr uint32_t kKvRowI8Block = 128u;
+constexpr float    kKvRowI8RotScale = 0.08838834764831844f; /* 1 / sqrt(128) */
+
+__device__ __forceinline__ uint16_t kv_row_i8_col(const uint16_t* __restrict__ k,
+                                                  const uint16_t* __restrict__ v, size_t t,
+                                                  const KvRowI8& g, uint32_t c) {
+    return c < g.half ? k[t * g.k_ld + c] : v[t * g.v_ld + c - g.half];
+}
+
+__device__ __forceinline__ void kv_row_i8_store(const uint16_t* __restrict__ k,
+                                                const uint16_t* __restrict__ v, size_t t,
+                                                const KvRowI8& g, uint8_t* __restrict__ d) {
+    constexpr uint32_t THR = kv_row_i8_threads();
+    const uint32_t lane = threadIdx.x & 31u;
+    uint8_t* __restrict__ codes = d;
+    float* __restrict__ scales  = (float*)(d + g.L);
+    uint8_t* __restrict__ rope  = d + g.L + 4u * (g.L / kKvRowI8Block);
+    for (uint32_t b = threadIdx.x >> 5; b < g.L / kKvRowI8Block; b += THR / 32u) {
+        const uint32_t c0 = b * kKvRowI8Block + lane * 4u;
+        float x[4] = { bf16_to_f32(kv_row_i8_col(k, v, t, g, c0)),
+                       bf16_to_f32(kv_row_i8_col(k, v, t, g, c0 + 1u)),
+                       bf16_to_f32(kv_row_i8_col(k, v, t, g, c0 + 2u)),
+                       bf16_to_f32(kv_row_i8_col(k, v, t, g, c0 + 3u)) };
+        gen_fwht_wave<128>(x, (int)lane);
+        float m = fabsf(x[0]);
+        m = fmaxf(m, fabsf(x[1]));
+        m = fmaxf(m, fabsf(x[2]));
+        m = fmaxf(m, fabsf(x[3]));
+        m = gen_wave_max32(m);
+        const bool live = m > 0.0f && m < 3.402823466e38f;
+        const float qsc = m * (1.0f / 127.0f);
+        if (lane == 0) scales[b] = live ? qsc * kKvRowI8RotScale : 1.0f;
+        *(uint32_t*)(codes + b * kKvRowI8Block + lane * 4u) =
+            live ? gen_q8_pack4_i8(x[0], x[1], x[2], x[3], 1.0f / qsc) : 0u;
+    }
+    for (uint32_t i = threadIdx.x; i < g.R; i += THR)
+        *(uint16_t*)(rope + 2u * i) = kv_row_i8_col(k, v, t, g, g.L + i);
+}
+
+__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
+    uint32_t n_blocks, KvRowI8 g) {
+    const uint32_t t = blockIdx.x;
+    const int32_t s = slot[t];
+    if (s < 0 || (uint32_t)s / block_size >= n_blocks) return;
+    const size_t row = ((size_t)((uint32_t)s / block_size) * block_size +
+                        (uint32_t)s % block_size) * g.row_bytes;
+    kv_row_i8_store(k, v, t, g, kv + row);
+}
+
+__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
+    uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    const uint32_t t = blockIdx.x;
+    const int32_t s = slot[t];
+    if (s < 0) return;
+    const uint32_t blk = (uint32_t)s / block_size, off = (uint32_t)s % block_size;
+    if (blk >= blocks) return;
+    const size_t brow = (size_t)block_size * g.row_bytes;
+    const size_t o = (size_t)off * g.row_bytes;
+    kv_row_i8_store(k, v, t, g, host + (size_t)blk * brow + o);
+    const int32_t sl = res[blk];
+    if (sl >= 0 && (uint32_t)sl < slots)
+        kv_row_i8_store(k, v, t, g, kv + (size_t)sl * brow + o);
+}
+
 }  // namespace
 
 static int rope_launch(long qkv, long pos, int M, int head_dim, int n_rope_heads, int rot, int den,
@@ -494,6 +572,7 @@ static int rope_emit(const RadArgs* a, RadStream s, bool rows_form) {
         if (!std::strcmp(mode, "gptj")) gptj = 1;
         else if (!std::strcmp(mode, "mrope")) mc = 2;
         else if (!std::strcmp(mode, "imrope")) mc = 3;
+        else if (!std::strcmp(mode, "imrope_gptj")) { mc = 3; gptj = 1; }
         else if (!std::strcmp(mode, "axial")) mc = 4;
         else if (std::strcmp(mode, "neox")) return GEN_NO(RAD_E_SCHEMA);
     }
@@ -596,7 +675,8 @@ static int kv_store_geom(const RadArgs* a, KvStoreGeom* g, long long row_per_hd1
      * disagrees. */
     if (g->kv->rank != 4) return GEN_NO(RAD_E_SHAPE);
     if (g->kv->shape[1] != g->kv_heads || g->kv->shape[2] != g->block_size ||
-        g->kv->shape[3] != g->head_dim * row_per_hd16 / 16 + row_extra) return GEN_NO(RAD_E_SHAPE);
+        (row_per_hd16 >= 0 && g->kv->shape[3] != g->head_dim * row_per_hd16 / 16 + row_extra))
+        return GEN_NO(RAD_E_SHAPE);
     g->n_blocks = g->kv->shape[0];
 
     const long long lane = g->kv_heads * g->head_dim;
@@ -701,9 +781,41 @@ extern "C" int gen_rad_kv_store(const RadArgs* a, RadStream s) {
 }
 
 
-/* The int8 store: the cache's last extent is a token's row, 2 * head_dim + 4 bytes. A workgroup is
- * a head's dims rounded up to whole waves. */
+static int kv_row_i8_geom(const RadArgs* a, const KvStoreGeom& g, KvRowI8* o) {
+    const long long R = gen_geti_or(a, "rope_dim", 0), L = 2 * g.head_dim - R;
+    if (R <= 0 || (R & 1) || L <= 0 || L % (long long)kKvRowI8Block)
+        return GEN_NO(RAD_E_SHAPE);
+    if (g.kv_heads != 1) return GEN_NO(RAD_E_UNSUPPORTED);
+    o->L = (uint32_t)L; o->R = (uint32_t)R; o->half = (uint32_t)g.head_dim;
+    o->row_bytes = (uint32_t)(L + 4 * (L / kKvRowI8Block) + 2 * R);
+    if (g.kv->shape[3] != o->row_bytes) return GEN_NO(RAD_E_SHAPE);
+    if (!gen_aligned(g.kv->data, 16)) return GEN_NO(RAD_E_ALIGN);
+    o->k_ld = (uint32_t)(g.k_ld ? g.k_ld : g.head_dim);
+    o->v_ld = (uint32_t)(g.v_ld ? g.v_ld : g.head_dim);
+    return RAD_OK;
+}
+
+static int kv_store_i8_row_emit(const RadArgs* a, RadStream stream) {
+    KvStoreGeom g{};
+    const int rc = kv_store_geom(a, &g, -1);
+    if (rc != RAD_OK) return rc;
+    if (g.kv->dtype != RAD_I8) return GEN_NO(RAD_E_DTYPE);
+    KvRowI8 o{};
+    const int grc = kv_row_i8_geom(a, g, &o);
+    if (grc != RAD_OK) return grc;
+    return GEN_EMIT(stream, kv_store_i8_row_kernel, dim3((uint32_t)g.T),
+                    dim3(kv_row_i8_threads()), 0, (const uint16_t*)gen_addr(g.k),
+                    (const uint16_t*)gen_addr(g.v), (const int32_t*)gen_addr(g.sm),
+                    (uint8_t*)gen_addr(g.kv), (uint32_t)g.block_size, (uint32_t)g.n_blocks,
+                    o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* The int8 store: the cache's last extent is a token's row, 2 * head_dim + 4 bytes, or -- X-07 --
+ * the rotated int8 latent row when `rope_dim` is given. */
 extern "C" int gen_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
+    const long long rope_dim = gen_geti_or(a, "rope_dim", 0);
+    if (rope_dim < 0) return GEN_NO(RAD_E_SHAPE);
+    if (rope_dim > 0) return kv_store_i8_row_emit(a, stream);
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g, 32, 4);
     if (rc != RAD_OK) return rc;
@@ -759,6 +871,34 @@ extern "C" int gen_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
 /* The same into the int8 cache: kv_store_i8's workgroup, a head's dims one a lane, and a row of
  * 2 * head_dim + 4 bytes in both planes. */
 static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
+    const long long rope_dim = gen_geti_or(a, "rope_dim", 0);
+    if (rope_dim < 0) return GEN_NO(RAD_E_SHAPE);
+    if (rope_dim > 0) {
+        KvStoreGeom g{};
+        const int rc = kv_store_geom(a, &g, -1);
+        if (rc != RAD_OK) return rc;
+        KvRowI8 o{};
+        const int grc = kv_row_i8_geom(a, g, &o);
+        if (grc != RAD_OK) return grc;
+        const RadTensor* res  = gen_opt(a, 4);
+        const RadTensor* host = gen_opt(a, 5);
+        if (!res || !host) return GEN_NO(RAD_E_INVAL);
+        if (res->dtype != RAD_I32 || !gen_contig(res)) return GEN_NO(RAD_E_STRIDE);
+        if (host->dtype != RAD_U8 || !gen_contig(host) || host->rank != 2)
+            return GEN_NO(RAD_E_STRIDE);
+        if (!gen_aligned(host->data, 16)) return GEN_NO(RAD_E_ALIGN);
+        const long long row    = g.block_size * o.row_bytes;
+        const long long blocks = host->shape[0], slots = g.kv->shape[0];
+        if (blocks <= 0 || slots <= 0 || row <= 0) return GEN_NO(RAD_E_SHAPE);
+        if (host->shape[1] != row || host->stride[0] != row) return GEN_NO(RAD_E_STRIDE);
+        if (gen_numel(res) < blocks) return GEN_NO(RAD_E_SHAPE);
+        return GEN_EMIT(stream, kv_store_streamed_i8_row_kernel, dim3((uint32_t)g.T),
+                        dim3(kv_row_i8_threads()), 0, (const uint16_t*)gen_addr(g.k),
+                        (const uint16_t*)gen_addr(g.v), (const int32_t*)gen_addr(g.sm),
+                        (uint8_t*)gen_addr(g.kv), (const int32_t*)gen_addr(res),
+                        (uint8_t*)gen_addr(host), (uint32_t)g.block_size, (uint32_t)blocks,
+                        (uint32_t)slots, o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+    }
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g, 32, 4);
     if (rc != RAD_OK) return rc;

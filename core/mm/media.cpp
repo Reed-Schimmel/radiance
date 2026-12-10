@@ -7,14 +7,18 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 
 #ifdef RAD_HAVE_FFMPEG
+#include "mm/aac_track.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
@@ -49,6 +53,8 @@ int decode_video(const uint8_t*, size_t, SampleFn, const void*, int64_t, Video*,
                  std::string* why) {
     return no_decoder(why);
 }
+int decode_restoration_clip(const uint8_t*, size_t, int, int, int64_t, std::vector<Frame>*,
+                            int*, int*, std::string* why, std::shared_ptr<AacTrack>*) { return no_decoder(why); }
 int h264_roundtrip(const Frame&, int32_t, Frame*, std::string* why) { return no_decoder(why); }
 bool h264_roundtrip_available() { return false; }
 int decode_audio(const uint8_t*, size_t, int32_t, int64_t, std::vector<float>*,
@@ -316,6 +322,41 @@ int to_rgba(const AVFrame* f, SwsContext** sws, FrameRGBA* out, std::string* why
     return to_packed(f, sws, AV_PIX_FMT_RGBA, 4, &out->rgba, why);
 }
 
+constexpr int kMaxAacPackets = 4096;
+
+int keep_aac_packet(AacTrack& track, AVPacket* pkt, std::string* why) {
+    constexpr size_t max_bytes = 8 * 1024 * 1024;
+    if (pkt->size <= 0 || size_t(pkt->size) > max_bytes - track.bytes ||
+        track.packets.size() >= kMaxAacPackets) {
+        *why = "AAC packet count or payload exceeds the clip limit";
+        return RAD_E_SHAPE;
+    }
+    const bool first = track.packets.empty();
+    const auto expected = first ? pkt->pts : track.packets.back()->pts + track.packets.back()->duration;
+    if ((first && expected != 0 && expected != -1024) || pkt->pts != expected || pkt->dts != expected ||
+        pkt->duration < 1 || pkt->duration > 1024 || expected > track.samples - pkt->duration ||
+        (pkt->duration != 1024 && expected + pkt->duration != track.samples) ||
+        (pkt->flags & AV_PKT_FLAG_CORRUPT) || ((pkt->flags & AV_PKT_FLAG_DISCARD) && expected >= 0)) {
+        *why = "AAC requires contiguous sample timestamps with standard priming and end trim";
+        return RAD_E_INVAL;
+    }
+    for (int i = 0; i < pkt->side_data_elems; ++i) {
+        const auto& sd = pkt->side_data[i];
+        if (sd.type != AV_PKT_DATA_SKIP_SAMPLES || sd.size != 10 ||
+            AV_RL32(sd.data) != uint32_t(expected < 0 ? -expected : 0) ||
+            AV_RL32(sd.data + 4) != uint32_t(1024 - pkt->duration)) {
+            *why = "unsupported AAC packet side data or edit";
+            return RAD_E_INVAL;
+        }
+    }
+    auto* saved = av_packet_alloc();
+    if (!saved) return RAD_E_NOMEM;
+    track.bytes += pkt->size;
+    av_packet_move_ref(saved, pkt);
+    track.packets.push_back(saved);
+    return RAD_OK;
+}
+
 /* The decode loop for images and video: every frame in presentation order goes to
  * `keep(i, frame)`, which returns < 0 to fail, > 0 to stop and 0 to continue.
  *
@@ -323,7 +364,7 @@ int to_rgba(const AVFrame* f, SwsContext** sws, FrameRGBA* out, std::string* why
  * The decoder would read it as end of stream, so it is passed to `keep` as another copy of the
  * last frame instead, keeping indices and length consistent with the stated frame count. */
 template <class Keep>
-int decode_frames(Input& in, Keep&& keep, std::string* why) {
+int decode_frames(Input& in, Keep&& keep, std::string* why, AacTrack* audio = nullptr) {
     AVPacket* pkt = av_packet_alloc();
     AVFrame*  frm = av_frame_alloc();
     AVFrame*  last = av_frame_alloc();
@@ -357,7 +398,11 @@ int decode_frames(Input& in, Keep&& keep, std::string* why) {
                 st = RAD_E_INVAL;
                 break;
             } else {
-                if (!pending_pkt && pkt->stream_index != in.stream) { av_packet_unref(pkt); continue; }
+                if (!pending_pkt && pkt->stream_index != in.stream) {
+                    if (audio) st = keep_aac_packet(*audio, pkt, why);
+                    av_packet_unref(pkt);
+                    continue;
+                }
                 if (!pending_pkt && pkt->size == 0) {
                     av_packet_unref(pkt);
                     if (!last->buf[0]) continue;
@@ -680,6 +725,127 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
         out->frames[k] = out->frames[(size_t)last_kept];
         total_rgb_bytes += tail_fbytes;
     }
+    return RAD_OK;
+}
+
+int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int max_side,
+                            int64_t decoder_pixel_limit, std::vector<Frame>* frames,
+                            int* fps_num, int* fps_den, std::string* why, std::shared_ptr<AacTrack>* audio) {
+    Input in;
+    RAD_TRY(in.open(data, n, true, why, decoder_pixel_limit));
+    std::shared_ptr<AacTrack> track;
+    if (in.fmt->nb_streams > 1) {
+        if (!audio || in.fmt->nb_streams != 2) {
+            *why = "clip requires one video track and at most one AAC audio track";
+            return RAD_E_INVAL;
+        }
+        const auto* stream = in.fmt->streams[1 - in.stream];
+        const auto* cp = stream->codecpar;
+#ifdef AV_PROFILE_AAC_LOW
+        constexpr int lc = AV_PROFILE_AAC_LOW;
+#else
+        constexpr int lc = FF_PROFILE_AAC_LOW;
+#endif
+        if (cp->codec_type != AVMEDIA_TYPE_AUDIO || cp->codec_id != AV_CODEC_ID_AAC || cp->profile != lc ||
+            cp->codec_tag != MKTAG('m', 'p', '4', 'a') || cp->extradata_size < 2 || cp->extradata_size > 64 ||
+            (cp->extradata[0] >> 3) != 2 || (cp->extradata[1] & 4) || (cp->sample_rate != 48000 && cp->sample_rate != 44100) ||
+            (cp->ch_layout.nb_channels != 1 && cp->ch_layout.nb_channels != 2) ||
+            av_cmp_q(stream->time_base, {1, cp->sample_rate}) || stream->start_time != 0 ||
+            stream->duration <= 0 || stream->nb_frames < 1 || stream->nb_frames > kMaxAacPackets) {
+            *why = "audio requires a bounded zero-based mono or stereo AAC-LC track at 44.1 or 48 kHz";
+            return RAD_E_INVAL;
+        }
+        track = std::make_shared<AacTrack>();
+        if (!track->codec || avcodec_parameters_copy(track->codec, cp) < 0 ||
+            av_dict_copy(&track->metadata, stream->metadata, 0) < 0) return RAD_E_NOMEM;
+        track->index = stream->index;
+        track->disposition = stream->disposition;
+        track->samples = stream->duration;
+        track->packets.reserve(stream->nb_frames);
+    }
+    const AVStream* st = in.fmt->streams[in.stream];
+    const int w = st->codecpar->width, h = st->codecpar->height;
+    if (w < 1 || h < 1 || w > max_side || h > max_side || st->nb_frames > max_frames) {
+        *why = "source dimensions or frame count exceed the restoration model limit";
+        return RAD_E_SHAPE;
+    }
+    const auto rate = st->avg_frame_rate, tb = st->time_base;
+    if (rate.num <= 0 || rate.den <= 0 || tb.num <= 0 || tb.den <= 0) {
+        *why = "video upscaling requires a known constant frame rate";
+        return RAD_E_INVAL;
+    }
+    if (track) {
+        // Edit-list durations must represent both frame periods and individual AAC samples.
+        const auto scale = std::lcm(int64_t(rate.num), int64_t(track->codec->sample_rate));
+        if (scale > INT32_MAX) {
+            *why = "video and AAC clocks exceed the MP4 time scale";
+            return RAD_E_INVAL;
+        }
+        track->movie_timescale = static_cast<int>(scale);
+    }
+    const auto period = av_inv_q(rate);
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+    const auto* matrix = av_packet_side_data_get(st->codecpar->coded_side_data,
+                                                 st->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+#else
+    const auto* matrix = av_stream_get_side_data(st, AV_PKT_DATA_DISPLAYMATRIX, nullptr);
+#endif
+    if (matrix) {
+        *why = "display transforms are unsupported for video upscaling";
+        return RAD_E_INVAL;
+    }
+    SwsContext* sws = nullptr;
+    std::vector<Frame> decoded;
+    int64_t end = 0;
+    bool last_duration_known = false;
+    const int status = decode_frames(in, [&](int64_t i, const AVFrame* f) -> int {
+        if (i >= max_frames || f->width != w || f->height != h) {
+            *why = "video exceeds the frame limit or changes dimensions";
+            return RAD_E_SHAPE;
+        }
+        const int64_t next = av_rescale_q(i + 1, period, tb);
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+        const auto duration = f->duration;
+#else
+        const auto duration = f->pkt_duration;
+#endif
+        if (f->pts == AV_NOPTS_VALUE || f->pts != end || next <= end ||
+            (track && av_compare_ts(next, tb, i + 1, period) != 0) ||
+            (duration > 0 && duration != next - end)) {
+            *why = "variable, offset or missing presentation timing is unsupported for video upscaling";
+            return RAD_E_INVAL;
+        }
+        if (f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.num != f->sample_aspect_ratio.den) {
+            *why = "video upscaling requires square pixels";
+            return RAD_E_INVAL;
+        }
+        const auto* pixel_format = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(f->format));
+        if (!pixel_format || (pixel_format->flags & AV_PIX_FMT_FLAG_ALPHA) ||
+            f->color_trc == AVCOL_TRC_SMPTE2084 || f->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+            *why = "video upscaling requires SDR frames without an alpha channel";
+            return RAD_E_INVAL;
+        }
+        end = next;
+        last_duration_known = duration > 0;
+        return to_rgb(f, &sws, &decoded.emplace_back(), why);
+    }, why, track.get());
+    sws_freeContext(sws);
+    if (status < 0) return status;
+    if (decoded.empty() || (st->nb_frames > 0 && size_t(st->nb_frames) != decoded.size()) ||
+        (st->duration != AV_NOPTS_VALUE ? st->duration != end : !last_duration_known)) {
+        *why = "source frame count or duration does not match a complete constant-rate clip";
+        return RAD_E_INVAL;
+    }
+    if (track && (track->packets.empty() ||
+        track->packets.size() != size_t(in.fmt->streams[track->index]->nb_frames) ||
+        track->packets.back()->pts + track->packets.back()->duration != track->samples)) {
+        *why = "AAC packet timeline does not cover the declared soundtrack";
+        return RAD_E_INVAL;
+    }
+    if (audio) *audio = std::move(track);
+    *fps_num = rate.num;
+    *fps_den = rate.den;
+    *frames = std::move(decoded);
     return RAD_OK;
 }
 

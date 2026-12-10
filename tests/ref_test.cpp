@@ -411,6 +411,208 @@ TEST(router_scored_topk_names_its_score_function) {
     CHECK_EQ(run("router_scored_topk", d), RAD_E_UNSUPPORTED);
 }
 
+/* stop_status (Ming-3.0-tts): a lane that stopped at its previous frame ends now; a stop counts
+ * from min_frame; the context's last row stops the lane whatever the head says; frame 0 starts
+ * afresh; and p1 is rounded to the logits' dtype before the 0.5 test, so bf16 logits a hair apart
+ * do not stop where f32 ones do. */
+TEST(stop_status_keeps_the_stop_frame_and_ends_the_next) {
+    T lg(RAD_F32, {4, 2}); lg.f({0, 1,  0, 1,  1, 0,  0, 1});
+    T lane(RAD_I32, {4}); lane.n({2, 0, 1, 3});
+    T fr(RAD_I32, {4}); fr.n({5, 2, 7, 0});
+    T pos(RAD_I32, {4}); pos.n({100, 50, 511, 40});
+    T ended(RAD_I32, {4}); ended.n({0, 0, 1, 1});
+    T st(RAD_I32, {4}); st.n({9, 9, 9, 9});
+    REQUIRE_EQ(run("stop_status", A().t(lg).t(lane).t(fr).t(pos).t(ended).t(st).i("M", 4)
+                                      .i("min_frame", 4).i("cap", 512)), RAD_OK);
+    /* lane 2 had stopped: it ends, and stops again; lane 0 is before min_frame; lane 1 reached
+     * the cap; lane 3 is at frame 0, so its stale flag is no end. */
+    CHECK_EQ(st.iat(2), -1); CHECK_EQ(ended.iat(2), 1);
+    CHECK_EQ(st.iat(0), 2);  CHECK_EQ(ended.iat(0), 0);
+    CHECK_EQ(st.iat(1), 7);  CHECK_EQ(ended.iat(1), 1);
+    CHECK_EQ(st.iat(3), 0);  CHECK_EQ(ended.iat(3), 0);
+
+    for (const uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+        T l2(dt, {1, 2}); l2.f({0.5f, 0.50390625f});
+        T ln(RAD_I32, {1}); ln.n({0});
+        T f2(RAD_I32, {1}); f2.n({9});
+        T p2(RAD_I32, {1}); p2.n({10});
+        T e2(RAD_I32, {1}); e2.n({0});
+        T s2(RAD_I32, {1}); s2.n({0});
+        REQUIRE_EQ(run("stop_status", A().t(l2).t(ln).t(f2).t(p2).t(e2).t(s2).i("M", 1)
+                                          .i("min_frame", 4).i("cap", 512)), RAD_OK);
+        CHECK_EQ(s2.iat(0), 9);
+        CHECK_EQ(e2.iat(0), dt == RAD_BF16 ? 0 : 1);
+    }
+}
+
+/* spec_polar (Ming-3.0-tts's ISTFT head): mag = min(exp(m), clip) in f32, the cosine and sine
+ * rounded to x's dtype before the product; a log-magnitude past log(clip) is clipped. */
+TEST(spec_polar_rounds_the_phase_to_the_inputs_dtype_and_clips_the_magnitude) {
+    for (const uint32_t dt : { (uint32_t)RAD_BF16, (uint32_t)RAD_F32 }) {
+        T x(dt, {2, 4}); x.f({0.0f, 10.0f, 1.0f, 0.5f,   -1.0f, 2.0f, -2.0f, 3.0f});
+        T y(RAD_F32, {2, 4});
+        REQUIRE_EQ(run("spec_polar", A().t(x).t(y).i("M", 2).i("n", 2)
+                                         .s("dtype", dt == RAD_BF16 ? "bf16" : "f32")
+                                         .d("clip", 100.0)), RAD_OK);
+        T one(dt, {1});
+        auto rd = [&](float v) { one.set(0, v); return one.at(0); };
+        auto xv = [&](int i) { return x.at(i); };   /* x as stored (bf16 rounds its inputs) */
+        const float m0 = std::exp(xv(0)), m1 = 100.0f;
+        CHECK_NEAR(y.at(0), m0 * rd(std::cos(xv(2))), 1e-6f);
+        CHECK_NEAR(y.at(1), m1 * rd(std::cos(xv(3))), 1e-4f);
+        CHECK_NEAR(y.at(2), m0 * rd(std::sin(xv(2))), 1e-6f);
+        CHECK_NEAR(y.at(3), m1 * rd(std::sin(xv(3))), 1e-4f);
+        CHECK_NEAR(y.at(4), std::exp(xv(4)) * rd(std::cos(xv(6))), 1e-6f);
+        CHECK_NEAR(y.at(7), std::exp(xv(5)) * rd(std::sin(xv(7))), 1e-5f);
+    }
+}
+
+/* irfft: bin 1 alone is 2 cos(2 pi n / N) / N, Nyquist alone (-1)^n / N, DC's and Nyquist's
+ * imaginary parts are ignored, bin 1's imaginary part is -2 sin(2 pi n / N) / N; the window
+ * multiplies each sample. */
+TEST(irfft_inverts_the_half_spectrum_and_windows_each_sample) {
+    const int N = 8, K = N / 2 + 1;
+    T w(RAD_F32, {N}); w.f({ 1, 2, 1, 0.5f, 1, 1, 3, 1 });
+    T x(RAD_F32, {3, 2 * K});
+    std::vector<float> xv((size_t)(3 * 2 * K), 0.0f);
+    xv[1] = 1.0f;                               /* row 0: re[1] */
+    xv[(size_t)(2 * K + N / 2)] = 1.0f;         /* row 1: re[N/2], with DC's and Nyquist's */
+    xv[(size_t)(2 * K + K)] = 5.0f;             /*        imaginary parts set (ignored) */
+    xv[(size_t)(2 * K + K + N / 2)] = -7.0f;
+    xv[(size_t)(4 * K + K + 1)] = 1.0f;         /* row 2: im[1] */
+    x.f(xv);
+    T y(RAD_F32, {3, N});
+    REQUIRE_EQ(run("irfft", A().t(x).t(w).t(y).i("M", 3).i("n_fft", N)), RAD_OK);
+    for (int n = 0; n < N; ++n) {
+        const double t = 2.0 * 3.14159265358979323846 * n / N;
+        CHECK_NEAR(y.at(n), (float)(w.at(n) * 2.0 * std::cos(t) / N), 1e-7f);
+        CHECK_NEAR(y.at(N + n), (float)(w.at(n) * ((n & 1) ? -1.0 : 1.0) / N), 1e-7f);
+        CHECK_NEAR(y.at(2 * N + n), (float)(-w.at(n) * 2.0 * std::sin(t) / N), 1e-7f);
+    }
+}
+
+/* kaldi_fbank over a two-sample frame, one bin and one mel band: the basis's real row sums the
+ * frame, its imaginary row takes the second sample; power, the band's gain of 2 and the log. With
+ * `cmn` the column mean over the frames comes off; a band with no energy is log(FLT_EPSILON). */
+TEST(kaldi_fbank_frames_the_samples_through_the_basis_and_subtracts_the_mean) {
+    T x(RAD_F32, {3}); x.f({1, 2, 3});
+    T B(RAD_F32, {2, 2}); B.f({1, 1,   0, 1});
+    T mel(RAD_F32, {2, 1}); mel.f({2, 0});
+    for (int cmn = 0; cmn < 2; ++cmn) {
+        T y(RAD_F32, {2, 2});
+        REQUIRE_EQ(run("kaldi_fbank", A().t(x).t(B).t(mel).t(y).i("M", 2).i("frame", 2)
+                                          .i("shift", 1).i("bins", 1).i("n_mel", 2).i("cmn", cmn)
+                                          .s("dtype", "f32")), RAD_OK);
+        /* frame 0 [1, 2]: re 3, im 2, power 13; frame 1 [2, 3]: re 5, im 3, power 34. */
+        const float l0 = std::log(26.0f), l1 = std::log(68.0f), m = cmn ? (l0 + l1) / 2 : 0.0f;
+        const float le = std::log(1.1920928955078125e-7f);
+        CHECK_NEAR(y.at(0), l0 - m, 1e-5f);
+        CHECK_NEAR(y.at(2), l1 - m, 1e-5f);
+        CHECK_NEAR(y.at(1), cmn ? 0.0f : le, 1e-5f);
+        CHECK_NEAR(y.at(3), cmn ? 0.0f : le, 1e-5f);
+    }
+}
+
+/* attn_dense_rope is its definition: ds41_rope_rows over copies of q and k, then attn_dense
+ * bidirectional, exactly; q and k are left as they were. Two heads of two, two segments, the
+ * second row rotated by (0.6, 0.8), the third at a position past the table (left). */
+TEST(attn_dense_rope_is_the_rotary_on_copies_then_attn_dense) {
+    const std::vector<float> qv{ 1, 2, -1, 0.5f,   0.25f, -2, 3, 1,   -1, 1, 2, -0.5f };
+    const std::vector<float> kv{ 0.5f, 1, 2, -1,   -1, 0.75f, 1, 2,   2, -2, 0.5f, 1 };
+    T q(RAD_F32, {3, 4}); q.f(qv);
+    T k(RAD_F32, {3, 4}); k.f(kv);
+    T v(RAD_F32, {3, 4}); v.f({ 1, 2, 3, 4,   -1, 0, 1, 2,   5, 6, 7, 8 });
+    T cs(RAD_F32, {2, 2}); cs.f({ 1, 0,   0.6f, 0.8f });
+    T pos(RAD_I32, {3}); pos.n({ 0, 1, 2 });
+    T cu(RAD_I32, {3}); cu.n({ 0, 2, 3 });
+    T out(RAD_F32, {3, 4});
+    REQUIRE_EQ(run("attn_dense_rope", A().t(q).t(k).t(v).t(cs).t(pos).t(cu).t(out).i("M", 3)
+                                          .i("head_dim", 2).i("n_head", 2).i("rot", 2)
+                                          .s("mode", "gptj").s("dtype", "f32").d("scale", 0.5)
+                                          .i("max_seqlen", 2)), RAD_OK);
+    T q2(RAD_F32, {3, 4}); q2.f(qv);
+    T k2(RAD_F32, {3, 4}); k2.f(kv);
+    for (T* x : { &q2, &k2 })
+        REQUIRE_EQ(run("ds41_rope_rows", A().t(*x).t(cs).t(pos).i("M", 3).i("n_head", 2)
+                                             .i("head_dim", 2).i("rot", 2).i("off", 0)
+                                             .s("mode", "gptj").i("inverse", 0).s("dtype", "f32")),
+                   RAD_OK);
+    CHECK(q2.at(4) != qv[4]);   /* the second row did turn */
+    T want(RAD_F32, {3, 4});
+    REQUIRE_EQ(run("attn_dense", A().t(q2).t(k2).t(v).t(cu).t(want).i("M", 3).i("head_dim", 2)
+                                     .i("gqa", 1).i("causal", 0).s("dtype", "f32").d("scale", 0.5)
+                                     .i("max_seqlen", 2)), RAD_OK);
+    for (int i = 0; i < 12; ++i) {
+        CHECK_EQ(out.at(i), want.at(i));
+        CHECK_EQ(q.at(i), qv[(size_t)i]);
+        CHECK_EQ(k.at(i), kv[(size_t)i]);
+    }
+}
+
+/* stats_pool: a segment's mean and its unbiased std; a one-row segment's std is 0. */
+TEST(stats_pool_gives_each_segments_mean_and_unbiased_std) {
+    T x(RAD_F32, {4, 1}); x.f({1, 2, 4, 5});
+    T cu(RAD_I32, {3}); cu.n({0, 3, 4});
+    T y(RAD_F32, {2, 2});
+    REQUIRE_EQ(run("stats_pool", A().t(x).t(cu).t(y).i("M", 4).i("n", 1).s("dtype", "f32")), RAD_OK);
+    CHECK_NEAR(y.at(0), 7.0f / 3.0f, 1e-6f);
+    CHECK_NEAR(y.at(1), std::sqrt(7.0f / 3.0f), 1e-6f);
+    CHECK_NEAR(y.at(2), 5.0f, 1e-6f);
+    CHECK_EQ(y.at(3), 0.0f);
+}
+
+/* gauss_sample: mean + (softplus(scale) + min_std) z, z from the seed's stream `stream`; at bf16
+ * every step is rounded. */
+TEST(gauss_sample_draws_the_seeds_stream_through_a_softplus_std) {
+    const uint64_t seed = 0x1234567890abcdefull;
+    for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
+        T x(dt, {2, 2}); x.f({0.5f, -3.0f,   0.0f, 25.0f});   /* rows [mean | scale] */
+        T sd(RAD_I32, {2}); sd.n({(int64_t)(int32_t)(uint32_t)seed, (int64_t)(int32_t)(uint32_t)(seed >> 32)});
+        T y(dt, {2, 1});
+        REQUIRE_EQ(run("gauss_sample", A().t(x).t(sd).t(y).i("M", 2).i("n", 1).i("stream", 1)
+                                           .d("min_std", 1e-4)
+                                           .s("dtype", dt == RAD_BF16 ? "bf16" : "f32")), RAD_OK);
+        T one(dt, {1});
+        auto rd = [&](float v) { one.set(0, v); return one.at(0); };
+        const float sp0 = std::log1p(std::exp(x.at(1))), sp1 = x.at(3);   /* 25 > 20: identity */
+        const float z0 = rd(rad_philox_normal_s(seed, 1, 0)), z1 = rd(rad_philox_normal_s(seed, 1, 1));
+        const float e0 = rd(x.at(0) + rd(rd(rd(sp0) + 1e-4f) * z0));
+        const float e1 = rd(x.at(2) + rd(rd(rd(sp1) + 1e-4f) * z1));
+        CHECK_NEAR(y.at(0), e0, dt == RAD_F32 ? 1e-6f : 0.0f);
+        CHECK_NEAR(y.at(1), e1, dt == RAD_F32 ? 1e-5f : 0.0f);
+    }
+}
+
+/* conv2d's stride_w steps the width alone: a 1x1 kernel at stride_w 2 keeps the even columns of
+ * every row, all rows kept. */
+TEST(conv2d_stride_w_strides_the_width_and_keeps_every_row) {
+    T x(RAD_F32, {2, 4}); x.f({1, 2, 3, 4,   5, 6, 7, 8});
+    T w(RAD_F32, {1, 1, 1, 1}); w.f({1});
+    T cu(RAD_I32, {2}); cu.n({0, 2});
+    T y(RAD_F32, {2, 2});
+    REQUIRE_EQ(run("conv2d", A().t(x).t(w).t(cu).tnull().t(y).i("M", 2).i("width", 4).i("cin", 1)
+                                 .i("cout", 1).i("kh", 1).i("kw", 1).i("stride", 1).i("pad", 0)
+                                 .i("stride_w", 2).s("dtype", "f32")), RAD_OK);
+    CHECK_EQ(y.at(0), 1.0f); CHECK_EQ(y.at(1), 3.0f);
+    CHECK_EQ(y.at(2), 5.0f); CHECK_EQ(y.at(3), 7.0f);
+}
+
+/* istft_ola: overlap-add divided by the window envelope over the rows present. n_fft 4, hop 2:
+ * row r covers [2r, 2r + 4); a lead skips samples; the last samples, under one row, divide by
+ * that row's square alone; a zero envelope gives 0. */
+TEST(istft_ola_divides_the_overlap_add_by_the_rows_window_envelope) {
+    T fr(RAD_F32, {3, 4}); fr.f({1, 2, 3, 4,   5, 6, 7, 8,   9, 10, 11, 12});
+    T w(RAD_F32, {4}); w.f({0.5f, 1.0f, 1.0f, 0.0f});
+    T y(RAD_F32, {7});
+    REQUIRE_EQ(run("istft_ola", A().t(fr).t(w).t(y).i("M", 7).i("n_fft", 4).i("hop", 2)
+                                   .i("lead", 1)), RAD_OK);
+    /* t = 1..7: t1 row0[1]; t2 row0[2]+row1[0]; t3 row0[3]+row1[1]; t4 row1[2]+row2[0];
+     * t5 row1[3]+row2[1]; t6 row2[2]; t7 row2[3] (envelope 0). */
+    const float e[7] = { 2.0f / 1.0f, (3 + 5) / 1.25f, (4 + 6) / 1.0f, (7 + 9) / 1.25f,
+                         (8 + 10) / 1.0f, 11.0f / 1.0f, 0.0f };
+    for (int i = 0; i < 7; ++i) CHECK_NEAR(y.at(i), e[i], 1e-6f);
+}
+
 /* rope_rows over DeepSeek-V4's layout: the last rot columns of each head, adjacent pairs, angles
  * from rope_table with YaRN. The rotation is the complex product, the inverse undoes it, the head's
  * other columns and a row with a negative position are untouched, and neox pairs i with i+rot/2. */
@@ -2498,7 +2700,7 @@ TEST(op_vocabulary) {
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
         "grid_embed_aa", "grid_embed_cpe", "grid_embed_hw", "grid_embed_pad", "window_order", "posemb_resample",
-        "attn_paged", "attn_dense", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
+        "attn_paged", "attn_dense", "attn_dense_rope", "kv_store", "rmsnorm_kv_store", "kv_store_streamed",
         "rope", "rope_table",
         "attn_paged_sink", "attn_paged_rel",
         "qk_norm_rope", "qsa_block_key",
@@ -2517,7 +2719,8 @@ TEST(op_vocabulary) {
         "all_reduce", "all_gather",
         "embed_lookup", "logits_gemm",
         "sample_penalties", "sample_dry", "sample_ngram_ban", "sample_temp", "sample_topk",
-        "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask", "sample_pick",
+        "sample_topp", "sample_minp", "sample_typical", "sample_xtc", "sample_mask",
+        "sample_logit_bias", "sample_pick",
         "sample_argmax", "sample_merge_topk", "sample_logprobs",
         /* The image generator's (arch/qwenimage21): a DiT's modulation and gates, the per-lane
          * sampler state, the VAE's convolutions and shortcuts, attention over a cached prefix. */
@@ -2540,6 +2743,12 @@ TEST(op_vocabulary) {
         /* Fish Audio drama-3's (arch/fishomni): the repetition-aware choice between two draws,
          * and its codec encoder's residual quantiser step. */
         "ras_pick", "vq_encode", "vq_euclidean", "elu",
+        /* Ming-3.0-tts's (arch/ming3tts): its stop head's status, the stop frame kept, and its
+         * vocoder's ISTFT head. */
+        "stop_status", "spec_polar", "irfft", "istft_ola",
+        /* and its reference clip's: the speaker encoder's filterbank and statistics pooling, the
+         * prompt encoder's posterior. */
+        "kaldi_fbank", "stats_pool", "gauss_sample",
         /* The video generator's (MiniMax-H3): its DiT's modulated norm and sampler step, its
          * decoder's patch unfold, tiles, stitch and positions, and the vocoder's alias-free
          * activation. */
@@ -13911,6 +14120,8 @@ std::vector<Geo> geometries() {
                                          .i("ctx", 9).i("d_rel", 4).i("extent", 8)),
         G("attn_dense", "M", 6, a.i("M", R).i("head_dim", 8).i("gqa", 2).i("causal", 1)
                                 .s("dtype", "f32").i("n_head", 4)),
+        G("attn_dense_rope", "M", 6, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("rot", 4)
+                                     .s("mode", "gptj").s("dtype", "f32").i("max_seqlen", 3)),
         /* One-row segments, so M is also the segment count (n_seq, the description's hint for
          * cu_seqlens). The real grids are op_sam_attn_*'s. */
         G("sam_attn", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("grid_h", 1)
@@ -14042,6 +14253,7 @@ std::vector<Geo> geometries() {
         G("sample_typical", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_xtc", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_mask", "M", 2, a.i("M", R).i("n_vocab", 64)),
+        G("sample_logit_bias", "M", 2, a.i("M", R).i("n_vocab", 64)),
         G("sample_pick", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_merge_topk", "M", 2, a.i("M", R).i("n_cand", 16)),
         G("sample_argmax", "M", 2, a.i("M", R).i("n_vocab", 64)),
@@ -14145,6 +14357,15 @@ std::vector<Geo> geometries() {
         G("frame_mix_store", "M", 2, a.i("M", R).i("n_embd", 8).i("L", 3).i("stride", 4)
                                      .i("rep", 2).s("dtype", "bf16")),
         G("end_status", "M", 2, a.i("M", R).i("end", 5).i("rep", 2)),
+        G("stop_status", "M", 2, a.i("M", R).i("min_frame", 4).i("cap", 16)),
+        G("spec_polar", "M", 2, a.i("M", R).i("n", 9).s("dtype", "bf16").d("clip", 100.0)),
+        G("irfft", "M", 2, a.i("M", R).i("n_fft", 12)),
+        G("istft_ola", "M", 2, a.i("M", R).i("n_fft", 16).i("hop", 4).i("lead", 6)),
+        G("kaldi_fbank", "M", 2, a.i("M", R).i("frame", 24).i("shift", 8).i("bins", 9).i("n_mel", 5)
+                                  .i("cmn", 1).s("dtype", "f32")),
+        G("stats_pool", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32").i("n_seq", 2)),
+        G("gauss_sample", "M", 2, a.i("M", R).i("n", 8).i("stream", 1).d("min_std", 1e-4)
+                                   .s("dtype", "bf16")),
         G("ras_pick", "M", 2, a.i("M", R).i("win", 4).i("lo", 1).i("hi", 9).i("rep", 1)),
         G("vq_encode", "M", 3, a.i("M", R).i("n", 16).i("dim", 4).i("bins", 24)
                                 .s("dtype", "f32")),
@@ -15279,4 +15500,47 @@ TEST(wan_vae_norm_rounds_length_before_division) {
     CHECK_OK(run("l2norm_chan", A().t(x).t(gain).t(y).i("M", 1).i("n", 8).i("round_length", 1)
         .s("act", "none").s("dtype", "bf16")));
     CHECK_EQ(y.at(0), 2.78125f); CHECK_EQ(y.at(1), 0.46484375f);
+}
+
+TEST(hc_cast_add_geodesic_scale_invariant_and_safe) {
+    /* mode == 3 (geodesic_cosine_clamp): verify scale-invariant angular interpolation across
+     * 100x different stream norms, exact clamp at L_d >= 1, and sin_theta <= 1e-4 safety. */
+    const int64_t n = 4, hc = 2;
+    T h(RAD_F32, {1, hc * n});
+    /* stream 0: ||h|| = 1, stream 1: ||h|| = 100; both orthogonal to v = [0, 1, 0, 0]. */
+    h.f({1.0f, 0.0f, 0.0f, 0.0f,  100.0f, 0.0f, 0.0f, 0.0f});
+    T v(RAD_F32, {1, hc * n});
+    v.f({0.0f, 1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f, 0.0f});
+    T on(RAD_I32, {1});        on.n({2});         /* phase 2, slot 0 */
+    T seq_route(RAD_I32, {1}); seq_route.n({0});  /* route 0 */
+    T rmap(RAD_I32, {3});      rmap.n({0, 0, 0}); /* expert 0 */
+    T ecfg(RAD_F32, {4});      ecfg.f({3.0f, 0.5f, 1.0f, 1.0f}); /* mode=3, target_cos=0.5, is_cos=1, on=1 */
+
+    CHECK_OK(run("hc_cast_add", A().t(h).t(v).t(on).t(seq_route).t(rmap).t(ecfg)
+        .i("M", 1).i("n", n).i("hc", hc).i("n_routes", 1).i("n_experts", 1)
+        .i("max_slots", 1).d("scale", 0.25).s("dtype", "f32")));
+
+    /* theta = pi/2, theta_star = acos(0.5) = pi/3, t = 0.25 -> theta_p = 11*pi/24. */
+    const double theta = std::acos(0.0);
+    const double theta_star = std::acos(0.5);
+    const double theta_p = theta - 0.25 * (theta - theta_star);
+    const double want_cos = std::cos(theta_p);
+    const double want_sin = std::sin(theta_p);
+    /* Stream 0 (||h|| = 1) and stream 1 (||h|| = 100) must rotate by the exact same angle. */
+    CHECK_NEAR(h.at(0), want_sin, 1e-5);
+    CHECK_NEAR(h.at(1), want_cos, 1e-5);
+    CHECK_NEAR(h.at(4), 100.0 * want_sin, 1e-3);
+    CHECK_NEAR(h.at(5), 100.0 * want_cos, 1e-3);
+
+    /* Full clamp when L_d >= 1.0: reaches target_cos = 0.5 with exact norm preservation. */
+    h.f({1.0f, 0.0f, 0.0f, 0.0f,  -1.0f, 0.0f, 0.0f, 0.0f});
+    /* Stream 1 is anti-aligned with v = [-1, 0, 0, 0] -> sin_theta = 0 <= 1e-4 -> no-op. */
+    v.f({0.0f, 1.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f, 0.0f});
+    CHECK_OK(run("hc_cast_add", A().t(h).t(v).t(on).t(seq_route).t(rmap).t(ecfg)
+        .i("M", 1).i("n", n).i("hc", hc).i("n_routes", 1).i("n_experts", 1)
+        .i("max_slots", 1).d("scale", 2.0).s("dtype", "f32")));
+    CHECK_NEAR(h.at(0), std::sqrt(0.75), 1e-5);
+    CHECK_NEAR(h.at(1), 0.5, 1e-5);
+    CHECK_NEAR(h.at(4), -1.0, 1e-6);
+    CHECK_NEAR(h.at(5), 0.0, 1e-6);
 }

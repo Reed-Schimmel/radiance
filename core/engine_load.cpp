@@ -1058,7 +1058,8 @@ static SweepGate g_sweep_gate;
  * card. */
 static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
                            const std::vector<int>& devices, RelayoutPool* pool,
-                           int64_t* read_out, const std::function<int()>& before_writes = {}) {
+                           int64_t* read_out, const std::function<int()>& before_writes = {},
+                           LoadProgress* progress = nullptr) {
     *read_out = 0;
     if (runs.empty()) return RAD_OK;
 
@@ -1177,6 +1178,7 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
             if (a1 > a0) RAD_TRY(f.read_at(w, a0, a1 - a0));
             if (c1 > a1) RAD_TRY(f.read_at(w + (a1 - a0), a1, c1 - a1));
             read_bytes += c1 - c0;
+            if (progress) progress->read += c1 - c0;
             if (!f.direct()) file->drop_range(c0, c1 - c0);
             return RAD_OK;
         };
@@ -1334,6 +1336,12 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
             close();
             for (size_t r = 0; r < reads.size(); ++r)
                 for (size_t k = reads[r].s0; k < reads[r].s1; ++k) segs[k].read = r;
+        }
+        if (progress) {
+            /* What the readers will count: the segments, gaps read through included. */
+            int64_t n = 0;
+            for (const Seg& sg : segs) n += sg.c1 - sg.c0;
+            progress->total = n;
         }
 
         /* The readers take segments in file order, the segments of read k going into window
@@ -2052,8 +2060,9 @@ int Engine::load_weights() {
     pool.start(workers, 4ll << 30);
     const auto rt0 = std::chrono::steady_clock::now();
     int sw_st = RAD_OK;
+    load_progress_.phase = LoadProgress::kReading;
     if (file_) {
-        sw_st = sweep_container(file_.get(), runs, devices, &pool, &read_bytes);
+        sw_st = sweep_container(file_.get(), runs, devices, &pool, &read_bytes, {}, &load_progress_);
         /* --weight-sidecar: the sidecar's weights, which no sweep run delivers (they alone carry a fill
          * in a container's load), to the workers once the container is read. */
         for (size_t k = 0; k < staged.size() && sw_st == RAD_OK && !pool.failed(); ++k) {
@@ -2063,17 +2072,23 @@ int Engine::load_weights() {
             pool.arrived((int)k, n);
         }
     } else {
-        /* Every weight to the workers in declaration order, as the budget allows. */
+        /* Every weight to the workers in declaration order, as the budget allows. Counted as it
+         * is handed over, so the count runs ahead of the workers' reads by up to that budget. */
+        int64_t all = 0;
+        for (const StagedWeight& sw : staged) all += sw.remaining;
+        load_progress_.total = all;
         for (size_t k = 0; k < staged.size() && !pool.failed(); ++k) {
             const int64_t n = staged[k].remaining;
             pool.reserve((int)k);
             pool.arrived((int)k, n);
             read_bytes += n;
+            load_progress_.read += n;
         }
     }
     const int pool_st = pool.finish();
     RAD_TRY(sw_st);
     RAD_TRY(pool_st);
+    load_progress_.phase = LoadProgress::kStarting;
     if (!staged.empty() && file_)
         RAD_INFO("load: %zu weight(s), %s of planes, rearranged for their kernels by %d worker(s) "
                  "behind the read, %s held at most; done %.1f s after the read began",

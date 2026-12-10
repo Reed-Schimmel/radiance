@@ -15,6 +15,7 @@
  */
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,13 @@ struct Video {
 
 int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* user,
                  int64_t max_pixels, Video* out, std::string* why);
+
+struct AacTrack;
+/* Decode all CFR frames. If requested, retain the optional supported AAC track for remuxing. */
+int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int max_side,
+                            int64_t decoder_pixel_limit, std::vector<Frame>* frames,
+                            int* fps_num, int* fps_den, std::string* why,
+                            std::shared_ptr<AacTrack>* audio = nullptr);
 
 /* The first audio stream as mono float samples at `rate` Hz. Resampled with libswresample at the
  * source's channel layout, then averaged across channels: the plain mean reference loaders

@@ -821,6 +821,32 @@ SHAPE_FN(seg_mean) {
     return Opd().t(D, { M, n }).cu(S).t(D, { S, n }).finish("seg_mean", operand, out);
 }
 
+/* [S, 2n]: each segment's mean and std. */
+SHAPE_FN(stats_pool) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t S = n_seq_of(p, n_p);
+    return Opd().t(D, { M, n }).cu(S).t(D, { S, 2 * n }).finish("stats_pool", operand, out);
+}
+
+/* The samples M frames read, the folded basis and the mel matrix (f32), y at the dtype. */
+SHAPE_FN(kaldi_fbank) {
+    const int64_t M = G("M"), fr = G("frame"), sh = G("shift"), K = G("bins"), nm = G("n_mel");
+    if (M <= 0 || fr <= 0 || sh <= 0 || K <= 0 || nm <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ (M - 1) * sh + fr }).f32({ 2 * K, fr }).f32({ nm, K })
+        .t(act_dt(p, n_p), { M, nm }).finish("kaldi_fbank", operand, out);
+}
+
+/* [M, 2n] mean | scale, a seed's two words, y [M, n]. */
+SHAPE_FN(gauss_sample) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0 || GD("stream", 0) < 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, 2 * n }).idx({ 2 }, (int64_t)1 << 30).t(D, { M, n })
+        .finish("gauss_sample", operand, out);
+}
+
 SHAPE_FN(seg_softmax_pool) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n");
@@ -880,7 +906,9 @@ static bool conv2d_geom(const RadParam* p, int n_p, int64_t* T, int64_t* W, int6
     if (M <= 0 || *W <= 0 || st <= 0 || cdiv <= 0 || *vst <= 0 || M % (cdiv * st)) return false;
     *T = M / cdiv;
     *To = (*T + 2 * pad - *kh) / st + 1;
-    *Wo = (*W + 2 * pad - *kw) / st + 1;
+    const int64_t sw = GD("stride_w", st);   /* conv2d's own width stride; conv2d_unfold has none */
+    if (sw <= 0) return false;
+    *Wo = (*W + 2 * pad - *kw) / sw + 1;
     return true;
 }
 
@@ -1562,6 +1590,19 @@ static int attn_dense_shape(const RadParam* p, int n_p, int operand, RadOpdDesc*
 SHAPE_FN(attn_dense) { return attn_dense_shape(p, n_p, operand, out, false); }
 
 SHAPE_FN(attn_dense_ref) { return attn_dense_shape(p, n_p, operand, out, true); }
+
+/* q, k, v [M, n_head head_dim], the cos | sin plane [M, rot] with positions drawn from [0, M),
+ * [0, ..., T] in segments of at most max_seqlen rows, out. */
+SHAPE_FN(attn_dense_rope) {
+    const int64_t M = G("M"), nh = G("n_head"), hd = G("head_dim"), rot = G("rot");
+    const int64_t msl = G("max_seqlen");
+    if (M <= 0 || nh < 1 || hd < 2 || rot < 2 || (rot & 1) || rot > hd || msl < 1)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t S = std::max<int64_t>(n_seq_of(p, n_p), (M + msl - 1) / msl);
+    return Opd().t(D, { M, nh * hd }).t(D, { M, nh * hd }).t(D, { M, nh * hd }).f32({ M, rot })
+        .idx({ M }, M).cu(S).t(D, { M, nh * hd }).finish("attn_dense_rope", operand, out);
+}
 
 SHAPE_FN(attn_cross) {
     const int64_t M   = G("M"), hd  = G("head_dim"), gqa = GD("gqa", 1);
@@ -2703,6 +2744,12 @@ SHAPE_FN(sample_mask) {
     return o.i32({ M, (nv + 31) / 32 }).finish("sample_mask", operand, out);
 }
 
+SHAPE_FN(sample_logit_bias) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ M, nv }).idx({ M }, nv).sig({ M }).finish("sample_logit_bias", operand, out);
+}
+
 SHAPE_FN(sample_argmax) {
     int64_t M = 0, nv = 0;
     Opd o;
@@ -3453,6 +3500,40 @@ SHAPE_FN(end_status) {
     /* Ids over [0, 2 end): about half the lanes end. */
     o.idx({ rep * M }, end > 0 ? 2 * end : 2).idx_u({ M }, REF_LANES).idx({ REF_LANES }, 8);
     return o.finish("end_status", operand, out);
+}
+
+SHAPE_FN(stop_status) {
+    const int64_t M = G("M");
+    if (M <= 0 || M > REF_LANES) return RAD_E_UNSUPPORTED;
+    Opd o;
+    /* Frames over [0, 8) cross min_frame; positions over [0, 2 cap) cross the cap. */
+    const int64_t cap = GD("cap", 0);
+    o.t(act_dt(p, n_p), { M, 2 }).idx_u({ M }, REF_LANES).idx({ M }, 8)
+        .idx({ M }, cap > 0 ? 2 * cap : 8).idx({ REF_LANES }, 2).idx({ REF_LANES }, 8);
+    return o.finish("stop_status", operand, out);
+}
+
+/* x [M, 2n] at the dtype, y f32. */
+SHAPE_FN(spec_polar) {
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(act_dt(p, n_p), { M, 2 * n }).f32({ M, 2 * n })
+        .finish("spec_polar", operand, out);
+}
+
+/* x [M, 2 (n_fft/2 + 1)], the window [n_fft], y [M, n_fft]. */
+SHAPE_FN(irfft) {
+    const int64_t M = G("M"), N = G("n_fft");
+    if (M <= 0 || N < 2 || (N & 1)) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ M, N + 2 }).f32({ N }).f32({ M, N }).finish("irfft", operand, out);
+}
+
+/* The rows that cover samples [lead, lead + M), and one more. */
+SHAPE_FN(istft_ola) {
+    const int64_t M = G("M"), nf = G("n_fft"), hop = G("hop"), lead = G("lead");
+    if (M <= 0 || nf <= 0 || hop <= 0 || hop > nf || lead < 0) return RAD_E_UNSUPPORTED;
+    const int64_t R = (lead + M + hop - 1) / hop + 1;
+    return Opd().f32({ R, nf }).f32({ nf }).f32({ M }).finish("istft_ola", operand, out);
 }
 
 SHAPE_FN(ras_pick) {

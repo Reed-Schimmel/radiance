@@ -113,6 +113,7 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     const json caps = json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
     CHECK(caps.value("image_generation", false));
     CHECK(caps.value("image_edit", false));
+    CHECK_EQ(caps.value("image_max_batch", -1), 4);
     CHECK_EQ(caps.value("image_max_ref_images", -1), 2);
     CHECK_EQ(caps.value("image_max_output_pixels", -1), 4096 * 16 * 16);
     CHECK_EQ(caps.value("image_size_multiple", -1), 32);
@@ -645,6 +646,46 @@ TEST(an_admitted_image_waits_for_the_previous_adapter_slot) {
         R"({"prompt":"a cup","size":"64x64","loras":["turbo"]})");
     CHECK_EQ(result.status, 200);
     CHECK_EQ(attempts, 2);
+    CHECK_EQ(f.srv->in_flight(), 0);
+}
+
+/* A streamed request in line for an adapter slot waits inside its event stream, which carries the
+ * Front's keepalive comment until the slot frees and the picture follows. */
+TEST(a_streamed_image_waits_for_its_adapter_slot_with_keepalives) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    FakeImageGen image;
+    std::atomic<int> attempts{0};
+    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        d.images = &image;
+        o.image_model = true;
+        o.model_id = "image";
+        o.gen_lora_acquire = [&](const auto&, int32_t* slot, std::shared_ptr<void>* hold,
+                                 std::string*, std::string*) {
+            if (++attempts < 3) return RAD_E_FULL;
+            *slot = 0;
+            *hold = std::make_shared<int>(0);
+            return RAD_OK;
+        };
+    }});
+    Front front(TransportOptions{}, /*keepalive_ms=*/20);
+    front.add("image", {}, 5000, false);
+    front.attach("image", {}, f.srv.get());
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/images/generations";
+        q.body = R"({"model":"image","prompt":"a cup","size":"64x64","loras":["busy"],"stream":true})";
+        HttpResponse r = front.forward(std::move(q));
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(attempts.load(), 1);
+        const std::string body = drain(r);
+        CHECK(body.starts_with(": waiting\n\n"));
+        const std::vector<json> ev = sse_events(body);
+        REQUIRE(!ev.empty());
+        CHECK_EQ(ev.back().value("type", ""), std::string("image_generation.completed"));
+        CHECK_EQ(attempts.load(), 3);
+    }
+    front.detach("image", 1000);
     CHECK_EQ(f.srv->in_flight(), 0);
 }
 
@@ -1186,6 +1227,16 @@ TEST(null_compression_and_partial_images_do_not_leak_previous_int) {
                                      { "stream", false } });
     REQUIRE_EQ(r2.status, 200);
     CHECK_EQ(s.last().previews, 0);
+}
+
+TEST(null_image_and_mask_fields_on_generations_are_ignored) {
+    Images s;
+    const HttpResponse r = s.post("/v1/images/generations",
+                                  { { "prompt", "cat" },
+                                    { "image", nullptr },
+                                    { "images", nullptr },
+                                    { "mask", nullptr } });
+    REQUIRE_EQ(r.status, 200);
 }
 
 RAD_TEST_MAIN()

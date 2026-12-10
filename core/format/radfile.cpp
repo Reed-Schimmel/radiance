@@ -518,9 +518,11 @@ int RadFile::validate() {
     return RAD_OK;
 }
 
-/* Re-derive each layer's fixed expert stride and refuse a container without one. The mover and
- * expert kernels compute `base + id * stride` with no bounds test, so this must hold before any
- * pointer is handed out. */
+/* Re-walk each layer's expert run and index it. The walk order is the invariant: experts 0..n-1
+ * in directory order, each one's slots 0..n-1, no expert overlapping the one before it. Sizes and
+ * encodings may differ expert to expert -- a mixed-rate table -- so a layer gets a stride only when
+ * all its experts are one size; otherwise `expert_off`/`expert_unit` carry each one's extent, and
+ * expert_ptr() reads the directory. Nothing on the engine's hot path uses the arithmetic. */
 int RadFile::index_experts() {
     const int64_t n = (int64_t)hdr_->dir_count;
     int64_t i = 0;
@@ -531,8 +533,8 @@ int RadFile::index_experts() {
 
         const int32_t layer = dir_[i].layer;
         if (std::find(seen_layers.begin(), seen_layers.end(), layer) != seen_layers.end()) {
-            RAD_ERR("%s: layer %d's experts are not contiguous in the directory, so no single "
-                    "stride addresses them", path_.c_str(), layer);
+            RAD_ERR("%s: layer %d's experts are not contiguous in the directory", path_.c_str(),
+                    layer);
             return RAD_E_FORMAT;
         }
         seen_layers.push_back(layer);
@@ -541,7 +543,7 @@ int RadFile::index_experts() {
         g.layer       = layer;
         g.first_index = i;
 
-        /* Expert 0 defines the layout of every expert in this layer. */
+        /* Expert 0 sets the layer's slot count. */
         int64_t j = i;
         while (j < n && dir_[j].layer == layer && dir_[j].expert == 0) ++j;
         g.n_slot = (int32_t)(j - i);
@@ -570,10 +572,15 @@ int RadFile::index_experts() {
             unit_end = std::max(unit_end, e.offset + e.bytes);
         }
         g.unit_bytes = unit_end - g.base;
+        g.expert_off.push_back(g.base);
+        g.expert_unit.push_back(g.unit_bytes);
 
-        /* Every further expert must match expert 0's internal layout exactly and sit one stride
-         * further along. */
+        /* Every further expert must follow in order, carry the layer's slot count, and start at or
+         * past the end of the expert before it. What it holds is its own; one_layout only asks
+         * whether it holds it the same way expert 0 does. */
         int32_t e_id = 1;
+        bool one_layout = true;
+        uint64_t prev_end = unit_end;
         while (j < n && dir_[j].layer == layer && dir_[j].expert >= 0) {
             if (dir_[j].expert != e_id) {
                 RAD_ERR("%s: layer %d's experts are listed out of order (expected %d, found %d)",
@@ -581,25 +588,21 @@ int RadFile::index_experts() {
                 return RAD_E_FORMAT;
             }
             const uint64_t ebase = dir_[j].offset;
-            if (e_id == 1) {
-                /* Expert 1 defines the stride, so the arithmetic test below cannot check it: it
-                 * must step forward by at least one whole unit, or experts overlap (or wrap). */
-                if (ebase < g.base || ebase - g.base < g.unit_bytes) {
-                    RAD_ERR("%s: layer %d expert 1 starts at %llu, inside or before expert 0's "
-                            "%llu bytes at %llu", path_.c_str(), layer, (unsigned long long)ebase,
-                            (unsigned long long)g.unit_bytes, (unsigned long long)g.base);
-                    return RAD_E_FORMAT;
-                }
-                g.stride = ebase - g.base;
-            }
-            if (ebase != g.base + (uint64_t)e_id * g.stride) {
-                RAD_ERR("%s: layer %d expert %d starts at %llu, but base + %d*%llu is %llu -- the "
-                        "layer has no fixed stride and cannot be addressed by arithmetic",
-                        path_.c_str(), layer, e_id, (unsigned long long)ebase, e_id,
-                        (unsigned long long)g.stride,
-                        (unsigned long long)(g.base + (uint64_t)e_id * g.stride));
+            if (ebase < prev_end) {
+                RAD_ERR("%s: layer %d expert %d starts at %llu, inside or before the %llu bytes "
+                        "of the expert before it, which run to %llu", path_.c_str(), layer, e_id,
+                        (unsigned long long)ebase,
+                        (unsigned long long)(prev_end - g.expert_off.back()),
+                        (unsigned long long)prev_end);
                 return RAD_E_FORMAT;
             }
+            uint64_t e_end = ebase;
+            /* Is this expert in the same run as the previous one -- every slot the same
+             * encoding? Contiguity of runs makes that the whole test of run membership. */
+            bool same_run = e_id > 0 && j + (size_t)g.n_slot <= n;
+            if (same_run)
+                for (int32_t s = 0; s < g.n_slot && same_run; ++s)
+                    same_run = dir_[j + s].enc == dir_[j - g.n_slot + s].enc;
             for (int32_t s = 0; s < g.n_slot; ++s) {
                 if (j + s >= n || dir_[j + s].layer != layer ||
                     dir_[j + s].expert != e_id || dir_[j + s].slot != s) {
@@ -608,33 +611,71 @@ int RadFile::index_experts() {
                     return RAD_E_FORMAT;
                 }
                 const RadFileEntry& e = dir_[j + s];
-                const RadFileEntry& ref = dir_[g.first_index + s];
-                bool layout_ok = (e.offset - ebase == g.slot_off[s] && e.bytes == g.slot_bytes[s] &&
-                                  e.enc == ref.enc && e.rank == ref.rank &&
-                                  e.n_planes == ref.n_planes);
-                for (uint32_t d = 0; layout_ok && d < ref.rank && d < RAD_MAX_RANK; ++d)
-                    if (e.shape[d] != ref.shape[d]) layout_ok = false;
-                for (uint32_t p = 0; layout_ok && p < ref.n_planes; ++p) {
-                    const RadFilePlane& ep = planes_[e.plane_first + p];
-                    const RadFilePlane& rp = planes_[ref.plane_first + p];
-                    if (ep.offset - ebase != rp.offset - g.base || ep.bytes != rp.bytes)
-                        layout_ok = false;
-                }
-                if (!layout_ok) {
-                    RAD_ERR("%s: layer %d expert %d slot %d does not match expert 0's layout, "
-                            "encoding, shape, or planes -- experts in a layer must share a shape "
-                            "and format",
+                if (e.offset < ebase) {
+                    RAD_ERR("%s: layer %d expert %d slot %d is before the expert's base",
                             path_.c_str(), layer, e_id, s);
                     return RAD_E_FORMAT;
                 }
+                /* Uniformity across a run of equal encodings: a slot that shares the previous
+                 * expert's encoding for that slot shares its sizes, shape and plane placements.
+                 * Its POSITION inside the expert is forced too, but only between two experts of
+                 * one run -- across a run boundary a slot's position shifts with the code sizes
+                 * before it, which is exactly what mixing rates does. In a single-encoding layer
+                 * every expert is same-run, and this chain ties the whole layer to expert 0 --
+                 * the full uniformity 2.8.0's check asked for. */
+                if (e_id > 0) {
+                    const RadFileEntry& pe = dir_[j - g.n_slot + s];
+                    const uint64_t pbase = dir_[j - g.n_slot].offset;
+                    if (e.enc == pe.enc) {
+                        bool layout_ok = (e.bytes == pe.bytes && e.rank == pe.rank &&
+                                          e.n_planes == pe.n_planes);
+                        if (layout_ok && same_run)
+                            layout_ok = (e.offset - ebase == pe.offset - pbase);
+                        for (uint32_t d = 0; layout_ok && d < pe.rank && d < RAD_MAX_RANK; ++d)
+                            if (e.shape[d] != pe.shape[d]) layout_ok = false;
+                        for (uint32_t p = 0; layout_ok && p < pe.n_planes; ++p) {
+                            const RadFilePlane& ep = planes_[e.plane_first + p];
+                            const RadFilePlane& rp = planes_[pe.plane_first + p];
+                            if (ep.bytes != rp.bytes || ep.offset - e.offset != rp.offset - pe.offset)
+                                layout_ok = false;
+                        }
+                        if (!layout_ok) {
+                            RAD_ERR("%s: layer %d expert %d slot %d shares expert %d's encoding "
+                                    "but not its layout, shape, or planes -- experts of one "
+                                    "encoding must share a shape and format",
+                                    path_.c_str(), layer, e_id, s, e_id - 1);
+                            return RAD_E_FORMAT;
+                        }
+                    }
+                }
+                if (e.offset - ebase != g.slot_off[s] || e.bytes != g.slot_bytes[s] ||
+                    e.enc != dir_[g.first_index + s].enc)
+                    one_layout = false;
+                e_end = std::max(e_end, e.offset + e.bytes);
             }
+            g.expert_off.push_back(ebase);
+            g.expert_unit.push_back(e_end - ebase);
+            prev_end = e_end;
             j += g.n_slot;
             ++e_id;
         }
         g.n_expert = e_id;
-        if (g.n_expert == 1) g.stride = align_up((int64_t)g.unit_bytes, RAD_ALIGN_UNIT);
 
-        groups_.push_back(g);
+        /* Only a layer whose experts are laid out identically -- every slot at expert 0's offset and
+         * of its size, and every base exactly one stride from the last -- gets a stride: that is
+         * exactly the layout `base + id*stride + slot_off[s]` reproduces and slot_bytes[] and
+         * unit_bytes describe. Anything else keeps the per-expert extents filled above, and its
+         * directory rows answer for the sizes. */
+        if (one_layout && g.n_expert > 1) {
+            const uint64_t st = g.expert_off[1] - g.base;
+            for (int32_t e = 2; e < g.n_expert && one_layout; ++e)
+                if (g.expert_off[(size_t)e] != g.base + (uint64_t)e * st) one_layout = false;
+        }
+        if (one_layout)
+            g.stride = g.n_expert > 1 ? g.expert_off[1] - g.base
+                                      : align_up((int64_t)g.unit_bytes, RAD_ALIGN_UNIT);
+
+        groups_.push_back(std::move(g));
         i = j;
     }
     return RAD_OK;
@@ -926,8 +967,7 @@ int64_t RadWriter::add_existing(const Weight& w, const RadFile& old, const RadFi
     if (w.expert >= 0) {
         if (new_expert_layers_.count(w.layer)) {
             RAD_ERR("'%s' is layer %d's expert %d, kept where it is, and this run writes other "
-                    "experts of that layer past the end: a layer's experts sit at a fixed stride "
-                    "from each other, so a layer is kept whole or written whole.",
+                    "experts of that layer past the end: a layer is kept whole or written whole.",
                     w.name.c_str(), w.layer, w.expert);
             return RAD_E_INVAL;
         }
@@ -1019,18 +1059,15 @@ int RadWriter::check_unit_invariant(const Weight& w, uint64_t off, uint64_t byte
     if (w.layer != grp_layer_) {
         if (w.expert != 0) {
             RAD_ERR("'%s': layer %d's experts start at %d. A layer's experts must be written "
-                    "0..n-1 consecutively or the layer has no fixed stride.",
-                    w.name.c_str(), w.layer, w.expert);
+                    "0..n-1 consecutively, or the directory cannot tell one layer's run from "
+                    "another's.", w.name.c_str(), w.layer, w.expert);
             return RAD_E_INVAL;
         }
         grp_layer_      = w.layer;
         grp_n_expert_   = 0;
         grp_n_slot_     = 0;
         grp_slot_seen_  = 0;
-        grp_first_off_  = off;
-        grp_expert_off_ = off;
-        grp_stride_     = 0;
-        grp_slot_bytes_.clear();
+        grp_prev_end_   = off;
     }
 
     if (new_unit) {
@@ -1039,23 +1076,22 @@ int RadWriter::check_unit_invariant(const Weight& w, uint64_t off, uint64_t byte
                     "order.", w.name.c_str(), w.layer, w.expert, grp_n_expert_ - 1);
             return RAD_E_INVAL;
         }
-        if (grp_n_expert_ == 1) grp_stride_ = off - grp_first_off_;
-        if (grp_n_expert_ >= 1 &&
-            off != grp_first_off_ + (uint64_t)grp_n_expert_ * grp_stride_) {
-            RAD_ERR("'%s': layer %d expert %d landed at %llu, not base + %d*%llu. The experts in "
-                    "a layer differ in size, so the layer has no fixed stride.",
-                    w.name.c_str(), w.layer, w.expert, (unsigned long long)off,
-                    grp_n_expert_, (unsigned long long)grp_stride_);
-            return RAD_E_INVAL;
-        }
         if (grp_n_expert_ == 1) grp_n_slot_ = grp_slot_seen_;
         if (grp_n_expert_ >= 1 && grp_slot_seen_ != grp_n_slot_) {
             RAD_ERR("'%s': layer %d expert %d has %d slots where expert 0 has %d.",
                     w.name.c_str(), w.layer, grp_n_expert_ - 1, grp_slot_seen_, grp_n_slot_);
             return RAD_E_INVAL;
         }
-        grp_expert_off_ = off;
-        grp_slot_seen_  = 0;
+        /* Experts may differ in size and format within a layer (a mixed-rate table), so no stride
+         * and no per-slot size is enforced -- but the run may not overlap: the reader walks it in
+         * directory order and each unit's bytes are its own entries. */
+        if (off < grp_prev_end_) {
+            RAD_ERR("'%s': layer %d expert %d starts at %llu, inside the payload of the expert "
+                    "before it, which runs to %llu.", w.name.c_str(), w.layer, w.expert,
+                    (unsigned long long)off, (unsigned long long)grp_prev_end_);
+            return RAD_E_INVAL;
+        }
+        grp_slot_seen_ = 0;
         ++grp_n_expert_;
     }
 
@@ -1073,17 +1109,7 @@ int RadWriter::check_unit_invariant(const Weight& w, uint64_t off, uint64_t byte
         return RAD_E_INVAL;
     }
 
-    /* Every later expert must match expert 0 slot for slot (see grp_slot_bytes_ in radfile.h). */
-    if (grp_n_expert_ == 1) {
-        grp_slot_bytes_.push_back(bytes);
-    } else if ((size_t)w.slot < grp_slot_bytes_.size() && grp_slot_bytes_[(size_t)w.slot] != bytes) {
-        RAD_ERR("'%s': layer %d expert %d slot %d is %llu bytes where expert 0's is %llu. The "
-                "experts in a layer differ in size, so the layer has no fixed stride.",
-                w.name.c_str(), w.layer, w.expert, w.slot, (unsigned long long)bytes,
-                (unsigned long long)grp_slot_bytes_[(size_t)w.slot]);
-        return RAD_E_INVAL;
-    }
-
+    if (off + bytes > grp_prev_end_) grp_prev_end_ = off + bytes;
     ++grp_slot_seen_;
     return RAD_OK;
 }
@@ -1107,9 +1133,9 @@ int64_t RadWriter::add_weight(const Weight& w) {
     if (append_ && w.expert >= 0) {
         if (kept_expert_layers_.count(w.layer)) {
             RAD_ERR("'%s' is layer %d's expert %d, and the container extended in place keeps "
-                    "experts of that layer: a layer's experts sit at a fixed stride from each "
-                    "other, and one written past the end joins no layer. Write the layer's whole "
-                    "table again, or convert to a new file.", w.name.c_str(), w.layer, w.expert);
+                    "experts of that layer: a layer is kept whole or written whole, and one "
+                    "written past the end joins no layer. Write the layer's whole table again, or "
+                    "convert to a new file.", w.name.c_str(), w.layer, w.expert);
             return RAD_E_INVAL;
         }
         new_expert_layers_.insert(w.layer);

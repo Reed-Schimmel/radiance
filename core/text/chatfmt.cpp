@@ -785,20 +785,35 @@ std::string until_pattern(const std::vector<std::string>& delims) {
 /* The generic JSON rules the vendored generator emits whenever a schema types an argument or
  * document. Nothing references them (the schema's own rules constrain), but they are emitted so
  * the output compares byte for byte with the vendored grammar. */
-void add_json_rules(const common_grammar_builder& b) {
-    b.add_rule("json-array", "\"[\" space (\"]\" | json-value (\",\" space json-value)* space "
-                             "\"]\") space");
-    b.add_rule("json-bool", "(\"true\" | \"false\") space");
-    b.add_rule("json-null", "\"null\" space");
-    b.add_rule("json-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") "
-                              "[+-]? [0-9]+)? space");
-    b.add_rule("json-object", "\"{\" space (\"}\" | json-string space \":\" space json-value "
-                              "(space \",\" space json-string space \":\" space json-value)* "
-                              "space \"}\") space");
-    b.add_rule("json-string", "\"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" "
-                              "[0-9a-fA-F]{4} ) )* \"\\\"\" space");
-    b.add_rule("json-value", "json-object | json-array | json-string | json-number | json-bool | "
-                             "json-null");
+void add_json_rules(const common_grammar_builder& b, uint8_t mask = COMMON_SCHEMA_TYPE_ALL) {
+    /* json-object and json-array reference json-value, which pulls in every json-* rule. */
+    const bool structured =
+        mask == COMMON_SCHEMA_TYPE_ALL ||
+        (mask & (COMMON_SCHEMA_TYPE_OBJECT | COMMON_SCHEMA_TYPE_ARRAY)) != 0;
+    if (structured) {
+        b.add_rule("json-array", "\"[\" space (\"]\" | json-value (\",\" space json-value)* space "
+                                 "\"]\") space");
+        b.add_rule("json-bool", "(\"true\" | \"false\") space");
+        b.add_rule("json-null", "\"null\" space");
+        b.add_rule("json-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") "
+                                  "[+-]? [0-9]+)? space");
+        b.add_rule("json-object", "\"{\" space (\"}\" | json-string space \":\" space json-value "
+                                  "(space \",\" space json-string space \":\" space json-value)* "
+                                  "space \"}\") space");
+        b.add_rule("json-string", "\"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" "
+                                  "[0-9a-fA-F]{4} ) )* \"\\\"\" space");
+        b.add_rule("json-value", "json-object | json-array | json-string | json-number | json-bool | "
+                                 "json-null");
+        return;
+    }
+    if (mask & COMMON_SCHEMA_TYPE_BOOLEAN)
+        b.add_rule("json-bool", "(\"true\" | \"false\") space");
+    if (mask & COMMON_SCHEMA_TYPE_NULL)
+        b.add_rule("json-null", "\"null\" space");
+    if (mask & COMMON_SCHEMA_TYPE_NUMBER)
+        b.add_rule("json-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") "
+                                  "[+-]? [0-9]+)? space");
+    /* COMMON_SCHEMA_TYPE_INTEGER alone adds no named rule: the vendored generator writes it inline. */
 }
 
 /* The object family's argument object in its dialect: JSON, or strings between the declared
@@ -1025,7 +1040,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             const bool widen = f.value_newlines && req.parallel_tool_calls;
             const std::string value_text = widen ? "value-text" : "until-suffix";
             std::vector<G> choices;
-            bool typed = false;
+            uint8_t json_rules = COMMON_SCHEMA_TYPE_NONE;
             for (const auto& tool : tools) {
                 if (!chat_function_tool(tool)) continue;
                 const auto& fn = tool.at("function");
@@ -1064,23 +1079,48 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                      * (vendor/patches/0012, 0014). A required one goes through the schema and is
                      * refused there by name. */
                     if (!required.count(pname) && info.unsatisfiable(pschema)) continue;
-                    G value;
-                    /* A format whose tag types the value writes the JSON tag before a JSON
-                     * value; the string tag otherwise. */
-                    const std::string* vprefix = &f.arg_value_prefix;
-                    if (f.other_value != ChatValue::Json || info.resolves_to_string(pschema)) {
-                        value = wrap(rule_ref(value_text));
+                    const uint8_t types = f.other_value == ChatValue::Json
+                                              ? info.allowed_types(pschema)
+                                              : uint8_t(COMMON_SCHEMA_TYPE_STRING);
+                    const bool can_string = (types & COMMON_SCHEMA_TYPE_STRING) != 0;
+                    const uint8_t non_string = types & ~COMMON_SCHEMA_TYPE_STRING;
+                    G open_arg = wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
+                                            lit(f.arg_name_suffix) }));
+                    G arm;
+                    if (f.other_value != ChatValue::Json ||
+                        (can_string && non_string == COMMON_SCHEMA_TYPE_NONE)) {
+                        arm = wrap(seq({ open_arg, lit(f.arg_value_prefix),
+                                         wrap(rule_ref(value_text)),
+                                         wrap(lit(f.arg_value_suffix)) }));
                     } else {
-                        typed = true;
                         const std::string sch = b.add_schema(
                             "tool-" + name + "-arg-" + pname + "-schema", pschema);
-                        value = alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref(value_text)) });
-                        if (f.typed_tags()) vprefix = &f.arg_json_value_prefix;
+                        G json_val = alt({ seq({ wrap(leaf(sch)), space() }),
+                                           wrap(rule_ref(value_text)) });
+                        if (!can_string || types == COMMON_SCHEMA_TYPE_ALL) {
+                            json_rules = COMMON_SCHEMA_TYPE_ALL;
+                            const std::string& vprefix = f.typed_tags() ? f.arg_json_value_prefix
+                                                                        : f.arg_value_prefix;
+                            arm = wrap(seq({ open_arg, lit(vprefix), json_val,
+                                             wrap(lit(f.arg_value_suffix)) }));
+                        } else if (f.typed_tags()) {
+                            json_rules = COMMON_SCHEMA_TYPE_ALL;
+                            /* A mixed union under typed tags may carry either tag: the string tag
+                             * for raw text, or the JSON tag for a typed value. */
+                            G str_branch = seq({ lit(f.arg_value_prefix),
+                                                 wrap(rule_ref(value_text)) });
+                            G json_branch = seq({ lit(f.arg_json_value_prefix), json_val });
+                            arm = wrap(seq({ open_arg, alt({ str_branch, json_branch }),
+                                             wrap(lit(f.arg_value_suffix)) }));
+                        } else {
+                            json_rules |= (non_string & (COMMON_SCHEMA_TYPE_OBJECT |
+                                                         COMMON_SCHEMA_TYPE_ARRAY))
+                                              ? uint8_t(COMMON_SCHEMA_TYPE_ALL)
+                                              : non_string;
+                            arm = wrap(seq({ open_arg, lit(f.arg_value_prefix), json_val,
+                                             wrap(lit(f.arg_value_suffix)) }));
+                        }
                     }
-                    G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
-                                                  lit(f.arg_name_suffix) })),
-                                       lit(*vprefix), value,
-                                       wrap(lit(f.arg_value_suffix)) }));
                     /* The builder numbers a name taken by a different rule (tools or arguments
                      * whose names differ only in punctuation), so every reference uses the name
                      * it returns. */
@@ -1123,7 +1163,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     throw std::invalid_argument("tool_choice requires a tool call, but no function tools were declared");
                 return;
             }
-            if (typed) add_json_rules(b);
+            if (json_rules != COMMON_SCHEMA_TYPE_NONE) add_json_rules(b, json_rules);
             if (!choices.empty() && f.object_args()) {
                 add_object_rules(b, f);
             } else if (!choices.empty()) {

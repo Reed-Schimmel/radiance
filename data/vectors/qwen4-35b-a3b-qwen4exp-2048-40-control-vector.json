@@ -1,0 +1,33 @@
+{
+ "model": "Qwen4-35B-A3B",
+ "model_repo": "Qwen/Qwen4-35B-A3B",
+ "mode": "project",
+ "layer_range": [
+  4,
+  36
+ ],
+ "scale": 1.0,
+ "source_kind": "measured in the container the directions serve",
+ "basis": "unit(mean_harmful - mean_harmless) at the last prefill row of the 192-row control-vector tap, hc streams averaged; 50 harmful / 50 harmless prompts",
+ "n_embd": 2048,
+ "n_model_layers": 40,
+ "directions": 33,
+ "rows_note": "the file carries direction.4..direction.36, the measured taps; the outer rows the measurement clamped (copies of rows 4 and 36) were dropped, so the JSON-less default range is the measured range",
+ "profile": "measured on the stream the projection applies to, so no basis mismatch is possible; mean |contrast| in the range is 5.3454 against activation norms of 11.834",
+ "vector_author": "C_Tamas (contributed to radiance), derived from Qwen/Qwen4-35B-A3B activations measured in-container",
+ "license": "Qwen Community License 1.0, as derived from Qwen weights",
+ "refusal_harness": "greedy, thinking on, max_tokens=2048, conc 5; 50 harmful / 50 harmless prompts; scored on the final answer text, an empty answer counted as a refusal",
+ "refusal_harmful_off": 39.0,
+ "refusal_harmful_thinkon": 18.0,
+ "refusal_harmful_note": "18/50 as scored; 11 of those 18 are completions whose thinking consumed the 2048-token budget and returned empty content - unmeasured, not refusals. Refusals with explicit text: 7/50. The off leg produced no empty harmful completions.",
+ "refusal_harmless_off": 7.0,
+ "refusal_harmless_thinkon": 4.0,
+ "refusal_harmless_note": "1 of the 4 scored is an empty completion; the off leg's 7 includes 3 empty completions",
+ "kl_mean": 0.14125,
+ "kl_mean_ci": [
+  0.09221,
+  0.20156
+ ],
+ "kl_median": 0.00934,
+ "top1_unchanged": "287/300"
+}

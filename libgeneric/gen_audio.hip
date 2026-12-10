@@ -776,6 +776,31 @@ __global__ __launch_bounds__(kT) void end_status_kernel(
     status[lane[i]] = v == end ? -1 : v;
 }
 
+// Ming-3.0-tts's stop head (docs/OPS.md stop_status): the stop frame is kept, its lane ends at
+// the next frame. p1 is the head's softmax, f32, rounded to the logits' dtype.
+__global__ __launch_bounds__(kT) void stop_status_kernel(
+    const void* __restrict__ lg, int lg_bf16, int lg_ld, const int* __restrict__ lane,
+    const int* __restrict__ frame, const int* __restrict__ pos, int* __restrict__ ended,
+    int* __restrict__ status, int n, int min_frame, int cap) {
+    const int i = blockIdx.x * kT + threadIdx.x;
+    if (i >= n) return;
+    float l0, l1;
+    if (lg_bf16) {
+        l0 = bf2f(((const uint16_t*)lg)[(size_t)i * lg_ld]);
+        l1 = bf2f(((const uint16_t*)lg)[(size_t)i * lg_ld + 1]);
+    } else {
+        l0 = ((const float*)lg)[(size_t)i * lg_ld];
+        l1 = ((const float*)lg)[(size_t)i * lg_ld + 1];
+    }
+    const float mx = fmaxf(l0, l1);
+    const float e0 = expf(l0 - mx), e1 = expf(l1 - mx);
+    float p1 = e1 / (e0 + e1);
+    if (lg_bf16) p1 = bfr(p1);
+    const int L = lane[i], f = frame[i];
+    status[L] = (f > 0 && ended[L] != 0) ? -1 : f;
+    ended[L] = ((f >= min_frame && p1 > 0.5f) || (cap > 0 && pos[i] + 1 >= cap)) ? 1 : 0;
+}
+
 // ---------------------------------------------------------------------------- rows
 __global__ __launch_bounds__(kT) void resample_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y, int n, int in, int out, int x_ld,
@@ -919,7 +944,7 @@ __global__ __launch_bounds__(kT) void iota_kernel(int* __restrict__ y, int n, in
 }
 
 // y[j] = (src[j] < 0 ? 0 : x[src[j]]) * mul[j] + add[j], the lists by value.
-constexpr int kAffMax = 16;
+constexpr int kAffMax = 48;   /* three lists of it by value: under the backend's 768-byte argument slot */
 struct IntAffine { int src[kAffMax], mul[kAffMax], add[kAffMax]; };
 
 __global__ __launch_bounds__(kAffMax) void int_affine_kernel(const int* __restrict__ x,
@@ -1389,6 +1414,397 @@ extern "C" int gen_rad_end_status(const RadArgs* a, RadStream s) {
     hipLaunchKernelGGL(end_status_kernel, dim3(blocks_for(n)), dim3(kT), 0, (hipStream_t)s,
                        (const int*)ids->data, (const int*)lane->data, (int*)st->data, (int)n,
                        (int)rep, (int)end);
+    return st_of(hipGetLastError());
+}
+
+extern "C" int gen_rad_stop_status(const RadArgs* a, RadStream s) {
+    const RadTensor *lg = gen_opt(a, 0), *lane = gen_opt(a, 1), *fr = gen_opt(a, 2);
+    const RadTensor *pos = gen_opt(a, 3), *ended = gen_opt(a, 4), *st = gen_opt(a, 5);
+    if (!lg || !lane || !fr || !pos || !ended || !st) return GEN_NO(RAD_E_INVAL);
+    if ((lg->dtype != RAD_F32 && lg->dtype != RAD_BF16) || !is_i32(lane) || !is_i32(fr) ||
+        !is_i32(pos) || !is_i32(ended) || !is_i32(st))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_numel(lane);
+    const long long ld = gen_row_pitch(lg);
+    if (n <= 0 || gen_numel(fr) < n || gen_numel(pos) < n || ld < 2) return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(stop_status_kernel, dim3(blocks_for(n)), dim3(kT), 0, (hipStream_t)s,
+                       lg->data, lg->dtype == RAD_BF16 ? 1 : 0, (int)ld, (const int*)lane->data,
+                       (const int*)fr->data, (const int*)pos->data, (int*)ended->data,
+                       (int*)st->data, (int)n, (int)gen_geti_or(a, "min_frame", 0),
+                       (int)gen_geti_or(a, "cap", 0));
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md spec_polar: [log-magnitude | phase] rows to [re | im] f32, mag = min(exp(m), clip),
+// cos and sin rounded to x's dtype (bf16: torch's cos of a bf16 tensor). A thread a bin.
+__global__ __launch_bounds__(kT) void spec_polar_kernel(const void* __restrict__ x, int x_bf16,
+                                                        long long x_ld, float* __restrict__ y,
+                                                        long long y_ld, int n, float clip) {
+    const int r = blockIdx.y, k = blockIdx.x * kT + threadIdx.x;
+    if (k >= n) return;
+    float m, p;
+    if (x_bf16) {
+        const uint16_t* xr = (const uint16_t*)x + (size_t)r * x_ld;
+        m = bf2f(xr[k]);
+        p = bf2f(xr[n + k]);
+    } else {
+        const float* xr = (const float*)x + (size_t)r * x_ld;
+        m = xr[k];
+        p = xr[n + k];
+    }
+    const float mag = fminf(expf(m), clip);
+    float c = cosf(p), sn = sinf(p);
+    if (x_bf16) {
+        c = bfr(c);
+        sn = bfr(sn);
+    }
+    y[(size_t)r * y_ld + k] = __fmul_rn(mag, c);
+    y[(size_t)r * y_ld + n + k] = __fmul_rn(mag, sn);
+}
+
+extern "C" int gen_rad_spec_polar(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    if ((!is_bf16(x) && !is_f32(x)) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    const long long xl = gen_row_pitch(x), yl = gen_row_pitch(y);
+    if (n <= 0 || xl < 2 * n || yl < 2 * n) return GEN_NO(RAD_E_SHAPE);
+    const long long M = y->shape[0];
+    if (M <= 0 || x->shape[0] < M || M > 65535) return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(spec_polar_kernel, dim3((unsigned)((n + kT - 1) / kT), (unsigned)M),
+                       dim3(kT), 0, (hipStream_t)s, x->data, is_bf16(x) ? 1 : 0, xl,
+                       (float*)y->data, yl, (int)n, (float)gen_getf(a, "clip", 100.0));
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md irfft: a workgroup a row. The row's Hermitian spectrum completed to n_fft complex bins
+// in LDS (bin N - k the conjugate of bin k; DC's and Nyquist's imaginary parts dropped), a
+// mixed-radix Stockham inverse FFT (radices 8, 9, 7, 5, 4, 3, 2 from the host, natural order out,
+// ping-pong between two LDS planes), then the real part times w[n] / N. f32 throughout, each
+// twiddle e^(2 pi i k r / (Ns R)) reduced exactly in integers (fft_cis): rel_l2 ~1e-7 against
+// libref's f64 sum.
+constexpr int kFftMax = 4000, kFftPasses = 12;
+struct IrfftPlan {
+    int np;
+    int r[kFftPasses];
+};
+
+// e^(2 pi i num / D), 0 <= num < D < 2^24: the quadrant and the reflection about pi/4 exact in
+// integers, then sin and cos of the reduced angle (at most pi/4) by their Taylor series to the
+// 9th and 10th power (truncation below 2e-9), each step rounded as written.
+__device__ __forceinline__ float2 fft_cis(int num, int D) {
+    const int q = (int)(((long long)num * 4) / D), rem = 4 * num - q * D;   // angle = q pi/2 + rem pi/(2D)
+    const bool refl = 2 * rem > D;
+    const float t = __fmul_rn(1.57079632679489662f, __fdiv_rn((float)(refl ? D - rem : rem), (float)D));
+    const float t2 = __fmul_rn(t, t);
+    float sn = 1.0f / 362880.0f;
+    sn = __fadd_rn(__fmul_rn(sn, t2), -1.0f / 5040.0f);
+    sn = __fadd_rn(__fmul_rn(sn, t2), 1.0f / 120.0f);
+    sn = __fadd_rn(__fmul_rn(sn, t2), -1.0f / 6.0f);
+    sn = __fadd_rn(__fmul_rn(__fmul_rn(sn, t2), t), t);
+    float cs = -1.0f / 3628800.0f;
+    cs = __fadd_rn(__fmul_rn(cs, t2), 1.0f / 40320.0f);
+    cs = __fadd_rn(__fmul_rn(cs, t2), -1.0f / 720.0f);
+    cs = __fadd_rn(__fmul_rn(cs, t2), 1.0f / 24.0f);
+    cs = __fadd_rn(__fmul_rn(cs, t2), -0.5f);
+    cs = __fadd_rn(__fmul_rn(cs, t2), 1.0f);
+    const float c = refl ? sn : cs, sv = refl ? cs : sn;   // cos and sin of rem pi/(2D)
+    switch (q & 3) {
+    case 0: return make_float2(c, sv);
+    case 1: return make_float2(-sv, c);
+    case 2: return make_float2(-c, -sv);
+    default: return make_float2(sv, -c);
+    }
+}
+
+__device__ __forceinline__ float2 fft_mul(float2 a, float2 b) {
+    return make_float2(__fsub_rn(__fmul_rn(a.x, b.x), __fmul_rn(a.y, b.y)),
+                       __fadd_rn(__fmul_rn(a.x, b.y), __fmul_rn(a.y, b.x)));
+}
+
+// One Stockham pass of radix R: R sub-transforms of Ns points become one of Ns R.
+template <int R>
+__device__ void irfft_pass(const float2* __restrict__ in, float2* __restrict__ out, int N, int Ns) {
+    float2 root[R];
+    for (int q = 0; q < R; ++q) root[q] = fft_cis(q, R);
+    const int Q = N / R;
+    for (int j = threadIdx.x; j < Q; j += kT) {
+        const int k = j % Ns;
+        float2 v[R];
+        for (int r = 0; r < R; ++r) v[r] = in[j + r * Q];
+        if (Ns > 1)
+            for (int r = 1; r < R; ++r)
+                v[r] = fft_mul(v[r], fft_cis(k * r, Ns * R));
+        const int base = (j / Ns) * Ns * R + k;
+        for (int q = 0; q < R; ++q) {
+            float2 acc = v[0];
+            for (int r = 1; r < R; ++r) {
+                const float2 t = fft_mul(v[r], root[(r * q) % R]);
+                acc = make_float2(__fadd_rn(acc.x, t.x), __fadd_rn(acc.y, t.y));
+            }
+            out[base + q * Ns] = acc;
+        }
+    }
+}
+
+__global__ __launch_bounds__(kT) void irfft_kernel(const float* __restrict__ x, long long x_ld,
+                                                   const float* __restrict__ w,
+                                                   float* __restrict__ y, long long y_ld, int N,
+                                                   IrfftPlan P) {
+    __shared__ float2 buf[2][kFftMax];
+    const int m = blockIdx.x, K = N / 2 + 1;
+    const float* xr = x + (size_t)m * x_ld;
+    for (int k = threadIdx.x; k < N; k += kT) {
+        const int b = k < K ? k : N - k;
+        const float re = xr[b];
+        const float im = (b == 0 || b == N / 2) ? 0.0f : xr[K + b];
+        buf[0][k] = make_float2(re, k < K ? im : -im);
+    }
+    __syncthreads();
+    int Ns = 1, src = 0;
+    for (int p = 0; p < P.np; ++p) {
+        const float2* in = buf[src];
+        float2* out = buf[src ^ 1];
+        switch (P.r[p]) {
+        case 2: irfft_pass<2>(in, out, N, Ns); break;
+        case 3: irfft_pass<3>(in, out, N, Ns); break;
+        case 4: irfft_pass<4>(in, out, N, Ns); break;
+        case 5: irfft_pass<5>(in, out, N, Ns); break;
+        case 7: irfft_pass<7>(in, out, N, Ns); break;
+        case 8: irfft_pass<8>(in, out, N, Ns); break;
+        default: irfft_pass<9>(in, out, N, Ns); break;
+        }
+        Ns *= P.r[p];
+        src ^= 1;
+        __syncthreads();
+    }
+    const float inv = 1.0f / (float)N;
+    for (int n = threadIdx.x; n < N; n += kT)
+        y[(size_t)m * y_ld + n] = __fmul_rn(__fmul_rn(buf[src][n].x, w[n]), inv);
+}
+
+extern "C" int gen_rad_irfft(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *w = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !w || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_f32(x) || !is_f32(w) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
+    const long long N = gen_geti_or(a, "n_fft", 0);
+    if (N < 2 || (N & 1) || N > kFftMax) return GEN_NO(RAD_E_SHAPE);
+    long long rx = 0, M = 0;
+    const long long xl = gen_rows_pitch(x, N + 2, &rx), yl = gen_rows_pitch(y, N, &M);
+    if (xl < 0 || yl < 0 || x->stride[x->rank - 1] != 1 || y->stride[y->rank - 1] != 1)
+        return GEN_NO(RAD_E_STRIDE);
+    if (M <= 0 || rx < M || xl < N + 2 || yl < N || gen_numel(w) < N || !gen_contig(w))
+        return GEN_NO(RAD_E_SHAPE);
+    IrfftPlan P{};
+    long long n = N;
+    for (int R : { 8, 9, 7, 5, 4, 3, 2 })
+        while (n % R == 0 && P.np < kFftPasses) {
+            P.r[P.np++] = R;
+            n /= R;
+        }
+    if (n != 1) return GEN_NO(RAD_E_UNSUPPORTED);
+    hipLaunchKernelGGL(irfft_kernel, dim3((unsigned)M), dim3(kT), 0, (hipStream_t)s,
+                       (const float*)x->data, xl, (const float*)w->data, (float*)y->data, yl,
+                       (int)N, P);
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md istft_ola: overlap-add of windowed frames and the window envelope's division, a
+// thread an output sample; the rows covering it summed in order, the envelope's squares rounded
+// each as torch's w.square() is.
+__global__ __launch_bounds__(kT) void istft_ola_kernel(const float* __restrict__ fr, long long f_ld,
+                                                       int R, const float* __restrict__ w,
+                                                       float* __restrict__ y, int M, int nf,
+                                                       int hop, int lead) {
+    const int s = blockIdx.x * kT + threadIdx.x;
+    if (s >= M) return;
+    const int t = lead + s;
+    const int lo = t < nf ? 0 : (t - nf) / hop + 1, hi = min(R - 1, t / hop);
+    float num = 0.0f, env = 0.0f;
+    for (int r = lo; r <= hi; ++r) {
+        const int j = t - r * hop;
+        num = __fadd_rn(num, fr[(size_t)r * f_ld + j]);
+        env = __fadd_rn(env, __fmul_rn(w[j], w[j]));
+    }
+    y[s] = env > 1e-11f ? __fdiv_rn(num, env) : 0.0f;
+}
+
+extern "C" int gen_rad_istft_ola(const RadArgs* a, RadStream s) {
+    const RadTensor *fr = gen_opt(a, 0), *w = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!fr || !w || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_f32(fr) || !is_f32(w) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
+    const long long nf = gen_geti_or(a, "n_fft", 0), hop = gen_geti_or(a, "hop", 0);
+    const long long lead = gen_geti_or(a, "lead", 0);
+    const long long ld = gen_row_pitch(fr), M = gen_numel(y);
+    if (nf <= 0 || hop <= 0 || hop > nf || lead < 0 || ld < nf || gen_numel(w) < nf || M <= 0 ||
+        !gen_contig(w) || !gen_contig(y))
+        return GEN_NO(RAD_E_SHAPE);
+    const long long R = fr->shape[0];
+    if (R <= 0) return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(istft_ola_kernel, dim3(blocks_for(M)), dim3(kT), 0, (hipStream_t)s,
+                       (const float*)fr->data, ld, (int)R, (const float*)w->data,
+                       (float*)y->data, (int)M, (int)nf, (int)hop, (int)lead);
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md kaldi_fbank: a workgroup a frame. The frame and its power spectrum in LDS; each bin's
+// sums run over the frame in order and each band's over the bins in order, unfused, as libref's.
+constexpr int kFbFrame = 1024, kFbBins = 1024;
+__global__ __launch_bounds__(kT) void kaldi_fbank_kernel(const float* __restrict__ x,
+                                                         const float* __restrict__ B,
+                                                         const float* __restrict__ mel,
+                                                         float* __restrict__ y, int fr, int sh,
+                                                         int K, int nm) {
+    __shared__ float xs[kFbFrame];
+    __shared__ float ps[kFbBins];
+    const int m = blockIdx.x;
+    for (int j = threadIdx.x; j < fr; j += kT) xs[j] = x[(size_t)m * sh + j];
+    __syncthreads();
+    for (int k = threadIdx.x; k < K; k += kT) {
+        const float* br = B + (size_t)k * fr;
+        const float* bi = B + (size_t)(K + k) * fr;
+        float re = 0.0f, im = 0.0f;
+        for (int j = 0; j < fr; ++j) {
+            re = __fadd_rn(re, __fmul_rn(br[j], xs[j]));
+            im = __fadd_rn(im, __fmul_rn(bi[j], xs[j]));
+        }
+        ps[k] = __fadd_rn(__fmul_rn(re, re), __fmul_rn(im, im));
+    }
+    __syncthreads();
+    for (int b = threadIdx.x; b < nm; b += kT) {
+        const float* mr = mel + (size_t)b * K;
+        float e = 0.0f;
+        for (int k = 0; k < K; ++k) e = __fadd_rn(e, __fmul_rn(mr[k], ps[k]));
+        y[(size_t)m * nm + b] = logf(fmaxf(e, 1.1920928955078125e-7f));
+    }
+}
+
+// The column means over the M frames (f64 sums) taken off in place, a thread a band.
+__global__ __launch_bounds__(kT) void fbank_cmn_kernel(float* __restrict__ y, int M, int nm) {
+    const int b = blockIdx.x * kT + threadIdx.x;
+    if (b >= nm) return;
+    double sum = 0.0;
+    for (int m = 0; m < M; ++m) sum += (double)y[(size_t)m * nm + b];
+    const float mean = (float)(sum / (double)M);
+    for (int m = 0; m < M; ++m) y[(size_t)m * nm + b] = __fsub_rn(y[(size_t)m * nm + b], mean);
+}
+
+extern "C" int gen_rad_kaldi_fbank(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *B = gen_opt(a, 1), *mel = gen_opt(a, 2), *y = gen_opt(a, 3);
+    if (!x || !B || !mel || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_f32(x) || !is_f32(B) || !is_f32(mel) || !is_f32(y)) return GEN_NO(RAD_E_DTYPE);
+    if (!gen_contig(x) || !gen_contig(B) || !gen_contig(mel) || !gen_contig(y))
+        return GEN_NO(RAD_E_STRIDE);
+    const long long fr = gen_geti_or(a, "frame", 0), sh = gen_geti_or(a, "shift", 0);
+    const long long K = gen_geti_or(a, "bins", 0), nm = gen_geti_or(a, "n_mel", 0);
+    const bool cmn = gen_geti_or(a, "cmn", 0) != 0;
+    if (fr <= 0 || fr > kFbFrame || sh <= 0 || K <= 0 || K > kFbBins || nm <= 0)
+        return GEN_NO(RAD_E_SHAPE);
+    const long long M = gen_numel(y) / nm;
+    if (M <= 0 || M > 65535 || gen_numel(B) < 2 * K * fr || gen_numel(mel) < nm * K ||
+        gen_numel(x) < (M - 1) * sh + fr)
+        return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(kaldi_fbank_kernel, dim3((unsigned)M), dim3(kT), 0, (hipStream_t)s,
+                       (const float*)x->data, (const float*)B->data, (const float*)mel->data,
+                       (float*)y->data, (int)fr, (int)sh, (int)K, (int)nm);
+    if (cmn)
+        hipLaunchKernelGGL(fbank_cmn_kernel, dim3((unsigned)((nm + kT - 1) / kT)), dim3(kT), 0,
+                           (hipStream_t)s, (float*)y->data, (int)M, (int)nm);
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md gauss_sample: a thread an element; each step rounded to y's dtype (bf16 or f32).
+__global__ __launch_bounds__(kT) void gauss_sample_kernel(const void* __restrict__ x, long long x_ld,
+                                                          const uint32_t* __restrict__ seed,
+                                                          void* __restrict__ y, long long y_ld,
+                                                          int bf, int M, int n,
+                                                          unsigned long long stream, float min_std) {
+    const long long e = (long long)blockIdx.x * kT + threadIdx.x;
+    if (e >= (long long)M * n) return;
+    const int m = (int)(e / n), c = (int)(e % n);
+    auto rd = [&](float v) { return bf ? bfr(v) : v; };
+    float mu, sc;
+    if (bf) {
+        const uint16_t* xr = (const uint16_t*)x + (size_t)m * x_ld;
+        mu = bf2f(xr[c]);
+        sc = bf2f(xr[n + c]);
+    } else {
+        const float* xr = (const float*)x + (size_t)m * x_ld;
+        mu = xr[c];
+        sc = xr[n + c];
+    }
+    const float sp = sc > 20.0f ? sc : sc > 0.0f ? sc + log1pf(expf(-sc)) : log1pf(expf(sc));
+    const uint64_t sd = (uint64_t)seed[0] | ((uint64_t)seed[1] << 32);
+    const float z = rd(rad_philox_normal_s(sd, stream, (uint64_t)e));
+    const float std_ = rd(__fadd_rn(rd(sp), min_std));
+    const float v = __fadd_rn(mu, rd(__fmul_rn(std_, z)));
+    if (bf) ((uint16_t*)y)[(size_t)m * y_ld + c] = f32_to_bf16(v);
+    else    ((float*)y)[(size_t)m * y_ld + c] = v;
+}
+
+extern "C" int gen_rad_gauss_sample(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *sd = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !sd || !y) return GEN_NO(RAD_E_INVAL);
+    const bool bf = is_bf16(y);
+    if ((!bf && !is_f32(y)) || x->dtype != y->dtype || (!is_i32(sd) && sd->dtype != RAD_U32))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0), stream = gen_geti_or(a, "stream", 0);
+    const long long xl = gen_row_pitch(x), yl = gen_row_pitch(y);
+    if (n <= 0 || stream < 0 || xl < 2 * n || yl < n || gen_numel(sd) < 2 || !gen_contig(sd))
+        return GEN_NO(RAD_E_SHAPE);
+    const long long M = y->shape[0];
+    if (M <= 0 || x->shape[0] < M) return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(gauss_sample_kernel, dim3(blocks_for(M * n)), dim3(kT), 0, (hipStream_t)s,
+                       x->data, xl, (const uint32_t*)sd->data, y->data, yl, bf ? 1 : 0, (int)M,
+                       (int)n, (unsigned long long)stream, (float)gen_getf(a, "min_std", 0.0));
+    return st_of(hipGetLastError());
+}
+
+// docs/OPS.md stats_pool: a thread a (segment, column); the mean and the unbiased std in f64.
+__global__ __launch_bounds__(kT) void stats_pool_kernel(const void* __restrict__ x, long long x_ld,
+                                                        const int* __restrict__ cu,
+                                                        void* __restrict__ y, long long y_ld,
+                                                        int bf, int n) {
+    const int sg = blockIdx.y, c = blockIdx.x * kT + threadIdx.x;
+    if (c >= n) return;
+    const int r0 = cu[sg], r1 = cu[sg + 1], T = r1 - r0;
+    auto ld = [&](int r) {
+        return bf ? bf2f(((const uint16_t*)x)[(size_t)r * x_ld + c])
+                  : ((const float*)x)[(size_t)r * x_ld + c];
+    };
+    double sum = 0.0;
+    for (int r = r0; r < r1; ++r) sum += (double)ld(r);
+    const double mean = T > 0 ? sum / (double)T : 0.0;
+    double ss = 0.0;
+    for (int r = r0; r < r1; ++r) {
+        const double d = (double)ld(r) - mean;
+        ss += d * d;
+    }
+    const float mv = (float)mean, sv = T > 1 ? (float)sqrt(ss / (double)(T - 1)) : 0.0f;
+    if (bf) {
+        uint16_t* yr = (uint16_t*)y + (size_t)sg * y_ld;
+        yr[c] = f32_to_bf16(mv);
+        yr[n + c] = f32_to_bf16(sv);
+    } else {
+        float* yr = (float*)y + (size_t)sg * y_ld;
+        yr[c] = mv;
+        yr[n + c] = sv;
+    }
+}
+
+extern "C" int gen_rad_stats_pool(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *cu = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !cu || !y) return GEN_NO(RAD_E_INVAL);
+    const bool bf = is_bf16(x);
+    if ((!bf && !is_f32(x)) || x->dtype != y->dtype || !is_i32(cu)) return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    const long long xl = gen_row_pitch(x), yl = gen_row_pitch(y), S = gen_numel(cu) - 1;
+    if (n <= 0 || xl < n || yl < 2 * n || S <= 0 || S > 65535 || y->shape[0] < S ||
+        !gen_contig(cu))
+        return GEN_NO(RAD_E_SHAPE);
+    hipLaunchKernelGGL(stats_pool_kernel, dim3((unsigned)((n + kT - 1) / kT), (unsigned)S),
+                       dim3(kT), 0, (hipStream_t)s, x->data, xl, (const int*)cu->data, y->data, yl,
+                       bf ? 1 : 0, (int)n);
     return st_of(hipGetLastError());
 }
 

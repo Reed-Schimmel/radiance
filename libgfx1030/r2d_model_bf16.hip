@@ -28,6 +28,7 @@
 #include "r2d_args.h"
 #include "r2d_emit.h"
 #include "r2d_common.h"
+#include "r2d_q8.h"
 #include "rad_yarn.h"
 #include "r2d_softmax2.h"
 #include "r2d_fp8_wmma.h"
@@ -118,8 +119,8 @@ __global__ __launch_bounds__(kThreads) void r2d_r4dchain_embed_lookup(R2D_EL_PAR
 template <uint32_t V, bool Q>
 __global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
     const int32_t* __restrict__ tok, const void* __restrict__ wte, const void* __restrict__ sc,
-    uint32_t sc_f32, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd, int32_t n_vocab,
-    int32_t vocab_off, uint32_t x_ld) {
+    uint32_t sc_f32, uint32_t sc_row, uint16_t* __restrict__ x, uint32_t M, uint32_t n_embd,
+    int32_t n_vocab, int32_t vocab_off, uint32_t x_ld) {
     const uint32_t per_row = n_embd / V;
     const uint64_t g = (uint64_t)blockIdx.x * kThreads + threadIdx.x;
     if (g >= (uint64_t)M * per_row) return;
@@ -131,7 +132,8 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_q_kernel(
         else                  dst[0] = 0;
         return;
     }
-    const float s = !sc ? 1.0f : sc_f32 ? *(const float*)sc : bf16_to_f32(*(const uint16_t*)sc);
+    const uint32_t si = sc_row ? (uint32_t)id : 0u;
+    const float s = !sc ? 1.0f : sc_f32 ? ((const float*)sc)[si] : bf16_to_f32(((const uint16_t*)sc)[si]);
     const size_t at = (size_t)id * n_embd + j;
     float v[V];
     if constexpr (Q && V == 4) {
@@ -382,16 +384,18 @@ void binary_kernel(
 // The f32 form (a video decoder's residual stream, a vocoder's branch mean), with the same
 // broadcast rule and `div`. Flat over the M x n extent: a vocoder's last stages are a few channels
 // over a million rows, which a workgroup a row would leave mostly idle. `y` may be `a` (an
-// in-place residual): each element is read before it is written, by the same thread.
+// in-place residual): each element is read before it is written, by the same thread. `b` may be
+// bf16 (a bf16 projection added into an f32 stream), widened exactly on load as libref reads it.
+template <typename TB = float>
 __global__ __launch_bounds__(kThreads) void binary_f32_kernel(
-    const float* __restrict__ a, const float* __restrict__ b, float* y, uint32_t n,
+    const float* __restrict__ a, const TB* __restrict__ b, float* y, uint32_t n,
     uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, int mul, uint32_t b_step, float div,
     uint64_t total) {
     for (uint64_t t = (uint64_t)blockIdx.x * kThreads + threadIdx.x; t < total;
          t += (uint64_t)gridDim.x * kThreads) {
         const uint64_t m = t / n;
         const uint32_t i = (uint32_t)(t - m * n);
-        const float u = a[m * a_ld + i], v = b[m * b_ld + (size_t)i * b_step];
+        const float u = a[m * a_ld + i], v = act_f32(b[m * b_ld + (size_t)i * b_step]);
         float r = mul ? u * v : u + v;
         if (div != 1.0f) r = r / div;
         y[m * y_ld + i] = r;
@@ -973,6 +977,83 @@ __global__ __launch_bounds__(1024) void kv_store_streamed_i8_kernel(
     if (sl >= 0 && (uint32_t)sl < slots) kv_i8_put(kv + (size_t)sl * brow + o, head_dim, q);
 }
 
+// ---- Rotated int8 latent row (X-07): [L int8 codes][L/128 f32 scales][R bf16 rope].
+struct KvRowI8 {
+    uint32_t L, R;
+    uint32_t half;
+    uint32_t row_bytes;
+    uint32_t k_ld, v_ld;
+};
+constexpr uint32_t kv_row_i8_threads() { return 128u; }
+constexpr uint32_t kKvRowI8Block = 128u;
+constexpr float    kKvRowI8RotScale = 0.08838834764831844f; /* 1 / sqrt(128) */
+
+__device__ __forceinline__ uint16_t kv_row_i8_col(const uint16_t* __restrict__ k,
+                                                  const uint16_t* __restrict__ v, size_t t,
+                                                  const KvRowI8& g, uint32_t c) {
+    return c < g.half ? k[t * g.k_ld + c] : v[t * g.v_ld + c - g.half];
+}
+
+__device__ __forceinline__ void kv_row_i8_store(const uint16_t* __restrict__ k,
+                                                const uint16_t* __restrict__ v, size_t t,
+                                                const KvRowI8& g, uint8_t* __restrict__ d) {
+    constexpr uint32_t THR = kv_row_i8_threads();
+    const uint32_t lane = threadIdx.x & 31u;
+    uint8_t* __restrict__ codes = d;
+    float* __restrict__ scales  = (float*)(d + g.L);
+    uint8_t* __restrict__ rope  = d + g.L + 4u * (g.L / kKvRowI8Block);
+    for (uint32_t b = threadIdx.x >> 5; b < g.L / kKvRowI8Block; b += THR / 32u) {
+        const uint32_t c0 = b * kKvRowI8Block + lane * 4u;
+        float x[4] = { bf16_to_f32(kv_row_i8_col(k, v, t, g, c0)),
+                       bf16_to_f32(kv_row_i8_col(k, v, t, g, c0 + 1u)),
+                       bf16_to_f32(kv_row_i8_col(k, v, t, g, c0 + 2u)),
+                       bf16_to_f32(kv_row_i8_col(k, v, t, g, c0 + 3u)) };
+        r2d_fwht_wave<128>(x, (int)lane);
+        float m = fabsf(x[0]);
+        m = fmaxf(m, fabsf(x[1]));
+        m = fmaxf(m, fabsf(x[2]));
+        m = fmaxf(m, fabsf(x[3]));
+        m = r2d_wave_max(m);
+        const bool live = m > 0.0f && m < 3.402823466e38f;
+        const float qsc = m * (1.0f / 127.0f);
+        if (lane == 0) scales[b] = live ? qsc * kKvRowI8RotScale : 1.0f;
+        *(uint32_t*)(codes + b * kKvRowI8Block + lane * 4u) =
+            live ? q8_pack4<true>(x[0], x[1], x[2], x[3], 1.0f / qsc) : 0u;
+    }
+    for (uint32_t i = threadIdx.x; i < g.R; i += THR)
+        *(uint16_t*)(rope + 2u * i) = kv_row_i8_col(k, v, t, g, g.L + i);
+}
+
+__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_i8_row_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv, uint32_t block_size,
+    uint32_t n_blocks, KvRowI8 g) {
+    const uint32_t t = blockIdx.x;
+    const int32_t s = slot[t];
+    if (s < 0 || (uint32_t)s / block_size >= n_blocks) return;
+    const size_t row = ((size_t)((uint32_t)s / block_size) * block_size +
+                        (uint32_t)s % block_size) * g.row_bytes;
+    kv_row_i8_store(k, v, t, g, kv + row);
+}
+
+__global__ __launch_bounds__(kv_row_i8_threads()) void kv_store_streamed_i8_row_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    const int32_t* __restrict__ res, uint8_t* __restrict__ host, uint32_t block_size,
+    uint32_t blocks, uint32_t slots, KvRowI8 g) {
+    const uint32_t t = blockIdx.x;
+    const int32_t s = slot[t];
+    if (s < 0) return;
+    const uint32_t blk = (uint32_t)s / block_size, off = (uint32_t)s % block_size;
+    if (blk >= blocks) return;
+    const size_t brow = (size_t)block_size * g.row_bytes;
+    const size_t o = (size_t)off * g.row_bytes;
+    kv_row_i8_store(k, v, t, g, host + (size_t)blk * brow + o);
+    const int32_t sl = res[blk];
+    if (sl >= 0 && (uint32_t)sl < slots)
+        kv_row_i8_store(k, v, t, g, kv + (size_t)sl * brow + o);
+}
+
 }  // namespace
 
 // ================================================================================ entry points
@@ -1003,16 +1084,16 @@ extern "C" int r2d_embed_lookup_bf16(long tok, long wte, long x, int M, int n_em
 /* The quad walk when width, pitch and both bases allow its 4- and 8-byte accesses (a bf16 quad is
  * 8 bytes); otherwise one entry per thread. */
 static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, const void* sc,
-                               bool sc_f32, uint16_t* x, long long M, int n_embd, int n_vocab,
-                               int vocab_off, long long x_ld, RadStream stream) {
+                               bool sc_f32, bool sc_row, uint16_t* x, long long M, int n_embd,
+                               int n_vocab, int vocab_off, long long x_ld, RadStream stream) {
     const bool quad = n_embd % 4 == 0 && x_ld % 4 == 0 && r2d_aligned(x, 8) &&
                       r2d_aligned(wte, q ? 4 : 8);
     const uint64_t threads = (uint64_t)M * (uint64_t)(quad ? n_embd / 4 : n_embd);
     const dim3 grid((uint32_t)((threads + kThreads - 1) / kThreads));
 #define R2D_ELQ(V, Q)                                                                             \
     R2D_EMIT(stream, (embed_lookup_q_kernel<V, Q>), grid, dim3(kThreads), 0, tok, wte, sc,      \
-             (uint32_t)(sc_f32 ? 1u : 0u), x, (uint32_t)M, (uint32_t)n_embd, (int32_t)n_vocab,   \
-             (int32_t)vocab_off, (uint32_t)x_ld)
+             (uint32_t)(sc_f32 ? 1u : 0u), (uint32_t)(sc_row ? 1u : 0u), x, (uint32_t)M,          \
+             (uint32_t)n_embd, (int32_t)n_vocab, (int32_t)vocab_off, (uint32_t)x_ld)
     const int rc = quad ? (q ? R2D_ELQ(4, true) : R2D_ELQ(4, false))
                         : (q ? R2D_ELQ(1, true) : R2D_ELQ(1, false));
 #undef R2D_ELQ
@@ -1649,13 +1730,16 @@ extern "C" int r2d_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
     if (!q && wte->dtype != RAD_BF16) return R2D_NO(RAD_E_DTYPE);
     if (sc && sc->dtype != RAD_BF16 && sc->dtype != RAD_F32) return R2D_NO(RAD_E_DTYPE);
     if (sc && r2d_numel(sc) < 1) return R2D_NO(RAD_E_SHAPE);
-    if (!r2d_contig(tok) || !r2d_contig(wte)) return R2D_NO(RAD_E_STRIDE);
+    if (!r2d_contig(tok) || !r2d_contig(wte) || (sc && !r2d_contig(sc)))
+        return R2D_NO(RAD_E_STRIDE);
 
     const long long n_embd = r2d_geti_or(a, "n_embd", r2d_dim(wte, (int)wte->rank - 1));
     const long long n_vocab = r2d_geti_or(a, "n_vocab", r2d_dim(wte, (int)wte->rank - 2));
     const long long voff = r2d_geti_or(a, "vocab_offset", 0);
     if (n_embd <= 0 || n_vocab <= 0 || voff < 0) return R2D_NO(RAD_E_SHAPE);
     if (r2d_numel(wte) < n_vocab * n_embd) return R2D_NO(RAD_E_SHAPE);
+    const bool sc_row = sc && r2d_numel(sc) >= n_vocab && n_vocab > 1;
+    if (sc && !sc_row && r2d_numel(sc) != 1) return R2D_NO(RAD_E_SHAPE);
 
     long long M = 0;
     const long long x_ld = r2d_rows_pitch(x, n_embd, &M);
@@ -1664,7 +1748,7 @@ extern "C" int r2d_rad_embed_lookup_q(const RadArgs* a, RadStream stream) {
 
     return embed_lookup_q_emit((const int32_t*)r2d_addr(tok), (const void*)r2d_addr(wte), q,
                                sc ? (const void*)r2d_addr(sc) : nullptr,
-                               sc && sc->dtype == RAD_F32, (uint16_t*)r2d_addr(x), M,
+                               sc && sc->dtype == RAD_F32, sc_row, (uint16_t*)r2d_addr(x), M,
                                (int)n_embd, (int)n_vocab, (int)voff, x_ld, stream) == 0
                ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1976,7 +2060,8 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
     if (!A || !B || !Y) return R2D_NO(RAD_E_INVAL);
     const bool f32 = Y->dtype == RAD_F32;
     const uint32_t dt = f32 ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16;
-    if (A->dtype != dt || B->dtype != dt || Y->dtype != dt) return R2D_NO(RAD_E_DTYPE);
+    const bool b16 = !mul && f32 && B->dtype == RAD_BF16;
+    if (A->dtype != dt || (B->dtype != dt && !b16) || Y->dtype != dt) return R2D_NO(RAD_E_DTYPE);
     /* `div` is add's alone (mul's schema has none); 0 and non-finite values are refused, as libref
      * refuses them. */
     const double div = mul ? 1.0 : r2d_getf(a, "div", 1.0);
@@ -2006,10 +2091,18 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
     if (f32) {
         const uint64_t total = (uint64_t)M * (uint64_t)n;
         const uint64_t blocks = std::min<uint64_t>((total + kThreads - 1) / kThreads, 65536u);
-        hipLaunchKernelGGL(binary_f32_kernel, dim3((uint32_t)blocks), dim3(kThreads), 0,
-                           (hipStream_t)s, (const float*)A->data, (const float*)B->data,
-                           (float*)Y->data, (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld,
-                           (uint32_t)y_ld, mul, 1u, (float)div, total);
+        if (b16)
+            hipLaunchKernelGGL((binary_f32_kernel<uint16_t>), dim3((uint32_t)blocks),
+                               dim3(kThreads), 0, (hipStream_t)s, (const float*)A->data,
+                               (const uint16_t*)B->data, (float*)Y->data, (uint32_t)n,
+                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u,
+                               (float)div, total);
+        else
+            hipLaunchKernelGGL((binary_f32_kernel<float>), dim3((uint32_t)blocks),
+                               dim3(kThreads), 0, (hipStream_t)s, (const float*)A->data,
+                               (const float*)B->data, (float*)Y->data, (uint32_t)n,
+                               (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u,
+                               (float)div, total);
         return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
     }
     if (div != 1.0) {
@@ -2277,6 +2370,7 @@ extern "C" int r2d_rad_rope(const RadArgs* a, RadStream s) {
         if (!std::strcmp(mode, "gptj")) gptj = 1;
         else if (!std::strcmp(mode, "mrope")) mc = 2;
         else if (!std::strcmp(mode, "imrope")) mc = 3;
+        else if (!std::strcmp(mode, "imrope_gptj")) { mc = 3; gptj = 1; }
         else if (!std::strcmp(mode, "axial")) mc = 4;
         else if (std::strcmp(mode, "neox")) return R2D_NO(RAD_E_SCHEMA);
     }
@@ -2364,7 +2458,8 @@ static int kv_store_geom(const RadArgs* a, KvStoreGeom* g, long long row_per_hd1
      * disagrees. */
     if (g->kv->rank != 4) return R2D_NO(RAD_E_SHAPE);
     if (g->kv->shape[1] != g->kv_heads || g->kv->shape[2] != g->block_size ||
-        g->kv->shape[3] != g->head_dim * row_per_hd16 / 16 + row_extra) return R2D_NO(RAD_E_SHAPE);
+        (row_per_hd16 >= 0 && g->kv->shape[3] != g->head_dim * row_per_hd16 / 16 + row_extra))
+        return R2D_NO(RAD_E_SHAPE);
     g->n_blocks = g->kv->shape[0];
 
     const long long lane = g->kv_heads * g->head_dim;
@@ -2441,9 +2536,42 @@ static int kv_store_q4(const RadArgs* a, RadStream stream, int k6) {
 extern "C" int r2d_rad_kv_store_fp8v4(const RadArgs* a, RadStream stream) { return kv_store_q4(a, stream, 0); }
 extern "C" int r2d_rad_kv_store_k6v4(const RadArgs* a, RadStream stream) { return kv_store_q4(a, stream, 1); }
 
-/* The int8 store: the cache's last extent is a token's row, 2 * head_dim + 4 bytes. A workgroup is
- * a head's dims rounded up to whole waves. */
+static int kv_row_i8_geom(const RadArgs* a, const KvStoreGeom& g, KvRowI8* o) {
+    const long long R = r2d_geti_or(a, "rope_dim", 0), L = 2 * g.head_dim - R;
+    if (R <= 0 || (R & 1) || L <= 0 || L % (long long)kKvRowI8Block)
+        return R2D_NO(RAD_E_SHAPE);
+    if (g.kv_heads != 1) return R2D_NO(RAD_E_UNSUPPORTED);
+    o->L = (uint32_t)L; o->R = (uint32_t)R; o->half = (uint32_t)g.head_dim;
+    o->row_bytes = (uint32_t)(L + 4 * (L / kKvRowI8Block) + 2 * R);
+    if (g.kv->shape[3] != o->row_bytes) return R2D_NO(RAD_E_SHAPE);
+    if (!r2d_aligned(g.kv->data, 16)) return R2D_NO(RAD_E_ALIGN);
+    o->k_ld = (uint32_t)(g.k_ld ? g.k_ld : g.head_dim);
+    o->v_ld = (uint32_t)(g.v_ld ? g.v_ld : g.head_dim);
+    return RAD_OK;
+}
+
+static int kv_store_i8_row_emit(const RadArgs* a, RadStream stream) {
+    KvStoreGeom g{};
+    const int rc = kv_store_geom(a, &g, -1);
+    if (rc != RAD_OK) return rc;
+    if (g.kv->dtype != RAD_I8) return R2D_NO(RAD_E_DTYPE);
+    KvRowI8 o{};
+    const int grc = kv_row_i8_geom(a, g, &o);
+    if (grc != RAD_OK) return grc;
+    return R2D_EMIT(stream, kv_store_i8_row_kernel, dim3((uint32_t)g.T),
+                    dim3(kv_row_i8_threads()), 0, (const uint16_t*)r2d_addr(g.k),
+                    (const uint16_t*)r2d_addr(g.v), (const int32_t*)r2d_addr(g.sm),
+                    (uint8_t*)r2d_addr(g.kv), (uint32_t)g.block_size, (uint32_t)g.n_blocks,
+                    o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* The int8 store: the cache's last extent is a token's row, 2 * head_dim + 4 bytes, or -- X-07 --
+ * the rotated int8 latent row when `rope_dim` is given. A workgroup is a head's dims rounded up to
+ * whole waves. */
 extern "C" int r2d_rad_kv_store_i8(const RadArgs* a, RadStream stream) {
+    const long long rope_dim = r2d_geti_or(a, "rope_dim", 0);
+    if (rope_dim < 0) return R2D_NO(RAD_E_SHAPE);
+    if (rope_dim > 0) return kv_store_i8_row_emit(a, stream);
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g, 32, 4);
     if (rc != RAD_OK) return rc;
@@ -2524,6 +2652,34 @@ extern "C" int r2d_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
 /* The same into the int8 cache: kv_store_i8's workgroup, a head's dims one a lane, and a row of
  * 2 * head_dim + 4 bytes in both planes. */
 static int kv_store_streamed_i8(const RadArgs* a, RadStream stream) {
+    const long long rope_dim = r2d_geti_or(a, "rope_dim", 0);
+    if (rope_dim < 0) return R2D_NO(RAD_E_SHAPE);
+    if (rope_dim > 0) {
+        KvStoreGeom g{};
+        const int rc = kv_store_geom(a, &g, -1);
+        if (rc != RAD_OK) return rc;
+        KvRowI8 o{};
+        const int grc = kv_row_i8_geom(a, g, &o);
+        if (grc != RAD_OK) return grc;
+        const RadTensor* res  = r2d_opt(a, 4);
+        const RadTensor* host = r2d_opt(a, 5);
+        if (!res || !host) return R2D_NO(RAD_E_INVAL);
+        if (res->dtype != RAD_I32 || !r2d_contig(res)) return R2D_NO(RAD_E_STRIDE);
+        if (host->dtype != RAD_U8 || !r2d_contig(host) || host->rank != 2)
+            return R2D_NO(RAD_E_STRIDE);
+        if (!r2d_aligned(host->data, 16)) return R2D_NO(RAD_E_ALIGN);
+        const long long row    = g.block_size * o.row_bytes;
+        const long long blocks = host->shape[0], slots = g.kv->shape[0];
+        if (blocks <= 0 || slots <= 0 || row <= 0) return R2D_NO(RAD_E_SHAPE);
+        if (host->shape[1] != row || host->stride[0] != row) return R2D_NO(RAD_E_STRIDE);
+        if (r2d_numel(res) < blocks) return R2D_NO(RAD_E_SHAPE);
+        return R2D_EMIT(stream, kv_store_streamed_i8_row_kernel, dim3((uint32_t)g.T),
+                        dim3(kv_row_i8_threads()), 0, (const uint16_t*)r2d_addr(g.k),
+                        (const uint16_t*)r2d_addr(g.v), (const int32_t*)r2d_addr(g.sm),
+                        (uint8_t*)r2d_addr(g.kv), (const int32_t*)r2d_addr(res),
+                        (uint8_t*)r2d_addr(host), (uint32_t)g.block_size, (uint32_t)blocks,
+                        (uint32_t)slots, o) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+    }
     KvStoreGeom g{};
     const int rc = kv_store_geom(a, &g, 32, 4);
     if (rc != RAD_OK) return rc;

@@ -97,6 +97,13 @@ int64_t carve_image(const Sizes& z, int64_t pixel_ch, int64_t (*bytes)[2], int n
 
 }  /* namespace */
 
+int64_t refs_within(const RadGeneratorDecl& d, int64_t max_ctx) {
+    if (d.layout == RAD_GEN_LAYOUT_JOINT_STEP) return d.max_refs;
+    const bool guided = d.cfg_original ? d.default_cfg > 0 : d.default_cfg > 1;
+    const int64_t rows = 2 * max_ctx / (guided ? 2 : 1) - 1024;
+    return std::clamp<int64_t>(rows / ref_tokens_max(d), 0, d.max_refs);
+}
+
 int64_t Driver::device_bytes(const Program& prog) {
     if (!prog.is_generator()) return 0;
     const bool joint = prog.generator.layout == RAD_GEN_LAYOUT_JOINT_STEP;
@@ -231,6 +238,9 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
             (int64_t)p.bf16.size() != (int64_t)p.w * p.h * d.pixel_channels)
             return no("the reference picture dimensions do not match its pixel buffer");
         const int64_t ref_tok = (int64_t)(p.w / d.latent_scale) * (p.h / d.latent_scale);
+        if (d.ref_latent_scale > 0 && (p.w % d.ref_latent_scale || p.h % d.ref_latent_scale))
+            return no("a reference picture's sides must be whole multiples of " +
+                      std::to_string(d.ref_latent_scale) + " pixels");
         if (grounded_joint_ &&
             (p.w % d.latent_scale || p.h % d.latent_scale ||
              (d.vit_ref_area <= 0 && (p.w > r->width || p.h > r->height)) ||
@@ -317,9 +327,10 @@ int Driver::admit_locked() {
         /* Build the layouts once; their length sizes the KV. */
         if (j.cond[0].lay.rows == 0) {
             j.ref_hw.clear();
+            const int64_t rls = decl_.ref_latent_scale > 0 ? decl_.ref_latent_scale
+                                                           : decl_.latent_scale;
             for (const Pixels& p : r.refs)
-                j.ref_hw.push_back({ (int32_t)(p.h / decl_.latent_scale),
-                                     (int32_t)(p.w / decl_.latent_scale) });
+                j.ref_hw.push_back({ (int32_t)(p.h / rls), (int32_t)(p.w / rls) });
             int64_t step_rows = 0;
             for (int b = 0; b < j.n_branch; ++b) {
                 std::string why;
@@ -327,7 +338,7 @@ int Driver::admit_locked() {
                     ? build_joint_layout(b ? r.neg : r.pos, decl_.pad_multiple,
                                          decl_.rope_hw_scale, decl_.rope_text_l != 0, j.ref_hw,
                                          &j.cond[b].lay, &why, grounded_joint_, j.h_lat, j.w_lat,
-                                         r.outfill)
+                                         r.outfill, decl_.rope_scheme)
                     : build_layout(b ? r.neg : r.pos, decl_.slot_rows, j.ref_hw, &j.cond[b].lay,
                                    &why);
                 if (s < 0) { fail_locked(j, s, why); break; }
@@ -417,8 +428,12 @@ int Driver::admit_locked() {
             Cond& c = j.cond[b];
             if (joint()) {
                 c.rope_img_f.assign((size_t)(4 * j.tokens), 0.0f);
-                grid_rope_f(decl_.rope_hw_scale, 0.0f, j.h_lat, j.w_lat, c.rope_img_f.data(),
-                            j.tokens);
+                if (decl_.rope_scheme == RAD_GEN_ROPE_QWEN)
+                    qwen_grid_rope_f((float)decl_.rope_img_offset, j.h_lat, j.w_lat,
+                                     c.rope_img_f.data(), j.tokens);
+                else
+                    grid_rope_f(decl_.rope_hw_scale, 0.0f, j.h_lat, j.w_lat, c.rope_img_f.data(),
+                                j.tokens);
             } else {
                 c.rope_img.assign((size_t)(3 * j.tokens), 0);
                 image_rope(c.lay.next_pos, j.h_lat, j.w_lat, c.rope_img.data(), j.tokens);

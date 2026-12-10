@@ -295,11 +295,18 @@ struct Attn {
         /* The cache row as one KV head of (L + R) / 2, its first half in the K slot and the rest in
          * the V slot (bailing_hybrid's arrangement). The first op after the group to carry a
          * block size claims it. */
-        op_store = mk(b, "kv_store",
-                      { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
-                        RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                        RAD_STR("kv_dtype", "bf16") },
-                      {}, { w.row }, {});
+        const bool ki8 = s.kv_i8 && !sliding;
+        op_store = ki8
+            ? mk(b, "kv_store",
+                 { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                   RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                   RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                 {}, { w.row }, {})
+            : mk(b, "kv_store",
+                 { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                   RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                   RAD_STR("kv_dtype", "bf16") },
+                 {}, { w.row }, {});
         HY4_NEED(op_store, "kv_store");
         /* The row's norm, the key part's rotary and the store as one op, where a library has it and
          * nothing reads between them (the taps); declared after kv_store, whose block size the group
@@ -324,11 +331,17 @@ struct Attn {
          * row, added at issue. Declared only when the architecture can stream and --kv-resident
          * asks for a ring (rad_op_declared); the sliding window never streams. */
         if (!sliding && rad_op_declared(b, "kv_store_streamed"))
-            op_store_stream = mk(b, "kv_store_streamed",
-                                 { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
-                                   RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
-                                   RAD_STR("kv_dtype", "bf16") },
-                                 {}, { w.row }, {});
+            op_store_stream = ki8
+                ? mk(b, "kv_store_streamed",
+                     { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                       RAD_STR("kv_dtype", "i8"), RAD_INT("rope_dim", R) },
+                     {}, { w.row }, {})
+                : mk(b, "kv_store_streamed",
+                     { RAD_RANGE("M", 1, T), RAD_INT("head_dim", (L + R) / 2),
+                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", bs),
+                       RAD_STR("kv_dtype", "bf16") },
+                     {}, { w.row }, {});
         if (first_of_group && rad_kv_block_size(b, kv) != bs) {
             fprintf(stderr, "radiance: hyv4flash: layer %d's latent cache took a block of %lld "
                             "tokens; its ops are declared at %lld\n",

@@ -1,4 +1,6 @@
 {
+ "model": "Qwen3.8-Flash-Next",
+ "model_repo": "Qwen/Qwen3.8-Flash-Next",
  "mode": "project",
  "dir": "per-layer",
  "scale": 1.0,

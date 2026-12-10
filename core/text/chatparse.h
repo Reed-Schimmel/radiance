@@ -169,6 +169,12 @@ public:
     /* Read from the generation prompt the same way a stream reads its first bytes, so a reply
      * this says starts in the block is read as reasoning from its first byte. */
     ReasoningMarkers reasoning() const;
+    /* Whether a call opener in an open reasoning block is held until the block closes (it was
+     * reasoning) or the reply ends (it was a call): the request reads calls, the format ends an
+     * unclosed block at one (ChatFormat::reasoning_breaks), and its reasoning does not sit between
+     * calls (ChatFormat::reasoning_anywhere). The sampler then keeps a lazy call grammar from
+     * seeing the reasoning (SamplingParams::grammar_after_reasoning). */
+    bool holds_calls_in_reasoning() const;
 
     struct Impl;
     const Impl& impl() const { return *impl_; }

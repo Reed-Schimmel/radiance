@@ -212,6 +212,17 @@ TEST(meteor_prompts_and_answers_are_the_releases) {
     const double h = -(0.25 * std::log(0.25) + 0.75 * std::log(0.75));
     CHECK(std::fabs(a["confidence"].get<double>() - (1.0 - h / std::log(2.0))) < 1e-6);
     CHECK(a["legend"]["1"] == "{\"a\":[2],\"b\":1}");
+
+    /* Decision 3.0 (d3) is registered and shares Meteor's exact prompt and answer format. */
+    ReadoutRequest rd3;
+    REQUIRE_EQ(parse(kRequest, settings("d3"), &rd3, &e), RAD_OK);
+    CHECK_EQ(text(*find(rd3, "refund")), head + "Does the customer ask for money back?\n\nOptions:\n"
+                                         "A: No / false\nB: Asks for a refund" + tail);
+    ReadoutRequest rd3_bad;
+    CHECK_EQ(parse(R"({"state": "x", "images": ["data:,"], "questions": {"q": {"type": "noul"}}})",
+                   settings("d3"), &rd3_bad, &e), RAD_E_UNSUPPORTED);
+    REQUIRE_EQ(readout_answer(*find(rd3, "refund"), row, settings("d3"), &a, &e), RAD_OK);
+    CHECK(std::fabs(a["noul"].get<double>() - 0.75) < 1e-6);
 }
 
 RAD_TEST_MAIN()

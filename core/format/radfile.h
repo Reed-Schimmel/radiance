@@ -6,12 +6,13 @@
  *   - every offset and count is bounds-checked against the mapped length, so a truncated or
  *     corrupt file is RAD_E_FORMAT with a message, not a later SIGSEGV;
  *   - every rad_stroff lands inside a NUL-terminated string blob, so str() is a plain pointer;
- *   - the expert directory's fixed stride is re-derived and verified, so `base + id * stride` on
- *     the critical path is safe.
+ *   - each layer's expert run is re-walked and verified: experts 0..n-1 in order, each one's
+ *     slots 0..n-1 in order, and no expert overlapping the one before it. A layer whose experts
+ *     are all one size also gets a stride (`base + id * stride`); one that mixes sizes keeps a
+ *     per-expert offset and payload, which is where every other reader of a container gets them
+ *     anyway.
  *
- * Consequently a container whose experts within a layer differ in shape or format is refused:
- * addressing by arithmetic is the format's purpose. So is one that names a weight twice, since
- * find() could return only one of them.
+ * A container that names a weight twice is refused, since find() could return only one of them.
  */
 #pragma once
 #include "../rad_internal.h"
@@ -119,20 +120,33 @@ public:
     int64_t             encoding_count() const { return (int64_t)hdr_->enc_count; }
     const RadEncoding&  encoding_at(int64_t i) const { return encs_[i]; }
 
-    /* ------------------------------------------------------------ fixed-stride addressing */
-    /* One layer's experts, all of one shape and format, so addr = base + id * stride with no table
-     * walk on the critical path (spec §4.2). Verified at open. */
+    /* ------------------------------------------------------------ expert runs */
+    /* One layer's experts. They share a slot count, not necessarily a size or an encoding: a
+     * mixed-rate table serves IQ3R-V4 experts beside IQ4R-V4 ones in one layer (docs/IQR.md).
+     * Every consumer reads a unit's bytes from its own directory entries -- the loader binds each
+     * weight by name, the planner sizes a slab class from the unit's bytes, and the file tier
+     * stages `file_offset`/`stored_bytes` -- so only the walk order is an invariant. A layer whose
+     * experts are all one size also has a stride, and `base + id * stride` addresses it. */
     struct ExpertGroup {
         int32_t  layer      = -1;
         int32_t  n_expert   = 0;
         int32_t  n_slot     = 0;      /* gate/up/down = 3 */
         int64_t  first_index= 0;      /* directory index of (expert 0, slot 0) */
         uint64_t base       = 0;      /* file offset of expert 0's first byte */
-        uint64_t stride     = 0;      /* bytes between consecutive experts, aligned */
-        uint64_t unit_bytes = 0;      /* payload of one expert: every slot's every plane */
-        /* Per-slot offset from an expert's base, the same for every expert. */
+        uint64_t stride     = 0;      /* bytes between consecutive experts; 0 when they differ */
+        uint64_t unit_bytes = 0;      /* expert 0's payload: every slot's every plane */
+        /* Per-slot offset from an expert's base and the slot's payload, expert 0's. They describe
+         * every expert exactly when uniform(); otherwise each expert's own rows hold the answers. */
         uint64_t slot_off[8] = {0};
         uint64_t slot_bytes[8] = {0};
+        /* Every expert's base and payload, n_expert entries. Equal to base + id * stride /
+         * unit_bytes when the layer is uniform. */
+        std::vector<uint64_t> expert_off;
+        std::vector<uint64_t> expert_unit;
+
+        /* True when one layout and one size serve the whole layer, so `stride`, `unit_bytes` and
+         * the slot table above hold for every expert and base + id*stride addresses the run. */
+        bool uniform() const { return stride != 0; }
     };
 
     int64_t            group_count() const { return (int64_t)groups_.size(); }
@@ -140,7 +154,7 @@ public:
 
     /* No bounds check on the hot path: the caller has the group's n_expert and n_slot. */
     const uint8_t* expert_ptr(const ExpertGroup& g, int32_t expert, int32_t slot) const {
-        return base_ + g.base + (uint64_t)expert * g.stride + g.slot_off[slot];
+        return data(dir_[g.first_index + (int64_t)expert * g.n_slot + slot]);
     }
     const RadFileEntry& expert_entry(const ExpertGroup& g, int32_t expert, int32_t slot) const {
         return dir_[g.first_index + (int64_t)expert * g.n_slot + slot];
@@ -255,12 +269,12 @@ public:
      * afterwards the old tables are dead bytes. finish() leaves `<path>.pre-append` (the old
      * header and length) to restore it.
      *
-     * A layer's experts sit at a fixed stride, so a layer whose experts are kept (add_existing)
-     * takes no further one. A layer none of whose experts is kept takes its whole table, written
-     * as in a new file: experts 0..n-1 in order, each one's slots in order -- a layer `old` holds
-     * none of, or one whose old table the caller leaves behind as dead bytes. An old weight the
-     * caller neither keeps nor writes again is dead bytes too. The caller must be the file's only
-     * user, since a process mapping it would see the header change under it. */
+     * A layer is written whole: a layer whose experts are kept (add_existing) takes no further
+     * one, and a layer none of whose experts is kept takes its whole table, written as in a new
+     * file: experts 0..n-1 in order, each one's slots in order -- a layer `old` holds none of, or
+     * one whose old table the caller leaves behind as dead bytes. An old weight the caller neither
+     * keeps nor writes again is dead bytes too. The caller must be the file's only user, since a
+     * process mapping it would see the header change under it. */
     int  begin_append(const char* path, const RadFile& old);
     /* A weight `old` already holds, recorded at the offsets it has there. Its encoding and planes
      * are the old entry's; its name, provenance and movement group are `w`'s. */
@@ -356,15 +370,13 @@ private:
 
     int64_t blob_bytes_ = 0;    /* the blob's reserved length */
 
-    /* Movement-unit bookkeeping, so the writer verifies the fixed stride. */
+    /* Movement-unit bookkeeping: the directory walk requires each layer's experts 0..n-1 in order
+     * with their slots adjacent, and no expert overlapping the one before it. Sizes and formats may
+     * differ expert to expert (a mixed-rate table), so no stride is checked or assumed. */
     int32_t  cur_layer_ = -2, cur_expert_ = -2;
     int32_t  grp_layer_ = -2;
     int32_t  grp_n_slot_ = 0, grp_slot_seen_ = 0, grp_n_expert_ = 0;
-    uint64_t grp_first_off_ = 0, grp_expert_off_ = 0, grp_stride_ = 0;
-    /* Expert 0's per-slot payload, which enforces ExpertGroup's fixed slot_off[]/slot_bytes[]: an
-     * expert whose slot differs in size is refused at its own add_weight. The offset check alone
-     * misses an oversized last expert, which starts at the right base and overruns. */
-    std::vector<uint64_t> grp_slot_bytes_;
+    uint64_t grp_prev_end_ = 0;
 };
 
 /* ================================================================== helpers for the tools */

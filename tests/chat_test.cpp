@@ -1685,9 +1685,13 @@ TEST(a_schema_nested_past_the_limit_is_refused_before_it_is_rendered) {
     CHECK_EQ(t.apply(msgs, json(), opt, &p), RAD_E_INVAL);
     CHECK(p.error.find("levels deep") != std::string::npos);
 
+    std::string deep_tool;
+    for (int i = 0; i < 1000; ++i) deep_tool += R"({"type":"array","items":)";
+    deep_tool += R"({"type":"integer"})";
+    for (int i = 0; i < 1000; ++i) deep_tool += "}";
     json tools = json::array();
     tools.push_back({{"type", "function"},
-                     {"function", {{"name", "f"}, {"parameters", json::parse(deep)}}}});
+                     {"function", {{"name", "f"}, {"parameters", json::parse(deep_tool)}}}});
     ChatPrompt q;
     CHECK_EQ(t.apply(msgs, tools, ChatOptions{}, &q), RAD_E_INVAL);
 }

@@ -42,6 +42,10 @@ int pread_exact(int fd, void* dst, int64_t bytes, int64_t off) {
     if (got < 0) return (int)got;
     if (got != bytes) return RAD_E_IO;
     dio_progress.fetch_add((uint64_t)bytes, std::memory_order_relaxed);
+    const int o = rad::engine_owner();
+    if (o > 0)
+        dio_progress_owner[(unsigned)o % kDioOwnerSlots].fetch_add((uint64_t)bytes,
+                                                                   std::memory_order_relaxed);
     return RAD_OK;
 }
 

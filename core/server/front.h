@@ -31,7 +31,9 @@
  * A waiting request waits at most its model's load timeout, then gets 503 with Retry-After. A
  * streaming request (`"stream": true`) is answered at once with an event stream that carries an
  * SSE comment every keepalive interval while it waits, so proxies and clients keep the connection;
- * the model's own stream follows on the same connection (§8.2).
+ * the model's own stream follows on the same connection (§8.2), and a refusal comes as the error
+ * event that stream would end in. A stream that waits inside its model (queued, or in line for an
+ * adapter slot) gets a comment each interval it sends nothing, too.
  *
  * The Front answers itself for the routes that describe the whole process: /v1/models (every model
  * and alias, with its state), /health, /metrics (every loaded model's series, each family once,
@@ -116,6 +118,30 @@ public:
     bool is_virtual(const std::string& name) const;
     /* The members a virtual name routes among, in order; empty for a name that is not virtual. */
     std::vector<std::string> virtual_members(const std::string& name) const;
+    /* The fleet's verdict that a model not open could come onto its cards now without
+     * displacing a busy model: what a virtual id's routing prefers among its members. */
+    void set_room(const std::string& name, bool room);
+    /* A virtual name's `pool-spill`: an open member holding `spill` requests or more sends new
+     * ones to another member that is open below it, loading, or has room. 0 never spills. */
+    void set_spill(const std::string& name, int64_t spill);
+    /* What a request asks of a virtual id's members (read_ask), for the routing's fit and
+     * priority rules. Zero or false is not asked. */
+    struct Ask {
+        int64_t width = 0, height = 0;   /* the output picture or frame */
+        int64_t refs = 0;                /* pictures sent with it */
+        double  seconds = 0;             /* a video's length */
+        bool    loras = false;
+        bool    low = false;             /* `priority` below 0 */
+    };
+    static Ask read_ask(const HttpRequest& q);
+    /* Whether a model would accept `a`, by the limits its card (`caps`, capabilities()) states;
+     * a limit not stated, or a card not known yet, accepts. */
+    static bool fits(const std::string& caps, const Ask& a);
+    /* Why a card refuses `a`, or empty when it fits. */
+    static std::string misfit(const std::string& caps, const Ask& a);
+    /* A virtual id's card capabilities: the routed member's, with the limits fits() reads widened
+     * to the widest among the members whose cards are known (`members`). */
+    static std::string pool_caps(const std::string& routed, const std::vector<std::string>& members);
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name, bool abort_waiters = false);
@@ -268,6 +294,8 @@ private:
          * server, state or lease of its own -- routing reads the members. */
         std::vector<std::string> members;
         bool                     balance = false;   /* virtual: open members share by load */
+        int64_t                  spill = 0;         /* virtual: set_spill */
+        bool                     room = false;      /* set_room */
         std::string              why;               /* State::Failed: the reason */
         std::string              caps;              /* what it does, from when it last opened */
         std::string              declared_caps;     /* capabilities configured before first load */
@@ -308,10 +336,12 @@ private:
 
     /* The entry `model` resolves to (a name, an alias, or `base` of base:adapter), under mu_. */
     Entry* resolve(const std::string& model);
-    /* The member a virtual entry currently routes to (caller holds mu_): the first of its
-     * members that is Open, else one already Loading (to join its load), else the preferred
-     * member. Null when the pool names nothing the Front can serve. `e` itself when ordinary. */
-    Entry* routed_locked(Entry* e) const;
+    /* The member a virtual entry currently routes to (caller holds mu_), by add's rules for
+     * `ask` (none: a request that asks nothing). Null when the pool names nothing the Front can
+     * serve. `e` itself when ordinary. */
+    Entry* routed_locked(Entry* e, const Ask* ask = nullptr) const;
+    /* pool_caps() of a virtual id, from its members' cards as known now; under mu_. */
+    std::string pool_caps_locked(const Entry* virt, const Entry* routed) const;
     /* Makes a leased request name the server it reached: `base:adapter` becomes the adapter's
      * own name and a virtual id (§8.5) becomes the member's name (its adapter tail kept).
      * `via_virtual` is the lease's verdict, taken under the lock, that the name the request
@@ -332,12 +362,13 @@ private:
     Got lease(const std::string& model, const std::string& path, int64_t wait_ms,
               uint64_t* until_ns, Entry** out, std::shared_ptr<void>* held, HttpResponse* refusal,
               bool operator_ok, bool* via_virtual = nullptr,
-              const std::function<bool()>& peer_gone = {});
+              const std::function<bool()>& peer_gone = {}, const Ask* ask = nullptr);
     /* `adapter` is the tail of the requested name after the colon, empty when the request named
      * the model itself: the lease then marks no adapter. */
     std::shared_ptr<void> lease_entry(Entry* e, const std::string& adapter = "");
     std::shared_ptr<void> lease_quiet(Entry* e);
-    HttpResponse forward_waiting(HttpRequest q, const std::string& model);
+    HttpResponse forward_waiting(HttpRequest q, const std::string& model,
+                                 const std::optional<Ask>& ask);
     void         forward_socket(const HttpRequest& q, WsConn& c);
     HttpResponse models(const HttpRequest& q);
     HttpResponse health(const HttpRequest& q);

@@ -30,9 +30,10 @@ Per routed layer and rank (`core/runtime/cputail.h`):
    the kernel's arguments are the same at every play and it records into a pass tape like any
    other dispatch.
 3. The card's grouped GEMMs see only the VRAM experts' runs.
-4. A pool of worker threads per rank (7 by default, pinned to the top cores of that rank's CCD)
-   waits on the mailbox and computes gate_up, silu x up, FWHT128, the int8 quantiser and down with
-   AVX-512 VNNI, writes bf16 rows to a pinned plane and then the done word.
+4. A pool of worker threads per rank (7 by default, pinned to the top cores of that rank's CCD,
+   or to one core type on a hybrid Intel host) waits on the mailbox and computes gate_up,
+   silu x up, FWHT128, the int8 quantiser and down with AVX-512 VNNI or 256-bit AVX-VNNI, writes
+   bf16 rows to a pinned plane and then the done word.
 5. The merge kernel (after the down GEMM) waits for the done word and copies the rows into `edn`.
    The gather downstream reads the permuted `sorted` and `edn` consistently.
 
@@ -63,9 +64,14 @@ from its recording") and stops the engine.
 | `RADIANCE_CPU_TAIL_IDLE_MS` | 50 | idle time before the workers sleep |
 | `RADIANCE_CPU_TAIL_TEST_STALL` / `_AFTER` | off | stalls rank 0's workers 2.5 s once at that layer, to prove the watchdog path |
 
-Requirements: an x86 host with AVX-512 F, BW and VNNI (checked at startup; without it the tail
-logs one line and stays off), a card that addresses the host pool at its host address, and a layer
-of at most 2560 x 384 per rank (the merge's on-card fallback tile); larger layers stay on the card.
+Requirements: an x86 host with AVX-512 F, BW and VNNI, or else AVX2, FMA and AVX-VNNI (the
+256-bit VEX form: Intel Alder Lake and later client parts); checked at startup, and without either
+the tail logs one line and stays off. `RADIANCE_CPU_TAIL_ISA=avx2` (or `avx512`) picks one, so an
+AVX-512 host can test the 256-bit path. On a hybrid Intel host the workers are pinned in order to
+the E-cores (`/sys/devices/cpu_atom/cpus`), or to the P-cores with `RADIANCE_CPU_TAIL_CORES=p`;
+`RADIANCE_CPU_TAIL_CPU0` still overrides both. Where MWAITX is missing, the workers nap with
+UMONITOR/UMWAIT (WAITPKG) instead. The other requirements: a card that addresses the host pool at
+its host address, and a layer of at most 2560 x 384 per rank (the merge's on-card fallback tile); larger layers stay on the card.
 
 ## Measured
 

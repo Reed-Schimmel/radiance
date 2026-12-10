@@ -687,7 +687,7 @@ std::atomic<uint64_t> g_rows_read{0};
  * read, every unpublished claim is released (word back to EMPTY) so no thread waits on it. */
 int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
                      const SpanRead* reads, size_t total, long long n, long long ne,
-                     avx::RowDecode decode, const uint16_t* lut, uint16_t* out, long long x_ld) {
+                     avx::RowDecode decode, const avx::DecodeTab* lut, uint16_t* out, long long x_ld) {
     const long long A      = tf.align;
     const long long stride = ((n + A - 1) / A + 1) * A;
     for (size_t b = 0; b < total;) {
@@ -720,7 +720,7 @@ int read_and_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
         }
         rc.notify_published();
         if (!g.bsrc.empty())
-            decode(g.bsrc.data(), g.bdst.data(), (int64_t)g.bsrc.size(), ne, lut);
+            decode(g.bsrc.data(), g.bdst.data(), g.bdm.data(), (int64_t)g.bsrc.size(), ne, lut);
         b += cnt;
     }
     return RAD_OK;
@@ -754,7 +754,7 @@ struct UrgentReads {
 };
 
 int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowGather& q,
-                    avx::RowDecode decode, const uint16_t* lut) {
+                    avx::RowDecode decode, const avx::DecodeTab* lut) {
     Gather& g = gather_state();
     const uint64_t me = owner_tag();
     if (!me) return RAD_E_UNSUPPORTED;
@@ -885,7 +885,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
     if (!g.src.empty()) {
         /* The seqlock, as gather_rows reads it: a row whose word changed during the decode was
          * taken over, and is read again directly. */
-        decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), ne, lut);
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
         std::atomic_thread_fence(std::memory_order_acquire);
         for (size_t i = 0; i < g.dm.size(); ++i)
             if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -904,7 +904,7 @@ int gather_ondemand(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::
  * decode from the cache. A row whose slot is taken over during the decode is read again
  * directly. */
 int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowGather& q,
-                long long first, avx::RowDecode decode, const uint16_t* lut) {
+                long long first, avx::RowDecode decode, const avx::DecodeTab* lut) {
     /* A decode step's rows are read on demand; a prefill chunk's tens of thousands, whose future is
      * known, go through the claims and the read-ahead queue. */
     if (q.M <= kOnDemandMaxRows) return gather_ondemand(tf, rc, rr, q, decode, lut);
@@ -984,7 +984,7 @@ int gather_rows(const TableFile& tf, RowCache& rc, ReadRing& rr, const avx::RowG
         g.dw.push_back(w1);
     }
     if (!g.src.empty())
-        decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), ne, lut);
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), ne, lut);
     std::atomic_thread_fence(std::memory_order_acquire);
     for (size_t i = 0; i < g.dm.size(); ++i)
         if (rc.word[g.slot[g.dm[i]]].load(std::memory_order_relaxed) != g.dw[i])
@@ -1358,9 +1358,12 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
 
     /* bf16 value of every E4M3 code at this call's scale, built with the ABI's converters (so it
      * matches libref); the decode is a table lookup. */
-    uint16_t lut[256];
-    for (int b = 0; b < 256; ++b)
-        lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * q.scale);
+    DecodeTab tab;
+    tab.per_row = q.row_scale;
+    if (!tab.per_row) {
+        for (int b = 0; b < 256; ++b)
+            tab.lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * q.scale);
+    }
 
     /* File-backed tables go through the shared cache; others are read from memory. The caller
      * has already refused ids past the table, which matters once they become file offsets. */
@@ -1382,7 +1385,7 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
         if (!rc) return RAD_E_NOMEM;
         const long long ws    = q.world_size > 1 ? q.world_size : 1;
         const long long first = q.rank > 0 && q.rank < ws ? q.M * q.rank / ws : 0;
-        const int rs = gather_rows(*tfile, *rc, *rr, q, first, decode, lut);
+        const int rs = gather_rows(*tfile, *rc, *rr, q, first, decode, &tab);
         if (rs != RAD_OK) return rs;
         /* Queue the rows a later call will gather, after this call's own rows. */
         if (q.ahead && q.n_ahead > 0) read_ahead(*tfile, *rc, q);
@@ -1406,7 +1409,7 @@ int avx::row_gather(const RowGather& q, RowDecode decode) {
         g.dm.push_back(m);
     }
     if (!g.src.empty())
-        decode(g.src.data(), g.dst.data(), (int64_t)g.src.size(), q.n_embd, lut);
+        decode(g.src.data(), g.dst.data(), g.dm.data(), (int64_t)g.src.size(), q.n_embd, &tab);
     return RAD_OK;
 }
 
@@ -1445,14 +1448,17 @@ extern "C" int avx_layout_ngram(const RadParam* p, int n_p, int operand, const R
         return RAD_E_UNSUPPORTED;
     }
     const RadEncPlane* sc = rad_enc_plane(enc, "scale");
+    /* One scale for the table (`block` 0 x 0), or one a row (`block` 1 x *, Engram's tables). */
+    const bool per_row = sc && sc->block[0] == 1 && sc->block[1] == 0;
     if (!rad_enc_is(enc, "affine") || enc->n_planes != 2 || enc->transform[0] ||
-        enc->plane[0].dtype != RAD_F8E4M3 || !sc || sc->dtype != RAD_BF16 || sc->block[0] != 0 ||
-        sc->block[1] != 0)
+        enc->plane[0].dtype != RAD_F8E4M3 || !sc ||
+        !(sc->dtype == RAD_BF16 || (per_row && sc->dtype == RAD_F32)) ||
+        (!per_row && (sc->block[0] != 0 || sc->block[1] != 0)))
         return RAD_E_DTYPE;
     if (n != 1 || !pl || !sel) return RAD_E_SHAPE;
     const char* want = operand == EQ_WTE ? "codes" : "scale";
     if (std::strncmp(enc->plane[sel[0]].role, want, RAD_ENC_STR) != 0) return RAD_E_SHAPE;
-    const long long r = operand == EQ_WTE ? rows : 1, c = operand == EQ_WTE ? dim : 1;
+    const long long r = operand == EQ_WTE || per_row ? rows : 1, c = operand == EQ_WTE ? dim : 1;
     if (pl[0].rank != 2 || pl[0].shape[0] != r || pl[0].shape[1] != c) return RAD_E_SHAPE;
     return RAD_E_UNSUPPORTED;
 }

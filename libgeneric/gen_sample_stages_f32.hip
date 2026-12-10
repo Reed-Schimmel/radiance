@@ -182,6 +182,21 @@ __global__ __launch_bounds__(kThreads) void mask_kernel(
         if (!((mrow[i >> 5] >> (i & 31)) & 1u)) row[i] = -INFINITY;
 }
 
+// ---------------------------------------------------------------------------- sample_logit_bias
+// Per-row single-token additive logit bias. Preserves non-finite entries (such as -inf masks).
+__global__ __launch_bounds__(64) void logit_bias_kernel(
+    float* __restrict__ lg, const int32_t* __restrict__ cols, const float* __restrict__ boosts,
+    uint32_t M, uint32_t n_vocab, uint32_t lg_ld) {
+    const uint32_t m = blockIdx.x * 64u + threadIdx.x;
+    if (m >= M) return;
+    const int32_t c = cols[m];
+    const float   b = boosts[m];
+    if (c < 0 || (uint32_t)c >= n_vocab || !isfinite(b) || b <= 0.0f) return;
+    const size_t idx = (size_t)m * lg_ld + (size_t)c;
+    const float  v   = lg[idx];
+    if (isfinite(v)) lg[idx] = v + b;
+}
+
 // ---------------------------------------------------------------------------- sample_penalties
 // ref_sample_penalties, in llama.cpp's order:
 //
@@ -1357,6 +1372,24 @@ extern "C" int gen_rad_sample_mask(const RadArgs* a, RadStream s) {
     if (rows <= 0) return GEN_NO(RAD_E_SHAPE);
     return gen_sample_mask_f32(gen_addr(lg), gen_addr(pr), gen_addr(bm), (int)M, (int)nv,
                                (int)rows, (int)ld, (long)(uintptr_t)s);
+}
+
+extern "C" int gen_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
+    const RadTensor* lg;
+    long long M = 0, nv = 0, ld = 0;
+    GEN_NEED(logits_of(a, &lg, &M, &nv, &ld));
+    const RadTensor* cols   = gen_opt(a, 1);
+    const RadTensor* boosts = gen_opt(a, 2);
+    if (!cols || !boosts || !lg->data || !cols->data || !boosts->data) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_i32(cols));
+    GEN_NEED(dt_f32(boosts));
+    if (!gen_contig(cols) || !gen_contig(boosts)) return GEN_NO(RAD_E_STRIDE);
+    if (gen_numel(cols) < M || gen_numel(boosts) < M) return GEN_NO(RAD_E_SHAPE);
+    const uint32_t grid = (uint32_t)((M + 63) / 64);
+    return stage_rc(gen_emit(s, logit_bias_kernel, dim3(grid), dim3(64), 0,
+                             (float*)lg->data, (const int32_t*)cols->data,
+                             (const float*)boosts->data, (uint32_t)M, (uint32_t)nv,
+                             (uint32_t)ld));
 }
 
 /* `history` is [M, max_hist] int32 of global token ids, row m's window addressed by its hist_off /

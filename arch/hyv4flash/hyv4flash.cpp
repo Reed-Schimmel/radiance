@@ -127,7 +127,8 @@ struct Model {
      * zeros (RadBatch::mm_rows), and the embedding here is replicated, so the rows are summed
      * over the ranks (exactly: one non-zero term) before they replace the lookup's. */
     rad_buf mm_rows = 0;
-    rad_buf proj_on = 0;   /* [T] int32: 1 = project this row this step */
+    rad_buf proj_on = 0;         /* [T] int32: row switch / CAST phase mask */
+    rad_buf tgate_row_gates = 0; /* [T, K] f32: CAST per-token gate alphas (0 when unused) */
     int64_t proj_rank = 1; /* direction GROUPS per layer declared from ctx->cvec (clamped) */
     rad_op op_mm_scatter = 0, op_mm_copy = 0, op_mm_reduce = 0;
     rad_buf tail_meta = 0;
@@ -856,7 +857,7 @@ static int trunk_layer(RadBuilder* b, Model& m, int l, MoeQ::Src* msrc,
     /* The projection reads the streams after this layer's final write, so it is declared after
      * j_end / hc_ffn.declare_post and before the next reader, t_resid. */
     RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l),
-                                  g, l, cvec, m.proj_on, m.tr.h, s.hc));
+                                  g, l, cvec, m.proj_on, m.tr.h, s.hc, 0, m.tgate_row_gates));
     /* The stream the projection reads, for deriving a vector from real prompts. Gated by
      * RADIANCE_HY4_CVEC_TAPS, not RADIANCE_HY4_TAPS: the full tap set costs a ~12.4 GiB arena. */
     /* Gate the declare itself, not Tap::declare's `force`: `force` is checked only when taps are
@@ -929,8 +930,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
         rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
-    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16)
-        return refuse("the latent cache is bf16; run with --kv-cache-dtype bf16");
+    if (ctx->kv_dtype != RAD_DT_INVALID && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8)
+        return refuse("the latent cache is int8 or bf16; run with --kv-cache-dtype i8 or bf16");
     const bool sizing = ctx->shape_probe != 0;
     /* A calibration run records into host squares and files from its declare's sites; a sizing
      * declare of it would pin those again. Its levels are dropped (the engine notes it and lends
@@ -1040,6 +1041,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     s.mrope = vit;
     RAD_ARCH_TRY(buffers(b, m));
     m.proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.tgate_row_gates = HcProject::declare_row_gates(b, nm.f("tgate_row_gates"), g, ctx->cvec);
     const int64_t T = g.max_tok, E = s.n_embd;
     m.embed = mk(b, "embed_lookup",
                  { RAD_RANGE("M", 1, T), RAD_INT("n_embd", E), RAD_INT("n_vocab", s.n_vocab),

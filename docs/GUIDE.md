@@ -146,6 +146,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
 | `checkpoint-dir` / `checkpoint-io` | off / `direct` | Back linear-attention checkpoints on a sparse file in `checkpoint-dir` (`direct` or `buffered` I/O) instead of pinned host RAM |
+| `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for `checkpoint-dir`; raise to prevent dropped checkpoints under fast prefill or concurrent requests |
 | `sched-policy` / `sched-max-wait-ms` | `latency` / `120000` | Request admission order (`latency` FIFO or `throughput` least-remaining-prefill first) and max wait before aging |
 | `kv-resident` / `kv-host-tokens` | off | Host-authoritative KV streaming bounds ([`docs/KV-STREAMING.md`](KV-STREAMING.md)) |
 | `prefill-model` | none | Offload prompt prefill to another model of the same container on disjoint cards ([`docs/DISAGG.md`](DISAGG.md)) |
@@ -156,10 +157,11 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `rope-scaling` | container | Runtime YaRN override: `yarn:FACTOR[:ORIG]` ([`docs/YARN.md`](YARN.md)) |
 | `plugin-options` | none | Plugin settings for this model, over the server-wide ones (see [Plugin options](#plugin-options)) |
 | `override-chat-template` | container | Path to a custom `.jinja` chat template |
+| `voice-dir` | none | A speech model's voice library: `<name>.wav` clips and a `prompt_text` file of `<name>\|<transcript>` lines (audio.cpp's layout); see "Voice library" below |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
 | `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
 | `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |
-| `document-text-order` | `layout` | The order of a page's text: `layout` (line by line down the page, each line left to right, far-apart cells split by a tab, columns of prose one after another) or `stream` (as the page draws it). `layout` keeps a table's rows together when the page draws it a column at a time, as statements printed from web pages often do; in `stream` order a charge's amount and its card member can land lines apart |
+| `document-text-order` | `layout` | The order of a page's text: `layout` (line by line down the page, each line left to right, far-apart cells split by a tab, columns of prose one after another) or `stream` (as the page draws it). `layout` keeps a table's rows together when the page draws it a column at a time, as pages printed from the web often do; in `stream` order the cells of one row can land lines apart |
 | `document-max-pages` / `document-max-mib` | `100` / `50` | Pages a request's files may have together, and the largest decoded file |
 | `document-page-tokens` | `1568` | Image tokens a page's picture may cost at `detail: auto` (`low` 512, `high` twice this) |
 | `document-timeout` / `document-cache-mib` | `60` / `512` | Seconds to read one PDF; host RAM keeping read files for the next turn (`0` off) |
@@ -221,7 +223,7 @@ option reads no plugin.
 - **Disaggregated Prefill:** With spare cards, run two engines of the same container inside one fleet — one computing prompts (`handoff-pool-mib`) and one decoding (`prefill-model`), both with `prefix-cache-mib` set — to isolate decode latency from concurrent long-prompt prefills. Set `flex: {kv: {min-tokens: N}}` on both models to pre-back KV capacity and avoid on-demand growth during handoff ([`docs/DISAGG.md`](DISAGG.md)).
 - **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
 - **Multi-Card TP:** `tp: 2`, `3`, `4` and `8` are supported (see [`docs/TP3.md`](TP3.md) for arbitrary world sizes). `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
-- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`. `control-vector-file` names one model's exact GGUF instead of the file discovery finds (sidecar, model dir, `$RADIANCE_HOME/vectors`), so two models of one arch id can each carry their own.
+- **Runtime LoRAs & Control Vectors:** Load LoRAs via `lora:` in YAML or `POST /v1/load_lora_adapter`, then address them as `"model": "<base>:<adapter>"`. On rotated W8A8 trunks, see [`docs/LORA-ROTATED.md`](LORA-ROTATED.md). Control vectors support live updates via `/admin/control-vectors`. `control-vector-file` names one model's exact GGUF instead of the file discovery finds (sidecar, model dir, `$RADIANCE_HOME/vectors/[<model-name>-]<arch>-<n_embd>-<n_layers>-control-vector.gguf`, the model-name prefix optional and never read); discovery keys the shipped vectors on the model's own structural identity — architecture, width, depth, as read from its container header — and searches for files ending in that key, so two models of one arch id (qwen4exp ships 2560 and 2048 wide) never receive each other's directions; the model's name in front of the key is for the person browsing the folder, never a lookup input, and a renamed weights file changes nothing.
 
 ---
 
@@ -234,10 +236,10 @@ option reads no plugin.
 | **Chat & Completions** | `POST /v1/chat/completions` (+ `/input_tokens`), `POST /v1/completions`, `POST /v1/responses` (+ `/input_tokens`), `GET /v1/models`, `GET /v1/models/*id` |
 | **Anthropic Messages** | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 | **llama-server Compat** | `POST /completion`, `POST /completions`, `POST /infill`, `POST /apply-template`, `GET /props` |
-| **Embeddings, Rerank & Classify** | `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/classify` (sequence classifiers; vLLM's request and response) |
-| **Decision Models** | `POST /v1/systemone`, `POST /v1/decisions` |
+| **Embeddings, Rerank & Classify** | `POST /v1/embeddings`, `POST /v1/rerank` (also ModernBERT cross-encoders, declared at convert with `rad-convert --set retrieval.type=rerank`), `POST /v1/classify` (sequence classifiers; vLLM's request and response) |
+| **Decision Models** | `POST /v1/systemone`, `POST /v1/decisions` (served only when the container declares one: convert with `rad-convert --set decision.type=d1\|clef\|mica\|readout\|hsdecide`; `rad-convert` sets `laya` for a Laya checkpoint directory, and `hsdecide` reads the release's `decision.json` beside the checkpoint) |
 | **Images** | `POST /v1/images/generations`, `POST /v1/images/edits` |
-| **Audio (TTS, ASR, Live)** | `POST /v1/audio/speech`, `WS /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`, `WS /v1/realtime` |
+| **Audio (TTS, ASR, Live)** | `POST /v1/audio/speech`, `GET /v1/audio/voices`, `WS /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`, `WS /v1/realtime` |
 | **Video** | `POST /v1/videos`, `GET /v1/videos`, `GET /v1/videos/:id`, `DELETE /v1/videos/:id`, `GET /v1/videos/:id/content` |
 | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
 | **Tokenizer & LoRA** | `POST /tokenize`, `POST /detokenize`, `GET /get_tokenizer_info`, `GET /v1/loras`, `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`, `POST /v1/loras/validate` |
@@ -246,7 +248,7 @@ option reads no plugin.
 
 *(Chat, embeddings, images, models, rerank, audio and responses routes are also available without the `/v1` prefix.)*
 
-*Decision models answer by the container's `decision.type` (d1, clef, laya, mica, readout); the readout models (GLiDE and kin) are converted with `--arch readout --set decision.type=readout`, see [ARCHITECTURES.md](ARCHITECTURES.md#decision-readout-templates).*
+*Decision models answer by the container's `decision.type` (d1, clef, laya, mica, readout); the readout models (GLiDE, Meteor, Adjudex, pplx-decider, d3) are converted with `--arch readout --set decision.type=readout`, see [ARCHITECTURES.md](ARCHITECTURES.md#decision-readout-templates).*
 
 ### Quick Examples
 
@@ -309,6 +311,17 @@ curl -s localhost:8000/v1/videos/$ID
 curl -s localhost:8000/v1/videos/$ID/content -o out.mp4
 ```
 
+**Image upscaling:** an image filter (ESRGAN, RealPLKSR, DAT, Kandinsky ImageSR) or a restoration
+model answers `/v1/images/edits` with the picture upscaled by `scale`, resized to `outscale` or
+`size` (WIDTHxHEIGHT at the picture's aspect) when given. Without `scale`, a target runs the
+smallest scale that reaches it. Requests wait for the one before them.
+A restoration model that restores clips takes an MP4 or MOV as `input_reference` on `/v1/videos`,
+with `scale` or `size`, as a video job.
+```sh
+curl -s localhost:8000/v1/images/edits -F model=imagesr -F image=@in.png -F scale=2 \
+  | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+
 **Speech / Music (`/v1/audio/speech`) & ASR (`/v1/audio/transcriptions`):**
 ```sh
 curl -s localhost:8000/v1/audio/speech -H 'Content-Type: application/json' \
@@ -317,6 +330,29 @@ curl -s localhost:8000/v1/audio/speech -H 'Content-Type: application/json' \
 curl -s localhost:8000/v1/audio/transcriptions \
   -F model=qwen3-asr -F file=@speech.wav
 ```
+
+A model that reads a passage best a few clauses at a time (Ming-3.0-TTS) declares a piece size: a
+longer `input` is cut at its clauses into pieces of at most that many words (a CJK character counts
+as one), each generated in turn and returned or streamed as one response; a voice described by
+`instructions` is held across the pieces. `"split_granularity"` overrides the cut per request:
+`"none"` keeps the input whole, `"sentence"` or `"clause"` picks where it may be cut.
+
+**Voice library:** a model that clones a voice can serve one from `voice-dir`. The layout is
+audio.cpp's, so one folder serves both:
+
+```
+voices/
+  narrator.wav            # the clip
+  prompt_text             # one line per clip: narrator|What the clip says, word for word.
+```
+
+A request's `"voice": "narrator"` then clones `narrator.wav` with its transcript, exactly as
+sending them in `references` would. Instructions still direct it on a model that takes both. A
+request's own `references` win, and a name the library doesn't hold is the model's own voice
+(a library name shadows a built-in voice of the same name). `GET /v1/audio/voices` lists the
+library's voices that have both a clip and a transcript, as `{"voices": [...]}`. The model's
+built-in voices are not listed; their names are in the model's documentation. There is no
+default folder.
 
 **Live concurrency tuning:**
 ```sh
@@ -343,6 +379,8 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_DS41_STEP_TRIM`: bit mask of DeepSeek V4.1 step trims, none of which changes an output byte: `1` runs the shared expert's gate_up under the router's projection at decode, `2` has each layer's router write its own row of the routing table (not with the drafter), `4` fills the shared arm's ones plane once a step instead of once a layer. Unset or `0` keeps the stock op program.
   - `RADIANCE_DS41_AR_PCN3`: `1` fuses the all-reduce into `mhc_post_collapse_rmsnorm` at three ranks too (exact wire only; four ranks always fuse); byte-identical to the separate all-reduce.
   - `RADIANCE_R4D_MOE_LIVE`: `n` (>= 1) has the GGML routed-expert kernel walk only experts that have rows when a step has fewer rows than experts (decode), with at least `n` rows of blocks; same tiles, same bits. Unset or `0` keeps one block row per expert slot.
+  - `RADIANCE_AQL_CHAIN=0`: disable chained launches at the AQL stream layer while keeping kernel arguments in VRAM.
+  - `RADIANCE_AQL_CHAIN_FENCE=1`: keep the packet processor's acquire fence on every chained launch (for isolating unfenced launch races).
   - `RADIANCE_AQL_HOST_KARGS=1`: keep kernel arguments in pinned host memory even with a large BAR, to reproduce a small-BAR card.
   - `RADIANCE_AQL_HOST_CHAIN=1`: let chained launches run where kernel arguments are in host memory (they are off by default there; the chain counter lives in that memory).
   - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.

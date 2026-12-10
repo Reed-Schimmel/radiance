@@ -436,6 +436,7 @@ TEST(ggml_wmma_device_rows_match_the_dequant_and_keep_their_bits) {
     fprintf(stderr, "    RADIANCE_R4D_MOE_LIVE=%s\n", walk ? walk : "(unset: a slot a block)");
     moe_rank(m256, g256, 4608, 5120, s);
     moe_rank(m256, g256, 1024, 2560, s);
+    moe_rank(m256, g256, 5120, 2304, s);   /* nine blocks a row: DeepSeek V4's down */
     moe(m256, g256, 64, 512, s, 1000, true);   /* a wave fills several words of the experts' bits */
 }
 

@@ -497,6 +497,7 @@ __global__ __launch_bounds__(kThreads) void clamp_kernel(
 
 struct ConvGeom {
     int W, cin, cout, kh, kw, st, pad, cdiv, vst, Wo, S;
+    int sw;     /* the width's stride: `stride_w`, else `stride` */
     int tl;     /* the weight is [cout, cin, kw, kh]: time last */
     int gelu;   /* the epilogue's activation */
 };
@@ -546,7 +547,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_kernel(
             if (valid && valid[(size_t)tg * g.vst] == 0) continue;
             const uint16_t* xr = x + (size_t)tg * x_ld;
             for (int j = 0; j < g.kw; ++j) {
-                const int wi = wo * g.st - g.pad + j;
+                const int wi = wo * g.sw - g.pad + j;
                 if (wi < 0 || wi >= g.W) continue;
                 const uint16_t* xv = xr + (size_t)wi * g.cin;
                 const uint16_t* wv = w + conv_w(g, co, 0, i, j);
@@ -582,7 +583,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_unfold_kernel(
         int ci, i, j;
         if (g.tl) { i = k % g.kh; j = (k / g.kh) % g.kw; ci = k / (g.kh * g.kw); }
         else      { j = k % g.kw; i = (k / g.kw) % g.kh; ci = k / (g.kh * g.kw); }
-        const int ti = to * g.st - g.pad + i, wi = wo * g.st - g.pad + j;
+        const int ti = to * g.st - g.pad + i, wi = wo * g.sw - g.pad + j;
         uint16_t v = 0;
         if (ti >= 0 && ti < T && wi >= 0 && wi < g.W) {
             const int tg = t0 + ti;
@@ -645,7 +646,7 @@ __global__ __launch_bounds__(kThreads) void conv2d_lds_kernel(
             const int wo = e / g.cout, co = e % g.cout;
             float a = acc[q];
             for (int j = 0; j < g.kw; ++j) {
-                const int wi = wo * g.st - g.pad + j;
+                const int wi = wo * g.sw - g.pad + j;
                 if (wi < 0 || wi >= g.W) continue;
                 const uint16_t* xv = xs + wi * g.cin;
                 const uint16_t* wv = ws + (size_t)j * g.cin * g.cout + co;
@@ -1549,6 +1550,7 @@ extern "C" int r2d_rad_conv2d(const RadArgs* a, RadStream s) {
     g.kh = (int)r2d_geti_or(a, "kh", 0);
     g.kw = (int)r2d_geti_or(a, "kw", 0);
     g.st = (int)r2d_geti_or(a, "stride", 1);
+    g.sw = (int)r2d_geti_or(a, "stride_w", g.st);
     g.pad = (int)r2d_geti_or(a, "pad", 0);
     g.cdiv = (int)r2d_geti_or(a, "cu_div", 1);
     g.vst = (int)r2d_geti_or(a, "valid_stride", 1);
@@ -1557,10 +1559,10 @@ extern "C" int r2d_rad_conv2d(const RadArgs* a, RadStream s) {
     if (!act) act = "none";
     g.gelu = !std::strcmp(act, "gelu") ? 1 : 0;
     if (!g.gelu && std::strcmp(act, "none")) return R2D_NO(RAD_E_UNSUPPORTED);
-    if (g.W <= 0 || g.cin <= 0 || g.cout <= 0 || g.kh <= 0 || g.kw <= 0 || g.st <= 0 || g.pad < 0 ||
-        g.cdiv <= 0 || g.vst <= 0)
+    if (g.W <= 0 || g.cin <= 0 || g.cout <= 0 || g.kh <= 0 || g.kw <= 0 || g.st <= 0 ||
+        g.sw <= 0 || g.pad < 0 || g.cdiv <= 0 || g.vst <= 0)
         return R2D_NO(RAD_E_SHAPE);
-    g.Wo = (g.W + 2 * g.pad - g.kw) / g.st + 1;
+    g.Wo = (g.W + 2 * g.pad - g.kw) / g.sw + 1;
     g.S = (int)(r2d_numel(cu) - 1);
     if (g.Wo <= 0 || r2d_numel(Wt) < (long long)g.cout * g.cin * g.kh * g.kw)
         return R2D_NO(RAD_E_SHAPE);
@@ -1592,14 +1594,15 @@ extern "C" int r2d_rad_conv2d_unfold(const RadArgs* a, RadStream s) {
     g.kh = (int)r2d_geti_or(a, "kh", 0);
     g.kw = (int)r2d_geti_or(a, "kw", 0);
     g.st = (int)r2d_geti_or(a, "stride", 1);
+    g.sw = (int)r2d_geti_or(a, "stride_w", g.st);
     g.pad = (int)r2d_geti_or(a, "pad", 0);
     g.cdiv = (int)r2d_geti_or(a, "cu_div", 1);
     g.vst = (int)r2d_geti_or(a, "valid_stride", 1);
     g.tl = r2d_geti_or(a, "t_last", 0) != 0 ? 1 : 0;
-    if (g.W <= 0 || g.cin <= 0 || g.kh <= 0 || g.kw <= 0 || g.st <= 0 || g.pad < 0 ||
+    if (g.W <= 0 || g.cin <= 0 || g.kh <= 0 || g.kw <= 0 || g.st <= 0 || g.sw <= 0 || g.pad < 0 ||
         g.cdiv <= 0 || g.vst <= 0)
         return R2D_NO(RAD_E_SHAPE);
-    g.Wo = (g.W + 2 * g.pad - g.kw) / g.st + 1;
+    g.Wo = (g.W + 2 * g.pad - g.kw) / g.sw + 1;
     g.S = (int)(r2d_numel(cu) - 1);
     if (g.Wo <= 0) return R2D_NO(RAD_E_SHAPE);
     long long Mx = 0, My = 0;

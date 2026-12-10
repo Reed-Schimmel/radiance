@@ -34,6 +34,7 @@ std::string CapsCache::identity(const ModelEntry& e) {
     struct stat st{};
     if (::stat(e.cfg.model.c_str(), &st) != 0) return std::string();
     Json id = Json::object();
+    id["engine"] = RAD_VERSION;
     id["args"] = e.args;
     id["cards"] = e.cards;
     if (!e.cfg.plugin_options.empty()) {

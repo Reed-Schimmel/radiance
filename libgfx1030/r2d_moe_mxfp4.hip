@@ -183,7 +183,7 @@ __global__ __launch_bounds__(32 * MX_WAVES) void mx_moe_kernel(
         if (off[mid] <= r0) lo = mid; else hi = mid;
     }
     for (int e = lo; e < m.experts; ++e) {
-        const int s = e == 0 ? 0 : off[e];
+        const int s = off[e];
         const int end = e + 1 < m.experts ? off[e + 1] : m.T;
         if (s >= rend) break;
         if (end <= r0) continue;

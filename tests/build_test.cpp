@@ -714,7 +714,8 @@ TEST(an_op_with_no_host_kernel_is_a_miss_per_band_not_a_failure) {
 
 /* A device hole is decided per instance. Of two declarations of one op, the weighted one's device
  * miss is covered by its host kernel (the planner moves it to the host by placing its weight
- * there), so on a card only the weightless instance's miss is a hole. */
+ * there), so on a card only the weightless instance's miss is a hole. A weighted instance whose
+ * buffers live in the card's arena cannot move, so on a card its miss is a hole too. */
 TEST(a_device_hole_is_decided_per_instance) {
     Program p;
     p.ops.resize(3);
@@ -743,6 +744,16 @@ TEST(a_device_hole_is_decided_per_instance) {
     p.misses.push_back(miss(2, RAD_DOMAIN_HOST));     /* no host kernel for the weighted one */
     CHECK_EQ((int)p.device_holes(true).size(), 1);
     CHECK_EQ(p.device_holes(true)[0]->index, 2);
+
+    Program q;
+    q.ops.resize(2);
+    q.ops[1].op = "rmsnorm";
+    q.ops[1].index = 1;
+    q.ops[1].weights = { 1 };
+    q.ops[1].device_bufs = true;                      /* reads and writes the card's arena */
+    q.misses.push_back(miss(1, RAD_DOMAIN_DEVICE));
+    CHECK_EQ((int)q.device_holes(false).size(), 1);
+    CHECK_EQ((int)q.device_holes(true).size(), 0);    /* the host backend's arena is host memory */
 }
 
 /* ================================================================== init, after the whole graph */
@@ -2823,6 +2834,54 @@ TEST(audit27_decl_weight_rejects_overflowing_shape_and_oob_row_parts) {
         wd.n_row_parts = RAD_MAX_ROW_PARTS + 1;
         CHECK_EQ(b.decl_weight("oob_parts_w", &wd), RAD_NULL_HANDLE);
         CHECK_EQ(b.status(), (int)RAD_E_INVAL);
+    }
+}
+
+/* On a device backend, an optional op probe (RAD_OP_OPT / decl_op(..., optional=true)) that has
+ * only a non-reference host kernel must still be declined even when it carries weight operands;
+ * otherwise the host-only op strips device availability from shared weights and forces them onto
+ * the mapped tier. On the host backend (no_device_code), the same host kernel resolves cleanly. */
+TEST(optional_op_declines_host_only_match_on_device_backend) {
+    Registry reg;
+    if (load(reg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
+
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
+        REQUIRE(w != RAD_NULL_HANDLE);
+
+        /* radtest_base's t_norm_specialised requires n == 4096; t_norm_host accepts any n. */
+        const RadParam p_miss[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
+                                    RAD_STR("dtype", "bf16") };
+        CHECK_EQ(b.decl_op("t_norm", p_miss, 3, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
+        CHECK(b.program().misses.empty());
+        REQUIRE(b.program().ops.size() == 2);
+        CHECK(b.program().ops[1].optional_declined);
+        CHECK(b.program().ops[1].weights.empty());
+
+        /* With n == 4096, t_norm_specialised matches on the device domain and resolves. */
+        const RadParam p_hit[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 4096),
+                                   RAD_STR("dtype", "bf16") };
+        const rad_op h = b.decl_op("t_norm", p_hit, 3, &w, 1, /*optional=*/true);
+        CHECK(h != RAD_NULL_HANDLE);
+        CHECK(!b.program().ops[h].optional_declined);
+        CHECK_OK(b.finish());
+    }
+
+    /* Host backend: no GPU code runs, so the optional op resolves against t_norm_host. */
+    Registry hreg;
+    hreg.set_no_device_code(true);
+    if (load(hreg, { "radtest_base" }) == RAD_E_IO) { SKIP("radtest_base not built"); }
+    {
+        Builder b(hreg, make_meta(), make_ctx());
+        const rad_weight w = decl_w(b, "blk.0.ffn_hc_norm.weight", 1, 2048);
+        REQUIRE(w != RAD_NULL_HANDLE);
+        const RadParam p[] = { RAD_RANGE("M", 1, 16), RAD_INT("n", 2048),
+                               RAD_STR("dtype", "bf16") };
+        const rad_op h = b.decl_op("t_norm", p, 3, &w, 1, /*optional=*/true);
+        CHECK(h != RAD_NULL_HANDLE);
+        CHECK(!b.program().ops[h].optional_declined);
+        CHECK_OK(b.finish());
     }
 }
 

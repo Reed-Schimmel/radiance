@@ -461,6 +461,25 @@ TEST(the_generator_refuses_a_request_that_can_never_run_by_field) {
     CHECK_EQ(f.drv.queued(), (int64_t)1);
 }
 
+/* The reference pictures a request brings are what its context holds, as Qwen-Image 2.1 sizes them
+ * (1024 x 1024 at most, 4569 rows each with slack): unguided, one branch takes both --max-model-len
+ * sequences of the cache, so 8192 holds 3 and 20480 holds 8 of the 10 declared; guided, each of
+ * two branches holds one. The joint layout keeps no cache and its declared count stands. */
+TEST(an_image_models_reference_count_is_what_its_context_holds) {
+    RadGeneratorDecl d = decl_base();
+    d.max_refs = 10;
+    d.ref_area = 1024 * 1024;
+    d.default_cfg = 1.0;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)3);
+    CHECK_EQ(gen::refs_within(d, 20480), (int64_t)8);
+    CHECK_EQ(gen::refs_within(d, 65536), (int64_t)10);
+    d.default_cfg = 4.0;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)1);
+    CHECK_EQ(gen::refs_within(d, 20480), (int64_t)4);
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    CHECK_EQ(gen::refs_within(d, 8192), (int64_t)10);
+}
+
 /* A request's passes in order: its conditioning, then denoise steps over both images at once, a
  * preview of each image at the step its partial image falls on (decoded before the next step
  * overwrites the preview latent), then each final image, which ends the ticket and frees the
@@ -1246,6 +1265,146 @@ TEST(submit_rejects_invalid_pixels_and_short_bf16_when_not_grounded_joint) {
         r->ref_log_bias = std::numeric_limits<float>::infinity();
         CHECK(f.drv.submit(std::move(r), &why) != RAD_OK);
     }
+}
+
+
+/* ================================================================== Ideogram 4.6 */
+namespace {
+
+/* The standard normal's quantile by bisection on 0.5 erfc(-x / sqrt 2): slow, independent of
+ * gen::ndtri, exact to double rounding. */
+double ndtri_bisect(double p) {
+    if (p <= 0.0) return -std::numeric_limits<double>::infinity();
+    if (p >= 1.0) return std::numeric_limits<double>::infinity();
+    double lo = -40.0, hi = 40.0;
+    for (int i = 0; i < 200; ++i) {
+        const double mid = 0.5 * (lo + hi);
+        (0.5 * std::erfc(-mid / std::sqrt(2.0)) < p ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
+/* Ideogram46Pipeline's _logit_normal_sigmas at _resolution_aware_mu, then the closing 0. */
+std::vector<double> ideogram_sigmas(int n, int64_t px) {
+    const double mu = 1.25 + 0.25 * std::log((double)px / (512.0 * 512.0));
+    const double t_min = 1.0 / (1.0 + std::exp(0.5 * 18.0));
+    const double t_max = 1.0 / (1.0 + std::exp(0.5 * -15.0));
+    std::vector<double> s;
+    for (int k = 0; k < n; ++k) {
+        const double y = mu + 2.25 * ndtri_bisect((double)(n - k) / (double)n);
+        double t = 1.0 - 1.0 / (1.0 + std::exp(-y));
+        t = std::min(std::max(t, t_min), t_max);
+        s.push_back((double)(float)(1.0 - t));
+    }
+    s.push_back(0.0);
+    return s;
+}
+
+RadGeneratorDecl ideogram_decl() {
+    RadGeneratorDecl d = decl_base();
+    d.default_steps = 12;
+    d.ln_mu = 1.25;
+    d.ln_std = 2.25;
+    d.ln_alpha = 0.25;
+    d.ln_base_px = 512 * 512;
+    d.ln_logsnr_min = -15.0;
+    d.ln_logsnr_max = 18.0;
+    return d;
+}
+
+}  /* namespace */
+
+/* The quantile the logit-normal schedule reads, against bisection, tails included. */
+TEST(ndtri_is_the_standard_normal_quantile) {
+    for (double p : { 1e-12, 1e-6, 0.001, 0.02425, 0.1, 0.25, 0.5, 0.6, 0.9, 0.97575, 0.999 })
+        CHECK_NEAR(gen::ndtri(p), ndtri_bisect(p), 1e-9 * std::max(1.0, std::fabs(ndtri_bisect(p))));
+    /* Near 1 the quantile is its mirror's (the bisection's 0.5 erfc rounds there). */
+    CHECK_NEAR(gen::ndtri(1.0 - 1e-9), -gen::ndtri(1e-9), 1e-6);
+    CHECK(std::isinf(gen::ndtri(1.0)) && gen::ndtri(1.0) > 0);
+    CHECK(std::isinf(gen::ndtri(0.0)) && gen::ndtri(0.0) < 0);
+}
+
+/* The logit-normal schedule: the pipeline's sigmas, f32, at the image's area (its mean moves with
+ * log(pixels / 512^2)), first clamped at log-SNR 18, closing 0, no shift applied after. */
+TEST(the_logit_normal_schedule_is_ideograms) {
+    const RadGeneratorDecl d = ideogram_decl();
+    for (int n : { 1, 4, 12, 30 })
+        for (int64_t tokens : { (int64_t)1024, (int64_t)4096, (int64_t)16384 }) {
+            const std::vector<float> s = gen::schedule(d, {}, n, tokens);
+            CHECK(close_to(s, ideogram_sigmas(n, tokens * 256), 1e-7));
+            CHECK_EQ(s.back(), 0.0f);
+            CHECK_NEAR(s[0], 1.0 - 1.0 / (1.0 + std::exp(9.0)), 1e-7);
+            for (size_t i = 1; i < s.size(); ++i) CHECK(s[i] <= s[i - 1]);
+        }
+    /* A larger image keeps more noise mid-schedule. */
+    CHECK(gen::schedule(d, {}, 12, 16384)[6] > gen::schedule(d, {}, 12, 1024)[6]);
+    CHECK_EQ(gen::schedule(d, {}, 0, 4096).size(), (size_t)13);
+}
+
+/* Qwen-VL positions on the joint layout: text row i at (i, i, i), a reference picture's grid from
+ * the end of the text (its tokens 32 px, so a 64 x 64 picture is 2 x 2), the image at 65536 +
+ * (0, r, c). */
+TEST(the_joint_layout_places_qwen_positions) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 64;
+    d.size_multiple = 16;
+    d.ref_area = 64 * 64;
+    d.ref_latent_scale = 32;
+    d.rope_scheme = RAD_GEN_ROPE_QWEN;
+    d.rope_img_offset = 65536;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    auto r = std::make_unique<gen::Request>();
+    r->width = 64;
+    r->height = 32;
+    r->n = 1;
+    r->pos.tokens = { 1, 2, 3, 4, 5 };
+    r->pos.n_drop = 1;
+    gen::Pixels px;
+    px.w = 64;
+    px.h = 64;
+    px.ch = 4;
+    px.bf16.assign(64 * 64 * 4, 0);
+    r->refs.push_back(px);
+    r->ticket = std::make_shared<gen::Ticket>();
+    std::string why;
+    REQUIRE_EQ(drv.submit(std::move(r), &why), (int)RAD_OK);
+
+    const RadBatch* b = drv.next(0);
+    REQUIRE(b != nullptr);
+    REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
+    const RadGenBatch* G = b->gen_b;
+    REQUIRE_EQ(G->rows, (int64_t)8);                  /* 4 text rows, 2 x 2 picture tokens */
+    CHECK_EQ(G->px_cu[1], (int32_t)16);               /* the encoder still sees 16 px tokens */
+    for (int i = 0; i < 4; ++i)
+        for (int p = 0; p < 3; ++p) CHECK_EQ(G->rope_f[p * 8 + i], (float)i);
+    for (int k = 0; k < 4; ++k) {
+        CHECK_EQ(G->rope_f[0 * 8 + 4 + k], 4.0f);
+        CHECK_EQ(G->rope_f[1 * 8 + 4 + k], 4.0f + (float)(k / 2));
+        CHECK_EQ(G->rope_f[2 * 8 + 4 + k], 4.0f + (float)(k % 2));
+        CHECK_EQ(G->rope_f[3 * 8 + 4 + k], 0.0f);
+    }
+    CHECK_OK(drv.done());
+
+    b = drv.next(1);
+    REQUIRE(b != nullptr);
+    REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_DENOISE);
+    G = b->gen_b;
+    REQUIRE_EQ(b->n_tok, (int64_t)16);                /* 8 conditioning rows, a 2 x 4 image */
+    CHECK_EQ(G->n_img, (int64_t)8);
+    for (int k = 0; k < 8; ++k) {
+        CHECK_EQ(G->rope_f[0 * 16 + 8 + k], 65536.0f);
+        CHECK_EQ(G->rope_f[1 * 16 + 8 + k], 65536.0f + (float)(k / 4));
+        CHECK_EQ(G->rope_f[2 * 16 + 8 + k], 65536.0f + (float)(k % 4));
+    }
+    CHECK_EQ(G->rope_f[1 * 16 + 4 + 3], 5.0f);        /* the picture's (1, 1) token */
+    CHECK_OK(drv.done());
 }
 
 RAD_TEST_MAIN()

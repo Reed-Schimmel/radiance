@@ -77,9 +77,7 @@
 #include "r2d.h"
 #include "r2d_gemm_args.h"
 #include "r2d_common.h"
-#include "r2d_gdn_wmma.h"
 #include "r2d_fp8_wmma.h"
-#include "r2d_wmma.h"
 #include "r2d_mxfp4.h"
 #include <hip/hip_bf16.h>
 #include <cstdint>
@@ -103,17 +101,22 @@ typedef unsigned mxt_u2   __attribute__((ext_vector_type(2)));
 typedef unsigned mxt_u4   __attribute__((ext_vector_type(4)));
 typedef int      mxt_v4i  __attribute__((ext_vector_type(4)));
 
-/* Sixteen e4m3 bytes to the exact bf16 fragment (as r2d_gemm_mxfp4a8_nt_m64's mx_deq16_exact). */
-__device__ __forceinline__ v16bf mxt_deq16_exact(const uint32_t* __restrict__ w4) {
-    union { uint32_t u[8]; v16bf f; } q;
+typedef _Float16 mxt2_f16x2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ float mxt2_fdot2(float acc, uint32_t a, uint32_t b) {
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(mxt2_f16x2, a),
+                                __builtin_bit_cast(mxt2_f16x2, b), acc, false);
+}
+__device__ __forceinline__ uint32_t mxt2_pk_f16(float a, float b) {
+  return __builtin_bit_cast(uint32_t, (mxt2_f16x2)__builtin_amdgcn_cvt_pkrtz(a, b));
+}
+__device__ __forceinline__ void mxt2_deq16_f16(const uint32_t* __restrict__ w4, uint32_t* out) {
 #pragma unroll
-    for (int d = 0; d < 4; ++d) {
-        const v2f p0 = r2d_fp8::e4m3_pk<false>(w4[d]);
-        const v2f p1 = r2d_fp8::e4m3_pk<true>(w4[d]);
-        q.u[d * 2]     = r2d::pk_bf16(p0.x, p0.y);
-        q.u[d * 2 + 1] = r2d::pk_bf16(p1.x, p1.y);
-    }
-    return q.f;
+  for (int d = 0; d < 4; ++d) {
+    const v2f p0 = r2d_fp8::e4m3_pk<false>(w4[d]);
+    const v2f p1 = r2d_fp8::e4m3_pk<true>(w4[d]);
+    out[d * 2]     = mxt2_pk_f16(p0.x, p0.y);
+    out[d * 2 + 1] = mxt2_pk_f16(p1.x, p1.y);
+  }
 }
 
 /* One e2m1 code and its block's (exp - ref) as a bf16 bit pattern (m64's mx_e2m1_bf16). NOTE the
@@ -195,24 +198,20 @@ __device__ __forceinline__ void r2d_gemm_mxfp4a8_tiled_body(
   constexpr int WSLOTS = (TOT_SLOTS >= NTHR * 4) ? 4 : (TOT_SLOTS >= NTHR * 2 ? 2 : 1);
   constexpr int NW = TOT_SLOTS / (NTHR * WSLOTS);
   static_assert(NW * NTHR * WSLOTS == TOT_SLOTS, "the W tile must split evenly over the block");
-  __shared__ unsigned short sW_own[OWN ? BNF * STR : 1];   // the staged weight, exact bf16 pairs
-  __shared__ float sR_own[OWN && ABLK ? BMF : 1];   // ABLK: a boundary's ratio a row, then each row's final scale
+  __shared__ unsigned short sW_own[OWN ? BNF * STR : 1];
+  __shared__ float sR_own[OWN && ABLK ? BMF : 1];
+  __shared__ float sF[(LBK / 32) * BNF];
   unsigned short* __restrict__ sW = OWN ? sW_own : sW_in;
   float* __restrict__ sR = OWN ? sR_own : sR_in;
 
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int wm = wave / WN, wn = wave % WN;
-  const int col = lane & 15;
+  const int ly = lane >> 2, lx = lane & 3;
   const int m0 = blockIdx.y * BMF, n0 = blockIdx.x * BNF;
   const int ksteps = K / 16, Mt = (M + 15) >> 4;
-  // PART: this wave's M fragments that hold a row below M, 0..TM and wave-uniform; the rest are
-  // padding whose WMMAs are skipped (their rows are dropped at the store). Their A loads stay,
-  // clamped, one step in flight.
   const int live = PART ? __builtin_amdgcn_readfirstlane(min(TM, max(0, Mt - ((m0 >> 4) + wm * TM))))
                         : TM;
 
-  // One A base per M fragment, wave-uniform: readfirstlane keeps it in an SGPR so loads take the
-  // SADDR form with a 32-bit lane offset. A tile past M reads the last real one.
   const unsigned char* abase[TM];
 #pragma unroll
   for (int i = 0; i < TM; ++i) {
@@ -220,10 +219,9 @@ __device__ __forceinline__ void r2d_gemm_mxfp4a8_tiled_body(
     mt = mt < Mt - 1 ? mt : Mt - 1;
     abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt * ksteps * 256);
   }
-  const unsigned int aoff = (unsigned int)col * 16;
+  const unsigned int aoff0 = (unsigned int)(ly * 2 + 0) * 16;
+  const unsigned int aoff1 = (unsigned int)(ly * 2 + 1) * 16;
 
-  // The W slots this thread stages, fixed across slabs: WSLOTS adjacent rows of one (n-tile,
-  // k-step), so the wave reads contiguous bytes; the clamp keeps the vector read aligned.
   int wrow[NW], wkloc[NW], wrc[NW], wkst[NW], wlanec[NW];
   unsigned int wref[NW];
 #pragma unroll
@@ -242,28 +240,30 @@ __device__ __forceinline__ void r2d_gemm_mxfp4a8_tiled_body(
                            : Wref[wrc[it]];
   }
 
-  v8f acc[TM][TN];
+  float acc[TM][TN][2][4];
 #pragma unroll
   for (int i = 0; i < TM; ++i)
 #pragma unroll
-    for (int j = 0; j < TN; ++j) acc[i][j] = (v8f)(0.f);
+    for (int j = 0; j < TN; ++j)
+#pragma unroll
+      for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[i][j][r][c] = 0.f;
 
-  // ABLK: thread t owns row m0 + t (BMF == NTHR) and loads the next 128 boundary's two scales (the
-  // block starting there and the one before it) a boundary early.
   const int trow = m0 + tid < M ? m0 + tid : M - 1;
   const float* __restrict__ asrow = As + (size_t)trow * as_rs;
   float ns = 0.f, np = 0.f;
   const unsigned int* __restrict__ Wp = (const unsigned int*)W;
 
-  // The per-lane reference factors: the lane's one column per N fragment (gfx1151's D mapping
-  // keeps the column on lane&15). Clamped reads; the epilogue drops the padding columns.
-  float rf[TN];
+  float rf[TN][4];
 #pragma unroll
   for (int j = 0; j < TN; ++j)
-    rf[j] = __int_as_float((int)Wref[n0 + wn * TN * 16 + j * 16 + col < N
-                                        ? n0 + wn * TN * 16 + j * 16 + col : N - 1] << 23);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      const int gn = n0 + wn * TN * 16 + j * 16 + lx * 4 + c;
+      rf[j][c] = __int_as_float((int)Wref[gn < N ? gn : N - 1] << 23);
+    }
 
-  // The slab's weight words and exponents, loaded a slab ahead (the first one here).
   unsigned int wqn[NW][WSLOTS], wswn[NW];
   auto wload = [&](int k0) {
     const int kstep0 = k0 / 16;
@@ -288,122 +288,136 @@ __device__ __forceinline__ void r2d_gemm_mxfp4a8_tiled_body(
   };
   wload(0);
 
-  // The A fragments one step of lookahead ahead (int4v = 16 fp8 bytes = the lane's fragment row).
-  mxt_v4i af_buf[2][TM];
+  mxt_v4i af_buf[2][TM][2];
   auto aload = [&](int step, int kb) {
 #pragma unroll
-    for (int i = 0; i < TM; ++i)
-      af_buf[step & 1][i] =
-          *(const mxt_v4i*)(abase[i] + aoff + (unsigned int)(kb * 16) + (unsigned int)(step * 256));
+    for (int i = 0; i < TM; ++i) {
+      af_buf[step & 1][i][0] =
+          *(const mxt_v4i*)(abase[i] + aoff0 + (unsigned int)(kb * 16) + (unsigned int)(step * 256));
+      af_buf[step & 1][i][1] =
+          *(const mxt_v4i*)(abase[i] + aoff1 + (unsigned int)(kb * 16) + (unsigned int)(step * 256));
+    }
   };
   aload(0, 0);
 
   for (int k0 = 0; k0 < K; k0 += LBK) {
-    // ABLK: at a 128 boundary each row's ratio goes to LDS, published by the staging barrier below
-    // (sR's previous readers finished before the last slab's closing barrier). A zero block keeps
-    // the carried scale; after a zero block the carried scale is looked up from the grid.
     const bool bnd = ABLK && k0 && (k0 & 127) == 0;
     if constexpr (ABLK) {
       if (bnd)
         sR[tid] = ns > 0.f ? (np > 0.f ? np : r2d_mxfp4_carried(asrow, (k0 >> 7) - 2)) / ns : 1.f;
     }
-    // W slab -> LDS, unfolded to exact bf16 with the 32-block's (exp - ref) folded in, from the
-    // words loaded a slab ago.
 #pragma unroll
     for (int it = 0; it < NW; ++it) {
 #pragma unroll
       for (int q = 0; q < WSLOTS; ++q) {
         const int ed = (int)((wswn[it] >> (8 * q)) & 0xFF) - (int)((wref[it] >> (8 * q)) & 0xFF);
         union { uint32_t u[4]; mxt_u4 v; } pk;
-        mxt_frag8(wqn[it][q], ed, pk.u);
+        r2d_mx_frag8_f16(wqn[it][q], pk.u);
         *(mxt_u4*)(&sW[(wrow[it] + q) * STR + wkloc[it]]) = pk.v;
+        if ((wkloc[it] & 31) == 0)
+          sF[(wkloc[it] >> 5) * BNF + wrow[it] + q] = __int_as_float((ed + 127) << 23);
       }
     }
     lds_barrier();
-    if (k0 + LBK < K) wload(k0 + LBK);   // the next slab's weight flies across this slab's WMMAs
+    if (k0 + LBK < K) wload(k0 + LBK);
 
     if constexpr (ABLK) {
-      // Re-express each row's partial sum in the new block's scale: one ratio a slot row.
       if (bnd) {
 #pragma unroll
         for (int i = 0; i < TM; ++i)
 #pragma unroll
-          for (int j = 0; j < TN; ++j)
+          for (int r = 0; r < 2; ++r) {
+            const float sr = sR[wm * TM * 16 + i * 16 + ly * 2 + r];
 #pragma unroll
-            for (int e = 0; e < 8; ++e)
-              acc[i][j][e] *= sR[wm * TM * 16 + i * 16 + accRow(lane, e)];
+            for (int j = 0; j < TN; ++j)
+#pragma unroll
+              for (int c = 0; c < 4; ++c) acc[i][j][r][c] *= sr;
+          }
       }
-      // The next boundary's scales, issued behind this slab's loads and needed a boundary later.
       if ((k0 & 127) == 0 && k0 + 128 < K) {
         ns = asrow[(k0 >> 7) + 1];
         np = asrow[k0 >> 7];
       }
     }
 
+    float tmp[TM][TN][2][4];
 #pragma unroll
     for (int step = 0; step < NS; ++step) {
-      // The weight fragments: the lane's column, sixteen consecutive k, straight out of LDS.
-      v16bf wf[TN];
+      uint32_t a0[TM][8], a1[TM][8];
 #pragma unroll
-      for (int j = 0; j < TN; ++j) {
-        const unsigned short* p = &sW[(wn * TN * 16 + j * 16 + col) * STR + step * 16];
-        union { uint4 w[2]; v16bf f; } u;
-        u.w[0] = *(const uint4*)p;
-        u.w[1] = *(const uint4*)(p + 8);
-        wf[j] = u.f;
+      for (int i = 0; i < TM; ++i) {
+        mxt2_deq16_f16((const uint32_t*)&af_buf[step & 1][i][0], a0[i]);
+        mxt2_deq16_f16((const uint32_t*)&af_buf[step & 1][i][1], a1[i]);
       }
-      // The activation fragments staged for this step (loaded under the previous step's WMMAs).
-      v16bf af[TM];
-#pragma unroll
-      for (int i = 0; i < TM; ++i) af[i] = mxt_deq16_exact((const uint32_t*)&af_buf[step & 1][i]);
-      // Keep one step's fragments live at a time; otherwise the compiler hoists every step's
-      // loads above the first WMMA.
       __builtin_amdgcn_sched_barrier(0);
       if (step + 1 < NS) aload(step + 1, k0);
 #pragma unroll
       for (int i = 0; i < TM; ++i) {
-        if (PART && i >= live) break;   // wave-uniform: padding fragments past M
+        if (PART && i >= live) break;
 #pragma unroll
         for (int j = 0; j < TN; ++j)
-          acc[i][j] = r2d::mma(af[i], wf[j], acc[i][j]);
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            const uint32_t* wp = (const uint32_t*)&sW[(wn * TN * 16 + j * 16 + lx * 4 + c) * STR + step * 16];
+            const uint4 w0 = *(const uint4*)wp;
+            const uint4 w1 = *(const uint4*)(wp + 4);
+            float t0 = (step & 1) ? tmp[i][j][0][c] : 0.f;
+            float t1 = (step & 1) ? tmp[i][j][1][c] : 0.f;
+            t0 = mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(t0, a0[i][0], w0.x), a0[i][1], w0.y), a0[i][2], w0.z), a0[i][3], w0.w);
+            t0 = mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(t0, a0[i][4], w1.x), a0[i][5], w1.y), a0[i][6], w1.z), a0[i][7], w1.w);
+            t1 = mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(t1, a1[i][0], w0.x), a1[i][1], w0.y), a1[i][2], w0.z), a1[i][3], w0.w);
+            t1 = mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(t1, a1[i][4], w1.x), a1[i][5], w1.y), a1[i][6], w1.z), a1[i][7], w1.w);
+            tmp[i][j][0][c] = t0;
+            tmp[i][j][1][c] = t1;
+          }
+      }
+      if (step & 1) {
+        const int blk = step >> 1;
+#pragma unroll
+        for (int i = 0; i < TM; ++i) {
+          if (PART && i >= live) break;
+#pragma unroll
+          for (int j = 0; j < TN; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              const float f = sF[blk * BNF + wn * TN * 16 + j * 16 + lx * 4 + c];
+              acc[i][j][0][c] = fmaf(tmp[i][j][0][c], f, acc[i][j][0][c]);
+              acc[i][j][1][c] = fmaf(tmp[i][j][1][c], f, acc[i][j][1][c]);
+            }
+        }
       }
     }
-    // The next slab's first A step flies across this slab's closing barrier; the current slab's
-    // last step is done, so buffer (NS - 1) & 1 is dead, and step 0's buffer 0 is dead too --
-    // NS = LBK/16 is even here (LBK is 64 or 128), so the last step used buffer 1.
     if (k0 + LBK < K) aload(0, k0 + LBK);
     lds_barrier();
   }
 
-  // Epilogue. A lane holds row m0 + 64*wm + 16i + accRow(lane, e) of M fragment i for slot e, and
-  // the one column n0 + wn*TN*16 + j*16 + lane&15 of N fragment j. 2^(Wref[n]-127) is the float
-  // whose exponent field is Wref[n] (hoisted above); N % 16 keeps a lane's column inside one
-  // fragment, so a column is entirely inside or entirely outside N.
-  float sc[TM][8];
+  float sc[TM][2];
   if constexpr (ABLK) {
-    // the scale each row ends in, once a row; the K loop's closing barrier retired the ratio reads
     sR[tid] = r2d_mxfp4_carried(asrow, (K - 1) >> 7);
     lds_barrier();
 #pragma unroll
     for (int i = 0; i < TM; ++i)
 #pragma unroll
-      for (int e = 0; e < 8; ++e)
-        sc[i][e] = sR[wm * TM * 16 + i * 16 + accRow(lane, e)];
+      for (int r = 0; r < 2; ++r)
+        sc[i][r] = sR[wm * TM * 16 + i * 16 + ly * 2 + r];
   }
 #pragma unroll
-  for (int j = 0; j < TN; ++j) {
-    const int nb = n0 + wn * TN * 16 + j * 16 + col;
-    if (nb >= N) continue;
+  for (int i = 0; i < TM; ++i)
 #pragma unroll
-    for (int i = 0; i < TM; ++i)
+    for (int r = 0; r < 2; ++r) {
+      const int m = m0 + wm * TM * 16 + i * 16 + ly * 2 + r;
+      if (m >= M) continue;
+      const float s = ABLK ? sc[i][r] : As[(size_t)m * as_rs];
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int m = m0 + wm * TM * 16 + i * 16 + accRow(lane, e);
-        if (m >= M) continue;
-        const float s = ABLK ? sc[i][e] : As[(size_t)m * as_rs];
-        C[(size_t)m * ldc + nb] = (__hip_bfloat16)(acc[i][j][e] * rf[j] * s);
+      for (int j = 0; j < TN; ++j) {
+        const int nb = n0 + wn * TN * 16 + j * 16 + lx * 4;
+        if (nb >= N) continue;
+        __hip_bfloat16 h[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) h[c] = (__hip_bfloat16)(acc[i][j][r][c] * rf[j][c] * s);
+        *(uint2*)(C + (size_t)m * ldc + nb) = *(const uint2*)h;
       }
-  }
+    }
 }
 
 // The plain kernel: every block the unguarded body, over the body's own LDS.
@@ -526,25 +540,6 @@ extern "C" void r2d_gemm_mxfp4a8_tiled(long at, long ascale, long wq, long ws, l
 #define MXT2_BK    64
 #define MXT2_PITCH (MXT2_BK + 8)
 
-__device__ __forceinline__ v16hf mxt2_deq16_f16(const uint32_t* __restrict__ w4) {
-  union { uint32_t u[8]; v16hf f; } q;
-#pragma unroll
-  for (int d = 0; d < 4; ++d) {
-    const v2f p0 = r2d_fp8::e4m3_pk<false>(w4[d]);
-    const v2f p1 = r2d_fp8::e4m3_pk<true>(w4[d]);
-    q.u[d * 2]     = r2d::pk_f16(p0.x, p0.y);
-    q.u[d * 2 + 1] = r2d::pk_f16(p1.x, p1.y);
-  }
-  return q.f;
-}
-
-__device__ __forceinline__ v16hf mxt2_fragP(const unsigned short* p) {
-  union { uint4 w[2]; v16hf f; } u;
-  u.w[0] = ((const uint4*)p)[0];
-  u.w[1] = ((const uint4*)p)[1];
-  return u.f;
-}
-
 __global__ __launch_bounds__(256) void mxt2_adq_kernel(const unsigned char* __restrict__ A,
                                                        uint16_t* __restrict__ Adq, int M, int K,
                                                        int lda) {
@@ -552,11 +547,11 @@ __global__ __launch_bounds__(256) void mxt2_adq_kernel(const unsigned char* __re
   if (idx >= (long long)M * (K / 16)) return;
   const int r = (int)(idx / (K / 16)), c = (int)(idx % (K / 16)) * 16;
   const mxt_v4i av = *(const mxt_v4i*)(A + (size_t)r * lda + c);
-  const v16hf f = mxt2_deq16_f16((const uint32_t*)&av);
+  uint32_t u[8];
+  mxt2_deq16_f16((const uint32_t*)&av, u);
   uint4* dst = (uint4*)(Adq + (size_t)r * K + c);
-  const uint4* src = (const uint4*)&f;
-  dst[0] = src[0];
-  dst[1] = src[1];
+  dst[0] = make_uint4(u[0], u[1], u[2], u[3]);
+  dst[1] = make_uint4(u[4], u[5], u[6], u[7]);
 }
 
 /* The tile is WMW x (8 / WMW) waves, each a TM x TN patch of 16 x 16 fragments: BM = WMW*TM*16
@@ -650,33 +645,32 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
   const int live = PART ? __builtin_amdgcn_readfirstlane(
                               min(TM, max(0, (M + 15) / 16 - (m0 / 16 + wm * TM))))
                         : TM;
-  const unsigned short* fa = sA + (wm * TM * 16 + (lane & 15)) * MXT2_PITCH;
-  const unsigned short* fw = sW + (wn * TN * 16 + (lane & 15)) * MXT2_PITCH;
+  const int ly = lane >> 2, lx = lane & 3;
 
-  /* acc: the current split's chain; v: the splits' running total (SPLIT only); tmp: the open
-   * 32-block, whose first WMMA starts from the zero accumulator rather than a cleared tmp. */
-  v8f acc[TM][TN], tmp[TM][TN], v[SPLIT ? TM : 1][SPLIT ? TN : 1];
-  const v8f zero = (v8f)0.f;
+  float acc[TM][TN][2][4], v[SPLIT ? TM : 1][SPLIT ? TN : 1][2][4];
 #pragma unroll
   for (int i = 0; i < TM; ++i)
 #pragma unroll
-    for (int j = 0; j < TN; ++j) acc[i][j] = zero;
+    for (int j = 0; j < TN; ++j)
+#pragma unroll
+      for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[i][j][r][c] = 0.f;
   if constexpr (SPLIT) {
 #pragma unroll
     for (int i = 0; i < TM; ++i)
 #pragma unroll
-      for (int j = 0; j < TN; ++j) v[i][j] = zero;
+      for (int j = 0; j < TN; ++j)
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+          for (int c = 0; c < 4; ++c) v[i][j][r][c] = 0.f;
   }
 
   r2d_u32x4 ra[PD][AL], rw[PD][WL];
   uint8_t re_b[PD];
   float rs[PD];
-  /* Every load is unconditional (a fetch past the last slab re-reads it): a load issued on one
-   * path only makes the wait-count pass assume the worst at the merge, an s_waitcnt vmcnt(0) at
-   * the top of every slab that drains the whole ring. */
   const int nk = K / MXT2_BK;
-  /* Both operands go through the ring: the load counter retires in order, so an activation
-   * fetched nearer than the weight would make each slab's wait on it drain the ring too. */
   auto fetch = [&](int d, int kt) {
     const int kc = kt < nk ? kt : nk - 1, k = kc * MXT2_BK;
     const char* ab = APLANE ? (const char*)(Adq + k) : (const char*)(A + k);
@@ -684,25 +678,18 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
     const unsigned char* eb = Ws + (size_t)(k / R2D_MXT_GROUP) * ldws;
 #pragma unroll
     for (int i = 0; i < AL; ++i) ra[d][i] = *(const r2d_u32x4*)(ab + aoff[i]);
-    /* rows past BM read row 0's and never publish it */
     if constexpr (ABLK) rs[d] = *(const float*)((const char*)(As + (k >> 7)) + soff);
 #pragma unroll
-    for (int i = 0; i < WL; ++i) {
-      /* A 64-wide tile's upper threads repeat the lower half's chunk; only the lower half stores. */
-      rw[d][i] = *(const r2d_u32x4*)(wb + woff[i]);
-    }
+    for (int i = 0; i < WL; ++i) rw[d][i] = *(const r2d_u32x4*)(wb + woff[i]);
     re_b[d] = eb[eeoff];
   };
 
 #pragma unroll
   for (int d = 0; d < PD; ++d) fetch(d, d);
-  const int fps = Ks / R2D_MXT_GROUP;   // folds a split
+  const int fps = Ks / R2D_MXT_GROUP;
   int fc = 0;
 
-  /* One slab: stage it from ring slot d, then refill the slot PD slabs ahead and run the WMMAs. */
   auto slab = [&](const int d, const int kt) {
-    /* No code motion across slabs: the scheduler would otherwise unpack later slabs' ring
-     * words early and hold them (spilling past 256 VGPRs at a 16-row tile). */
     __builtin_amdgcn_sched_barrier(0);
     lds_barrier();
 #pragma unroll
@@ -711,10 +698,10 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
       if constexpr (APLANE) {
         *(r2d_u32x4*)adst[i] = ra[d][i];
       } else {
-        const v16hf f = mxt2_deq16_f16((const uint32_t*)&ra[d][i]);
-        const r2d_u32x4* q = (const r2d_u32x4*)&f;
-        *(r2d_u32x4*)adst[i] = q[0];
-        *(r2d_u32x4*)(adst[i] + 8) = q[1];
+        uint32_t u[8];
+        mxt2_deq16_f16((const uint32_t*)&ra[d][i], u);
+        *(r2d_u32x4*)adst[i]       = (r2d_u32x4){ u[0], u[1], u[2], u[3] };
+        *(r2d_u32x4*)(adst[i] + 8) = (r2d_u32x4){ u[4], u[5], u[6], u[7] };
       }
     }
 #pragma unroll
@@ -728,59 +715,78 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
       }
     if (tid < 2 * BN) sE[eb_blk][eb_col] = re_b[d];
     if constexpr (ABLK) {
-      /* Row r at its accumulator slot's order: fragment r / 16, half r & 1, slot (r & 15) / 2,
-       * so a lane's eight fold scales are two 16-byte reads. */
-      if (tid < BM) sS[(tid & ~15) + (tid & 1) * 8 + ((tid & 15) >> 1)] = rs[d];
+      if (tid < BM) sS[tid] = rs[d];
     }
     lds_barrier();
     fetch(d, kt + PD);
+    for (int blk = 0; blk < 2; ++blk) {
+      float ef[TN][4];
 #pragma unroll
-    for (int s = 0; s < MXT2_BK / 16; ++s) {
-      v16hf af[TM], bf[TN];
+      for (int j = 0; j < TN; ++j)
 #pragma unroll
-      for (int i = 0; i < TM; ++i) af[i] = mxt2_fragP(fa + i * 16 * MXT2_PITCH + s * 16);
+        for (int c = 0; c < 4; ++c)
+          ef[j][c] = r2d_mx_e8m0_f32((int)sE[blk][(wn * TN + j) * 16 + lx * 4 + c]);
+      float tmp[TM][TN][2][4];
 #pragma unroll
-      for (int j = 0; j < TN; ++j) bf[j] = mxt2_fragP(fw + j * 16 * MXT2_PITCH + s * 16);
-#pragma unroll
-      for (int i = 0; i < TM; ++i) {
-        if (PART && i >= live) break;
-#pragma unroll
-        for (int j = 0; j < TN; ++j) tmp[i][j] = r2d::mma(af[i], bf[j], (s & 1) ? tmp[i][j] : zero);
-      }
-      if (s & 1) {
-        /* A 32-block closed: m64's fold. */
-        float ef[TN];
-#pragma unroll
-        for (int j = 0; j < TN; ++j)
-          ef[j] = r2d_mx_e8m0_f32((int)sE[s >> 1][(wn * TN + j) * 16 + (lane & 15)]);
+      for (int k8 = 0; k8 < 4; ++k8) {
+        const int ko = blk * 32 + k8 * 8;
+        uint4 a0[TM], a1[TM], bv[TN][4];
 #pragma unroll
         for (int i = 0; i < TM; ++i) {
           if (PART && i >= live) break;
-          v8f asv = (v8f)1.f;
-          if constexpr (ABLK) asv = *(const v8f*)&sS[(wm * TM + i) * 16 + (lane >> 4) * 8];
-#pragma unroll
-          for (int e = 0; e < 8; ++e) {
-            const float as = asv[e];   /* row 2e + (lane >> 4) of the fragment (accRow) */
-#pragma unroll
-            for (int j = 0; j < TN; ++j) {
-              float f = ef[j];
-              if constexpr (ABLK) f *= as;
-              acc[i][j][e] = fmaf(tmp[i][j][e], f, acc[i][j][e]);
-            }
-          }
+          a0[i] = *(const uint4*)(sA + ((wm * TM + i) * 16 + ly * 2 + 0) * MXT2_PITCH + ko);
+          a1[i] = *(const uint4*)(sA + ((wm * TM + i) * 16 + ly * 2 + 1) * MXT2_PITCH + ko);
         }
-        if constexpr (SPLIT) {
-          /* The split's last fold: its chain joins the total, in split order. */
-          if (++fc == fps) {
-            fc = 0;
 #pragma unroll
-            for (int i = 0; i < TM; ++i)
+        for (int j = 0; j < TN; ++j)
 #pragma unroll
-              for (int j = 0; j < TN; ++j) {
-                v[i][j] += acc[i][j];
-                acc[i][j] = zero;
-              }
+          for (int c = 0; c < 4; ++c)
+            bv[j][c] = *(const uint4*)(sW + ((wn * TN + j) * 16 + lx * 4 + c) * MXT2_PITCH + ko);
+#pragma unroll
+        for (int i = 0; i < TM; ++i) {
+          if (PART && i >= live) break;
+#pragma unroll
+          for (int j = 0; j < TN; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              float t0 = (k8 == 0) ? 0.f : tmp[i][j][0][c];
+              float t1 = (k8 == 0) ? 0.f : tmp[i][j][1][c];
+              t0 = mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(t0, a0[i].x, bv[j][c].x), a0[i].y, bv[j][c].y), a0[i].z, bv[j][c].z), a0[i].w, bv[j][c].w);
+              t1 = mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(mxt2_fdot2(t1, a1[i].x, bv[j][c].x), a1[i].y, bv[j][c].y), a1[i].z, bv[j][c].z), a1[i].w, bv[j][c].w);
+              tmp[i][j][0][c] = t0;
+              tmp[i][j][1][c] = t1;
+            }
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < TM; ++i) {
+        if (PART && i >= live) break;
+        const float as0 = ABLK ? sS[(wm * TM + i) * 16 + ly * 2 + 0] : 1.f;
+        const float as1 = ABLK ? sS[(wm * TM + i) * 16 + ly * 2 + 1] : 1.f;
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            const float f0 = ABLK ? ef[j][c] * as0 : ef[j][c];
+            const float f1 = ABLK ? ef[j][c] * as1 : ef[j][c];
+            acc[i][j][0][c] = fmaf(tmp[i][j][0][c], f0, acc[i][j][0][c]);
+            acc[i][j][1][c] = fmaf(tmp[i][j][1][c], f1, acc[i][j][1][c]);
           }
+      }
+      if constexpr (SPLIT) {
+        if (++fc == fps) {
+          fc = 0;
+#pragma unroll
+          for (int i = 0; i < TM; ++i)
+#pragma unroll
+            for (int j = 0; j < TN; ++j)
+#pragma unroll
+              for (int r = 0; r < 2; ++r)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                  v[i][j][r][c] += acc[i][j][r][c];
+                  acc[i][j][r][c] = 0.f;
+                }
         }
       }
     }
@@ -798,15 +804,21 @@ __global__ __launch_bounds__(256) void r2d_gemm_mxfp4a8_tiled2_kernel(
 #pragma unroll
   for (int i = 0; i < TM; ++i)
 #pragma unroll
-    for (int j = 0; j < TN; ++j) {
-      const int n = n0 + (wn * TN + j) * 16 + (lane & 15);
-      if (n >= N) continue;
-      const int mb = m0 + (wm * TM + i) * 16;
-      const v8f r = SPLIT ? v[SPLIT ? i : 0][SPLIT ? j : 0] : acc[i][j];
+    for (int r = 0; r < 2; ++r) {
+      const int m = m0 + (wm * TM + i) * 16 + ly * 2 + r;
+      if (m >= M) continue;
+      const float as_m = ABLK ? 1.f : As[m];
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int m = mb + accRow(lane, e);
-        if (m < M) C[(size_t)m * ldc + n] = (__hip_bfloat16)(ABLK ? r[e] : r[e] * As[m]);
+      for (int j = 0; j < TN; ++j) {
+        const int n = n0 + (wn * TN + j) * 16 + lx * 4;
+        if (n >= N) continue;
+        __hip_bfloat16 h[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const float res = SPLIT ? v[SPLIT ? i : 0][SPLIT ? j : 0][r][c] : acc[i][j][r][c];
+          h[c] = (__hip_bfloat16)(res * as_m);
+        }
+        *(uint2*)(C + (size_t)m * ldc + n) = *(const uint2*)h;
       }
     }
 }

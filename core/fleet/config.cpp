@@ -558,6 +558,12 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
     if (int s = children(sec.node, sec.path, out); s < 0) return s;
     for (const Item& it : *out) {
         const std::string& k = it.key;
+        /* A virtual id's own key (read_virtual); an entry naming a model refuses it in run(). */
+        if (k == "pool-spill") {
+            if (is_defaults)
+                return fail(it.node, "pool-spill: belongs to one virtual id; it cannot be a default");
+            continue;
+        }
         if (in(kModelFleetKeys, k)) {
             if (is_defaults && k == "aliases") return fail(it.node, "aliases name one model; they cannot be a default");
             if (is_defaults && k == "capabilities")
@@ -624,8 +630,13 @@ int Reader::read_virtual(const Item& ent, const std::vector<Item>& own, FleetCon
             if (int s = boolean(o, &v.balance); s < 0) return s;
             continue;
         }
+        if (o.key == "pool-spill") {
+            if (int s = integer(o, 0, 1000000, &v.spill); s < 0) return s;
+            continue;
+        }
         return fail(o.node, o.path + " belongs to a model; '" + ent.key + "' names a pool, so it "
-                                     "is a virtual id and takes only aliases:, metadata:, pool: and balance:");
+                                     "is a virtual id and takes only aliases:, metadata:, pool:, "
+                                     "balance: and pool-spill:");
     }
     if (v.members.empty())
         return fail(ent.node, ent.path + ": a pooled entry names no pool to route among");
@@ -905,8 +916,14 @@ int Reader::run(FleetConfig* out) {
         if (int s = read_model_keys(ent, false, &own); s < 0) return s;
         /* An entry naming a `pool:` is a virtual id: it configures no engine and routes among
          * the pooled models (docs/MULTIMODEL.md §8.5). */
-        bool pooled = false;
-        for (const Item& o : own) pooled |= o.key == "pool";
+        bool pooled = false, spill = false;
+        for (const Item& o : own) {
+            pooled |= o.key == "pool";
+            spill |= o.key == "pool-spill";
+        }
+        if (spill && !pooled)
+            return fail(ent.node, ent.path + ": pool-spill: spills a pool's requests; '" + name +
+                                  "' names no pool:");
         if (pooled) {
             if (int s = read_virtual(ent, own, out, &taken); s < 0) return s;
             continue;
@@ -1193,7 +1210,8 @@ void print_reference(FILE* to) {
         "  swap-hold: DURATION                  a busy model is kept until idle before a swap, up to this long\n"
         "                                       into the waiting model's wait (below load-timeout; 0: quantum alone)\n"
         "  keepalive: DURATION                  SSE comment interval while a request waits (10s)\n"
-        "  stuck-exit: DURATION                 a device stuck this long ends the process (60s; 0 never)\n"
+        "  stuck-exit: DURATION                 an engine with work in flight that advances nothing this long\n"
+        "                                       ends the process (60s; 0 never)\n"
         "  warm-up: true|false                  fill free VRAM, then host RAM, with models at start (true)\n"
         "  max-in-flight: N                     live concurrency cap (<= max-num-seqs; tunable via admin API)\n"
         "\nplugin-options:                        settings the plugins declare (rad-info --plugins lists them),\n"
@@ -1209,11 +1227,14 @@ void print_reference(FILE* to) {
         "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"
         "                                       goes to whichever listed model is resident;\n"
         "                                       when none is, the list is a preference order\n"
-        "                                       for what to load. Takes only aliases:, metadata:\n"
-        "                                       and balance: beside it\n"
+        "                                       for what to load: the first that fits beside\n"
+        "                                       busy models, else the first. Takes only aliases:,\n"
+        "                                       metadata:, balance: and pool-spill: beside it\n"
         "    balance: true|false                with pool: the resident member with the fewest\n"
         "                                       requests in flight answers, the earlier listed on\n"
         "                                       a tie (false: the earliest resident one answers)\n"
+        "    pool-spill: N                      a resident member holding N requests sends new\n"
+        "                                       ones to another that is free (0: never, default)\n"
         "    priority: N                        higher keeps VRAM and takes flex from lower\n"
         "    pin: true|false                    never leaves VRAM\n"
         "    preload: auto|true|false           load before the listener opens (auto: pinned or lone model)\n"

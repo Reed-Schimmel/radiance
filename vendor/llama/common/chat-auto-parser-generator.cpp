@@ -476,14 +476,64 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
              * (normalize_container_value in chat-peg-parser.cpp). What is given up is schema
              * VALIDATION of the argument, and a mistyped argument reaching the tool as a mistyped
              * argument is strictly better than a correct call reaching the user as prose. */
+            /* RADIANCE: DISTINGUISH PURE STRING, PURE NON-STRING, AND MIXED UNION SCHEMAS.
+             *
+             * Treating resolves_to_string() as a binary switch forced mixed unions such as
+             * anyOf: [string, array] or type: ["string", "null"] down the unconditional raw-string
+             * path, stringifying valid JSON arrays/objects/nulls emitted by the model. Pure strings
+             * stay raw text; pure non-strings and unconstrained schemas (ALL, e.g. `{}`) stay JSON
+             * with the Python/text fallback above; mixed unions try only the schema's allowed
+             * non-string JSON types (confirmed to end at the value suffix) and fall back to a raw
+             * string otherwise. */
+            const uint8_t types = schema_info.allowed_types(param_schema);
+            const bool can_string = (types & COMMON_SCHEMA_TYPE_STRING) != 0;
+            const uint8_t non_string = types & ~COMMON_SCHEMA_TYPE_STRING;
+
             common_peg_parser value_parser = p.choice();
-            if (schema_info.resolves_to_string(param_schema)) {
+            if (can_string && non_string == COMMON_SCHEMA_TYPE_NONE) {
                 value_parser = p.tool_arg_string_value(until_suffix);
-            } else {
+            } else if (!can_string || types == COMMON_SCHEMA_TYPE_ALL) {
                 value_parser |= p.tool_arg_json_value(p.schema(
                                     p.json(), "tool-" + name + "-arg-" + param_name + "-schema",
                                     param_schema, false)) + p.space();
                 value_parser |= p.tool_arg_json_value(until_suffix);
+            } else {
+                common_peg_parser non_str_json = p.choice();
+                if (non_string & COMMON_SCHEMA_TYPE_OBJECT) {
+                    non_str_json |= p.json_object();
+                }
+                if (non_string & COMMON_SCHEMA_TYPE_ARRAY) {
+                    non_str_json |= p.json_array();
+                }
+                if (non_string & COMMON_SCHEMA_TYPE_NUMBER) {
+                    non_str_json |= p.json_number();
+                } else if (non_string & COMMON_SCHEMA_TYPE_INTEGER) {
+                    auto digit1_9 = p.chars("[1-9]", 1, 1);
+                    auto int_part = p.choice({ p.literal("0"), p.sequence({ digit1_9, p.chars("[0-9]", 0, -1) }) });
+                    auto not_num_cont = p.negate(p.chars("[0-9.eE+-]", 1, 1));
+                    non_str_json |= p.sequence({ p.optional(p.literal("-")), int_part, not_num_cont, p.space() });
+                }
+                if (non_string & COMMON_SCHEMA_TYPE_BOOLEAN) {
+                    non_str_json |= p.json_bool();
+                }
+                if (non_string & COMMON_SCHEMA_TYPE_NULL) {
+                    non_str_json |= p.json_null();
+                }
+                auto json_arm = p.tool_arg_json_value(p.schema(
+                    non_str_json, "tool-" + name + "-arg-" + param_name + "-schema",
+                    param_schema, false));
+                if (!arguments.value_suffix.empty()) {
+                    value_parser |= p.sequence({
+                        json_arm,
+                        p.space(),
+                        p.peek(p.literal(arguments.value_suffix)),
+                    });
+                } else {
+                    // With no value suffix there is no delimiter to look ahead for, so the
+                    // first-match JSON branch commits on any leading JSON value (same as chatparse.cpp).
+                    value_parser |= json_arm + p.space();
+                }
+                value_parser |= p.tool_arg_string_value(until_suffix);
             }
 
             auto arg =

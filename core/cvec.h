@@ -10,8 +10,9 @@
  * the package's JSON beside the file; without one, every direction the file carries steers at
  * scale 1.
  *
- * The vector shipped in data/vectors/ is a refusal-direction projection for Qwen3.8-Flash-Next:
- * with it on, the model declines far fewer requests. It is loaded only with --control-vector, and
+ * The vectors shipped in data/vectors/ are refusal-direction projections — Qwen3.8-Flash-Next's,
+ * Qwen4-35B-A3B's and Inkling-2-Mini's, each named and keyed by its model's fingerprint — that
+ * make the models decline far fewer requests. They are loaded only with --control-vector, and
  * each request can name its own choice.
  *
  * With --control-vector-slots N the deployment holds N directions tables on each card instead of
@@ -96,12 +97,25 @@ struct CastThinkExitConfig {
     }
 };
 
+inline constexpr float kCastThinkExitHardCloseBias = 10000.0f;
+
 inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think, int64_t t_think,
                                    float pid_u, float pid_u_max = 1.0f,
                                    int64_t t_generated = -1, int64_t req_max_tokens = 0) {
-    if (!cfg.enabled || !in_think || t_think < (int64_t) cfg.min_think_tokens ||
-        cfg.bias_max <= 0.0f)
-        return 0.0f;
+    if (!cfg.enabled || !in_think || cfg.bias_max <= 0.0f) return 0.0f;
+    const int64_t gen = (t_generated >= 0) ? t_generated : t_think;
+    const int64_t eff_reserve =
+        (cfg.reserve_output_tokens > 0 && req_max_tokens > 1)
+            ? std::min<int64_t>((int64_t) cfg.reserve_output_tokens,
+                                std::max<int64_t>(1, req_max_tokens / 2))
+            : 0;
+    /* Hard-close fallback: once remaining output budget hits eff_reserve while still
+     * inside <think>, force an overwhelming close-token bias so hard loops cannot exhaust
+     * req_max_tokens with an empty final answer (still respects -inf grammar masks). */
+    if (eff_reserve > 0 && gen >= req_max_tokens - eff_reserve) {
+        return std::max(cfg.bias_max, kCastThinkExitHardCloseBias);
+    }
+    if (t_think < (int64_t) cfg.min_think_tokens) return 0.0f;
     bool triggered = false;
     float progress = 0.0f;
     const float ramp_denom = (float) std::max<int32_t>(1, cfg.ramp_tokens);
@@ -120,11 +134,9 @@ inline float cast_think_exit_boost(const CastThinkExitConfig& cfg, bool in_think
             std::clamp((float) (t_think - (int64_t) cfg.max_think_tokens) / ramp_denom, 0.0f, 1.0f);
         if (p_tok > progress) progress = p_tok;
     }
-    if (cfg.reserve_output_tokens > 0 && req_max_tokens > (int64_t) cfg.reserve_output_tokens) {
-        const int64_t gen = (t_generated >= 0) ? t_generated : t_think;
+    if (eff_reserve > 0) {
         const int64_t rstart = std::max<int64_t>(
-            0, req_max_tokens - (int64_t) cfg.reserve_output_tokens -
-                   (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
+            0, req_max_tokens - eff_reserve - (int64_t) std::max<int32_t>(1, cfg.ramp_tokens));
         if (gen >= rstart) {
             triggered = true;
             const float p_res = std::clamp((float) (gen - rstart) / ramp_denom, 0.0f, 1.0f);
@@ -186,6 +198,7 @@ struct ControlVector {
     int64_t                  cast_n_experts    = 0;
     int64_t                  cast_think_after  = 24;
     float                    cast_min_margin   = 0.0f;
+    bool                     cast_skip_answer_on_tools = false;
     std::vector<std::string> cast_route_names;
 
     /* CAST expert geometry and OOD router fields (empty / 0 when unused). */
@@ -233,8 +246,16 @@ struct ControlVector {
     }
     const CastThinkExitConfig& think_exit_for_effort(const std::string& effort) const {
         if (!effort.empty() && !cast_think_exit_by_effort.empty()) {
-            const auto it = cast_think_exit_by_effort.find(ascii_lower(effort));
+            const std::string lo = ascii_lower(effort);
+            const auto it = cast_think_exit_by_effort.find(lo);
             if (it != cast_think_exit_by_effort.end()) return it->second;
+            if (lo == "xhigh" || lo == "max") {
+                const auto hi = cast_think_exit_by_effort.find("high");
+                if (hi != cast_think_exit_by_effort.end()) return hi->second;
+            } else if (lo == "minimal") {
+                const auto mi = cast_think_exit_by_effort.find("low");
+                if (mi != cast_think_exit_by_effort.end()) return mi->second;
+            }
         }
         return cast_think_exit;
     }
@@ -274,12 +295,22 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
  * already knows the generation-config convention knows this one. */
 std::string control_vector_sidecar_path(const std::string& model_path);
 
-/* Sets *found to the first candidate that exists and is non-empty, or to "" when none does. *tried receives the candidates, for the log line that says why the feature is
- * unavailable on this deployment. Discovery is a filesystem test only; whether the file is
- * compatible is control_vector_load's answer. */
+/* Sets *found to the first candidate that exists and is non-empty, or to "" when none does.
+ * `n_embd`/`n_layers` complete the model's structural identity (`arch` alone names a family,
+ * and one family can hold models of different widths — qwen4exp ships 2560 and 2048 wide);
+ * the shipped home is searched for regular files ending
+ * `<arch>-<n_embd>-<n_layers>-control-vector.gguf` — optionally with the model's name in front
+ * of that key, which is only for the person browsing vectors/. All matches are offered as
+ * candidates in name order. A dimension of 0 or less (a container that never recorded one)
+ * simply produces no home candidate. The key is exactly what the engine READS from the
+ * container itself, and nothing here knows or parses model names or filenames, so a renamed
+ * `puppy.rad` that is a Qwen4-35B-A3B asks for what it IS.
+ * *tried receives the candidates, for the log line that says why the feature is unavailable on
+ * this deployment. Discovery is a filesystem test only; whether the file is compatible is
+ * control_vector_load's answer. */
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried);
+                            std::string* tried, int64_t n_embd, int64_t n_layers);
 
 /* Build the ABI view for one rank. `dir_device` is that rank's [n_layers, n_embd] f32 copy. */
 RadControlVector control_vector_view(const ControlVector& cv, const float* dir_device);

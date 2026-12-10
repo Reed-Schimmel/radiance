@@ -14,6 +14,11 @@
 namespace rad {
 namespace aql {
 
+/* Write the buffered RADIANCE_AQL_STAMP rows and close the CSV: what std::atexit registers when
+ * stamping is on, and what rad_dev_flush_stamps() calls for a process that exits by std::_Exit()
+ * and so skips atexit. No-op when nothing was stamped; safe twice. */
+void stamps_at_exit();
+
 /* ------------------------------------------------------------------ code objects */
 
 /* One kernel argument as laid out in the code object's metadata. `hidden` names the implicit
@@ -104,6 +109,14 @@ int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigne
  * keeps its ring in pinned host memory does not chain, so a test whose subject is what a chained
  * launch finds there skips on it (tests/device_test.cpp). */
 int chains(void* stream);
+
+/* Whether RADIANCE_AQL_CHAIN=0 disabled chained launches at the AQL stream layer while keeping
+ * kernel arguments in VRAM and leaving rad_dev_chain_enabled() intact for lane-0 prefetching. */
+bool chain_env_off();
+
+/* Non-null reason when every AQL device disables chaining by default (host-memory kargs or
+ * low-CU guard without RADIANCE_AQL_HOST_CHAIN=1). */
+const char* chain_blocked_why();
 
 }  // namespace aql
 }  // namespace rad

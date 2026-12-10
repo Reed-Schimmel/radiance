@@ -497,22 +497,30 @@ static void avx_hc_steer_stream(float* hv, const float* vs, int64_t n, double sc
     double frac = 1.0;
     const double L_h = std::sqrt(ss_h);
     if (mode == 3) {
+        if (!std::isfinite(ss_h) || !std::isfinite(ss_d) ||
+            !std::isfinite(dot_hd) || !std::isfinite(target))
+            return;
         const double L_d = std::sqrt(ss_d);
-        const double c = std::max(-1.0, std::min(1.0, dot_hd / (L_h * L_d)));
+        const double denom = L_h * L_d;
+        if (!std::isfinite(L_h) || !std::isfinite(L_d) || !std::isfinite(denom) || denom <= 0.0)
+            return;
+        const double c = std::max(-1.0, std::min(1.0, dot_hd / denom));
         const double c_raw = (is_cos != 0) ? target : (target / L_h);
+        if (!std::isfinite(c) || !std::isfinite(c_raw)) return;
         const double c_star = std::max(-0.999999, std::min(0.999999, c_raw));
         if (c >= c_star) return;
-        const double sin2_c = 1.0 - c * c;
-        if (sin2_c <= 1e-12) return;
-        const double theta = std::acos(c);
-        const double theta_star = std::acos(c_star);
-        const double dtheta_max = L_d / L_h;
-        const double theta_p = std::max(theta_star, theta - dtheta_max);
-        if (theta_p >= theta - 1e-9) return;
-        const double c_p = std::cos(theta_p);
-        const double sin2_cp = std::max(0.0, 1.0 - c_p * c_p);
-        const double a = std::sqrt(sin2_cp / sin2_c);
-        const double b = L_h * (c_p - a * c) / L_d;
+        const double sin_theta = std::sqrt(std::max(0.0, (1.0 - c) * (1.0 + c)));
+        if (sin_theta <= 1e-4) return;
+        const double theta = std::atan2(sin_theta, c);
+        const double sin_star = std::sqrt(std::max(0.0, (1.0 - c_star) * (1.0 + c_star)));
+        const double theta_star = std::atan2(sin_star, c_star);
+        const double t = std::min(1.0, L_d);
+        const double dtheta = t * (theta - theta_star);
+        if (dtheta <= 1e-7) return;
+        const double theta_p = theta - dtheta;
+        const double a = std::sin(theta_p) / sin_theta;
+        const double b = (L_h / L_d) * (std::sin(dtheta) / sin_theta);
+        if (!std::isfinite(a) || !std::isfinite(b)) return;
         for (int64_t i = 0; i < n; ++i)
             hv[i] = (float)(a * (double)hv[i] + b * (scale * (double)vs[i]));
         *modified = true;

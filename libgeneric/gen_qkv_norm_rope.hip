@@ -95,7 +95,9 @@ __device__ __forceinline__ void qkv_norm_rope_body(
     __shared__ uint16_t nb[HD];
     __shared__ uint16_t sb[KV ? HD : 1];
     __shared__ uint16_t vb[(KV && VK) ? HD : 1];
-    const uint32_t m = blockIdx.x, hh = blockIdx.y, t = threadIdx.x;
+    /* 1-D grid over (m, hh): avoids blockIdx.y on gfx12 where CWSR restores TTMP7 upper bits. */
+    const uint32_t heads = nq + nkv + ((VK || (!vnorm && !KV)) ? 0u : nkv);
+    const uint32_t m = blockIdx.x / heads, hh = blockIdx.x % heads, t = threadIdx.x;
     if (m >= m_rows) return;
     const float div = rscale != 0.0f ? rscale : 1.0f;
     const float p0 = m < n_pos ? (float)pos[m] / div : 0.0f;
@@ -243,7 +245,8 @@ static int qkv_norm_rope_launch(const RadArgs* a, RadStream stream, bool store) 
     const float theta = (float)gen_getf(a, "theta", 10000.0);
     const float rsc   = (float)gen_getf(a, "scale", 1.0);
     const uint32_t heads = (uint32_t)(nq + nkv + ((vk || (!vn && !store)) ? 0 : nkv));
-    const dim3 grid(gen_cliff_rows((uint32_t)M, heads, (uint32_t)(hd / kWave)), heads);
+    const uint32_t grid_rows = gen_cliff_rows((uint32_t)M, heads, (uint32_t)(hd / kWave));
+    const dim3 grid(grid_rows * heads);
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
 
     int kvw = 0;   // 0 none, 1 E4M3, 2 bf16, 3 int8

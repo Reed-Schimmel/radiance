@@ -2,11 +2,13 @@
  * into an exit code. The file's format is fleet/config.h (docs/MULTIMODEL.md §4).
  */
 #include "engine.h"
+#include "device/device.h"
 #include "fleet/config.h"
 #include "fleet/fleet.h"
 #include "hf_model.h"
 #include "util/stallwatch.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -66,7 +68,13 @@ int main(int argc, char** argv) {
     bool offline = false;
     for (const rad::fleet::ModelEntry& m : fleet.models)
         offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() || m.cfg.debug_graph;
-    if (!offline) return rad::fleet::run(fleet);
+    if (!offline) {
+        const int rc = rad::fleet::run(fleet);
+        /* See the note at the end of main: leave the device runtime no exit to enter. */
+        rad::rad_dev_flush_stamps();
+        fflush(nullptr);
+        std::_Exit(rc);
+    }
     if (fleet.models.size() != 1) {
         RAD_ERR("%s: an offline mode or the graph dump runs one model; the file names %zu",
                 path.c_str(), fleet.models.size());
@@ -78,6 +86,8 @@ int main(int argc, char** argv) {
 
     if (!rad::resolve_hf_model(cfg)) return 1;   /* a repo id: fetched, and `model` points at it */
 
+    int rc = 0;
+    {
     rad::Engine engine(std::move(cfg));
 
     /* A startup that stops logging reports where it waits (util/stallwatch.h). Two minutes
@@ -89,16 +99,30 @@ int main(int argc, char** argv) {
     if (s < 0) {
         /* start() logged the error; the report adds the machine and the decisions made so far. */
         engine.print_startup_report(s);
-        return 1;
+        rc = 1;
+        goto out;
     }
 
-    if (engine.config().debug_graph) return engine.dump();
-    s = engine.serve(std::move(watch));
-    if (s < 0) {
-        /* serve() can also refuse before listening (e.g. a template default the template
-         * rejects, an unholdable thinking budget). */
-        if (!engine.startup_report_printed()) engine.print_startup_report(s);
-        return 1;
+    if (engine.config().debug_graph) {
+        rc = engine.dump();
+    } else {
+        s = engine.serve(std::move(watch));
+        if (s < 0) {
+            /* serve() can also refuse before listening (e.g. a template default the template
+             * rejects, an unholdable thinking budget). */
+            if (!engine.startup_report_printed()) engine.print_startup_report(s);
+            rc = 1;
+        }
     }
-    return 0;
+    out:
+        ;
+    }
+    /* ~Engine() has now run: the device fences drained, the stats files and reports are closed.
+     * Returning through exit() runs libamdhip64's atexit destructors, which can deadlock on a
+     * runtime mutex held by parked HIP worker threads after a tiered model run. Since the engine
+     * already fenced the devices and the OS reclaims device state on fd close, flush buffered
+     * RADIANCE_AQL_STAMP rows and stdio here and exit directly. */
+    rad::rad_dev_flush_stamps();
+    fflush(nullptr);
+    std::_Exit(rc != 0 ? 1 : 0);
 }

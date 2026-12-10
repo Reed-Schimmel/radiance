@@ -160,8 +160,10 @@ static inline int rad_planes_unrelayout(const RadEncoding* enc, const int* sel, 
 
 /* The joined form's header, or null when `base` does not hold one. */
 static inline const RadPlanesHeader* rad_planes_header(const void* base) {
-    const RadPlanesHeader* h = (const RadPlanesHeader*)base;
-    if (!h || h->magic != RAD_PLANES_MAGIC || h->n_planes < 1 ||
+    const RadPlanesHeader* h;
+    if (!base || ((uintptr_t)base & (uintptr_t)(sizeof(int64_t) - 1)) != 0) return 0;
+    h = (const RadPlanesHeader*)base;
+    if (h->magic != RAD_PLANES_MAGIC || h->n_planes < 1 ||
         h->n_planes > RAD_ENC_MAX_PLANES)
         return 0;
     return h;

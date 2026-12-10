@@ -356,12 +356,14 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
      * part), the launch's, so the wave's part and tile cost a multiply, not two divisions. */
     const uint32_t fc = C.fc, ft = fy / 16u;
 
-    /* ---- the run's activation rows, the same for every weight tile of the wave. A run of one or
-     * two rows takes the dot path, whose rows are the wave's (drow); a longer one the tile path:
-     * token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
+    /* ---- the run's activation rows, the same for every weight tile of the wave. In the decode
+     * band (!MAP), a run of one or two rows takes the dot path (drow); in the prefill run-map grid
+     * (MAP), every run takes the tile path so a token's output is invariant to how many other
+     * tokens in the chunk route to the same expert (required for prefix-cache KV exactness).
+     * Token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
      * column's sorted row, the run's last row past the run (those columns are not stored).
      * gate_up gathers the token's row, down reads the sorted row. */
-    const bool dot = nrows <= kDotRows;
+    const bool dot = !MAP && nrows <= kDotRows;
     const uint32_t col = lane & 15u;
     const int8_t* drow[kDotRows];
     const float* dsr[kDotRows];

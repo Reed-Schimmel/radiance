@@ -32,6 +32,9 @@
 
 #ifdef RAD_HAVE_HIP
 #include <hip/hip_runtime.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
 #endif
 
 /* posix_spawn's environment; declared here rather than relying on unistd.h's _GNU_SOURCE guard. */

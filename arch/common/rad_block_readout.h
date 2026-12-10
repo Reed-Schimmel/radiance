@@ -288,6 +288,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     opt.whole_prompts = true;                                                                      \
     opt.lm_head = false;                                                                           \
     opt.vision_gated = true;                                                                       \
+    opt.layer_types_schedule = true;                                                               \
     opt.n_whole_x = loop.whole_x(opt.whole_x, (int)(sizeof opt.whole_x / sizeof opt.whole_x[0]));  \
     if (opt.n_whole_x < 0) return RAD_E_INVAL;                                                     \
     RAD_ARCH_TRY(trunk::declare_trunk(b, meta, ctx, opt));                                         \

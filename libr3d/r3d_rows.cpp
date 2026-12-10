@@ -1399,6 +1399,10 @@ static const RadConstraint cAttnVitH72[] = {
 static const RadConstraint cAttnDenseH80[] = {
     C_EQ("head_dim", 80), C_EQ("gqa", 1), C_IN("dtype", "bf16"),
 };
+/* Sequences of 32 rows or fewer stay on libgeneric's small kernel. */
+static const RadConstraint cAttnDenseH256G1[] = {
+    C_EQ("head_dim", 256), C_EQ("gqa", 1), C_GE("max_seqlen", 33), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
 };
@@ -1798,6 +1802,12 @@ ROW_DEV_NOTUNE("attn_dense_h80_bf16", "attn_dense", "attn",
     "head_dim 80, multi-head (no GQA), q/k/v/o at their own token pitches",
     "bf16 operands, f32 accumulation",
     R3D_PRIO_ONLY, cAttnDenseH80, halo_rad_attn_dense),
+
+ROW_DEV_NOTUNE("attn_dense_h256_bf16", "attn_dense", "attn",
+    "dense attention over cu_seqlens, causal or bidirectional (halo_attn_dense_bf16.hip)",
+    "head_dim 256, multi-head (no GQA), q/k/v/o at their own token pitches",
+    "bf16 operands, f32 accumulation",
+    R3D_PRIO_ONLY, cAttnDenseH256G1, halo_rad_attn_dense),
 
 ROW_DEV_NOTUNE("attn_dense_h384_bf16", "attn_dense", "attn",
     "one 384-wide head over every row of a segment: an image encoder's mid-block attention",
@@ -3234,6 +3244,12 @@ ROW_DEV_NOTUNE("hc_read_e4m3", "hc_read", "norm",
     "bf16 stream, E4M3 mixing matrices with f32 scales in each row (128-column groups for mix_down, a quarter row for mix_up), f32 gain, bf16 out, E4M3 + f32 scale for the twin",
     R3D_PRIO_ONLY, cHcReadE4m3, r3d_rad_hc_read, r3d_rad_hc_read_scratch, halo_rad_layout_hc_e4m3, halo_rad_relayout_hc_e4m3, r3d_shape_hc_read, halo_rad_unrelayout_hc_e4m3),
 
+ROW_DEV_NOTUNE("hc_write_read_bf16", "hc_write_read", "norm",
+    "the previous connection's hc_write folded into hc_read_bf16's first launch: one launch fewer a connection at decode",
+    "any M; n a multiple of 128 and at most 7552; hc 2..4; any lowrank; group 0 or 128",
+    "as hc_read_bf16, plus bf16 inj_prev",
+    R3D_PRIO_ONLY, cHcRead, r3d_rad_hc_write_read, r3d_rad_hc_read_scratch, nullptr, nullptr, r3d_shape_hc_write_read),
+
 ROW_DEV_NOTUNE("hc_write_read_e4m3", "hc_write_read", "norm",
     "the previous connection's hc_write folded into hc_read_e4m3's first launch: one launch fewer a connection at decode",
     "any M; n a multiple of 512 and at most 7552; hc 2..4; lowrank a multiple of 64 up to 512; group 0 or 128",
@@ -3489,7 +3505,8 @@ extern "C" int rad_kernel_chain(int i) {
         "gdn_conv_recurrent_update_k128_v128", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* the gated residual's read and the MTP head's entry (r3dh_hc_read.hip, r3dh_mtp_enter.hip),
          * as libhalo lists them */
-        "hc_read_e4m3", "hc_read_bf16", "mtp_enter_bf16", "mtp_enter_e4m3", "hc_write_read_e4m3",
+        "hc_read_e4m3", "hc_read_bf16", "mtp_enter_bf16", "mtp_enter_e4m3", "hc_write_read_bf16",
+        "hc_write_read_e4m3",
         /* the attention prologue (r3d_rope_table.hip) */
         "rope_table_f32",
         /* the norm and gate quantisers (r3d_rmsnorm_had_quant_i8g.hip, r3d_gate_had_quant_i8g.hip) */ "rmsnorm_had_quant_i8g_bf16", "rmsnorm_had_quant_iq8r", "gate_had_quant_i8g_bf16", "gate_had_quant_iq8r",

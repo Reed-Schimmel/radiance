@@ -47,12 +47,6 @@ services:
       RADIANCE_API_KEY: ${RADIANCE_API_KEY:?set RADIANCE_API_KEY in .env}
       # The device the fleet runs on, by index; the APU's single device is 0.
       ROCR_VISIBLE_DEVICES: "${RADIANCE_GPU:-0}"
-      # The fused hc_write_read op (the previous hyper-connection's write folded into this
-      # connection's read) is implemented only by libr4d, the RDNA4 kernel library, and libr4d
-      # declines this gfx1151 card. Setting this to 0 leaves the op undeclared, so the
-      # hyper-connection runs as the separate write and read ops libhalo serves -- the same math,
-      # minus one decode-step fusion (arch/qwen4exp_fp8: hc_wread_on).
-      RADIANCE_HC_WRITE_READ: "0"
     # Docker's default seccomp profile refuses io_uring (used for the n-gram table's reads from the
     # model file). seccomp-radiance.json beside this file is Docker's default plus exactly those
     # calls; point RADIANCE_SECCOMP at it (absolute host path) to run confined, and audit your

@@ -164,12 +164,19 @@ R2D_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     return ((r / 16) * nkb + kb) * 16 + r % 16;
 }
 
+/* IQR-V1 scalar table forms (2..5 bits, bf16 scale per (row, 128)): used by DFlash2 drafters and
+ * small quantised linears alongside IQR-V4 trunks. */
+#define R2D_IQR_V1_TABLE_FORMS(X)                                                                \
+    X(kTable, 2, 0, 0, 0, kBf16) X(kTable, 3, 0, 0, 0, kBf16)                                    \
+    X(kTable, 4, 0, 0, 0, kBf16) X(kTable, 5, 0, 0, 0, kBf16)
+
 /* The forms libr2d's kernels are built for, as (kind, B, log2 V, L, log2 rb, scale): one list, so
  * the layout hook refuses at declare a form no kernel reads. */
 #define R2D_IQR_FORMS(X)                                                                         \
-    /* libr2d builds IQR-V4's form alone: the computed trellis under one scale a row and a factor \
-     * a 128-K block, and under a bf16 scale a (row, 128) (libr4d builds every IQR form; a       \
-     * container in another one is refused at declare and falls to another library). */          \
+    /* libr2d builds IQR-V4's form and IQR-V1 scalar tables (2..5 bits, bf16 per-(row, 128)):    \
+     * the computed trellis under one scale a row and a factor a 128-K block, and under a bf16   \
+     * scale a (row, 128). */                                                                    \
+    R2D_IQR_V1_TABLE_FORMS(X)                                                                    \
     X(kTrellisMad, 2, 0, 16, 0, kRowF32) X(kTrellisMad, 3, 0, 16, 0, kRowF32)                     \
     X(kTrellisMad, 4, 0, 16, 0, kRowF32) X(kTrellisMad, 5, 0, 16, 0, kRowF32)                     \
     X(kTrellisMad, 6, 0, 16, 0, kRowF32) X(kTrellisMad, 7, 0, 16, 0, kRowF32)                     \

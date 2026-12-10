@@ -1,5 +1,6 @@
 /* tests/text_split_test.cpp -- sentences and clauses of text that arrives in pieces
- * (core/server/text_split.h), which the realtime speech session speaks one at a time.
+ * (core/server/text_split.h), which the realtime speech session speaks one at a time, and the
+ * pieces a long speech input is packed into by its length in words.
  */
 #include "rad_test.h"
 
@@ -108,6 +109,42 @@ TEST(pieces_give_the_units_the_whole_text_gives) {
         CHECK(got == whole);
         CHECK(!whole.empty());
     }
+}
+
+/* Words as Ming's frontend counts them: a run of Latin letters (an apostrophe inside it, not around
+ * it) is one, each ideograph, kana and Hangul syllable is one, and digits and punctuation are
+ * none. */
+TEST(a_texts_length_is_its_latin_words_and_cjk_characters) {
+    CHECK_EQ(text_words(""), (int64_t)0);
+    CHECK_EQ(text_words("Don't stop, it's fine."), (int64_t)4);
+    CHECK_EQ(text_words("rock'n'roll"), (int64_t)1);
+    CHECK_EQ(text_words("'quoted' word"), (int64_t)2);
+    CHECK_EQ(text_words("caf\xc3\xa9 na\xc3\xafve"), (int64_t)2);
+    CHECK_EQ(text_words("abc123 def 42"), (int64_t)2);
+    CHECK_EQ(text_words("\xe4\xbd\xa0\xe5\xa5\xbd\xef\xbc\x8c\xe4\xb8\x96\xe7\x95\x8c"), (int64_t)4);  /* 你好，世界 */
+    CHECK_EQ(text_words("\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf"), (int64_t)5);  /* こんにちは */
+    CHECK_EQ(text_words("\xec\x95\x88\xeb\x85\x95 hi"), (int64_t)3);  /* 안녕 hi */
+}
+
+/* Units join the piece before them while the two fit the budget, a space before one that starts
+ * with a letter or digit and nothing before CJK; a unit over the budget is a piece of its own,
+ * never cut; no budget leaves each unit alone. */
+TEST(units_pack_into_pieces_within_a_budget_of_words) {
+    const Units u = { "One two three,", "four five.", "Six seven eight nine.", "ten." };
+    CHECK(pack_text_units(u, 5) == Units({ "One two three, four five.", "Six seven eight nine. ten." }));
+    CHECK(pack_text_units(u, 4) == Units({ "One two three,", "four five.", "Six seven eight nine.", "ten." }));
+    CHECK(pack_text_units(u, 100) == Units({ "One two three, four five. Six seven eight nine. ten." }));
+    CHECK(pack_text_units(u, 0) == u);
+    CHECK(pack_text_units({ "a b c d e f g", "h" }, 3) == Units({ "a b c d e f g", "h" }));
+    /* 你好， + 世界。 */
+    CHECK(pack_text_units({ "\xe4\xbd\xa0\xe5\xa5\xbd\xef\xbc\x8c", "\xe4\xb8\x96\xe7\x95\x8c\xe3\x80\x82" }, 10) ==
+          Units({ "\xe4\xbd\xa0\xe5\xa5\xbd\xef\xbc\x8c\xe4\xb8\x96\xe7\x95\x8c\xe3\x80\x82" }));
+    /* Non-ASCII Latin letters and opening quotes/parens keep their word-separating space. */
+    CHECK(pack_text_units({ "Hello.", "\xc3\x9c" "ber cool." }, 10) ==
+          Units({ "Hello. \xc3\x9c" "ber cool." }));
+    CHECK(pack_text_units({ "Hello.", "\"World!\"" }, 10) == Units({ "Hello. \"World!\"" }));
+    CHECK(pack_text_units({ "Hello.", "(note)" }, 10) == Units({ "Hello. (note)" }));
+    CHECK(pack_text_units({}, 5).empty());
 }
 
 RAD_TEST_MAIN()

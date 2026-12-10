@@ -721,7 +721,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     const char* attn_gq = w.attn.q8_rot ? "attn_paged_gate_had_quant" : "attn_paged_gate_quant";
     if (op_attn && qsa_sel && qsa_sequ && !g.w_bf16 && w.attn.cg() == RAD_SCALE_GROUP &&
         rad_op_declared(b, attn_gq)) {
-        op_attn_gq = RAD_OP(b, attn_gq,
+        op_attn_gq = RAD_OP_OPT(b, attn_gq,
                             RAD_PARAMS(RAD_INT("q_len", 1), RAD_INT("head_dim", g.head_dim),
                                        RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
                                        RAD_INT("window", 0), RAD_INT("n_head", g.n_head),

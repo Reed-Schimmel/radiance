@@ -193,16 +193,19 @@ TEST(cpu_container_sweep_preserves_strides_and_clipped_layout_without_gpu_resour
     pinned = 0;
     int64_t read = 0;
     int before = 0;
+    rad::LoadProgress progress;
     CHECK_OK(rad::loader_test::sweep_container(&file, runs, {0}, &pool, &read, [&] {
         ++before;
         return RAD_OK;
-    }));
+    }, &progress));
     CHECK_OK(pool.finish());
     CHECK_EQ(before, 1);
     CHECK_EQ(copies.load(), 0);
     CHECK_EQ(streams.load(), 0);
     CHECK_EQ(pinned.load(), 0);
     CHECK(read >= count * 2);
+    CHECK_EQ(progress.read.load(), read);
+    CHECK_EQ(progress.total.load(), read);
     for (int64_t i = 0; i < weight.stored_bytes; ++i) {
         const bool written = (i >= 64 && i < 128) || (i >= 512 && i < 580);
         if (!written)

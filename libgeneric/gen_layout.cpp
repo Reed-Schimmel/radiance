@@ -336,13 +336,16 @@ extern "C" int gen_rad_layout_embed_q(const RadParam* p, int n_p, int operand,
         return RAD_E_UNSUPPORTED;
     }
     const RadEncPlane* sc = rad_enc_plane(enc, "scale");
+    /* One scale for the table (`block` 0 x 0), or one a row (`block` 1 x *, Engram's tables). */
+    const bool per_row = sc && sc->block[0] == 1 && sc->block[1] == 0;
     if (!rad_enc_is(enc, "affine") || enc->n_planes != 2 || enc->transform[0] ||
-        enc->plane[0].dtype != RAD_F8E4M3 || !sc || sc->dtype != RAD_BF16 || sc->block[0] != 0 ||
-        sc->block[1] != 0)
+        enc->plane[0].dtype != RAD_F8E4M3 || !sc ||
+        !(sc->dtype == RAD_BF16 || (per_row && sc->dtype == RAD_F32)) ||
+        (!per_row && (sc->block[0] != 0 || sc->block[1] != 0)))
         return RAD_E_DTYPE;
     if (n != 1 || !pl || !sel) return RAD_E_SHAPE;
     if (!enc_selects(enc, sel, n, operand == EQ_WTE ? "codes" : "scale")) return RAD_E_SHAPE;
-    if (!enc_dims(pl[0], operand == EQ_WTE ? rows : 1, operand == EQ_WTE ? dim : 1))
+    if (!enc_dims(pl[0], operand == EQ_WTE || per_row ? rows : 1, operand == EQ_WTE ? dim : 1))
         return RAD_E_SHAPE;
     return RAD_E_UNSUPPORTED;
 }

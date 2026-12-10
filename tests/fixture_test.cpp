@@ -944,8 +944,10 @@ int lay_reverse(const RadParam*, int, int, const RadEncoding*, const int*, const
 }
 int relay_reverse(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor* pl,
                   int, void* dst, int64_t bytes) {
+    const int64_t src_bytes = rad_dtype_bytes(pl[0].dtype, pl[0].shape[0] * pl[0].shape[1]);
     const uint8_t* s = (const uint8_t*)pl[0].data;
-    for (int64_t i = 0; i < bytes; ++i) ((uint8_t*)dst)[i] = s[bytes - 1 - i];
+    for (int64_t i = 0; i < bytes; ++i)
+        ((uint8_t*)dst)[i] = i < src_bytes ? s[src_bytes - 1 - i] : 0;
     return RAD_OK;
 }
 

@@ -45,6 +45,7 @@ rad-convert <input> -o <model.rad> [options]
 **Common flags:**
 - `--recipe FILE` — Quantisation recipe file (see syntax below).
 - `--quant 'PATTERN=QUANTISER:k=v,...'` — Inline rule prepended ahead of `--recipe` (repeatable).
+- `--expert-stats FILE` — Ranks the model's experts for `rank:` recipe rules (below) from a `radiance-expert-stats` JSON (the file `--expert-stats` serves at runtime): its `decode` counts summed per expert over layers, rank 1 the busiest. Required when any rule names a rank.
 - `--list-quantizers` — Print all loaded quantisers and their options.
 - `--draft-model DIR` — Bundle a separate drafter repo (e.g. DFlash2) under `draft.`.
 - `--add FILE` — Merge additional `.safetensors` files (e.g. separate VAE / text encoder).
@@ -58,6 +59,8 @@ rad-convert <input> -o <model.rad> [options]
 ### Recipe Syntax
 
 One rule per line (`#` starts a comment); the **first** glob pattern matching a logical weight name wins. Unmatched weights keep their checkpoint encoding. `$VAR` expands environment variables.
+
+A pattern may instead be `rank:LO-HI` — a **place in the expert order** given by `--expert-stats`, 1-based, negatives from the end (`rank:-128--1` is the coldest tail), `rank:*` the whole order. It matches a routed expert's weights (a name with `_exps.<id>.`) when that expert's rank falls in the range, and nothing else; `rank:LO-HI:GLOB` wants the place **and** a name the glob matches (one expert's gate_up and down share a rank but not their options). Any number of ranges over any parts of the order stores one model at several rates — `--expert-stats` prints what each rule decides and a per-rate summary — and what no rank rule covers is decided by the rules below, like any other weight.
 
 ```text
 # PATTERN                   QUANTISER   KEY=VALUE ...

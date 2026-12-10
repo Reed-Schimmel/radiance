@@ -1,0 +1,11 @@
+# modernbert-f16.recipe -- a ModernBERT checkpoint saved in f16 (hindsight-ai/hs-embed-1 and
+# hs-rerank-1), which arch/modernbert reads in bf16. f16 to bf16 rounds, so it is a rule (spec §4.4);
+# norms and biases are declared f32, an exact widening of f16, and need none.
+# PATTERN                    QUANTISER  OPTIONS
+token_embd.weight            cast       dtype=bf16
+blk.*.attn_qkv.weight        cast       dtype=bf16
+blk.*.attn_out.weight        cast       dtype=bf16
+blk.*.ffn_in_gate.weight     cast       dtype=bf16
+blk.*.ffn_down.weight        cast       dtype=bf16
+cls.dense.weight             cast       dtype=bf16
+cls.out.weight               cast       dtype=bf16

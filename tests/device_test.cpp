@@ -2946,4 +2946,74 @@ TEST(event_sync_concurrent_with_rerecord_never_hangs) {
     rad_event_destroy(ev);
 }
 
+/* A stalled engine's verdict must trip dev_stuck_ms() even while another engine keeps advancing
+ * queues in the same process, and must clear once the stalled engine drains. */
+TEST(a_stalled_engine_trips_stuck_ms_while_another_advances) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0)
+        SKIP("the AQL backend tracks per-engine queue stalls");
+    const int64_t saved_exit = rad::dev_stuck_exit_ms.exchange(0, std::memory_order_acq_rel);
+    const bool saved_ready = rad::dev_engine_ready.exchange(false, std::memory_order_acq_rel);
+
+    RadStream sa = nullptr, sb = nullptr;
+    {
+        rad::EngineScope es(101, "stuck-test-a");
+        REQUIRE_EQ(rad_stream_create(&sa, 0), RAD_OK);
+    }
+    {
+        rad::EngineScope es(102, "stuck-test-b");
+        REQUIRE_EQ(rad_stream_create(&sb, 0), RAD_OK);
+    }
+    DevBuf<uint8_t> ba(4096, RAD_MEM_DEVICE), bb(4096, RAD_MEM_DEVICE);
+    REQUIRE(ba && bb);
+
+    void* gate = nullptr;
+    RadEvent ev = nullptr;
+    REQUIRE_EQ(rad_event_create(&ev), RAD_OK);
+    {
+        rad::EngineScope es(101, "stuck-test-a");
+        REQUIRE_EQ(rad_stream_gate(sa, &gate), RAD_OK);
+        REQUIRE_EQ(rad_memset_async(ba, 1, 4096, sa), RAD_OK);
+        REQUIRE_EQ(rad_event_record(ev, sa), RAD_OK);
+    }
+
+    std::atomic<bool> stop_b{false};
+    std::atomic<int>  rc_a{RAD_OK};
+    std::thread waiter([&] {
+        rad::EngineScope es(101, "stuck-test-a");
+        rc_a.store(rad_event_sync(ev), std::memory_order_release);
+    });
+    std::thread mover([&] {
+        rad::EngineScope es(102, "stuck-test-b");
+        int iter = 0;
+        while (!stop_b.load(std::memory_order_acquire)) {
+            (void)rad_memset_async(bb, (++iter) & 0xff, 4096, sb);
+            (void)rad_stream_sync(sb);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+
+    int64_t seen_stuck = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(14);
+    while (std::chrono::steady_clock::now() < deadline) {
+        seen_stuck = rad::dev_stuck_ms();
+        if (seen_stuck > 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    CHECK_OK(rad_gate_open(gate));
+    waiter.join();
+    stop_b.store(true, std::memory_order_release);
+    mover.join();
+
+    CHECK(seen_stuck >= 5000);
+    CHECK_EQ(rc_a.load(std::memory_order_acquire), RAD_OK);
+    CHECK_EQ(rad::dev_stuck_ms(), (int64_t)0);
+
+    rad_event_destroy(ev);
+    rad_stream_destroy(sa);
+    rad_stream_destroy(sb);
+    rad::dev_engine_ready.store(saved_ready, std::memory_order_release);
+    rad::dev_stuck_exit_ms.store(saved_exit, std::memory_order_release);
+}
+
 RAD_TEST_MAIN_HOST_KARGS()

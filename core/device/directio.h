@@ -16,11 +16,18 @@
 
 namespace rad {
 
-/* Bytes the drive has returned through this reader, monotonically. The stall
- * watchdog (aql.cpp) counts this alongside the queues' read indices: a host wait
- * that moves nothing anywhere -- no queue advanced, no read came back -- is the
- * only one that reports a stall. */
+/* Bytes the drive has returned through this reader, monotonically. The stall watchdog (aql.cpp)
+ * counts this alongside an engine's queues' read indices: per-engine buckets keep one model's
+ * file-tier reads from hiding a hung engine, while owner 0 reads the process total. */
+constexpr int kDioOwnerSlots = 64;
 inline std::atomic<uint64_t> dio_progress{0};
+inline std::atomic<uint64_t> dio_progress_owner[kDioOwnerSlots]{};
+
+inline uint64_t dio_progress_for(int owner) {
+    if (owner > 0)
+        return dio_progress_owner[(unsigned)owner % kDioOwnerSlots].load(std::memory_order_relaxed);
+    return dio_progress.load(std::memory_order_relaxed);
+}
 
 enum {
     RAD_DIO_READ   = 1,

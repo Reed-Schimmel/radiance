@@ -653,7 +653,14 @@ int Registry::commit_(Staged& s, int order) {
     if (code_device_ >= 0) {
         rebuild_device_filter_(false);
         std::string why;
-        if (!probe_plugin_device_(set_->plugins[new_idx], code_device_, &why)) {
+        int failed_dev = -1;
+        for (int dev : code_devices_) {
+            if (!probe_plugin_device_(set_->plugins[new_idx], dev, &why)) {
+                failed_dev = dev;
+                break;
+            }
+        }
+        if (failed_dev >= 0) {
             int n_dev = 0, n_host = 0;
             for (const KernelRow& r : set_->rows)
                 if (r.plugin == set_->plugins[new_idx].name && r.info)
@@ -661,7 +668,7 @@ int Registry::commit_(Staged& s, int order) {
             if (n_dev > 0)
                 RAD_WARN("kernel plugin '%s' has no device code for device %d: %s. Its %d device "
                          "kernel(s) are left out of selection here%s.",
-                         set_->plugins[new_idx].name.c_str(), code_device_, why.c_str(), n_dev,
+                         set_->plugins[new_idx].name.c_str(), failed_dev, why.c_str(), n_dev,
                          n_host == 0 ? "" : fmt(" and its %d host kernel(s) stay", n_host).c_str());
         }
     }
@@ -695,13 +702,21 @@ void Registry::rebuild_device_filter_(bool log_absent) {
     plugin_runs_.clear();
     by_op_filtered_.clear();
     device_filter_active_ = false;
-    if (code_device_ < 0) return;
+    if (code_devices_.empty()) return;
 
     plugin_runs_.assign(set_->plugins.size(), 1);
     for (size_t i = 0; i < set_->plugins.size(); ++i) {
         const Plugin& p = set_->plugins[i];
+        int failed_dev = -1;
         std::string why;
-        if (!probe_plugin_device_(p, code_device_, &why)) {
+        for (int dev : code_devices_) {
+            why.clear();
+            if (!probe_plugin_device_(p, dev, &why)) {
+                failed_dev = dev;
+                break;
+            }
+        }
+        if (failed_dev >= 0) {
             plugin_runs_[i] = 0;
             device_filter_active_ = true;
             if (log_absent) {
@@ -712,18 +727,22 @@ void Registry::rebuild_device_filter_(bool log_absent) {
                 if (n_dev > 0)
                     RAD_WARN("kernel plugin '%s' has no device code for device %d: %s. Its %d "
                              "device kernel(s) are left out of selection here%s.",
-                             p.name.c_str(), code_device_, why.c_str(), n_dev,
+                             p.name.c_str(), failed_dev, why.c_str(), n_dev,
                              n_host == 0 ? "" : fmt(" and its %d host kernel(s) stay", n_host).c_str());
             }
         } else if (log_absent && p.kind == RAD_PLUGIN_KERNEL && p.code_to == p.code_from &&
                    !p.build_target.empty() && p.build_target != "host") {
-            RadDeviceProps dp{};
-            if (rad_dev_count() > code_device_ && rad_dev_props(code_device_, &dp) == RAD_OK &&
-                dp.arch[0] && !target_covers(p.build_target, dp.arch))
-                RAD_WARN("kernel plugin '%s' declares it was built for %s and this machine reports "
-                         "%s. Its kernels will fail to launch; build it for %s, or leave it out "
-                         "with --kernels.",
-                         p.name.c_str(), p.build_target.c_str(), dp.arch, dp.arch);
+            for (int dev : code_devices_) {
+                RadDeviceProps dp{};
+                if (rad_dev_count() > dev && rad_dev_props(dev, &dp) == RAD_OK &&
+                    dp.arch[0] && !target_covers(p.build_target, dp.arch)) {
+                    RAD_WARN("kernel plugin '%s' declares it was built for %s and this machine reports "
+                             "%s. Its kernels will fail to launch; build it for %s, or leave it out "
+                             "with --kernels.",
+                             p.name.c_str(), p.build_target.c_str(), dp.arch, dp.arch);
+                    break;
+                }
+            }
         }
     }
 
@@ -744,18 +763,29 @@ void Registry::rebuild_device_filter_(bool log_absent) {
     }
 }
 
-void Registry::set_code_device(int device) {
-    if (code_device_ != device) {
-        code_device_ = device;
+void Registry::set_code_devices(const std::vector<int>& devices) {
+    std::vector<int> clean;
+    clean.reserve(devices.size());
+    for (int d : devices)
+        if (d >= 0 && std::find(clean.begin(), clean.end(), d) == clean.end())
+            clean.push_back(d);
+    const int primary = clean.empty() ? -1 : clean.front();
+    if (code_device_ != primary || code_devices_ != clean) {
+        code_device_ = primary;
+        code_devices_ = std::move(clean);
         /* Isolate per-engine tuning rows when binding a shared Registry to a card so another
          * architecture's cache never leaks across engines; callers load this card's cache via
          * load_tune(). */
-        if (device >= 0 && shared()) {
+        if (primary >= 0 && shared()) {
             own_tune_ = TuneCache{};
             has_own_tune_ = true;
         }
     }
     rebuild_device_filter_(true);
+}
+
+void Registry::set_code_device(int device) {
+    set_code_devices(device >= 0 ? std::vector<int>{ device } : std::vector<int>{});
 }
 
 void Registry::set_device_code_probe(DeviceCodeProbe fn) {
@@ -768,7 +798,11 @@ bool Registry::plugin_runs_on_device(int plugin_idx) const {
         return true;
     if ((size_t)plugin_idx < plugin_runs_.size())
         return plugin_runs_[(size_t)plugin_idx] != 0;
-    return probe_plugin_device_(set_->plugins[(size_t)plugin_idx], code_device_, nullptr);
+    for (int dev : code_devices_) {
+        if (!probe_plugin_device_(set_->plugins[(size_t)plugin_idx], dev, nullptr))
+            return false;
+    }
+    return true;
 }
 
 bool Registry::row_runs_on_device(const KernelRow& r) const {
@@ -786,6 +820,7 @@ Registry::Registry() : set_(std::make_shared<Set>()) {}
 std::unique_ptr<Registry> Registry::share() const {
     auto r = std::unique_ptr<Registry>(new Registry(set_));
     r->code_device_ = code_device_;
+    r->code_devices_ = code_devices_;
     if (has_own_tune_) {
         r->own_tune_ = own_tune_;
         r->has_own_tune_ = true;
@@ -1047,6 +1082,7 @@ void Registry::close() {
     clear_selections();
     device_facts_ = Geometry{};
     code_device_ = -1;
+    code_devices_.clear();
     plugin_runs_.clear();
     device_filter_active_ = false;
     by_op_filtered_.clear();

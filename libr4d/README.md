@@ -31,6 +31,8 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `attn_decode_h256_gqa6_i8` / `..._bf16kv` | the same geometry, split-KV, `q_len * gqa` ≤ 64 |
 | `attn_decode_h256_gqa6_scratch_bytes` / `attn_decode_h128_gqa4_scratch_bytes` | bytes of split-KV scratch a launch needs; ask before allocating, since the split count is chosen from the geometry |
 | `attn_vit_h72_bf16` | dense non-causal vision-encoder attention, head_dim 72 native, varlen over images |
+| `attn_window_small_h64_gqa7_bf16kv` | `attn_paged` over a causal window of at most 93 keys (head_dim 64, gqa 7, bf16 cache): one block a (2 query positions, kv head), the window's keys staged in LDS once, dot and value sums in key order, no split or scratch (chainable) |
+| `attn_dense_rope_h64_bf16` | `attn_dense_rope`: the rotary of `ds41_rope_rows` on q and k, then bidirectional `attn_dense` within segments of at most 8 rows, one block a (segment, head), in one (chainable) launch |
 | `gdn_conv_prep_w4_h128_bf16` / `..._f32wgt` | the GDN prefill preamble in one kernel: causal conv (width 4, silu, with its state cache), q/k/v split, qk l2norm, gating and the per-chunk gate cumsum |
 | `gdn_kkt_solve_k128_c64_bf16` | `A = (I + strict_lower(diag(beta) K K^T e^dg))^-1` per chunk of 64: the gram and its triangular inverse, without the fp32 gram reaching memory |
 | `gdn_chunk_scan_k128_v128_c64_bf16` | gated-delta-net chunked scan: WY recompute, state recurrence and output in one kernel; head_k 128, head_v 128, chunk 64 |
@@ -41,6 +43,7 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `ar_oneshot_2rank_wht6` | the same handshake with a Walsh-Hadamard-rotated 6-bit wire payload (lossy) |
 | `gemm_bf16_nt_m16` | the M ≤ 16 band (the MoE router gate), forwarded to `gemm_bf16_nt_m64`; no kernel of its own |
 | `gemm_bf16_nt_m64` | skinny bf16 GEMM, `C[M,N] = A[M,K] @ W[N,K]^T`, one 16x16x16 WMMA per row tile per 16 of K, split-K; any M, with `gemm_bf16_nt_tiled` taking M > 64 where N ≥ 128 |
+| `gemm_bf16_nt_bias_m64` | `gemm_nt_bias` at M ≤ 64 on the same body: `C = res + act(A @ W^T + bias)`, the bias (bf16 or f32), GELU or tanh GELU and residual in the store with `gemm_bf16_nt_bias_tiled`'s three RNE roundings; the tiled row keeps M > 64 |
 | `gemm_w4a16_nt_m64` | the same GEMM with a 4-bit weight: f16 scale and integer zero per 128 K, pre-permuted offline into WMMA fragment order so the weight path is one `global_load_b128` per lane per four k steps; f16 activations, bf16 out |
 | `gemm_w4a8_nt_m64` | the 4-bit weight against an int8 activation through `v_wmma_i32_16x16x16_iu8`, twice the matrix rate of the f16 form. Symmetric scale per 128 K; the skinny decode kernel, M ≤ 64, tunable over `wv`, `sk`, `mb`, `npw`, `nt` |
 | `gemm_w4a8_asym_nt_m64` | the same with an asymmetric grid: unsigned B fragment, per-group zero from the scale dword's high half, minus the activation's per-group row sums |

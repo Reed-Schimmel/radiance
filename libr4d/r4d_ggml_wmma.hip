@@ -134,12 +134,28 @@ constexpr GwTab gw_make() {
     return t;
 }
 __constant__ __attribute__((aligned(16))) GwTab kGwTab = gw_make();
+/* Word j of sign mask `sx` (7 sign bits, bit 7 their parity) computed instead of read from the
+ * table's second half: bit 2j in bit 15, bit 2j + 1 in bit 31. The table's words for every code
+ * (checked below), so a WMMA reads the same operand with one load fewer. */
+__host__ __device__ constexpr uint32_t gw_sign_word(uint32_t sx, int j) {
+    const uint32_t sg = sx | (((uint32_t)__builtin_popcount(sx) & 1u) << 7);
+    return ((sg << (15 - 2 * j)) | (sg << (30 - 2 * j))) & 0x80008000u;
+}
+constexpr bool gw_sign_words_ok() {
+    const GwTab t = gw_make();
+    for (uint32_t i = 0; i < 128; ++i)
+        for (int j = 0; j < 4; ++j)
+            if (gw_sign_word(i, j) != t.v[256 + i][j]) return false;
+    return true;
+}
+static_assert(gw_sign_words_ok(), "gw_sign_word must give kGwTab's sign words");
 /* One wave's share of a 16-column tile: weight row `row` (column n of the lane), activation row
  * `xr` of the lane's token (null: a row of zeros), blocks wave, wave + KW, ... The gemm and the moe
  * kernel both run this, so an expert's output row has the bits of the gemm's for that row.
  * UL (the moe kernel): every lane loads, xr is never null and a `dead` lane turns what it loaded
- * into the zeros a null xr gives; the same A, so the same bits. */
-template <int MR, bool UL = false>
+ * into the zeros a null xr gives; the same A, so the same bits. SA: the sign words computed
+ * (gw_sign_word), the same values. */
+template <int MR, bool UL = false, bool SA = false>
 __device__ __forceinline__ v8f iq2w_tile(const uint8_t* __restrict__ row,
                                          const __hip_bfloat16* __restrict__ xr, int K, int wave, int kw, int h,
                                          bool dead = false) {
@@ -176,7 +192,14 @@ __device__ __forceinline__ v8f iq2w_tile(const uint8_t* __restrict__ row,
             for (int s = 0; s < 2; ++s) {
                 const int G = 2 * s + h;
                 const unsigned gi = (au.x >> (8 * G)) & 255u, sx = (au.y >> (7 * G)) & 127u;
-                const u4 bw = gt[gi] ^ gt[256 + sx];
+                u4 sw;
+                if constexpr (SA) {
+                    sw.x = gw_sign_word(sx, 0); sw.y = gw_sign_word(sx, 1);
+                    sw.z = gw_sign_word(sx, 2); sw.w = gw_sign_word(sx, 3);
+                } else {
+                    sw = gt[256 + sx];
+                }
+                const u4 bw = gt[gi] ^ sw;
                 const v4f bf = __builtin_bit_cast(v4f, bw);
                 v4f a = {0.f, 0.f, 0.f, 0.f};
                 if constexpr (UL) {
@@ -304,6 +327,230 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __rest
     }
     /* Zero dropped / remote-EP slots outside [off[0], off[ne]) so stale arena values never leak. */
     if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
+        int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
+        int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
+        lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
+        hi0 = hi0 < lo0 ? lo0 : (hi0 > T ? T : hi0);
+        const __hip_bfloat16 z = __float2bfloat16(0.f);
+        for (int r = 0; r < lo0; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+        for (int r = hi0; r < T; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+/* iq2w_moe_kernel's passes, each the same tile of the same expert rows in the same order, so the
+ * same bytes, with two changes. The block's first thread lists its passes in LDS once (expert,
+ * first row, rows: one word a pass), so the waves no longer walk the expert bits between passes
+ * (the walk kept the kernel at 175 VGPRs, 8 waves a SIMD; listed, 10), and the tile computes its
+ * sign words (iq2w_tile's SA). The host keeps the walking kernel when a block's passes could
+ * outgrow the list. */
+constexpr int kGwListMax = 320;
+template <class CH>
+__global__ __launch_bounds__(KW * 32) void iq2w_moe_sa_kernel(const uint8_t* __restrict__ W,
+        const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
+        long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
+        int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ float sP[2][KW][16][16];
+    __shared__ unsigned s_has[kGwNe / 32];
+    __shared__ int s_pass[kGwListMax];
+    __shared__ int s_np;
+    const int lane = threadIdx.x & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int c = lane & 15, h = lane >> 4;
+    const int kw = iq2w_kw(K), tile = blockIdx.x * (KW / kw) + wave / kw;
+    const bool live = tile * 16 < N;
+    const int n0 = (live ? tile : 0) * 16;
+    const int L = ne < T ? ne : T;
+    for (int wi = wave; wi * 32 < ne; wi += KW) {
+        const int e = wi * 32 + lane;
+        bool has = false;
+        if (e < ne) {
+            int a = off[e], b = off[e + 1];
+            a = a < 0 ? 0 : (a > T ? T : a);
+            b = b < a ? a : (b > T ? T : b);
+            has = b > a;
+        }
+        const unsigned bal = (unsigned)__ballot(has);
+        if (lane == 0) s_has[wi] = bal;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {   /* the passes iq2w_moe_kernel's walk takes, in its order */
+        int skip = (int)blockIdx.y, k = 0, np = 0;
+        for (int wi = 0; wi * 32 < ne && k < L; ++wi)
+            for (unsigned m = s_has[wi]; m && k < L; m &= m - 1u) {
+                ++k;
+                if (skip) { --skip; continue; }
+                skip = (int)gridDim.y - 1;
+                const int e = wi * 32 + __builtin_ctz(m);
+                int r0 = off[e], r1 = off[e + 1];
+                r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
+                r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
+                for (int p0 = r0; p0 < r1 && np < kGwListMax; p0 += 16)
+                    s_pass[np++] = e | (p0 << 10) | (((r1 - p0 < 16 ? r1 - p0 : 16) - 1) << 20);
+            }
+        s_np = np;
+    }
+    __syncthreads();
+    const int np = __builtin_amdgcn_readfirstlane(s_np);
+    for (int q = 0; q < np; ++q) {
+        const int pk = __builtin_amdgcn_readfirstlane(s_pass[q]);
+        const int e = pk & 1023, p0 = (pk >> 10) & 1023, Mp = (pk >> 20) + 1;
+        const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
+        const uint8_t* row = we + (size_t)(n0 + c) * (K >> 8) * 66;
+        const __hip_bfloat16* xr = x;
+        bool dead = false;   /* a dropped slot */
+        if (c < Mp) {
+            const int i = p0 + c, flat = sorted[i];
+            const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
+            if (tok >= 0 && tok < AR) xr = x + (size_t)tok * x_ld;
+            else dead = true;
+        }
+        const v8f acc = iq2w_tile<8, true, true>(row, xr, K, wave % kw, kw, h, dead);
+        tile_out<__hip_bfloat16>(sP[q & 1], acc, wave, kw, c, h, Mp,
+                                 [&](int r) { return y + (size_t)(p0 + r) * y_ld; }, n0, live);
+    }
+    /* Zero dropped / remote-EP slots outside [off[0], off[ne]) so stale arena values never leak. */
+    if (blockIdx.y == 0 && live && (wave % kw) == 0 && h == 0) {
+        int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
+        int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
+        lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
+        hi0 = hi0 < lo0 ? lo0 : (hi0 > T ? T : hi0);
+        const __hip_bfloat16 z = __float2bfloat16(0.f);
+        for (int r = 0; r < lo0; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+        for (int r = hi0; r < T; ++r)
+            if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
+    }
+    if (CH::on) r4d_chain_done();
+}
+
+/* A one-token launch whose rows hold 9 to 14 256-k blocks (DeepSeek V4's down projection: 9; 16
+ * measured slower than iq2w_moe_sa_kernel).
+ * iq2w_tile's 8 waves hand the blocks past the eighth to waves 0.., so the tile takes two block
+ * times; here nb waves take one block each. A block's per-unit WMMA result for the pass's row (dd[0] of lanes 0-15) and its scale go to LDS; partial w then folds blocks w, w + 8
+ * unit by unit with iq2w_tile's fmaf chain, and the 8 partials are summed in tile_out's order: the
+ * same bits. A pass is one routed row (a row's bits don't depend on the tile's other rows), so any
+ * routing is right; one token is where it is faster. Sign words computed (gw_sign_word). */
+constexpr int kGwDxMaxNb = 14;
+template <class CH>
+__global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint8_t* __restrict__ W,
+        const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
+        long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
+        int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
+    if (CH::on) r4d_chain_wait();
+    __shared__ float s_dd[kGwDxMaxNb][8][16], s_db[kGwDxMaxNb][8][16], s_acc[KW][16];
+    __shared__ unsigned s_has[kGwNe / 32];
+    __shared__ int s_pass[kGwListMax];
+    __shared__ int s_np;
+    const int nb = K >> 8;   /* = the block's waves */
+    const int lane = threadIdx.x & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int c = lane & 15, h = lane >> 4;
+    const bool live = (int)blockIdx.x * 16 < N;
+    const int n0 = (live ? (int)blockIdx.x : 0) * 16;
+    const int L = ne < T ? ne : T;
+    for (int wi = wave; wi * 32 < ne; wi += nb) {
+        const int e = wi * 32 + lane;
+        bool has = false;
+        if (e < ne) {
+            int a = off[e], b = off[e + 1];
+            a = a < 0 ? 0 : (a > T ? T : a);
+            b = b < a ? a : (b > T ? T : b);
+            has = b > a;
+        }
+        const unsigned bal = (unsigned)__ballot(has);
+        if (lane == 0) s_has[wi] = bal;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {   /* iq2w_moe_kernel's walk of the experts, each expert's rows a pass apiece */
+        int skip = (int)blockIdx.y, k = 0, np = 0;
+        for (int wi = 0; wi * 32 < ne && k < L; ++wi)
+            for (unsigned m = s_has[wi]; m && k < L; m &= m - 1u) {
+                ++k;
+                if (skip) { --skip; continue; }
+                skip = (int)gridDim.y - 1;
+                const int e = wi * 32 + __builtin_ctz(m);
+                int r0 = off[e], r1 = off[e + 1];
+                r0 = r0 < 0 ? 0 : (r0 > T ? T : r0);
+                r1 = r1 < r0 ? r0 : (r1 > T ? T : r1);
+                for (int i = r0; i < r1 && np < kGwListMax; ++i) s_pass[np++] = e | (i << 10);
+            }
+        s_np = np;
+    }
+    __syncthreads();
+    const int np = __builtin_amdgcn_readfirstlane(s_np);
+    const u4* gt = (const u4*)(const void*)&kGwTab;
+    const v8f zero = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    u2 wv[4] = {};
+    uint32_t dv = 0;
+    auto load = [&](int q) {   /* this wave's block of pass q's weight row */
+        const int e = __builtin_amdgcn_readfirstlane(s_pass[q]) & 1023;
+        const uint8_t* we = Wtab ? Wtab[e] : W + (size_t)e * w_es;
+        const uint8_t* blk = we + ((size_t)(n0 + c) * nb + wave) * 66;
+        dv = *(const u16a2*)blk;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) wv[i] = *(gu2a2)(const void*)(blk + 2 + 8 * (4 * h + i));
+    };
+    if (np > 0) load(0);
+    for (int q = 0; q < np; ++q) {
+        const int i = __builtin_amdgcn_readfirstlane(s_pass[q]) >> 10;
+        const __hip_bfloat16* xr = x;
+        bool dead = false;   /* a dropped slot */
+        if (c == 0) {
+            const int flat = sorted[i];
+            const int tok = flat < 0 ? -1 : (a_sorted ? i : flat / top_k);
+            if (tok >= 0 && tok < AR) xr = x + (size_t)tok * x_ld;
+            else dead = true;
+        }
+        u2 own[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) own[k] = wv[k];
+        const float d = h2f(dv);
+        if (q + 1 < np) load(q + 1);
+        u2 rcv[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { rcv[k].x = swap16(own[k].x); rcv[k].y = swap16(own[k].y); }
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const u2 au = ((u >> 2) == h) ? own[u & 3] : rcv[u & 3];
+            const float db = d * (0.5f + (float)(au.y >> 28)) * 0.25f;
+            v8f dd;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int G = 2 * s + h;
+                const unsigned gi = (au.x >> (8 * G)) & 255u, sx = (au.y >> (7 * G)) & 127u;
+                u4 sw;
+                sw.x = gw_sign_word(sx, 0); sw.y = gw_sign_word(sx, 1);
+                sw.z = gw_sign_word(sx, 2); sw.w = gw_sign_word(sx, 3);
+                const u4 bw = gt[gi] ^ sw;
+                const v4f bf = __builtin_bit_cast(v4f, bw);
+                v4f a = *(const v4f*)(xr + wave * 256 + u * 32 + s * 16 + h * 8);
+                if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
+                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
+            }
+            if (h == 0) { s_dd[wave][u][c] = dd[0]; s_db[wave][u][c] = db; }
+        }
+        __syncthreads();
+        if ((int)threadIdx.x < KW * 16) {   /* partial w of column cc: blocks w, w + 8, unit by unit */
+            const int w = threadIdx.x >> 4, cc = threadIdx.x & 15;
+            float acc = 0.f;
+            for (int j = w; j < nb; j += KW)
+#pragma unroll
+                for (int u = 0; u < 8; ++u) acc = __builtin_fmaf(s_dd[j][u][cc], s_db[j][u][cc], acc);
+            s_acc[w][cc] = acc;
+        }
+        __syncthreads();
+        if (threadIdx.x < 16 && live) {
+            float sum = 0.f;
+            for (int w = 0; w < KW; ++w) sum += s_acc[w][threadIdx.x];
+            y[(size_t)i * y_ld + n0 + threadIdx.x] = __float2bfloat16(sum);
+        }
+    }
+    /* Zero dropped / remote-EP slots outside [off[0], off[ne]) so stale arena values never leak. */
+    if (blockIdx.y == 0 && live && wave == 0 && h == 0) {
         int lo0 = __builtin_amdgcn_readfirstlane(off[0]);
         int hi0 = __builtin_amdgcn_readfirstlane(off[ne]);
         lo0 = lo0 < 0 ? 0 : (lo0 > T ? T : lo0);
@@ -488,6 +735,27 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
         if (gy > (unsigned)L) gy = (unsigned)L;
     }
     const dim3 g(gx, gy), b(KW * 32);
+    /* A one-token launch (T <= top_k) whose rows hold 9 to 14 blocks takes iq2w_moe_dx_kernel, a
+     * wave a block; the same bytes. More tokens, or other rows, the kernels below. */
+    if (nb > KW && nb <= kGwDxMaxNb && T <= top_k && T <= kGwListMax) {
+        const dim3 bd(nb * 32);
+#define GW_MOE_DX(CH) R4D_EMIT(s, iq2w_moe_dx_kernel<CH>, g, bd, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
+                              (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
+                              (__hip_bfloat16*)y, (long)y_ld, N, K)
+        return chain ? GW_MOE_DX(r4dchain) : GW_MOE_DX(R4dUnchained);
+#undef GW_MOE_DX
+    }
+    /* iq2w_moe_sa_kernel, the same bytes, where a block takes one expert slot (gy == L, the default
+     * grid; under RADIANCE_R4D_MOE_LIVE a block walks several experts and its first thread's list
+     * costs more than it saves), its rows hold at least 4 blocks (3 measured slower) and its passes
+     * fit the list (a pass's first row takes 10 bits); the walking kernel otherwise. */
+    if (nb >= 4 && gy == (unsigned)L && T <= 1023 && L + (T + 15) / 16 + 1 <= kGwListMax) {
+#define GW_MOE_SA(CH) R4D_EMIT(s, iq2w_moe_sa_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
+                              (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,      \
+                              (__hip_bfloat16*)y, (long)y_ld, N, K)
+        return chain ? GW_MOE_SA(r4dchain) : GW_MOE_SA(R4dUnchained);
+#undef GW_MOE_SA
+    }
 #define GW_MOE(CH) R4D_EMIT(s, iq2w_moe_kernel<CH>, g, b, 0, (const uint8_t*)W, (const uint8_t* const*)Wtab, w_es, \
                            (const __hip_bfloat16*)x, (long)x_ld, sorted, off, T, ne, top_k, a_sorted, AR,     \
                            (__hip_bfloat16*)y, (long)y_ld, N, K)

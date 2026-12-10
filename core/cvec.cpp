@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fcntl.h>
 #include <fstream>
 #include <sys/stat.h>
@@ -53,7 +54,7 @@ bool file_present(const std::string& p) {
 
 int control_vector_discover(const std::string& model_path, const std::string& arch,
                             const std::string& radiance_home, std::string* found,
-                            std::string* tried) {
+                            std::string* tried, int64_t n_embd, int64_t n_layers) {
     if (!found) return RAD_E_INVAL;
     found->clear();
     if (tried) tried->clear();
@@ -67,14 +68,49 @@ int control_vector_discover(const std::string& model_path, const std::string& ar
          * since the file names the architecture and its width, not the quantisation. */
         cand.push_back(dir + "/control-vector.gguf");
     }
-    if (!arch.empty() && !radiance_home.empty()) {
+    /* The shipped default is keyed by what the engine READS from the container itself — the
+     * architecture id, the width, the depth — never by a name anyone chose. That is the same
+     * knowledge the run itself is built on, so a renamed download (a `puppy.rad` that is a
+     * Qwen4-35B-A3B) asks for exactly the file the engine's own log line could name, and two
+     * models of one architecture — qwen4exp ships 2560-wide and 2048-wide — cannot answer for
+     * each other: that is how an arch-only key offered a 2560-wide projection to a 2048-wide
+     * model and refused its boot. The shipped file leads with the model's name
+     * (`qwen4-35b-a3b-qwen4exp-2048-40-control-vector.gguf`) for the human opening the folder;
+     * the name is decoration, never a lookup input, so the engine searches vectors/ for the
+     * ending it does know: `<anything>-<key>-control-vector.gguf`, or the bare `<key>-…`.
+     * The '-' anchoring the key means a 2048x40 model cannot match a 2048x400 one's file.
+     * Every match is offered as a candidate in name order — first existing and non-empty
+     * wins, the same contract as the sidecar candidates — and the chosen path is the one the
+     * boot log prints. */
+    if (!arch.empty() && n_embd > 0 && n_layers > 0 && !radiance_home.empty()) {
+        const std::string key = arch + "-" + std::to_string(n_embd) + "-" + std::to_string(n_layers);
+        const std::string suffix = "-" + key + "-control-vector.gguf";
+        const std::string plain = key + "-control-vector.gguf";
         size_t at = 0;
         while (at <= radiance_home.size()) {
             const size_t colon = radiance_home.find(':', at);
             const std::string home = radiance_home.substr(
                 at, colon == std::string::npos ? std::string::npos : colon - at);
-            if (!home.empty())
-                cand.push_back(home + "/vectors/" + arch + "-control-vector.gguf");
+            if (!home.empty()) {
+                const std::string vdir = home + "/vectors";
+                std::vector<std::string> hits;
+                std::error_code ec;
+                for (std::filesystem::directory_iterator it(vdir, ec), end; !ec && it != end;
+                     it.increment(ec)) {
+                    if (!it->is_regular_file(ec)) continue;
+                    const std::string name = it->path().filename().string();
+                    if (name == plain ||
+                        (name.size() > suffix.size() &&
+                         name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0))
+                        hits.push_back(it->path().string());
+                }
+                std::sort(hits.begin(), hits.end());
+                /* Every match is a candidate, not just the first: discovery's contract is the
+                 * first candidate that EXISTS and is non-empty, so an empty or half-downloaded
+                 * file must fall through to the good one beside it rather than mask it. */
+                cand.insert(cand.end(), hits.begin(), hits.end());
+                if (hits.empty()) cand.push_back(vdir + "/<model>-" + plain); /* the log's name for it */
+            }
             if (colon == std::string::npos) break;
             at = colon + 1;
         }
@@ -406,6 +442,7 @@ struct CastPackageJson {
     int64_t                  cast_n_experts    = 0;
     int64_t                  cast_think_after  = 24;
     float                    cast_min_margin   = 0.0f;
+    bool                     cast_skip_answer_on_tools = false;
     std::vector<float>       cast_bias;
     std::vector<int32_t>     cast_rmap;
     std::vector<std::string> cast_route_names;
@@ -792,6 +829,7 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                 out->cast_n_experts    = cj->value("n_experts", (int64_t) 0);
                 out->cast_think_after  = cj->value("think_after", (int64_t) 24);
                 out->cast_min_margin   = (float) cj->value("min_margin", 0.0);
+                out->cast_skip_answer_on_tools = cj->value("skip_answer_on_tools", false);
                 if (const auto b = cj->find("router_bias"); b != cj->end() && b->is_array()) {
                     for (const auto& v : *b) out->cast_bias.push_back((float) v.get<double>());
                 }
@@ -1210,6 +1248,7 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
             out->cast_n_experts    = n_experts;
             out->cast_think_after  = pj.cast_think_after;
             out->cast_min_margin   = pj.cast_min_margin;
+            out->cast_skip_answer_on_tools = pj.cast_skip_answer_on_tools;
             out->cast_route_names  = pj.cast_route_names;
 
             if (!pj.cast_expert_mode.empty()) {

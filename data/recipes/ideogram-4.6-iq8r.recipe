@@ -1,0 +1,26 @@
+# ideogram-4.6-iq8r.recipe -- Ideogram 4.6 [dev] with IQ8R linears.
+#
+#   rad-convert <Ideogram-4.6-dev pipeline directory> --recipe data/recipes/ideogram-4.6-iq8r.recipe \
+#       -o ideogram-4.6-dev-iq8r.rad
+#
+# Every linear of the text encoder language model and of the DiT blocks becomes rotated int8:
+# codes in -127..127 in the 128-wide Hadamard domain with a u8 scale per [1 x 256] of K under a
+# bf16 scale a row, read at i8a8h against int8 activations quantised under the same rotation with
+# one scale per (token, 256). Round to nearest with a scale search; no calibration data is read.
+# What stays bf16 is read once a pass or less: the embedding table, the feature norm and
+# projection, the reference and image projections, the timestep MLP, the modulations, the output
+# layer and the VAE. The vision tower of the release text encoder is not carried. The q/k norms
+# are cast to f32, as the attention kernel reads them; the VAE (and its f32 BatchNorm statistics)
+# to bf16.
+
+te.blk.*.attn_qkv.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.attn_output.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_gate_up.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_down.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.blk.*.attn_qkv.weight            rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.blk.*.attn_output.weight         rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.blk.*.ffn_in.weight              rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.blk.*.ffn_out.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dit.blk.*.q_norm.weight              cast dtype=f32
+dit.blk.*.k_norm.weight              cast dtype=f32
+vae.*                                cast dtype=bf16
