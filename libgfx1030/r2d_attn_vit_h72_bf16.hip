@@ -40,8 +40,8 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
     constexpr int NTHREADS = NWARPS * 32;
     constexpr int ROWS     = NWARPS * 16;
 
-    __shared__ uint32_t sK[TILE_K][36];
-    __shared__ uint32_t sV[TK2][HD];
+    __shared__ uint32_t sK[2][TILE_K][36];
+    __shared__ uint32_t sV[2][TK2][HD];
 
     const int tid    = (int)threadIdx.x;
     const int half   = tid & 1;
@@ -70,26 +70,26 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
     float m_i = -3.0e38f;
     float l_i = 0.0f;
 
-    for (int k_base = 0; k_base < seqlen; k_base += TILE_K) {
+    auto stage_tile = [&](int buf, int kb) {
         for (int idx = tid; idx < TILE_K * 9; idx += NTHREADS) {
             const int kr = idx / 9;
             const int kc = idx % 9;
             uint4 dst = {0u, 0u, 0u, 0u};
-            if (k_base + kr < seqlen) {
+            if (kb + kr < seqlen) {
                 const uint4 v = *reinterpret_cast<const uint4*>(
-                    gk + (long long)(seg0 + k_base + kr) * k_ld + head * HD + kc * 8);
+                    gk + (long long)(seg0 + kb + kr) * k_ld + head * HD + kc * 8);
                 dst.x = DT16<1>::from_bf16w(v.x);
                 dst.y = DT16<1>::from_bf16w(v.y);
                 dst.z = DT16<1>::from_bf16w(v.z);
                 dst.w = DT16<1>::from_bf16w(v.w);
             }
-            *reinterpret_cast<uint4*>(&sK[kr][kc * 4]) = dst;
+            *reinterpret_cast<uint4*>(&sK[buf][kr][kc * 4]) = dst;
         }
 
         for (int idx = tid; idx < TK2 * 9; idx += NTHREADS) {
             const int k2 = idx / 9;
             const int kc = idx % 9;
-            const int k0 = k_base + 2 * k2;
+            const int k0 = kb + 2 * k2;
             const int k1 = k0 + 1;
             uint4 r0 = {0u, 0u, 0u, 0u};
             uint4 r1 = {0u, 0u, 0u, 0u};
@@ -118,11 +118,16 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
             e1.y = __builtin_amdgcn_perm(r1.z, r0.z, 0x07060302u);
             e1.z = __builtin_amdgcn_perm(r1.w, r0.w, 0x05040100u);
             e1.w = __builtin_amdgcn_perm(r1.w, r0.w, 0x07060302u);
-            *reinterpret_cast<uint4*>(&sV[k2][kc * 8 + 0]) = e0;
-            *reinterpret_cast<uint4*>(&sV[k2][kc * 8 + 4]) = e1;
+            *reinterpret_cast<uint4*>(&sV[buf][k2][kc * 8 + 0]) = e0;
+            *reinterpret_cast<uint4*>(&sV[buf][k2][kc * 8 + 4]) = e1;
         }
+    };
 
-        __syncthreads();
+    if (seqlen > 0) stage_tile(0, 0);
+
+    for (int k_base = 0, buf = 0; k_base < seqlen; k_base += TILE_K, buf ^= 1) {
+        lds_barrier();
+        if (k_base + TILE_K < seqlen) stage_tile(buf ^ 1, k_base + TILE_K);
 
         if (q_row < seqlen) {
             const int rem     = seqlen - k_base;
@@ -132,7 +137,7 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
             #pragma unroll
             for (int k = 0; k < TILE_K; ++k) {
                 float sum = 0.0f;
-                const uint2* skp = reinterpret_cast<const uint2*>(&sK[k][half * HD2_HALF]);
+                const uint2* skp = reinterpret_cast<const uint2*>(&sK[buf][k][half * HD2_HALF]);
                 #pragma unroll
                 for (int c = 0; c < 9; ++c) {
                     const uint2 kv = skp[c];
@@ -164,7 +169,7 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
             #pragma unroll
             for (int k2 = 0; k2 < TK2; ++k2) {
                 if (2 * k2 >= valid_k) break;
-                const uint4* svp = reinterpret_cast<const uint4*>(&sV[k2][half * HD_HALF]);
+                const uint4* svp = reinterpret_cast<const uint4*>(&sV[buf][k2][half * HD_HALF]);
                 #pragma unroll
                 for (int c = 0; c < 9; ++c) {
                     const uint4 vv = svp[c];
@@ -175,8 +180,6 @@ void r2d_attn_vit_kernel(const uint16_t* __restrict__ gq, const uint16_t* __rest
                 }
             }
         }
-
-        __syncthreads();
     }
 
     if (q_row < seqlen) {
