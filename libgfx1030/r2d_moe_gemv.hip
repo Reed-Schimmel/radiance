@@ -134,6 +134,7 @@ __device__ __forceinline__ bool moe_gemv_prologue(
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
     y = blockIdx.y;
     n0 = blockIdx.x * (16u * kWaves) + (tid / kWave) * 16u;
+    if (y < (uint32_t)R.off[0]) return false;
     const uint32_t live = (uint32_t)R.off[R.n_expert];
     if (y >= live) {
         if (y == live && n0 < R.N)

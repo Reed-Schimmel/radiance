@@ -89,13 +89,20 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
                    uint16_t* __restrict__ Y, uint32_t N, uint32_t x_ld, uint32_t xs_ld,
                    uint32_t rt) {
     using D = Dec<F, true>;
-    static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || F::SC == kBf16),
-                  "the computed trellis under a scale a row, or a bf16 scale a (row, 128)");
+    static_assert((D::MAD || F::KIND == kTable) && F::LRB == 0 &&
+                      (F::SC == kRowF32 || F::SC == kBf16),
+                  "computed trellis or IQR-V1 table under a row scale or bf16 per-(row,128) scale");
     constexpr bool ROWF = F::SC == kRowF32;
+    __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     __shared__ float s_red[KW][16 * MT];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const Ctx c = c0;
+    Ctx c = c0;
+    if constexpr (!D::MAD) {
+        c.tab = s_tab;
+        D::stage(s_tab, c, tid, KW * kWave);
+        __syncthreads();
+    }
 
     float acc[16][MT];
 #pragma unroll
@@ -117,6 +124,22 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
             xv[m] = *(const uint32_t*)(X + (size_t)m * x_ld + kb * kBlock + 4u * lane);
             as[m] = XS[(size_t)m * xs_ld + kb];
         }
+        if constexpr (!D::MAD) {
+            uint32_t w[16];
+            D::rows(cur, c, 1.0f, w);
+            const uint16_t* sp = (const uint16_t*)c.S + ((size_t)rt * c.nkb + kb) * 16u;
+#pragma unroll
+            for (uint32_t m = 0; m < MT; ++m) {
+                const float asm_ = as[m];
+#pragma unroll
+                for (uint32_t q = 0; q < 16; ++q) {
+                    const int d = __builtin_amdgcn_sdot4((int)w[q], (int)xv[m], 0, false);
+                    acc[q][m] = fmaf((float)d, bscale(sp[q]) * asm_, acc[q][m]);
+                }
+            }
+            cur = nxt;
+            continue;
+        } else {
         uint32_t h[16][4];
         D::hashes(cur, c, h);
         if constexpr (!ROWF) {
@@ -171,6 +194,7 @@ void iqr_gemv_body(Ctx c0, const int8_t* __restrict__ X, const float* __restrict
                 fsum[m] = 0.0f;
             }
             nflush = 0;
+        }
         }
         cur = nxt;
     }
@@ -237,16 +261,23 @@ void iqr_tile_kernel(Ctx c0, const int8_t* __restrict__ X, const float* __restri
                      uint32_t xs_ld) {
     if (CH::on) r2d_chain_wait();
     using D = Dec<F>;
-    static_assert(D::MAD && F::LRB == 0 && (F::SC == kRowF32 || F::SC == kBf16),
-                  "the computed trellis under a scale a row or a bf16 scale a (row, 128)");
+    static_assert((D::MAD || F::KIND == kTable) && F::LRB == 0 &&
+                      (F::SC == kRowF32 || F::SC == kBf16),
+                  "computed trellis or IQR-V1 table under a row scale or bf16 per-(row,128) scale");
     /* Under one f32 scale a row a unit's sums start biased and one fma folds them (BIAS); a bf16
      * scale a (row, 128) folds each converted sum with its row's scale. */
     constexpr bool BIAS = F::SC == kRowF32;
+    __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
     __shared__ __attribute__((aligned(16))) uint8_t s_tr[KW * kTrBytes];
     __shared__ float s_red[KW][NT][8u * kWave];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
-    const Ctx c = c0;
+    Ctx c = c0;
+    if constexpr (!D::MAD) {
+        c.tab = s_tab;
+        D::stage(s_tab, c, tid, KW * kWave);
+        __syncthreads();
+    }
     uint8_t* const tr = s_tr + wave * kTrBytes;
     const uint32_t rt = blockIdx.x, row0 = rt * 16u;
     const uint32_t m0 = blockIdx.y * 16u * NT;
@@ -396,6 +427,12 @@ __global__ __launch_bounds__(256)
 void iqr_decode_to_i8_kernel(Ctx c, int8_t* __restrict__ W_out, uint32_t K, uint32_t nunits,
                              uint32_t rt0) {
     using D = Dec<F>;
+    __shared__ __attribute__((aligned(16))) int8_t s_tab[D::kTab];
+    if constexpr (!D::MAD) {
+        c.tab = s_tab;
+        D::stage(s_tab, c, threadIdx.x, 256u);
+        __syncthreads();
+    }
     const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & (kWave - 1u);
     const uint32_t uid = blockIdx.x * 8u + wave;
     if (uid >= nunits) return;

@@ -39,6 +39,10 @@ __device__ __forceinline__ float nb_act(int act, float t) {
     const float u = 0.7978845608028654f * (t + 0.044715f * t * t * t);
     return 0.5f * t * (1.0f + tanhf(u));
   }
+  if (act == 3) return t < 0.0f ? __fmul_rn(0.2f, t) : t;
+  if (act == 4) return t * tanhf(t > 20.0f ? t : log1pf(expf(t)));
+  if (act == 5) return 1.0f / (1.0f + expf(-t));
+  if (act == 6) return t < 0.0f ? __fmul_rn(0.01f, t) : t;
   return t;
 }
 
@@ -229,6 +233,10 @@ extern "C" int r2d_rad_gemm_nt_bias(const RadArgs* a, RadStream s) {
     if (act_s && *act_s) {
         if (!std::strcmp(act_s, "gelu")) act = 1;
         else if (!std::strcmp(act_s, "gelu_tanh")) act = 2;
+        else if (!std::strcmp(act_s, "lrelu")) act = 3;
+        else if (!std::strcmp(act_s, "mish")) act = 4;
+        else if (!std::strcmp(act_s, "sigmoid")) act = 5;
+        else if (!std::strcmp(act_s, "lrelu001")) act = 6;
         else if (std::strcmp(act_s, "none")) return R2D_NO(RAD_E_SCHEMA);
     }
     const char* dt = r2d_gets(a, "dtype");
