@@ -4281,7 +4281,8 @@ static void rowtopk_shard_case(const Plugin& pl) {
  * `kvq` 1 or 2 runs them over an fp8_v4 or k6_v4 cache instead of the E4M3 one: random codes with
  * finite f16 group scales. */
 static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = false,
-                              int kvq = 0, const char* geom = "gqa12", bool rot = false) {
+                              int kvq = 0, const char* geom = "gqa12", bool rot = false,
+                              int64_t maxb = 40) {
     /* `rot`: attn_decode_ghq_h256_<geom>_<kv> (attn_paged_gate_had_quant). This library has no
      * gate_had_quant_i8g row to pair it with, so the pair is the attention and gate_quant_fp8 at
      * int8 codes for `out` (the unrotated bf16 product, which both write), and its codes and scales
@@ -4309,7 +4310,7 @@ static void attn_gq_fold_case(const Plugin& pl, int64_t S, bool bf16, bool i8 = 
                      : !std::strcmp(geom, "gqa4_bs4") ? 4
                      : !std::strcmp(geom, "gqa2_bs4") ? 2 : 6;
     /* gqa 8 is the int8 cache's 16-token-page geometry (Qwen3.6-35B-A3B). */
-    const int64_t nkv = 1, hd = 256, bs = !std::strcmp(geom, "gqa8") ? 16 : 4, nb = 96, maxb = 40;
+    const int64_t nkv = 1, hd = 256, bs = !std::strcmp(geom, "gqa8") ? 16 : 4, nb = 96;
     uint32_t st = 0x2545f491u ^ (uint32_t)S;
     auto rnd = [&](float span) {
         st = st * 1664525u + 1013904223u;
@@ -36319,22 +36320,32 @@ static void device_phase(const Plugin& pl) {
                 attn_numeric_case(pl, p.c_str(), 256, g.second, 257, dt, 0, 260, 4);
             attn_numeric_case(pl, p.c_str(), 256, g.second, 33,  dt, 0, 512,  4);
             attn_numeric_case(pl, p.c_str(), 256, g.second, 12,  dt, 0, 2048, 4);
-            /* Native fdot2 decode: unsplit (ctx=45) & split-KV (ctx=128/1024), q_len=1 & q_len>1,
-             * plus generic WMMA decode (q_len=vq>8 and force_ds=true). */
+            /* Native fdot2 decode: unsplit (ctx=45) & split-KV (ctx=128/1024), q_len=1, 4, and 8
+             * (exercising the second wave r_half=1), plus generic WMMA decode (q_len=vq>8 & force_ds). */
             attn_numeric_case(pl, d.c_str(), 256, g.second, 1,   dt, 0, 45,   4);
             attn_numeric_case(pl, d.c_str(), 256, g.second, 4,   dt, 0, 45,   4);
             attn_numeric_case(pl, d.c_str(), 256, g.second, 1,   dt, 0, 128,  4);
             attn_numeric_case(pl, d.c_str(), 256, g.second, 4,   dt, 0, 1024, 4);
+            if (g.second == 4 || g.second == 6) {
+                attn_numeric_case(pl, d.c_str(), 256, g.second, 8, dt, 0, 45,   4);
+                attn_numeric_case(pl, d.c_str(), 256, g.second, 8, dt, 0, 1024, 4);
+            }
             attn_numeric_case(pl, d.c_str(), 256, g.second, vq,  dt, 0, 2048, 4);
             if (g.second == 4 || g.second == 6) {
                 attn_numeric_case(pl, p.c_str(), 256, g.second, 33, dt, 0, 109, 4, 0, true);
                 attn_numeric_case(pl, d.c_str(), 256, g.second, 1,  dt, 0, 128, 4, 0, true);
             }
-            attn_gq_fold_case(pl, 3,  false, true, kvq, g.first, false);
-            attn_gq_fold_case(pl, 3,  false, true, kvq, g.first, true);
-            attn_gq_fold_case(pl, 24, false, true, kvq, g.first, true);
-            if (g.second == 4 || g.second == 6)
+            attn_gq_fold_case(pl, 3,  false, false, kvq, g.first, false);
+            attn_gq_fold_case(pl, 3,  false, true,  kvq, g.first, false);
+            attn_gq_fold_case(pl, 3,  false, true,  kvq, g.first, true);
+            attn_gq_fold_case(pl, 24, false, true,  kvq, g.first, true);
+            if (g.second == 4 || g.second == 6) {
+                /* Short context (maxb=8 -> ctx<=32 -> splits==1): native unsplit fdot2 GQ=1/2/3. */
+                attn_gq_fold_case(pl, 3, false, false, kvq, g.first, false, 8);
+                attn_gq_fold_case(pl, 3, false, true,  kvq, g.first, false, 8);
+                attn_gq_fold_case(pl, 3, false, true,  kvq, g.first, true,  8);
                 attn_qsa_union_kvr_case(pl, g.first, g.second, dt, kvq, 130);
+            }
             if (kvr_all) g_case = saved_case;
         }
     }

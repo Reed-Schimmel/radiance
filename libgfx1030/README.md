@@ -102,7 +102,7 @@ End-to-end synthetic `arch/qwen4exp_fp8` verification (`Flash-Next` dimensions w
 ## Rotated Low-Bit KV Cache (`i4r` / `i6r`) Verification & Benchmarks
 
 Verified on 4x AMD Radeon Pro V620 (`gfx1030`) against `abi/rad_kv_i4r.h` and live `Qwen3.8-Flash-Next` IQR-V4 (`tp=4`, `block_size=4`, `GQA=6`):
-- **Correctness gates:** `r2d_selftest --case kv_i4r` passes 100% across `RADIANCE_KV_I4R_ROTATE={kv,k,none}` (0 byte diffs on all plain/streamed stores, fused prologues, and gated `ghq` epilogues; `rel_l2 <= 5e-3` vs `f64` oracle across all 32 attention rows & QSA union); 0 regressions on `i8` rows; `--autodiagnose` passes **4/4** (`greedy_determinism`, `op_repeat` 1024/1024, `op_oracle` 256/256 vs `libref`, `prefix_cache_consistency`) for both `i6r` and `i4r`.
+- **Correctness gates:** `r2d_selftest --case kv_i4r` passes 100% across `RADIANCE_KV_I4R_ROTATE={kv,k,none}` (0 byte diffs on all plain/streamed stores, fused prologues, and gated `gq`/`ghq` folds vs unfused pair; elementwise `<= 1e-3 + 2e-2*|ref|` vs `f32` oracle across all prefill/decode attention rows; `rel_l2 <= 5e-3` on QSA union); 0 regressions on `i8` rows; `--autodiagnose` passes **4/4** (`greedy_determinism`, `op_repeat` 1024/1024, `op_oracle` 256/256 vs `libref`, `prefix_cache_consistency`) for both `i6r` and `i4r`.
 
 ### Full-Corpus KLD vs `bf16` KV (`Qwen3.8-Flash-Next` IQR-V4, 33,859 positions, `tp-wire: exact`, `--kld-top 512`, no MTP / 12 QSA layers)
 
@@ -119,7 +119,7 @@ Verified on 4x AMD Radeon Pro V620 (`gfx1030`) against `abi/rad_kv_i4r.h` and li
 
 | Metric | `i8` | `i6r` | `i4r` |
 | --- | ---: | ---: | ---: |
-| Host-mirror capacity (same ~65.5 GiB RAM) | `2,621,440 tok` (`2.5x 1M`) | `3,489,792 tok` (`3.3x 1M`, `+33%`) | `5,242,880 tok` (`5.0x 1M`, `+100%`) |
+| Host-mirror capacity (same ~65.5 GiB RAM, allocator-rounded) | `2,621,440 tok` (`2.5x 1M`) | `3,489,792 tok` (`3.3x 1M`, `+33%`) | `5,242,880 tok` (`5.0x 1M`, `+100%`) |
 | PCIe bytes / QSA block miss (`bs=4`) | `2,064 B` | `1,552 B` (`-24.8%`) | `1,040 B` (`-49.6%`) |
 | 81k cold prefill (TTFT / tok/s) | `20.08 s` (`4,036 tok/s`) | `19.69 s` (`4,117 tok/s`) | `19.51 s` (`4,154 tok/s`) |
 | 81k single-stream decode / 3-needle recall | `145.5 tok/s` (3/3 PASS) | `143.1 tok/s` (3/3 PASS) | `154.2 tok/s` (3/3 PASS) |

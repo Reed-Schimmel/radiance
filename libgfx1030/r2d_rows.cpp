@@ -8634,9 +8634,10 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_decode_h256_gqa6_bs4_bf16kv", "attn_decode_h256_gqa6_bs4_i8",
         "attn_decode_h256_gqa12_i4r", "attn_decode_h256_gqa6_bs4_i4r",
         "attn_decode_h256_gqa12_i6r", "attn_decode_h256_gqa6_bs4_i6r",
-        "attn_decode_h256_gqa4_bs4_bf16kv", "attn_decode_h256_gqa4_bs4_i8",
+        /* Qwen4-35B-A3B's rotated 4-token-page decode rows (gqa4_bs4 / gqa8_bs4); existing
+         * bf16kv / i8 rows stay unchained until benchmarked separately so upgrading does not
+         * alter existing bf16/i8 paths. */
         "attn_decode_h256_gqa4_bs4_i4r", "attn_decode_h256_gqa4_bs4_i6r",
-        "attn_decode_h256_gqa8_bs4_bf16kv", "attn_decode_h256_gqa8_bs4_i8",
         "attn_decode_h256_gqa8_bs4_i4r", "attn_decode_h256_gqa8_bs4_i6r",
         /* ...and the dense layout's decode attention and merge at six query heads a KV head
          * (Qwen3.8-27B), the int8 and bf16 caches */
