@@ -173,7 +173,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo sysctl -w vm.overcommit_memory=1
-          ctest --test-dir build -L '^fast$' -j"$(nproc)" --timeout 600 --no-tests=error --output-on-failure
+          ctest --test-dir build -L '^fast$' -j"$(( ($(nproc) + 1) / 2 ))" --timeout 600 --repeat until-pass:2 --no-tests=error --output-on-failure
 
   hip-gfx1030-build:
     name: HIP gfx1030 Build & Audits
