@@ -343,6 +343,20 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
         return keep(u);
     }
 #endif
+    {
+        /* Once a process, so a slow conversion says why in its own log. */
+        static std::once_flag said;
+        std::call_once(said, [] {
+#ifdef RAD_LQ_LAPACK
+            std::fprintf(stderr, "libquant: RAD_LQ_LAPACK=0: GPTQ factorises its Hessians with the "
+                                 "single-threaded loops\n");
+#else
+            std::fprintf(stderr, "libquant: built without OpenBLAS: GPTQ factorises its Hessians with "
+                                 "single-threaded loops, hours on a wide weight; install OpenBLAS "
+                                 "(libopenblas-dev) and rebuild\n");
+#endif
+        });
+    }
     if (!chol_lower(acc, K)) {
         std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
                              "damped; rounding it to nearest\n", stem.c_str());

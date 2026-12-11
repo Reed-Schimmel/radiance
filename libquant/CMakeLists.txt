@@ -53,4 +53,9 @@ find_library(LQ_OPENBLAS openblas)
 if(LQ_OPENBLAS)
   target_compile_definitions(libquant PRIVATE RAD_LQ_LAPACK=1)
   target_link_libraries(libquant PRIVATE ${LQ_OPENBLAS})
+else()
+  message(WARNING
+    "libquant: no OpenBLAS -- GPTQ will factorise its Hessians with single-threaded loops, which "
+    "take hours on a wide weight (an 8192-wide one: over an hour, against seconds with OpenBLAS). "
+    "Install it (Debian/Ubuntu: libopenblas-dev) and reconfigure.")
 endif()
