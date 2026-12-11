@@ -62,6 +62,15 @@ Every PR targeting `gfx1030` runs [`PR CI`](.github/workflows/pr-ci.yml) on GitH
 
 After merging to `gfx1030`, [`RDNA Docker image`](.github/workflows/docker-image.yml) builds and publishes the nightly `ghcr.io/opengfx1030/radiance:gfx1030` image and runs the full host test suite.
 
+### CI Caching & Running Locally with `act`
+
+- **Shared base `ccache`:** Both `Host Build & Fast Tests` and `HIP gfx1030 Build & Audits` use `ccache` (`CCACHE_COMPILERCHECK=content`, `CCACHE_NOHASHDIR=true`). Pushes to `gfx1030` seed the base-branch cache so new PRs (including fork PRs) get warm builds within a few minutes.
+- **Running PR CI locally:** You can run the workflow jobs locally via [`nektos/act`](https://github.com/nektos/act) and Docker:
+  ```sh
+  act pull_request -W .github/workflows/pr-ci.yml -j static-hygiene
+  act pull_request -W .github/workflows/pr-ci.yml -j host-build-test
+  ```
+
 ### Merge Requirements
 
 - All 3 `PR CI` status checks must pass and the branch must be up to date with `gfx1030`.

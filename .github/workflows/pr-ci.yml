@@ -5,6 +5,9 @@ on:
     branches:
       - gfx1030
       - main
+  push:
+    branches:
+      - gfx1030
   workflow_dispatch:
 
 permissions:
@@ -12,7 +15,7 @@ permissions:
 
 concurrency:
   group: pr-ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   static-hygiene:
@@ -98,7 +101,7 @@ jobs:
   host-build-test:
     name: Host Build & Fast Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Check out PR source
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -110,17 +113,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config gawk libopenblas-dev ccache \
+            clang lld libomp-dev cmake ninja-build pkg-config gawk libopenblas-dev ccache \
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
 
-      - name: Cache host ccache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Prepare ccache directory
+        run: mkdir -p "${{ runner.temp }}/ccache-host"
+
+      - name: Restore host ccache
+        id: ccache-restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/ccache-host
-          key: ccache-host-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
+          key: ccache-host-clang-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
-            ccache-host-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-
-            ccache-host-${{ runner.os }}-
+            ccache-host-clang-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-
+            ccache-host-clang-${{ runner.os }}-
 
       - name: Configure and build host backend
         shell: bash
@@ -128,15 +135,36 @@ jobs:
           CCACHE_DIR: ${{ runner.temp }}/ccache-host
           CCACHE_MAXSIZE: 4G
           CCACHE_DEPEND: 1
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: true
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_COMPRESS: true
+          CCACHE_COMPRESSLEVEL: 6
         run: |
           set -euo pipefail
           ccache -z
           cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_MODULE_LINKER_FLAGS="-fuse-ld=lld" \
             -DRAD_WITH_HIP=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j"$(nproc)"
           ccache -s
+
+      - name: Save host ccache
+        if: always() && steps.ccache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/ccache-host
+          key: ccache-host-clang-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
 
       - name: Run fast CTest suite
         shell: bash
@@ -152,6 +180,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Free runner disk space for ROCm image
+        if: ${{ !env.ACT }}
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h
@@ -165,14 +194,15 @@ jobs:
       - name: Prepare ccache directory
         run: mkdir -p "${{ runner.temp }}/ccache-gfx1030"
 
-      - name: Cache gfx1030 ccache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore gfx1030 ccache
+        id: ccache-restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/ccache-gfx1030
-          key: ccache-gfx1030-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
+          key: ccache-gfx1030-v2-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
-            ccache-gfx1030-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-
-            ccache-gfx1030-rocm10.2.0-
+            ccache-gfx1030-v2-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-
+            ccache-gfx1030-v2-rocm10.2.0-
 
       - name: Cross-compile gfx1030 and run plugin audits
         shell: bash
@@ -193,9 +223,16 @@ jobs:
                      CXX=/opt/rocm/lib/llvm/bin/clang++ \
                      CCACHE_DIR=/ccache \
                      CCACHE_MAXSIZE=4G \
-                     CCACHE_DEPEND=1
+                     CCACHE_DEPEND=1 \
+                     CCACHE_COMPILERCHECK=content \
+                     CCACHE_NOHASHDIR=true \
+                     CCACHE_BASEDIR=/src \
+                     CCACHE_COMPRESS=true \
+                     CCACHE_COMPRESSLEVEL=6
               ccache -z
               cmake -S /src -B /build -G Ninja \
+                -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+                -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
                 -DCMAKE_CXX_FLAGS="-include /opt/rocm/include/rocm_smi/kfd_ioctl.h" \
                 -DRAD_WITH_HIP=ON \
                 -DRAD_WITH_FFMPEG=OFF \
@@ -213,3 +250,11 @@ jobs:
               ctest --test-dir /build -R "^(plugin_symbols|kernel_schema_sync|kernel_table_selftest)$" --no-tests=error --output-on-failure
               /build/bin/radiance --help > /dev/null
             '
+
+      - name: Save gfx1030 ccache
+        if: always() && steps.ccache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/ccache-gfx1030
+          key: ccache-gfx1030-v2-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
