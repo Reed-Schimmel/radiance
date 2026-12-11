@@ -2057,11 +2057,12 @@ TEST(glm53_v2_protected_bf16_experts_need_a_full_pair) {
             encs.insert(encs.begin(), { "blk.3.ffn_down_exps." + std::to_string(e) + ".", bf });
         return encs;
     };
-    auto declare = [&](const std::vector<int>& gate_up, const std::vector<int>& down) {
+    auto declare = [&](const std::vector<int>& gate_up, const std::vector<int>& down,
+                       int rank = 1, int world = 4) {
         RadBuilder b;
         b.kv_block = 4;
         b.encs = encs_with(gate_up, down);
-        RadBuildCtx ctx = spec_ctx(1, 4, 0);
+        RadBuildCtx ctx = spec_ctx(rank, world, 0);
         ctx.max_tok = 256;
         ctx.max_seqs = 4;
         ctx.max_ctx = 32768;
@@ -2127,8 +2128,10 @@ TEST(glm53_v2_protected_bf16_experts_need_a_full_pair) {
         }
     }
 
-    /* One protected expert leaves 71 regular experts, which cannot form two parity tables. */
-    CHECK_EQ(stderr_of_rc([&] { return declare({ 72 }, { 72 }); }), RAD_E_INVAL);
+    /* Under EP (world 4), one protected expert leaves 71 regular experts which split into 36 even
+     * and 35 odd whole experts (e4b4222a). Without EP (world 1), an odd regular count is refused. */
+    CHECK_EQ(stderr_of_rc([&] { return declare({ 72 }, { 72 }); }), RAD_OK);
+    CHECK_EQ(stderr_of_rc([&] { return declare({ 0 }, { 0 }, 0, 1); }), RAD_E_INVAL);
     /* Expert 73 has one BF16 projection and one IQR projection: no whole-expert encoding. */
     CHECK_EQ(stderr_of_rc([&] { return declare({ 72, 73 }, { 72 }); }), RAD_E_DTYPE);
 }

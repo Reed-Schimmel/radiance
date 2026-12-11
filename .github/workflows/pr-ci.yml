@@ -124,10 +124,10 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/ccache-host
-          key: ccache-host-clang-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
+          key: ccache-host-clang-v2-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
-            ccache-host-clang-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-
-            ccache-host-clang-${{ runner.os }}-
+            ccache-host-clang-v2-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-
+            ccache-host-clang-v2-${{ runner.os }}-
 
       - name: Configure and build host backend
         shell: bash
@@ -137,7 +137,6 @@ jobs:
           CCACHE_DEPEND: 1
           CCACHE_COMPILERCHECK: content
           CCACHE_NOHASHDIR: true
-          CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_COMPRESS: true
           CCACHE_COMPRESSLEVEL: 6
         run: |
@@ -164,7 +163,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/ccache-host
-          key: ccache-host-clang-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
+          key: ccache-host-clang-v2-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
 
       - name: Run fast CTest suite
         shell: bash
@@ -172,7 +171,8 @@ jobs:
           RAD_TEST_CPU_BUDGET_SCALE: 5
         run: |
           set -euo pipefail
-          ctest --test-dir build -L '^fast$' -j"$(nproc)" --no-tests=error --output-on-failure
+          sudo sysctl -w vm.overcommit_memory=1
+          ctest --test-dir build -L '^fast$' -j"$(nproc)" --timeout 600 --no-tests=error --output-on-failure
 
   hip-gfx1030-build:
     name: HIP gfx1030 Build & Audits
@@ -199,10 +199,10 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/ccache-gfx1030
-          key: ccache-gfx1030-v2-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
+          key: ccache-gfx1030-v3-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
-            ccache-gfx1030-v2-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-
-            ccache-gfx1030-v2-rocm10.2.0-
+            ccache-gfx1030-v3-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-
+            ccache-gfx1030-v3-rocm10.2.0-
 
       - name: Cross-compile gfx1030 and run plugin audits
         shell: bash
@@ -226,7 +226,6 @@ jobs:
                      CCACHE_DEPEND=1 \
                      CCACHE_COMPILERCHECK=content \
                      CCACHE_NOHASHDIR=true \
-                     CCACHE_BASEDIR=/src \
                      CCACHE_COMPRESS=true \
                      CCACHE_COMPRESSLEVEL=6
               ccache -z
@@ -257,4 +256,4 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/ccache-gfx1030
-          key: ccache-gfx1030-v2-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
+          key: ccache-gfx1030-v3-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
