@@ -23,8 +23,23 @@ __global__ void __launch_bounds__(32) gemm_nt_f32_kernel(const uint16_t* __restr
     const int lane = (int)threadIdx.x;
     const uint16_t* xr = x + (long)m * ldx;
     const float* wr = w + (long)n * ldw;
+    /* The same folds in the same order (k = lane, lane + 32, ...), with each run of kU loads
+     * issued before its fmas: one load in flight a lane made the row's 72 steps (K 2304)
+     * 72 memory latencies, 21.7 us for a router read of 1.2 MiB on the V620. */
+    constexpr int kU = 8;
     float acc = 0.0f;
-    for (int k = lane; k < K; k += 32)
+    int k = lane;
+    for (; k + 32 * (kU - 1) < K; k += 32 * kU) {
+        float xv[kU], wv[kU];
+#pragma unroll
+        for (int u = 0; u < kU; ++u) {
+            xv[u] = bf16_to_f32(xr[k + 32 * u]);
+            wv[u] = wr[k + 32 * u];
+        }
+#pragma unroll
+        for (int u = 0; u < kU; ++u) acc = fmaf(xv[u], wv[u], acc);
+    }
+    for (; k < K; k += 32)
         acc = fmaf(bf16_to_f32(xr[k]), wr[k], acc);
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
