@@ -1145,7 +1145,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           std::initializer_list<rad_buf> reads,
                           std::initializer_list<rad_buf> writes) -> rad_op {
             if (!rad_op_declared(b, name)) return 0;
-            rad_op h = rad_decl_op(b, name, ps, np, ws, nw);
+            rad_op h = rad_decl_op_optional(b, name, ps, np, ws, nw);
             if (!h || !rad_op_resolved(b, h)) return 0;
             return rw(b, h, reads, writes);
         };

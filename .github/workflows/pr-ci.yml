@@ -1,0 +1,260 @@
+name: PR CI
+
+on:
+  pull_request:
+    branches:
+      - gfx1030
+      - main
+  push:
+    branches:
+      - gfx1030
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static-hygiene:
+    name: Static & Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out PR source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run repository hygiene and static audits
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh tests/vendor_sums.sh .
+          sh tests/artifact_sums.sh .
+          python3 tools/dashboard_embed.py check
+          sh tests/page_rules.sh .
+          python3 tests/gpu_kernel_audit.py .
+
+      - name: Audit PR-modified libgfx1030 kernel files
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t changed < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- \
+            'libgfx1030/*.hip' 'libgfx1030/*.h' 'libgfx1030/*.inc')
+          if [[ ${#changed[@]} -eq 0 ]]; then
+            echo "No libgfx1030 kernel files modified in this PR."
+            exit 0
+          fi
+          printf 'Auditing modified libgfx1030 files:\n'
+          printf '  %s\n' "${changed[@]}"
+          python3 - "${changed[@]}" <<'PY'
+          import contextlib
+          import io
+          import pathlib
+          import sys
+
+          sys.path.insert(0, "tests")
+          import gpu_kernel_audit as g
+
+          legacy_files = {
+              "libgfx1030/r2d_attn_rel.hip",
+              "libgfx1030/r2d_gemm_fp8a8.hip",
+              "libgfx1030/r2d_mtp_enter.hip",
+              "libgfx1030/r2d_ple_conv_bf16.hip",
+          }
+          changed = sys.argv[1:]
+          g.KERNEL_DIRS = ("libgfx1030",)
+          g.collect_files = lambda root: [root / f for f in changed if (root / f).is_file()]
+          g.audit_r3d_halo_odr = lambda root, fails: None
+
+          buf = io.StringIO()
+          sys.argv = ["gpu_kernel_audit.py", "."]
+          with contextlib.redirect_stderr(buf):
+              rc = g.main()
+
+          hard_fails = []
+          for line in buf.getvalue().splitlines():
+              if line.startswith("FAIL "):
+                  body = line[5:]
+                  path = body.split(":", 1)[0]
+                  if path in legacy_files:
+                      print(f"::warning file={path}::{body}")
+                  else:
+                      print(f"::error file={path}::{body}", file=sys.stderr)
+                      hard_fails.append(line)
+              elif line.startswith("gpu_kernel_audit:"):
+                  print(line)
+
+          if hard_fails:
+              sys.exit(1)
+          if rc != 0:
+              print("Legacy libgfx1030 audit warnings emitted; no new-file violations.")
+          PY
+
+  host-build-test:
+    name: Host Build & Fast Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out PR source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld libomp-dev cmake ninja-build pkg-config gawk libopenblas-dev ccache \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+
+      - name: Prepare ccache directory
+        run: mkdir -p "${{ runner.temp }}/ccache-host"
+
+      - name: Restore host ccache
+        id: ccache-restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/ccache-host
+          key: ccache-host-clang-v2-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-host-clang-v2-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-
+            ccache-host-clang-v2-${{ runner.os }}-
+
+      - name: Configure and build host backend
+        shell: bash
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache-host
+          CCACHE_MAXSIZE: 4G
+          CCACHE_DEPEND: 1
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NOHASHDIR: true
+          CCACHE_COMPRESS: true
+          CCACHE_COMPRESSLEVEL: 6
+        run: |
+          set -euo pipefail
+          ccache -z
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCMAKE_MODULE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DRAD_WITH_HIP=OFF \
+            -DRAD_TEST_TIMEOUT=600 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build -j"$(nproc)"
+          ccache -s
+
+      - name: Save host ccache
+        if: always() && steps.ccache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/ccache-host
+          key: ccache-host-clang-v2-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'tests/CMakeLists.txt') }}-${{ github.sha }}
+
+      - name: Run fast CTest suite
+        shell: bash
+        env:
+          RAD_TEST_CPU_BUDGET_SCALE: 5
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.overcommit_memory=1
+          ctest --test-dir build -L '^fast$' -j"$(( ($(nproc) + 1) / 2 ))" --timeout 600 --repeat until-pass:2 --no-tests=error --output-on-failure
+
+  hip-gfx1030-build:
+    name: HIP gfx1030 Build & Audits
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Free runner disk space for ROCm image
+        if: ${{ !env.ACT }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Check out PR source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare ccache directory
+        run: mkdir -p "${{ runner.temp }}/ccache-gfx1030"
+
+      - name: Restore gfx1030 ccache
+        id: ccache-restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/ccache-gfx1030
+          key: ccache-gfx1030-v3-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-gfx1030-v3-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-
+            ccache-gfx1030-v3-rocm10.2.0-
+
+      - name: Cross-compile gfx1030 and run plugin audits
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "${{ runner.temp }}/ccache-gfx1030:/ccache" \
+            ghcr.io/opengfx1030/rocm-base:10.2.0@sha256:23638388adb06e0fd2ab078e6d9d9bb6df0b1bf5c131ab18bb8d1b37d34839c2 \
+            bash -euxo pipefail -c '
+              trap "chmod -R a+rX /ccache || true" EXIT
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                cmake ninja-build pkg-config gawk libopenblas-dev ccache
+              export ROCM_PATH=/opt/rocm \
+                     HIP_PATH=/opt/rocm \
+                     CC=/opt/rocm/lib/llvm/bin/clang \
+                     CXX=/opt/rocm/lib/llvm/bin/clang++ \
+                     CCACHE_DIR=/ccache \
+                     CCACHE_MAXSIZE=4G \
+                     CCACHE_DEPEND=1 \
+                     CCACHE_COMPILERCHECK=content \
+                     CCACHE_NOHASHDIR=true \
+                     CCACHE_COMPRESS=true \
+                     CCACHE_COMPRESSLEVEL=6
+              ccache -z
+              cmake -S /src -B /build -G Ninja \
+                -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+                -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -DNDEBUG" \
+                -DCMAKE_CXX_FLAGS="-include /opt/rocm/include/rocm_smi/kfd_ioctl.h" \
+                -DRAD_WITH_HIP=ON \
+                -DRAD_WITH_FFMPEG=OFF \
+                -DRAD_GPU_TARGETS=gfx1030 \
+                -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+                -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
+                -DRAD_HIP_VOPD_REPEATABLE=OFF \
+                -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+                -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+                -DCMAKE_HIP_COMPILER_LAUNCHER=ccache
+              cmake --build /build \
+                --target radiance libgfx1030 libgeneric libr2d libref libavx glm spechub r2d_selftest rad-schemas rad-info kernel_table_selftest \
+                -j"$(nproc)"
+              ccache -s
+              ctest --test-dir /build -R "^(plugin_symbols|kernel_schema_sync|kernel_table_selftest)$" --no-tests=error --output-on-failure
+              /build/bin/radiance --help > /dev/null
+            '
+
+      - name: Save gfx1030 ccache
+        if: always() && steps.ccache-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/ccache-gfx1030
+          key: ccache-gfx1030-v3-rocm10.2.0-${{ hashFiles('CMakeLists.txt', 'libgfx1030/CMakeLists.txt') }}-${{ github.sha }}
