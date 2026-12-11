@@ -198,7 +198,7 @@ set(RAD_TEST_SHARDS_mtp_rrs_test 14)  # chi-square statistics: ~5 CPU minutes in
 # a slow case or a spinning thread pool is caught when it lands. Sanitised and Debug builds run
 # several times slower and have no budget.
 set(RAD_TEST_OMP_THREADS 4)
-set(RAD_TEST_TIMEOUT 120)
+set(RAD_TEST_TIMEOUT 120 CACHE STRING "Per-test CTest timeout in seconds")
 set(RAD_TEST_CPU_BUDGET 10)
 set(RAD_TEST_SAN_ENV "")
 if(RAD_ASAN)
