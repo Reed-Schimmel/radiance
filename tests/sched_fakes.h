@@ -79,6 +79,13 @@ __attribute__((weak)) int rad_memcpy_list_async(const RadCopySeg* g, int n, unsi
         if (g[i].bytes > 0) std::memcpy(g[i].dst, g[i].src, (size_t)g[i].bytes);
     return RAD_OK;
 }
+__attribute__((weak)) int rad_memcpy_list_event(const RadCopySeg* g, int n, unsigned flags,
+                                                const RadEvent*, int, const RadEvent* done,
+                                                int n_done, RadStream s) {
+    const int rc = rad_memcpy_list_async(g, n, flags, s);
+    for (int i = 0; i < n_done; ++i) rad_event_record(done[i], s);
+    return rc;
+}
 __attribute__((weak)) int rad_link_hold(RadStream, int) { return RAD_OK; }
 __attribute__((weak)) void* rad_link_gate(RadStream) { return nullptr; }
 

@@ -110,6 +110,19 @@ struct RadCopySeg {
  * while a stream of that card holds the link (rad_link_hold). */
 #define RAD_COPY_YIELD 1u
 extern "C" int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream s);
+/* rad_memcpy_list_async ordered by events alone: the list runs behind the `n_after` events of
+ * `after` (each as recorded at the call) and records the `n_done` >= 1 events of `done` behind the
+ * copies. Nothing else orders it: neither what is already on `s` nor what follows, so whatever reads
+ * the copies or frees either end waits on an event of `done`. A stream sync of `s` does not cover it.
+ * `s` names the card. Nothing writes the card's L2 back for the list: where kernels behind an event
+ * of `after` wrote memory the list touches, that event must release at system scope (not
+ * RAD_EVENT_LOCAL). A backend with a DMA engine has the engine do the waiting, so no queue holds an
+ * unmet wait while the link is busy, which on RDNA4 slows the kernels of a queue sharing its pipe of
+ * the compute processor (aql.cpp). Elsewhere it is the waits, the list and the records on `s`, which
+ * orders more, never less. */
+extern "C" int rad_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags,
+                                     const RadEvent* after, int n_after, const RadEvent* done,
+                                     int n_done, RadStream s);
 
 /* Holds the card's link for the work `s` issues between two calls. `on` = 1 where step-critical
  * link traffic (a collective) starts, 0 where it ends, or 2 where the work in between released the
@@ -188,6 +201,11 @@ extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* sr
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
 extern "C" int64_t rad_xp_behind(int device);
+/* The card's prefetch DMA queue runs the lists put on it after this call behind `ev`, as recorded
+ * now: the engine polls the event, so no compute queue waits. RAD_E_UNSUPPORTED, with nothing
+ * submitted, where the card has no prefetch queue or a tape records; the caller then orders the
+ * lists another way. */
+extern "C" int     rad_xp_after(int device, RadEvent ev);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
 
@@ -449,6 +467,12 @@ struct DeviceBackend {
     int     (*memcpy_2d_cvt_async)(void* dst, int64_t dpitch, int dst_dtype, const void* src,
                                    int64_t spitch, int src_dtype, int64_t n, int64_t height,
                                    RadStream s);
+    /* ---- rad_memcpy_list_event. Null, or RAD_E_UNSUPPORTED with nothing submitted, where the
+     * stream has to do the waiting. */
+    int     (*memcpy_list_event)(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                                 int n_after, const RadEvent* done, int n_done, RadStream s);
+    /* ---- rad_xp_after. Null where xp_list is, or RAD_E_UNSUPPORTED with nothing submitted. */
+    int     (*xp_after)(int device, RadEvent ev);
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);

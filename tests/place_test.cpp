@@ -2807,8 +2807,12 @@ TEST(mover_prefetches_staged_units_against_the_declared_order) {
 /* A routed layer's pooled units staged for one pass (Mover::stage_units). Each copied unit's
  * weights are published at the copy, settled (the caller orders readers with one wait), holding the
  * pool slot's bytes. A unit that does not fit keeps its pool address and is counted; adjacent pool
- * slots share a copy; resident units are never copied; unstaging republishes the pool addresses. */
-TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
+ * slots share a copy; resident units are never copied; unstaging republishes the pool addresses.
+ * The copies are on no stream: Mover::sync_transfers waits for them. */
+namespace {
+/* `pinned`: the copies' destination is pinned host memory, which a card's DMA engine takes
+ * (rad_memcpy_list_event); pageable memory sends the list through the stream instead. */
+void stage_layer_and_check(bool pinned) {
     HeatFixture hf;
     Mover m;
     MoverConfig mc;
@@ -2833,12 +2837,14 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
     /* Room for every pooled unit but one. */
     const int64_t each = align_up(hf.plan.units[(size_t)pooled[0]].bytes, RAD_ALIGN_UNIT);
     const int64_t cap = each * (int64_t)(pooled.size() - 1);
-    std::vector<char> buf((size_t)cap);
+    std::vector<char> pageable(pinned ? 0 : (size_t)cap);
+    char* const dst = pinned ? (char*)rad_dev_alloc(cap, RAD_MEM_HOST_PINNED) : pageable.data();
+    REQUIRE(dst);
     RadEvent done = nullptr;
     CHECK_OK(rad_event_create_local(&done));
 
     std::vector<int32_t> staged;
-    CHECK_OK(m.stage_units(units, buf.data(), cap, nullptr, done, &staged));
+    CHECK_OK(m.stage_units(units, dst, cap, nullptr, done, &staged));
     CHECK_EQ(staged.size(), pooled.size() - 1);
     CHECK_EQ(m.stats().stage_overflow, (uint64_t)1);
     CHECK_EQ(m.stats().staged_units, (uint64_t)staged.size());
@@ -2857,8 +2863,8 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
     CHECK_EQ(m.stats().stage_copies, runs);
     CHECK(runs < (uint64_t)staged.size());
 
-    /* The copies run on the mover's stream (a worker thread on the host backend). */
-    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(m.sync_transfers());
+    CHECK_EQ(rad_event_query(done), 1);
     std::vector<uint8_t> is_staged(hf.plan.units.size(), 0);
     for (size_t k = 0; k < staged.size(); ++k) {
         const int32_t u = staged[k];
@@ -2867,7 +2873,7 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
         const MoveUnit& mu = hf.plan.units[(size_t)u];
         for (size_t i = 0; i < mu.weights.size(); ++i) {
             const WeightSlot* sl = m.residency()->lookup(mu.weights[i]);
-            CHECK(sl->ptr == buf.data() + (int64_t)k * each + mu.offset[i]);
+            CHECK(sl->ptr == dst + (int64_t)k * each + mu.offset[i]);
             CHECK(sl->ready == nullptr);
             CHECK(std::memcmp(sl->ptr, before[mu.weights[i]],
                               (size_t)hf.f.prog.weights[mu.weights[i]].logical_bytes) == 0);
@@ -2883,10 +2889,20 @@ TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
     for (int32_t u : units)
         for (rad_weight w : hf.plan.units[(size_t)u].weights)
             CHECK(m.residency()->lookup(w)->ptr == before[w]);
-    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    CHECK_OK(m.sync_transfers());
     rad_event_destroy(done);
     (void)m.detach_compute();
     rad_stream_destroy(compute);
+    if (pinned) rad_dev_free(dst, RAD_MEM_HOST_PINNED);
+}
+}  // namespace
+
+TEST(a_staged_layer_is_published_at_its_copies_and_unstaged_at_its_pool_slots) {
+    stage_layer_and_check(false);
+}
+
+TEST(a_layer_staged_into_pinned_memory_lands_before_sync_transfers_returns) {
+    stage_layer_and_check(true);
 }
 
 namespace {

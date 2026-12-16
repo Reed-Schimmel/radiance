@@ -243,7 +243,7 @@ int Engine::drain_streams() {
          * quiesce below covers them too. */
         check(rank->mover.drain_dma(), "mover DMA copies");
         if (RadStream stream = rank->ctx.stream()) check(rank->ctx.quiesce(), "compute streams");
-        if (RadStream stream = rank->mover.transfer_stream()) check(rad_stream_sync(stream), "expert transfer stream");
+        check(rank->mover.sync_transfers(), "expert transfers");
         check(rank->tierx.quiesce(), "KV transfer stream");
     }
     if (map_fence_pending_.load(std::memory_order_acquire)) {
@@ -1186,7 +1186,7 @@ Engine::~Engine() {
      * stager's ring, lent slab slots) and would otherwise drain only later, with the mover. A fill
      * landing in a freed arena is a GPU memory fault. */
     for (auto& r : ranks_) {
-        if (RadStream s = r->mover.transfer_stream()) (void)rad_stream_sync(s);
+        (void)r->mover.sync_transfers();
         r->tierx.quiesce();
     }
     /* Pause co-resident GPU steps on our cards while tearing down streams, pinned pools, and

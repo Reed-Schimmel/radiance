@@ -40,8 +40,8 @@ PrefillStager::~PrefillStager() {
     }
     for (RadEvent& g : gate_)
         if (g) rad_event_destroy(g);
-    if (moved_t_) rad_event_destroy(moved_t_);
     if (moved_c_) rad_event_destroy(moved_c_);
+    if (wb_) rad_event_destroy(wb_);
 }
 
 int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, char* region,
@@ -88,6 +88,7 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
     n_early_ = 0;
     ring_order_.clear();
     spare_.clear();
+    after_.clear();
     for (int i = kPlaces - 1; i >= 0; --i) {
         Place& p = place_[i];
         if (rad_event_create_local(&p.done) < 0 || rad_event_create_local(&p.free) < 0) {
@@ -103,10 +104,14 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
         }
         gate_li_[i] = -1;
     }
-    /* The move's two waits, only where the ring has a second place to move to (rebase). */
-    if (low_ != region_ &&
-        ((!moved_t_ && rad_event_create_local(&moved_t_) < 0) ||
-         (!moved_c_ && rad_event_create_local(&moved_c_) < 0))) {
+    /* For the ring's move, only where it has a second place to move to (rebase). System release:
+     * the DMA engine waits for it and then overwrites what the compute work behind it wrote. */
+    if (low_ != region_ && !moved_c_ && rad_event_create_as(&moved_c_, 0) < 0) {
+        layers_.clear();
+        return RAD_E_DEVICE;
+    }
+    /* System release too: a pass's first list goes behind it (before_op). */
+    if (!wb_ && rad_event_create_as(&wb_, 0) < 0) {
         layers_.clear();
         return RAD_E_DEVICE;
     }
@@ -155,12 +160,12 @@ void PrefillStager::retire(Place& p) {
     p.retired = true;
 }
 
-/* The oldest place leaves the ring; the mover's stream waits on its last reader, so later copies
- * into it are ordered behind that read. */
+/* The oldest place leaves the ring; the next copy goes behind its last reader, so it and later
+ * ones into the place are ordered behind that read. */
 int PrefillStager::recycle_front() {
     const int32_t i = ring_order_.front();
     Place& p = place_[i];
-    if (p.free_rec) RAD_TRY(rad_event_wait(mover_->transfer_stream(), p.free));
+    if (p.free_rec) after_.push_back(p.free);
     p.li = -1;
     p.free_rec = p.read = p.retired = false;
     ring_order_.pop_front();
@@ -172,15 +177,14 @@ int PrefillStager::recycle_front() {
  * pass left it. Nothing in it is published any more (begin_pass withdrew it), so it starts over,
  * empty, at its new place. Either place is the other level's buffers, hence two waits: the compute
  * stream does not reach the new step before the copies still going into the old place land, and
- * the first copy into the new place waits for the compute work already queued, which used it. */
+ * the first copy into the new place goes behind the compute work already queued, which used it. */
 int PrefillStager::rebase(RadStream s) {
     rebase_ = false;
-    const RadStream t = mover_->transfer_stream();
-    RAD_TRY(rad_event_record(moved_t_, t));
-    RAD_TRY(rad_event_wait(s, moved_t_));
+    RAD_TRY(mover_->wait_stage(s));
     RAD_TRY(rad_event_record(moved_c_, s));
-    RAD_TRY(rad_event_wait(t, moved_c_));
     while (!ring_order_.empty()) RAD_TRY(recycle_front());
+    after_.clear();   /* every reader of the old places is behind moved_c_ */
+    after_.push_back(moved_c_);
     head_ = 0;
     base_ = want_;
     return RAD_OK;
@@ -233,18 +237,21 @@ int PrefillStager::stage_layer(int32_t li, bool now, RadEvent gate, int* got) {
     if (i < 0) return RAD_OK;
     Place& p = place_[i];
     p.li = li;
-    if (gate) RAD_TRY(rad_event_wait(mover_->transfer_stream(), gate));
+    if (gate) after_.push_back(gate);
     /* A wrapping place continues at the region's start. */
     const int64_t off = p.beg % ring_, len = p.end - p.beg;
     Mover::StageSpan sp[2] = { { base_ + off, std::min(len, ring_ - off) },
                                { base_, len - std::min(len, ring_ - off) } };
-    RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, nullptr, p.done, &p.staged));
+    RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, &after_, p.done, &p.staged));
     if (p.staged.empty()) {
+        /* The gate paced this layer only; kept, it could be re-recorded before the next copy. */
+        if (gate) after_.pop_back();
         p.li = -1;
         spare_.push_back(i);
         *got = kNone;
         return RAD_OK;
     }
+    after_.clear();
     head_ = p.end;
     ring_order_.push_back(i);
     *got = kStaged;
@@ -278,7 +285,18 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
      * far as the pace and ring allow. Layers the previous pass staged early are adopted here. */
     if (first_op_) {
         first_op_ = false;
-        if (rebase_) RAD_TRY(rebase(s));
+        /* The engine copies past the L2, and the ring's bytes may sit dirty in it from whatever
+         * used them since the last armed pass (the slab, when a smaller step was lent the room):
+         * written back later, they would land on the copies. So the pass's lists go behind a
+         * system-scope release here, the first directly and the rest through the list before
+         * (Mover::stage_units). A rebase's moved_c_ is one. Layers staged early went behind the
+         * previous pass's, and nothing has written the ring since. */
+        if (rebase_) {
+            RAD_TRY(rebase(s));
+        } else {
+            RAD_TRY(rad_event_record(wb_, s));
+            if (std::find(after_.begin(), after_.end(), wb_) == after_.end()) after_.push_back(wb_);
+        }
         const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
                                          [](const Layer& L, int32_t op) { return L.first_op < op; });
         if (it != layers_.end()) {

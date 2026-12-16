@@ -50,11 +50,13 @@
  *                           a prompt, stage the first layers of its trunk pass
  *
  * A layer's place in the ring is counted in bytes handed out since bring-up, so a copy finds the
- * places it overwrites from the count alone. Before a copy is issued, the mover's stream waits on
- * the "free" event of every earlier place it laps (recorded behind that place's last reader, in
- * this pass or an earlier one). The layer's ops wait on the copies' event through one stream wait
- * before its first op: copies are published settled (see Mover::stage_units), and only the
- * layer's own ops resolve them.
+ * places it overwrites from the count alone. A copy goes behind the "free" event of every earlier
+ * place it laps (recorded behind that place's last reader, in this pass or an earlier one). The
+ * DMA engine does that waiting and the pacing's below, not a queue
+ * (rad_memcpy_list_event): a wait pending on a queue that shares a compute-processor pipe with
+ * the compute queue made every kernel on it ~146 us slower while the copies ran. The layer's ops
+ * wait on the copies' event through one stream wait before its first op: copies are published
+ * settled (see Mover::stage_units), and only the layer's own ops resolve them.
  *
  * ---- how far ahead -----------------------------------------------------------------------------
  *
@@ -146,7 +148,7 @@ private:
     struct Place {
         int32_t  li = -1;                      /* index into layers_ */
         int64_t  beg = 0, end = 0;
-        RadEvent done = nullptr;               /* behind its copies, on the mover stream */
+        RadEvent done = nullptr;               /* completed behind its copies */
         RadEvent free = nullptr;               /* behind its last reader */
         bool     free_rec = false;
         /* Its last op has been issued at least once and `free` is recorded behind it. A step
@@ -163,6 +165,7 @@ private:
     Place    place_[kPlaces];
     std::deque<int32_t>  ring_order_;  /* places in the ring, oldest first; retired ones stay until lapped */
     std::vector<int32_t> spare_;       /* places not in the ring */
+    std::vector<RadEvent> after_;      /* what the next copy goes behind */
 
     Mover*   mover_ = nullptr;
     char*    region_ = nullptr;
@@ -170,8 +173,8 @@ private:
     char*    base_ = nullptr;          /* where the places in the ring are */
     char*    want_ = nullptr;          /* where this pass wants it (set_ring) */
     bool     rebase_ = false;          /* the pass moves the ring before its first copy */
-    RadEvent moved_t_ = nullptr;       /* the move's two waits: behind the mover's stream, */
-    RadEvent moved_c_ = nullptr;       /* and behind the compute stream */
+    RadEvent moved_c_ = nullptr;       /* behind the stage lists and the compute stream (rebase) */
+    RadEvent wb_ = nullptr;            /* a pass's L2 write-back for its lists (before_op) */
     int64_t  ring_ = 0;
     int64_t  head_ = 0;                /* bytes handed out since bring-up */
     int64_t  min_rows_ = 0;

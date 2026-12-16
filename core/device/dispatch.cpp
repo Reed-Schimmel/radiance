@@ -1104,6 +1104,22 @@ int rad_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStre
     for (int i = 0; i < n; ++i) RAD_TRY(dev()->memcpy_async(segs[i].dst, segs[i].src, segs[i].bytes, s));
     return RAD_OK;
 }
+int rad_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const RadEvent* after,
+                          int n_after, const RadEvent* done, int n_done, RadStream s) {
+    if (const auto f = dev()->memcpy_list_event) {
+        const int rc = f(segs, n, flags, after, n_after, done, n_done, s);
+        if (rc != RAD_E_UNSUPPORTED) return rc;
+    }
+    int rc = RAD_OK;
+    for (int i = 0; rc >= 0 && i < n_after; ++i) rc = rad_event_wait(s, after[i]);
+    if (rc >= 0) rc = rad_memcpy_list_async(segs, n, flags, s);
+    /* Recorded after a failed wait or list too: a caller polling them must not be left waiting. */
+    for (int i = 0; i < n_done; ++i) {
+        const int er = rad_event_record(done[i], s);
+        if (rc >= 0) rc = er;
+    }
+    return rc;
+}
 int rad_link_hold(RadStream s, int on) {
     if (const auto f = dev()->link_hold) return f(s, on);
     return RAD_OK;
@@ -1148,6 +1164,10 @@ int rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64
 int64_t rad_xp_behind(int device) {
     if (const auto f = dev()->xp_behind) return f(device);
     return 0;
+}
+int rad_xp_after(int device, RadEvent ev) {
+    if (const auto f = dev()->xp_after) return f(device, ev);
+    return RAD_E_UNSUPPORTED;
 }
 void* rad_dev_alloc_uncached(int64_t bytes) {
     if (const auto f = dev()->alloc_uncached) return f(bytes);

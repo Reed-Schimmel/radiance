@@ -496,13 +496,15 @@ public:
      *
      * Null before init() and on a rank with nothing to move; the caller then uses its own stream.
      * The run phase issues here too, so a sharer's large copy delays transfers the compute stream
-     * waits on; gate the two rather than add a queue.
-     *
-     * Under the DMA mover this is `stage_stream_` (adopted from the mover's initial stream rather
-     * than creating a fourth hardware queue) so the bulk staging paths (`stage_units`,
-     * `stage_file_units`, `stage_layer_unit`) keep overlapping compute while swaps and prefetches
-     * stay on the DMA ring. */
-    RadStream transfer_stream() const { return stage_stream_ ? stage_stream_ : mover_; }
+     * waits on; gate the two rather than add a queue. */
+    RadStream transfer_stream() const { return mover_; }
+    /* The stage lists (stage_units) are on no stream. wait_stage makes `s` wait for every one issued
+     * so far that is still running; sync_transfers blocks until they and the mover's stream are
+     * done, which a caller freeing memory they touch needs: a sync of transfer_stream() alone does
+     * not cover them. */
+    int wait_stage(RadStream s);
+    bool stage_pending() const;
+    int sync_transfers();
 
     ResidencyTable* residency() { return &res_; }
     /* For Tier::Mapped weights, which live in the container mapping the load phase holds: the
@@ -663,7 +665,10 @@ public:
      *
      * stage_units   copies each pooled unit of `units` with no slab slot and no copy in flight
      *               into `dst`, packed at the allocation unit; a unit with no room is read in
-     *               place. Runs on the mover's stream behind `after` (if set) and records `done`.
+     *               place. Goes to the DMA engine behind the events in `after` (if set) and
+     *               completes `done` (rad_memcpy_list_event); no stream is ordered with it, so
+     *               whatever reads the copies waits on `done`. With nothing to copy it does
+     *               neither, so the caller keeps `after` for its next call.
      *               Copies are published settled: the caller waits on `done` once instead of
      *               once per weight (a few hundred per layer).
      * unstage_units publishes those units at their pool slots again. The caller must already have
@@ -674,10 +679,10 @@ public:
      * The span form packs into up to two stretches (a ring region that wraps is two).
      */
     struct StageSpan { char* dst; int64_t cap; };
-    int  stage_units(const std::vector<int32_t>& units, char* dst, int64_t cap, RadEvent after,
-                     RadEvent done, std::vector<int32_t>* staged);
+    int  stage_units(const std::vector<int32_t>& units, char* dst, int64_t cap,
+                     const std::vector<RadEvent>* after, RadEvent done, std::vector<int32_t>* staged);
     int  stage_units(const std::vector<int32_t>& units, const StageSpan* spans, int n_spans,
-                     RadEvent after, RadEvent done, std::vector<int32_t>* staged);
+                     const std::vector<RadEvent>* after, RadEvent done, std::vector<int32_t>* staged);
     void unstage_units(const std::vector<int32_t>& staged);
     int64_t stage_need(const std::vector<int32_t>& units, int64_t* largest = nullptr) const;
 
@@ -857,9 +862,9 @@ private:
 
     RadStream mover_ = nullptr;
     RadStream compute_ = nullptr;
-    /* Dedicated bulk staging stream under the DMA mover so prefill/file staging overlaps compute
-     * instead of serializing on compute_. Null when DMA mode is off or RADIANCE_NO_STAGER_STREAM=1. */
-    RadStream stage_stream_ = nullptr;
+    /* Completed by the latest stage list, and so by all before it; null until the first. */
+    RadEvent  stage_read_ = nullptr;
+    std::vector<RadEvent> stage_after_;
     bool      mover_shared_ = false;   /* mover_ is compute_ (DMA mover shares compute stream) */
     /* Copies out of pinned host memory and swap copies go to the card's prefetch DMA queue
      * (dma_copy), which waits for the compute stream via a ride, overlapping compute without a

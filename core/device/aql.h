@@ -84,6 +84,9 @@ bool profiling_enabled();
 bool ride_reusable(void* token);
 /* Signals the pool has ever made, live or free: bounded under a workload that recycles them. */
 int64_t signals_made();
+/* Whether rad_memcpy_list_event gives card `ord`'s lists to its DMA engine rather than the stream
+ * (tests/device_test.cpp). Opens the card's DMA queue if nothing has yet. */
+bool copy_lists_on_engine(int ord);
 
 /* `pairs` launches of two chained kernels onto `stream`, one behind the other: the first stores
  * i + 1 over the 64 words at `x`; the second loads x[0] the way a kernel loads a value all its
