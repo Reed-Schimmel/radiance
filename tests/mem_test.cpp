@@ -656,6 +656,41 @@ TEST(an_uneven_world_at_the_host_pool_floor_keeps_the_common_prefill_ring) {
     CHECK_EQ(cu.vram_kv_mib, ce.vram_kv_mib);
 }
 
+/* Slab spare slots (shadow + staging ring) raise both expert_floor and Engine::plan's real host
+ * overflow above raw statics + experts. In a 4-rank uneven-arena world sitting at the host-pool
+ * floor, omitting expert_spare from per_rank_refuses() creates phantom host-pool room so the
+ * resolver picks stage_per_rank and Engine::plan later starves ranks 1..3 after rank 0 takes its
+ * ring. With expert_spare accounted for, cache_pays_common fires and all 4 ranks share a common
+ * prefill staging ring funded by the lending KV cache. */
+TEST(an_uneven_world_counts_expert_spare_in_per_rank_host_pool_room) {
+    constexpr int64_t MiB = 1ll << 20;
+    VramFacts f = big_moe_facts();
+    f.lends = true;
+    f.kv_one = 64 * MiB;
+    f.expert_spare = 1536 * MiB;                /* multi-stride slab shadow + stage-ring reserve */
+    /* Mirrors expert_vram_floor(wf, 24 GiB) with 2 * expert_unit_max = 320 MiB:
+     * (40 GiB + 1536 MiB) + 320 MiB - 24 GiB = 17 GiB + 832 MiB. Real host-pool slack across 4
+     * ranks is 4 * 320 = 1280 MiB -- enough for one ~1134 MiB ring, starving ranks 1..3. */
+    f.expert_floor = (17LL << 30) + 832 * MiB;
+    f.expert_layer_max = 1024 * MiB;
+    VramFacts g = f;
+    g.arena -= 2 * MiB;
+    Config cu = derive_config(), ce = derive_config();
+    cu.placement = ce.placement = "expert_tiered";
+    cu.host_pool_mib = ce.host_pool_mib = 24 * 1024;
+    VramBudget uneven = resolve_budget(cu, { f, g, g, g });
+    VramBudget even = resolve_budget(ce, { f, f, f, f });
+    CHECK(!uneven.stage_per_rank);
+    CHECK(uneven.stage > 0);
+    CHECK_EQ(uneven.experts, uneven.expert_floor);
+    CHECK_EQ(uneven.experts + uneven.kv + uneven.stage, uneven.elastic);
+    CHECK(uneven.report.find("out of the cache") != std::string::npos);
+    CHECK_EQ(uneven.stage, even.stage);
+    CHECK_EQ(uneven.kv, even.kv);
+    CHECK_EQ(cu.vram_weights_mib, ce.vram_weights_mib);
+    CHECK_EQ(cu.vram_kv_mib, ce.vram_kv_mib);
+}
+
 /* The same lending cache beside a rank that holds every expert on the card: that rank has no
  * overflow, so the pool has room for the other ranks' rings and they are sized per rank, out of
  * the experts, with the cache left whole. */

@@ -78,6 +78,13 @@ struct VramFacts {
     /* Experts the pinned host pool cannot hold, plus the slab's spare slots: the expert slab's
      * floor when the cache lends (expert_vram_floor, core/place/planner.h). */
     int64_t expert_floor = 0;
+    /* Slab spare slots (shadow + staging ring) and any draft experts pre-placed in the host pool
+     * beyond `experts`: what Engine::plan's overflow calculation adds on top of `statics + experts`
+     * (expert_vram_floor(wf, 0) - experts). Zero when unset. */
+    int64_t expert_spare = 0;
+    /* Host-pool bytes reserved for file-tier staging when --weights-disk-tier is enabled
+     * (file_stage_reserve, core/place/planner.h), charged per overflowing rank. */
+    int64_t file_stage_reserve = 0;
     int64_t kv_one     = 0;   /* all configured fixed state plus pages for one full-length context */
     /* The cache lends idle blocks to the expert slab: a placement that moves units (expert_tiered
      * or auto), not --deterministic, on a device with virtual memory management. A lending cache

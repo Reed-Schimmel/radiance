@@ -124,8 +124,8 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     for (const VramFacts& f : per_rank) {
         const VramFacts& g = per_rank[0];
         uneven = uneven || f.experts != g.experts || f.expert_layer_max != g.expert_layer_max ||
-                 f.expert_floor != g.expert_floor || f.statics != g.statics ||
-                 f.kv_ceiling != g.kv_ceiling || f.arena != g.arena;
+                 f.expert_floor != g.expert_floor || f.expert_spare != g.expert_spare ||
+                 f.statics != g.statics || f.kv_ceiling != g.kv_ceiling || f.arena != g.arena;
     }
     /* One RAM ledger on a unified-memory device: the pinned host pools come off the same
      * bytes as the device pools. Every rank must agree the device is unified for the
@@ -348,12 +348,20 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     const int64_t one =
         off_card ? stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max) : 0;
     /* Engine::plan's own arithmetic for the per-rank rings, at the common split: true when some
-     * rank that leaves experts off the card would get no ring. */
+     * rank that leaves experts off the card would get no ring. Count each rank's full host
+     * overflow (including slab spare slots, hosted draft experts, copyless-resident demand, and
+     * any disk-tier staging reserve) so room matches Engine::plan's overflow_mib() rather than
+     * treating spare slots as free host-pool headroom. */
     auto per_rank_refuses = [&]() {
-        const int64_t w_mib = to_mib_up(b.statics + b.experts);
+        const int64_t w_mib = to_mib_up(b.weights);
         int64_t room = cfg.host_pool_mib * (int64_t)per_rank.size();
-        for (const VramFacts& f : per_rank)
-            room -= to_mib_up(std::max<int64_t>(f.statics + f.experts - w_mib * kMiB, 0));
+        for (const VramFacts& f : per_rank) {
+            int64_t diff = cfg.copyless_residents
+                               ? f.experts
+                               : std::max<int64_t>(f.statics + f.experts + f.expert_spare - w_mib * kMiB, 0);
+            if (diff > 0 && cfg.weights_disk_tier) diff += f.file_stage_reserve;
+            room -= to_mib_up(diff);
+        }
         for (const VramFacts& f : per_rank) {
             const RankStage st = vram_budget_rank_stage(w_mib, f.statics, f.experts,
                                                         f.expert_layer_max,

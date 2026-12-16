@@ -2424,6 +2424,9 @@ int Engine::plan() {
             arena_plan_bytes(r->program, nullptr, &f.arena);
             f.statics = wf.statics;
             f.experts = wf.experts;
+            f.expert_spare = wf.experts > 0 ? wf.expert_spare : 0;
+            f.file_stage_reserve =
+                cfg_.weights_disk_tier ? file_stage_reserve(wf.layer_unit_max, wf.routed) : 0;
             wfs.push_back(wf);
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
@@ -2706,6 +2709,8 @@ int Engine::plan() {
                             ? expert_vram_floor_draft_hosted_disk(wfs[i], eff_room)
                             : expert_vram_floor_draft_hosted(wfs[i], eff_room);
                     facts[i].experts = std::max<int64_t>(wfs[i].experts - wfs[i].draft_experts, 0);
+                    facts[i].expert_spare =
+                        std::max<int64_t>(expert_vram_floor(wfs[i], 0) - facts[i].experts, 0);
                 }
                 RAD_INFO("placement: --draft-expert-placement host pins %s of drafter experts a "
                          "rank in the host pool; --host-pool-mib grows by %lld to hold them, and "
