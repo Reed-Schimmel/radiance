@@ -2121,8 +2121,21 @@ int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step) const {
         const int64_t t = (target - std::max<int64_t>(Q, 16)) / Q * Q;
         return t >= std::min<int64_t>(I, kWindowSnapshotMin) ? t : -1;
     }
-    if (in_step) return tail > I && tail % I != 0 ? tail : -1;
-    return tail > I && tail - tail / I * I >= std::max<int64_t>(Q, I / 4) ? tail : -1;
+    /* A hybrid model with both a trunk sliding window and linear state (has_window && !window_ckpt)
+     * still needs a checkpoint to resume any prefix hit, even when checkpoint_interval is set large
+     * to keep intermediate prefill chunks checkpoint-free. Cap both the minimum prompt length and
+     * the gain-over-interval floor at kWindowSnapshotMin so prompts shorter than I write a tail
+     * snapshot while short prompts below the floor do not consume snapshot slots. */
+    const int64_t rem = tail - tail / I * I;
+    if (geo_.has_window) {
+        const int64_t floor = std::min<int64_t>(I, kWindowSnapshotMin);
+        if (tail < floor || rem == 0) return -1;
+        if (in_step) return tail;
+        const int64_t step_min = std::max<int64_t>(Q, std::min<int64_t>(I / 4, kWindowSnapshotMin));
+        return rem >= step_min ? tail : -1;
+    }
+    if (in_step) return tail > I && rem != 0 ? tail : -1;
+    return tail > I && rem >= std::max<int64_t>(Q, I / 4) ? tail : -1;
 }
 
 /* ------------------------------------------------------------------ a prefill sharing a step */

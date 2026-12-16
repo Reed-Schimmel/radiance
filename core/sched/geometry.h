@@ -51,6 +51,11 @@ struct ChunkGeometry {
     /* Every contributor by name, for the startup line and the refusal. */
     std::string why;
 
+    /* Trunk has a sliding-window KV group (RAD_KV_WINDOW). Even alongside linear state (where
+     * window_ckpt is false because snapshots still cut the chunk at a quantum boundary), a prefix
+     * hit cannot resume without a checkpoint, so tail_checkpoint decouples its minimum prompt
+     * length and step-gain floor from a large checkpoint_interval. */
+    bool has_window = false;
     /* No linear state but a sliding window: checkpoints snapshot the window behind an
      * interval boundary or the prompt's tail (KVManager::has_window_snapshot). Intermediate
      * snapshots let an edited prompt resume below its divergence instead of from zero.
