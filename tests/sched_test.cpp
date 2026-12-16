@@ -1544,6 +1544,96 @@ TEST(a_long_prompt_takes_its_window_snapshot_inside_its_last_chunk) {
     CHECK_EQ(b->checkpoint_tok[0], t - 512 - 1);
 }
 
+/* A hybrid sliding-window + linear model (has_window && !window_ckpt) still requires a checkpoint
+ * to resume any prefix hit. With a large checkpoint-interval (e.g. 65536) and prefix-resume
+ * nearest, intermediate chunks (8192, 16384, ...) must stay checkpoint-free while prompts shorter
+ * than the interval still take a tail snapshot so multi-turn conversations resume from cache, and
+ * short prompts below kWindowSnapshotMin do not consume snapshot slots. */
+TEST(a_windowed_hybrid_decouples_tail_checkpoint_from_large_interval) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/8192, /*max_ctx=*/131072,
+              /*windowed=*/true, /*linear=*/true);
+    f.cfg.checkpoint_interval = 65536;
+    f.cfg.prefill_span = 4;
+    f.cfg.prefill_span_first = true;
+    f.kv.snap = { 3 };                    /* attn 0, gdn 1, conv 2, swa 3 */
+    f.pc.groups = { 0 };
+    CHECK_OK(f.start());
+    CHECK(f.sch.geometry().has_window);
+    CHECK(!f.sch.geometry().window_ckpt);
+    CHECK_EQ(f.sch.geometry().checkpoint_interval, (int64_t)65536);
+
+    /* Short prompts below kWindowSnapshotMin (512) do not consume snapshot slots. */
+    CHECK_EQ(f.sch.tail_checkpoint(100), (int64_t)-1);
+    CHECK_EQ(f.sch.tail_checkpoint(400), (int64_t)-1);
+    CHECK_EQ(f.sch.tail_checkpoint(511), (int64_t)-1);
+    CHECK_EQ(f.sch.tail_checkpoint(512), (int64_t)512);
+
+    /* Prompts below 65536 write a tail snapshot; just past 65536 keeps the 512-token gain floor. */
+    CHECK_EQ(f.sch.tail_checkpoint(14300), (int64_t)14272);
+    CHECK_EQ(f.sch.tail_checkpoint(65536), (int64_t)-1);
+    CHECK_EQ(f.sch.tail_checkpoint(65600), (int64_t)-1);
+    CHECK_EQ(f.sch.tail_checkpoint(66048), (int64_t)66048);
+
+    /* Intermediate chunks of a 25000-token prompt take NO checkpoints (8192, 16384, 24576). */
+    int64_t ck = -1;
+    CHECK_EQ(f.sch.plan_chunk(0, 25000, 8192, &ck), (int64_t)8192);
+    CHECK_EQ(ck, (int64_t)-1);
+    CHECK_EQ(f.sch.plan_chunk(8192, 25000, 8192, &ck), (int64_t)8192);
+    CHECK_EQ(ck, (int64_t)-1);
+    CHECK_EQ(f.sch.plan_chunk(16384, 25000, 8192, &ck), (int64_t)8192);
+    CHECK_EQ(ck, (int64_t)-1);
+    CHECK_EQ(f.sch.plan_chunk(24576, 25000, 8192, &ck), (int64_t)(24960 - 24576));
+    CHECK_EQ(ck, (int64_t)24960);
+
+    /* End-to-end 2-turn chat under 64K: Turn 1 (14300 tokens, history_end = 14280) skips
+     * checkpointing chunk 0..8192, writes its tail checkpoint at 14272, and Turn 2 resumes at 14272. */
+    auto turn1 = f.request(14300, 1);
+    turn1->history_end = 14280;
+    const uint64_t id1 = f.add(std::move(turn1));
+    REQUIRE(id1 != 0);
+
+    /* Chunk 1: 0..8192, no checkpoint. */
+    const RadBatch* b = f.step_req();
+    CHECK_EQ(b->n_tok, (int32_t)8192);
+    CHECK_EQ(b->n_checkpoints, 0);
+    f.commit_plain();
+
+    /* Chunk 2: 8192..14272, tail checkpoint at 14272. */
+    b = f.step_req();
+    CHECK_EQ(b->n_tok, (int32_t)(14272 - 8192));
+    CHECK_EQ(b->n_checkpoints, 1);
+    CHECK_EQ(b->checkpoint_tok[0], (int32_t)(14272 - 8192 - 1));
+    f.commit_plain();
+
+    /* Chunk 3: 14272..14300, no checkpoint, produces token. */
+    b = f.step_req();
+    CHECK_EQ(b->n_tok, (int32_t)(14300 - 14272));
+    CHECK_EQ(b->n_checkpoints, 0);
+    f.commit_plain();
+
+    /* Short 100-token request reserves no additional checkpoint. */
+    const int64_t reserved_before = f.pc.reserved;
+    auto tiny = f.request(100, 1);
+    tiny->history_end = 88;
+    REQUIRE(f.add(std::move(tiny)) != 0);
+    for (int i = 0; i < 4 && f.sch.step(); ++i) f.commit_plain();
+    CHECK_EQ(f.pc.reserved, reserved_before);
+
+    /* Turn 2 sharing the 14272-token prefix resumes from the tail checkpoint. */
+    f.pc.seed(14272);
+    f.pc.lin = 14272;
+    f.pc.src = 5;
+    auto turn2 = f.request(15000, 1);
+    turn2->history_end = 14980;
+    const uint64_t id2 = f.add(std::move(turn2));
+    REQUIRE(id2 != 0);
+    CHECK(f.sch.step() != nullptr);
+    CHECK_EQ(f.sch.find(id2)->n_computed, (int64_t)14272);
+    CHECK_EQ(f.sch.metrics().hit_cut_no_snapshot, (int64_t)0);
+    CHECK_EQ(f.sch.metrics().linear_cached_tokens, (int64_t)14272);
+    f.commit_plain();
+}
+
 /* Under load a prompt's chunks are held back for the speculating decode rows behind it. Every prompt
  * takes its window snapshot once, at its tail row, in whichever chunk carries that row: the final
  * one, or a held-back one cut short of the prompt's end on a quantum. */

@@ -149,6 +149,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
         g.checkpoint_interval = align_up(cfg.checkpoint_interval, g.quantum);
     else
         g.checkpoint_interval = 0;
+    g.has_window = has_window;
     g.window_ckpt = !has_linear && g.checkpoint_interval > 0;
     g.window_periodic = g.window_ckpt && cfg.checkpoint_policy != "tip-only";
     /* Window checkpoints do not support skipping snapshots inside a prefill span. */
