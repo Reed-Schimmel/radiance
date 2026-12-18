@@ -647,6 +647,8 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
         o["encode_ns"]       = m.encode_ns;
         o["encode_pending"]  = m.encode_pending;
         o["vision_cache_hits"]      = m.vision_cache_hits;
+        o["vision_file_hits"]       = m.vision_file_hits;
+        o["vision_file_misses"]     = m.vision_file_misses;
         o["vision_cache_misses"]    = m.vision_cache_misses;
         o["vision_cache_evictions"] = m.vision_cache_evictions;
         o["vision_cache_bytes"]     = m.vision_cache_bytes;
