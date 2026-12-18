@@ -79,6 +79,8 @@ struct SchedMetricsCommon {
     int64_t encode_ns = 0;
     int64_t encode_pending = 0;
     int64_t vision_cache_hits = 0;
+    int64_t vision_file_hits = 0;
+    int64_t vision_file_misses = 0;
     int64_t vision_cache_misses = 0;
     int64_t vision_cache_evictions = 0;
     int64_t vision_cache_bytes = 0;

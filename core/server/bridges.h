@@ -934,14 +934,10 @@ private:
  * image-only tower is refused with a reason instead of processed into unencodable patches. */
 class MultimodalBridge final : public IMultimodal {
 public:
-    /* `at` is a tokeniser over the container's SECOND vocabulary, which spells the alignment
-     * labels, and `tok` the text model's, whose pieces are the words of a language written without
-     * spaces. Both are optional: a model whose encoder declares no alignment readback needs
-     * neither. */
     MultimodalBridge(const mm::Processor* p, uint32_t modalities,
                      mm::AudioConfig ac = mm::AudioConfig{}, const rad::Tokenizer* at = nullptr,
-                     const rad::Tokenizer* tok = nullptr)
-        : p_(p), mod_(modalities), ac_(ac), at_(at), tok_(tok) {}
+                     const rad::Tokenizer* tok = nullptr, Scheduler* cache = nullptr)
+        : p_(p), mod_(modalities), ac_(ac), at_(at), tok_(tok), cache_(cache) {}
 
     bool accepts(MediaKind k) const override {
         if (!p_ || !mm::decoder_available()) return false;
@@ -962,11 +958,34 @@ public:
         mode.base_size = opts.image_base_size;
         mode.image_size = opts.image_size;
         mode.several = opts.several_pictures;
+        /* Single-grid picture families whose output is determined by the compressed bytes,
+         * max_pixels, and (for Gemma 4) image_tokens. Non-default picture modes, UnlimitedOcr's
+         * multi-view modes, and unsupported token budgets fall through to Processor::image()'s
+         * validation and rejection paths. */
+        const auto family = p_->config().family;
+        const bool early = cache_ && !bytes.empty() &&
+                           family != mm::Family::UnlimitedOcr && family != mm::Family::Lfm2 &&
+                           mode.kind == mm::ImageMode::Default &&
+                           (!opts.image_tokens || family == mm::Family::Gemma4);
+        const int32_t eff_tokens =
+            family == mm::Family::Gemma4
+                ? (opts.image_tokens ? opts.image_tokens : p_->config().image_soft_tokens)
+                : 0;
+        const size_t hash = early ? mm::Item::ImageFile::digest(bytes) : 0;
+        if (early) {
+            if (auto hit = cache_->find_image(bytes, hash, opts.max_pixels, eff_tokens)) {
+                *out = std::move(hit);
+                return RAD_OK;
+            }
+        }
         /* The host share of a picture (decode, resample, patch staging), apart from the tower
          * pass engine_mm.cpp times. */
         const auto t0 = std::chrono::steady_clock::now();
         const int rc = p_->image(bytes.data(), bytes.size(), opts.image_tokens, out, why,
                                  opts.max_pixels, mode);
+        if (early && rc == RAD_OK && *out && (*out)->n_seg == 1 && (*out)->segments.empty())
+            (*out)->source = std::make_shared<const mm::Item::ImageFile>(
+                mm::Item::ImageFile{bytes, hash, opts.max_pixels, eff_tokens});
         RAD_DEBUG("mm: host processor %lld bytes -> %.1f ms (rc %d)", (long long)bytes.size(),
                   std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t0).count(), rc);
@@ -1072,6 +1091,7 @@ private:
     mm::AudioConfig      ac_;
     const rad::Tokenizer* at_  = nullptr;
     const rad::Tokenizer* tok_ = nullptr;
+    Scheduler*           cache_ = nullptr;
 };
 
 }  /* namespace server */
