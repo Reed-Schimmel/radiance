@@ -3852,6 +3852,7 @@ void Engine::expire_tick(uint64_t now_ns) {
     PrefixCache& pc = ranks_[0]->prefix;
     if (!pc.enabled()) return;
     const auto lk = sched_.hold();
+    sched_.expire_vision_locked();
     (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull);
 }
 

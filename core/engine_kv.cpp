@@ -111,7 +111,7 @@ int Engine::configure_kv() {
     for (auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
     if (stream_host.sum.host_bytes > 0) {
         const int64_t MiB = (int64_t)1 << 20;
-        int64_t still = cfg_.prefix_cache_mib * MiB;
+        int64_t still = (cfg_.prefix_cache_mib + cfg_.vision_cache_mib) * MiB;
         for (auto& r : ranks_) still += arena_host_bytes(r->program);
         if (cfg_.checkpoint_slots > 0) {
             int64_t slot = 0;

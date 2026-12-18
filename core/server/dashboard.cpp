@@ -646,6 +646,10 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
         o["encode_patches"]  = m.encode_patches;
         o["encode_ns"]       = m.encode_ns;
         o["encode_pending"]  = m.encode_pending;
+        o["vision_cache_hits"]      = m.vision_cache_hits;
+        o["vision_cache_misses"]    = m.vision_cache_misses;
+        o["vision_cache_evictions"] = m.vision_cache_evictions;
+        o["vision_cache_bytes"]     = m.vision_cache_bytes;
 
         /* Conditional rate per position with its reach count: a rate of 0.0 over a reach of 3 is
          * noise, over a reach of 40000 a broken draft round. */

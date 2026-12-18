@@ -601,7 +601,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
      * host tier still to be allocated; no memlock check, since card-read pins are not charged. */
     const int64_t emb_pin = (int64_t)cfg_.tp * align_up(emb_max, (int64_t)MiB);
     const int64_t pools_still = (int64_t)cfg_.tp * cfg_.host_pool_mib * MiB +
-                                cfg_.prefix_cache_mib * MiB + host_late;
+                                (cfg_.prefix_cache_mib + cfg_.vision_cache_mib) * MiB + host_late;
     std::string emb_room_why;
     auto emb_room = [&]() {
         return lockable_room(emb_pin, pools_still, host_margin_bytes(), false, &emb_room_why);
@@ -678,7 +678,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
     const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
-                          cfg_.prefix_cache_mib * MiB + host_late;
+                          (cfg_.prefix_cache_mib + cfg_.vision_cache_mib) * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -2624,9 +2624,8 @@ int Engine::plan() {
              * VRAM, perhaps for minutes, and a table moved to the card after the grant would come
              * out of the cache's floor. An embedding left to its default goes to the card when the
              * host cannot hold it; a placement asked for is refused. */
-            const int64_t late = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + ck_store + host_arenas +
-                                 late_step_host_bytes_ +
-                                 handoff_host;
+            const int64_t late = (cfg_.prefix_cache_mib + cfg_.vision_cache_mib) * ((int64_t)1 << 20) +
+                                 ck_store + host_arenas + late_step_host_bytes_ + handoff_host;
             const TablePlacement emb_first = cfg_.embedding_placement;
             auto pin_for = [&](bool emb) {
                 const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
@@ -3144,7 +3143,8 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
     const std::unique_ptr<CheckpointPolicy> pol =
         make_checkpoint_policy(cfg_.checkpoint_policy, interval);
 
-    int64_t still = cfg_.prefix_cache_mib * ((int64_t)1 << 20) + late_step_host_bytes_;
+    int64_t still = (cfg_.prefix_cache_mib + cfg_.vision_cache_mib) * ((int64_t)1 << 20) +
+                    late_step_host_bytes_;
     for (const auto& r : ranks_) still += arena_host_bytes(r->program);
     /* The fewest snapshots the store means to hold, in bytes: the count below which prefix reuse
      * is not worth the pinning. It is what the reserve below must not decide away, and it scales

@@ -900,6 +900,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    recently used entries. 0 is off. Off while a KV group\n"
                 "                                    streams (--kv-resident)",
                 &Config::prefix_cache_mib, 0, INT32_MAX, "0 (off)"),
+        opt_int_z("--vision-cache-mib", "N",
+                "reuse encoded BF16 image embeddings across requests in up to N MiB\n"
+                "                                    of additional host RAM (requires prefix caching). 0 is off",
+                &Config::vision_cache_mib, 0, 8192, "0 (off)"),
         opt_int_s("--prefix-cache-ttl", "S",
                 "seconds a cached conversation no request uses is kept, in VRAM\n"
                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"

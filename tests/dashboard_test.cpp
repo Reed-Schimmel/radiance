@@ -157,6 +157,10 @@ struct Dash {
         sched.m.encode_patches = 12000;
         sched.m.encode_ns = 1500000000;
         sched.m.encode_pending = 1;
+        sched.m.vision_cache_hits = 9;
+        sched.m.vision_cache_misses = 3;
+        sched.m.vision_cache_evictions = 2;
+        sched.m.vision_cache_bytes = 8123456;
         sched.m.kv_dropped[kDropVram][kDropPressure] = 640;
         sched.m.kv_dropped[kDropVram][kDropDead] = 320;
         sched.m.kv_dropped[kDropToHost][kDropPressure] = 1280;
@@ -230,6 +234,10 @@ TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     CHECK_EQ(s.value("encode_patches", (int64_t)0), (int64_t)12000);
     CHECK_EQ(s.value("encode_ns", (int64_t)0), (int64_t)1500000000);
     CHECK_EQ(s.value("encode_pending", (int64_t)0), (int64_t)1);
+    CHECK_EQ(s.value("vision_cache_hits", (int64_t)0), (int64_t)9);
+    CHECK_EQ(s.value("vision_cache_misses", (int64_t)0), (int64_t)3);
+    CHECK_EQ(s.value("vision_cache_evictions", (int64_t)0), (int64_t)2);
+    CHECK_EQ(s.value("vision_cache_bytes", (int64_t)0), (int64_t)8123456);
     /* KV given up, by from and why, as the Prometheus family names them; and the snapshots. */
     CHECK_NEAR(s["kv_dropped"]["vram"].value("pressure", 0.0), 640.0, 1e-9);
     CHECK_NEAR(s["kv_dropped"]["vram"].value("dead", 0.0), 320.0, 1e-9);

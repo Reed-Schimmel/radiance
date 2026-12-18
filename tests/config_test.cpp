@@ -350,6 +350,11 @@ TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
     Config d;
     CHECK_EQ(parse({}, &d), RAD_OK);
     CHECK_EQ(d.prefix_cache_mib, 0ll);
+    CHECK_EQ(d.vision_cache_mib, 0ll);
+    Config largest, too_big;
+    CHECK_EQ(parse({ "--vision-cache-mib", "8192" }, &largest), RAD_OK);
+    CHECK_EQ(largest.vision_cache_mib, 8192ll);
+    CHECK_EQ(parse({ "--vision-cache-mib", "8193" }, &too_big), RAD_E_INVAL);
     CHECK_EQ(d.prefix_cache_ttl, 3600ll);              /* an hour */
     Config z;
     CHECK_EQ(parse({ "--prefix-cache-ttl", "0" }, &z), RAD_OK);
@@ -368,6 +373,7 @@ TEST(the_sizes_and_counts_reach_the_fields_they_name) {
                      "--max-model-len", "200000",
                      "--host-pool-mib", "12288",
                      "--prefix-cache-mib", "4096",
+                     "--vision-cache-mib", "256",
                      "--prefix-cache-ttl", "600",
                      "--checkpoint-interval", "2048",
                      "--checkpoint-slots", "8",
@@ -379,6 +385,7 @@ TEST(the_sizes_and_counts_reach_the_fields_they_name) {
     CHECK_EQ(c.max_ctx, 200000ll);
     CHECK_EQ(c.host_pool_mib, 6144ll);   /* a rank's share of the 12288 at --tp 2 */
     CHECK_EQ(c.prefix_cache_mib, 4096ll);
+    CHECK_EQ(c.vision_cache_mib, 256ll);
     CHECK_EQ(c.prefix_cache_ttl, 600ll);
     CHECK_EQ(c.checkpoint_interval, 2048ll);
     CHECK_EQ(c.checkpoint_slots, 8ll);
@@ -719,6 +726,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
+        { "--vision-cache-mib", { "256" } },
         { "--prefix-cache-save", { "/c.pcs" } },
         { "--handoff-pool-mib", { "512" } }, { "--handoff-p2p-mib", { "512" } },
         { "--handoff-min-tokens", { "2048" } },
@@ -2180,7 +2188,7 @@ TEST(usage_names_every_flag_it_documents) {
     for (const char* f : { "--model", "--host-pool-mib", "--kv-cache-dtype",
                            "--num-speculative-tokens", "--draft-window", "--draft-confidence", "--draft-coupling", "--draft-verify",
                            "--checkpoint-policy",
-                           "--prefix-cache-mib", "--prefix-cache-ttl", "--tp-wire",
+                           "--prefix-cache-mib", "--vision-cache-mib", "--prefix-cache-ttl", "--tp-wire",
                            "--embedding-placement", "--ngram-placement",
                            "--kld-record", "--kld-ref", "--default-max-tokens", "--max-tokens-cap",
                            "--presence-penalty", "--dry-sequence-breakers",

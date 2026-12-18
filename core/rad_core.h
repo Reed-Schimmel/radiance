@@ -1355,6 +1355,7 @@ struct Config {
      *
      * The tier is off until it has a size. */
     int64_t prefix_cache_mib = 0;             /* the host tier's size. 0 is off */
+    int64_t vision_cache_mib = 0;             /* additional host BF16 image rows, never persisted */
     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
      * keeps everything until the memory is needed. */
     int64_t prefix_cache_ttl = 3600;
