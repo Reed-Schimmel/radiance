@@ -27392,6 +27392,72 @@ static void f32_forms(const Plugin& pl, int64_t M, int64_t N, int64_t K, int ite
     }
 }
 
+/* gemm_nt_f32 with bf16 weights (the upstream DeepSeek-41 compressor form) must be byte-identical
+ * to the same weights widened to f32, and the f32-weight path must be unchanged. The weights are
+ * generated once as bf16 and the f32 tensor is exactly their widening, so both runs have identical
+ * operands; the row must widen on load without changing the per-lane fmaf order or the fold.
+ * Shapes are the compressor GEMM (N=2*hd, K=D) at decode and prefill row counts. */
+static void f32_weight_dtype_forms(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "gemm_nt_f32_bf16");
+    if (!r) { ok("gemm_nt_f32_bf16 bf16-weight forms", false, "row absent"); return; }
+    const int64_t N = 1024, K = 5120;
+    for (int64_t M : { 1, 8, 32, 2048 }) {
+        const int64_t xp = K + 5, yp = N + 3;
+        const size_t xbytes = (size_t)M * (size_t)xp * 2;
+        const size_t wbytes32 = (size_t)N * (size_t)K * 4;
+        const size_t wbytes16 = (size_t)N * (size_t)K * 2;
+        const size_t ybytes = (size_t)M * (size_t)yp * 4;
+        void* d_x = dalloc(xbytes);
+        void* d_w32 = dalloc(wbytes32);
+        void* d_w16 = dalloc(wbytes16);
+        void* d_y = dalloc(ybytes);
+        if (!d_x || !d_w32 || !d_w16 || !d_y) {
+            ok("gemm_nt_f32_bf16 bf16-weight forms", false, "allocation failed");
+            return;
+        }
+        std::vector<uint16_t> x((size_t)M * (size_t)xp);
+        for (size_t i = 0; i < x.size(); ++i)
+            x[i] = h_to_bf16((float)((int)(st_mix32((uint32_t)i) % 2001) - 1000) / 1000);
+        std::vector<uint16_t> w16((size_t)N * (size_t)K);
+        std::vector<float> w32((size_t)N * (size_t)K);
+        for (size_t i = 0; i < w16.size(); ++i) {
+            const float v = (float)((int)(st_mix32((uint32_t)i + 0x51ed27u) % 2001) - 1000) / 8000;
+            w16[i] = h_to_bf16(v);
+            w32[i] = h_bf16(w16[i]);   /* exactly the widening the kernel performs on load */
+        }
+        st_memcpy(d_x, x.data(), xbytes, hipMemcpyHostToDevice);
+        st_memcpy(d_w32, w32.data(), wbytes32, hipMemcpyHostToDevice);
+        st_memcpy(d_w16, w16.data(), wbytes16, hipMemcpyHostToDevice);
+        auto run = [&](void* wptr, const char* wdt) {
+            std::vector<RadTensor> ts = {
+                T(d_x, RAD_BF16, { M, K }),
+                T(wptr, std::strcmp(wdt, "bf16") == 0 ? RAD_BF16 : RAD_F32, { N, K }),
+                T(d_y, RAD_F32, { M, N }),
+            };
+            ts[0].stride[0] = xp; ts[2].stride[0] = yp;
+            std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K),
+                                         PS("dtype", "bf16"), PS("w_dtype", wdt) };
+            RadArgs a;
+            std::memset(&a, 0, sizeof(a));
+            a.t = ts.data(); a.n_t = 3; a.p = ps.data(); a.n_p = (int)ps.size(); a.world_size = 1;
+            st_memset(d_y, 0, ybytes);
+            int rc = r->launch(&a, nullptr);
+            if (rc == RAD_OK && st_stream_sync(nullptr) != hipSuccess) rc = RAD_E_DEVICE;
+            std::vector<uint8_t> out(ybytes);
+            if (rc == RAD_OK) st_memcpy(out.data(), d_y, ybytes, hipMemcpyDeviceToHost);
+            return std::make_pair(rc, out);
+        };
+        const auto a32 = run(d_w32, "f32");
+        const auto a16 = run(d_w16, "bf16");
+        const bool same = a32.first == RAD_OK && a16.first == RAD_OK && a32.second == a16.second;
+        std::string why;
+        if (a32.first != RAD_OK) why = fmt("f32 rc=%d", a32.first);
+        else if (a16.first != RAD_OK) why = fmt("bf16 rc=%d", a16.first);
+        ok(fmt("gemm_nt_f32 bf16 weights == f32 widening at M=%lld N=%lld K=%lld, bit for bit",
+               (long long)M, (long long)N, (long long)K).c_str(), same, why);
+    }
+}
+
 /* ---- gemm_nt_ggml / logits_gemm_ggml's decode band in the multi-row form (r2d_ds41_ggml_mr.hip) ---- */
 struct MrShape { const char* name; int64_t N, K; const char* types; bool logits; };
 static const MrShape kMrShapes[] = {
@@ -42782,6 +42848,7 @@ static void device_phase(const Plugin& pl) {
         f32_forms(pl, 70, 13, 130, 0, false);
         for (int64_t rows : { 1, 7, 33 })
             for (int64_t cols : { 512, 1024 }) f32_forms(pl, rows, cols, 4096, 0, false);
+        f32_weight_dtype_forms(pl);
     }
     if (sel("dsa_score_fp8")) {
         dsa_score_check(pl, 1, 17);
