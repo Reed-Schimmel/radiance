@@ -13,6 +13,7 @@
  */
 #pragma once
 #include "batch.h"
+#include "mm/processor.h"
 #include "draft.h"
 #include "draft_conf.h"
 #include "lookup.h"
@@ -26,6 +27,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -484,6 +486,8 @@ public:
      * cache. Takes the step lock because the step path inserts into the map (live sequences hold
      * their own block references). See IScheduler::reset_prefix_cache. */
     int64_t  reset_prefix_cache();
+    /* Expire cached image embeddings past --prefix-cache-ttl. Caller holds the step lock. */
+    void     expire_vision_locked();
     /* Drop only VRAM-resident prefix-cache entries (used by Engine::park before discarding
      * elastic VRAM), keeping host-tiered entries and their reachable checkpoints intact. */
     int64_t  drop_vram_prefix_cache();
@@ -1049,8 +1053,32 @@ private:
     int64_t media_prefix_reuse(const Request& r) const;
     /* True when every media run of `it` ends at or before `reuse`. */
     bool    media_item_covered(const Request& r, const mm::Item& it, int64_t reuse) const;
+    /* Per-model LRU cache of single-grid BF16 image embeddings (--vision-cache-mib), protected
+     * by mu_. Immutable shared row buffers outlive eviction while any prefill still reads them. */
+    struct VisionEntry {
+        int64_t  used_us = 0;
+        uint64_t key_hi = 0, key_lo = 0;
+        int64_t  n_rows = 0;
+        int32_t  grid_h = 0, grid_w = 0;
+        int32_t  rows_h = 0, rows_w = 0;
+        int32_t  seg_rows = 0;
+        int32_t  seg_prefix = 0;
+        bool     patch_raster = false;
+        bool     prefix_at_origin = false;
+        std::vector<uint8_t> types;
+        std::shared_ptr<const std::vector<uint16_t>> rows;
+
+        size_t bytes() const {
+            return sizeof(VisionEntry) + types.size() +
+                   (rows ? rows->size() * sizeof(uint16_t) : 0);
+        }
+    };
+    std::list<VisionEntry> vision_rows_;
+    size_t vision_bytes_ = 0;
+    void reuse_vision(mm::Item& it);
     /* Are all of this request's items encoded? A prefix hit may mark the rows it covers as
-     * encoded without running the tower; the rest are queued, one Item::queued at a time. */
+     * encoded without running the tower; the rest check the vision cache and are queued as needed,
+     * one Item::queued at a time. */
     bool media_ready(SchedReq& s);
 
     /* Set by shutdown(); add() refuses from then on. */

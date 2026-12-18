@@ -431,6 +431,10 @@ struct Item {
 
     /* [n_rows, n_embd] bf16, written by the engine after the encoder pass. */
     std::vector<uint16_t> embd;
+    /* Published immutable BF16 rows shared across cache hits; outlives cache eviction while in
+     * flight so prefill chunks can read safely without copying. */
+    std::shared_ptr<const std::vector<uint16_t>> shared_rows;
+    const std::vector<uint16_t>& embeddings() const { return shared_rows ? *shared_rows : embd; }
     /* Same row order as embd; preserved across encoder passes and prefill chunks. */
     std::vector<std::vector<uint16_t>> aux_embd;
     /* The encoder's alignment readback (RadEncoderDecl::align_out / bound_out), which outlives the

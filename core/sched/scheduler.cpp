@@ -180,6 +180,8 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     if (!kv || !pc) return RAD_E_INVAL;
     prog_ = &prog;
     cfg_ = cfg;
+    vision_rows_.clear();
+    vision_bytes_ = 0;
     kv_ = kv;
     pc_ = pc;
     /* THE STEP RECORD EXISTS ONLY FOR --diagnose. Sized here, once, and never on the serving
@@ -1043,6 +1045,8 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * the idle tiers hold a copy of. */
 int64_t Scheduler::reset_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
+    vision_rows_.clear();
+    vision_bytes_ = 0;
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
     /* When no step is in flight (neither the current forward nor an issued-ahead next step),
      * every snapshot handed out or reserved by the previous step has already completed; expire
@@ -1055,6 +1059,9 @@ int64_t Scheduler::reset_prefix_cache() {
 
 int64_t Scheduler::drop_vram_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
+    /* Parking returns the optional image cache's host budget too. */
+    vision_rows_.clear();
+    vision_bytes_ = 0;
     if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
     const int64_t dropped = pc_->drop_vram();
     const int64_t kept = pc_->entry_count();
@@ -2841,14 +2848,17 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
      * restore cut, an adoption or window-seed failure, a capacity rewrite) invalidates that; clear
      * the covered marks, keep the hit for the retry, and let the encoder run. */
     if (r.media) {
+        const bool vision_cache_ok = cfg_.vision_cache_mib > 0 && cfg_.prefix_cache && !r.embed &&
+                                     r.lora_slot < 0 && !r.lora_uid && !r.cvec_salt;
         bool need_encoder = false;
         for (const mm::Placed& p : r.media->items) {
-            const mm::Item& it = *p.item;
-            if (!it.encoded ||
-                (it.prefix_covered && !media_item_covered(r, it, r.n_computed))) {
-                need_encoder = true;
-                break;
+            mm::Item& it = *p.item;
+            if (it.prefix_covered && !media_item_covered(r, it, r.n_computed)) {
+                it.encoded = false;
+                it.prefix_covered = false;
+                if (vision_cache_ok) reuse_vision(it);
             }
+            if (!it.encoded) need_encoder = true;
         }
         if (need_encoder) {
             if (r.n_computed > 0 || s.ckpt_src >= 0) undo_hit(s);
@@ -2860,6 +2870,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                 if (it.prefix_covered) {
                     it.encoded = false;
                     it.prefix_covered = false;
+                    if (vision_cache_ok) reuse_vision(it);
+                }
+                if (!it.encoded && !it.queued) {
                     it.queued = true;
                     enc_want_.push_back(p.item);
                 }
@@ -4198,6 +4211,92 @@ bool Scheduler::prefill_continues() const {
     return false;
 }
 
+void Scheduler::expire_vision_locked() {
+    if (vision_rows_.empty() || cfg_.prefix_cache_ttl <= 0) return;
+    const int64_t cutoff = mono_us() - cfg_.prefix_cache_ttl * 1000000;
+    while (!vision_rows_.empty() && vision_rows_.back().used_us <= cutoff) {
+        vision_bytes_ -= vision_rows_.back().bytes();
+        vision_rows_.pop_back();
+    }
+}
+
+/* Reuse complete single-grid BF16 image embeddings across requests (both untyped VisionTower
+ * grids such as Qwen-VL / Gemma 4 / Pixtral and typed spans such as DeepSeek-V4.1). Share only
+ * the immutable BF16 row buffer, never the mm::Item itself (cancellation and queue state belong
+ * to each request). */
+void Scheduler::reuse_vision(mm::Item& it) {
+    const auto& enc = prog_->encoder;
+    if (it.kind != mm::Kind::Image || it.n_seg != 1 || !it.segments.empty() ||
+        (!it.types.empty() && it.types.size() != it.expand.size()) ||
+        !(it.key_hi || it.key_lo) || enc.n_aux != 0 || enc.n_embd <= 0 ||
+        it.cancelled.load(std::memory_order_acquire))
+        return;
+    const int64_t n_rows = it.n_rows();
+    if (n_rows <= 0) return;
+    const size_t cap = (size_t)cfg_.vision_cache_mib << 20;
+    if (it.types.size() >= cap || sizeof(VisionEntry) >= cap - it.types.size()) return;
+    const size_t overhead = sizeof(VisionEntry) + it.types.size();
+    const size_t max_elems = (cap - overhead) / sizeof(uint16_t);
+    if ((uint64_t)n_rows > max_elems / (uint64_t)enc.n_embd) return;
+    const size_t n = (size_t)n_rows * (size_t)enc.n_embd;
+
+    expire_vision_locked();
+    const int64_t now = mono_us();
+    for (auto pos = vision_rows_.begin(); pos != vision_rows_.end(); ++pos) {
+        if (pos->key_hi != it.key_hi || pos->key_lo != it.key_lo ||
+            pos->n_rows != n_rows || pos->grid_h != it.grid_h || pos->grid_w != it.grid_w ||
+            pos->rows_h != it.rows_h || pos->rows_w != it.rows_w ||
+            pos->seg_rows != it.seg_rows || pos->seg_prefix != it.seg_prefix ||
+            pos->patch_raster != it.patch_raster ||
+            pos->prefix_at_origin != it.prefix_at_origin || pos->types != it.types)
+            continue;
+        if (!it.encoded) {
+            it.shared_rows = pos->rows;
+            it.seg_done = it.n_seg;
+            it.encoded = true;
+            std::vector<uint16_t>().swap(it.pixels);
+            ++m_.vision_cache_hits;
+            RAD_DEBUG("encoder: reused %lld cached image rows", (long long)n_rows);
+        } else if (!it.shared_rows && pos->rows) {
+            it.shared_rows = pos->rows;
+            std::vector<uint16_t>().swap(it.embd);
+        }
+        pos->used_us = now;
+        vision_rows_.splice(vision_rows_.begin(), vision_rows_, pos);
+        return;
+    }
+    if (!it.encoded) {
+        ++m_.vision_cache_misses;
+        return;
+    }
+    if (it.seg_done != it.n_seg || it.embd.size() != n) return;
+    it.shared_rows = std::make_shared<const std::vector<uint16_t>>(std::move(it.embd));
+    VisionEntry entry;
+    entry.used_us = now;
+    entry.key_hi = it.key_hi;
+    entry.key_lo = it.key_lo;
+    entry.n_rows = n_rows;
+    entry.grid_h = it.grid_h;
+    entry.grid_w = it.grid_w;
+    entry.rows_h = it.rows_h;
+    entry.rows_w = it.rows_w;
+    entry.seg_rows = it.seg_rows;
+    entry.seg_prefix = it.seg_prefix;
+    entry.patch_raster = it.patch_raster;
+    entry.prefix_at_origin = it.prefix_at_origin;
+    entry.types = it.types;
+    entry.rows = it.shared_rows;
+    const size_t bytes = entry.bytes();
+    if (bytes > cap) return;
+    while (!vision_rows_.empty() && vision_bytes_ > cap - bytes) {
+        ++m_.vision_cache_evictions;
+        vision_bytes_ -= vision_rows_.back().bytes();
+        vision_rows_.pop_back();
+    }
+    vision_rows_.push_front(std::move(entry));
+    vision_bytes_ += bytes;
+}
+
 int64_t Scheduler::media_prefix_reuse(const Request& r) const {
     if (!cfg_.prefix_cache || !pc_ || !kv_ || r.prompt.empty()) return 0;
     /* Read-only lookup: the same capped hit admission would get, but without adopting blocks,
@@ -4241,11 +4340,13 @@ bool Scheduler::media_ready(SchedReq& s) {
     const bool can_probe = !s.media_skip_checked && !s.media_no_skip &&
                            cfg_.prefix_cache && pc_ && r.n_computed == 0 &&
                            !r.media->rope.runs.empty();
+    const bool vision_cache_ok = cfg_.vision_cache_mib > 0 && cfg_.prefix_cache && !r.embed &&
+                                 r.lora_slot < 0 && !r.lora_uid && !r.cvec_salt;
     int64_t reuse = -1;
     for (mm::Placed& p : r.media->items) {
         mm::Item& it = *p.item;
-        if (it.encoded) continue;
-        if (can_probe) {
+        if (it.encoded && !it.queued) continue;
+        if (!it.encoded && can_probe) {
             if (reuse < 0) reuse = media_prefix_reuse(r);
             if (reuse > 0 && media_item_covered(r, it, reuse)) {
                 it.encoded = true;
@@ -4253,10 +4354,23 @@ bool Scheduler::media_ready(SchedReq& s) {
                 continue;
             }
         }
+        const bool dropped = !it.encoded && it.cancelled.load(std::memory_order_acquire);
+        if (dropped) it.cancelled.store(false, std::memory_order_release);
+        /* One lookup before enqueue and one insertion after successful readback. */
+        const bool lookup = !it.encoded && (!it.queued || dropped);
+        const bool completed = it.encoded && it.queued;
+        if (vision_cache_ok && (lookup || completed)) {
+            reuse_vision(it);
+            if (it.encoded) it.queued = false;
+        } else if (completed) {
+            it.queued = false;
+        }
+        if (it.encoded) continue;
         ready = false;
-        if (!it.queued) {
+        if (!it.queued || dropped) {
+            if (std::find(enc_want_.begin(), enc_want_.end(), p.item) == enc_want_.end())
+                enc_want_.push_back(p.item);
             it.queued = true;
-            enc_want_.push_back(p.item);
         }
     }
     if (can_probe) s.media_skip_checked = true;
@@ -6131,6 +6245,7 @@ SchedMetrics Scheduler::metrics_locked() const {
     m.preempted_waiting = 0;
     /* Items asked for and not yet encoded, the ones being encoded now among them. */
     m.encode_pending = (int64_t)enc_want_.size() + enc_active_;
+    m.vision_cache_bytes = (int64_t)vision_bytes_;
     m.encode_started_ns = enc_started_ns_;
     for (int32_t slot : waiting_)
         if (reqs_[(size_t)slot]->req->state == ReqState::Preempted) ++m.preempted_waiting;
