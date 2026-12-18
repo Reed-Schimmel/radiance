@@ -10,6 +10,7 @@
 #include "sched/advance_impl.h"
 #include "sched/derive.h"
 #include "server/sink.h"
+#include "server/bridges.h"
 
 #include <algorithm>
 #include <chrono>
@@ -24,6 +25,14 @@
 #include <unistd.h>
 
 using namespace rad;
+
+/* The PNG fixtures supply VisionConfig directly. Pulling in the unused metadata readers from
+ * rad_builder would link the real device dispatcher over sched_fakes' weak stubs. */
+extern "C" {
+__attribute__((weak)) long long rad_meta_geti(const RadModelMeta*, const char*, long long) { std::abort(); }
+__attribute__((weak)) double rad_meta_getf(const RadModelMeta*, const char*, double) { std::abort(); }
+__attribute__((weak)) const char* rad_meta_gets(const RadModelMeta*, const char*, const char*) { std::abort(); }
+}
 
 /* ================================================================== allocation counter */
 /* The step path must not allocate. Counting through a replaced global operator new is the only
@@ -13098,4 +13107,297 @@ TEST(vision_cache_bypasses_disabled_oversize_adapter_embed_aux_and_multiseg) {
             CHECK_EQ(f.sch.metrics().vision_cache_bytes > 0, expect_cached);
         }
     }
+}
+
+TEST(vision_file_lookup_restores_qwenvl_png_stages_exact_rows_and_promotes_aliases) {
+    if (!mm::decoder_available()) return;
+    mm::VisionConfig c;
+    c.family = mm::Family::QwenVL;
+    c.patch = 16; c.temporal = 2; c.merge = 2;
+    c.tok_start = 10; c.tok_image = 11; c.tok_end = 12;
+    c.image_min_pixels = 32 * 32;
+    c.image_max_pixels = 256 * 256;
+    c.video_min_pixels = 32 * 32;
+    c.video_max_pixels = 256 * 256;
+    c.max_patches = 256;
+    c.min_frames = c.max_frames = 2; c.fps = 1.0;
+    mm::Processor processor;
+    CHECK_OK(processor.init(c, [](const std::string&) { return std::vector<int32_t>{1}; }));
+
+    Fixture f;
+    f.cfg.vision_cache_mib = 4;
+    auto& enc = f.prog.encoder;
+    enc.modalities = RAD_MM_IMAGE;
+    enc.n_embd = 4;
+    enc.patch_dim = 3 * 2 * 16 * 16;
+    enc.merge = c.merge;
+    enc.max_patches = c.max_patches;
+    CHECK_OK(f.start());
+    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, &f.sch);
+
+    std::vector<uint8_t> rgb(128 * 128 * 3, 99), file;
+    std::string why;
+    CHECK_OK(mm::encode_image(rgb.data(), 128, 128, 3, "png", 0, &file, &why));
+
+    auto submit_and_finish = [&](const std::shared_ptr<mm::Item>& item,
+                                 const std::vector<uint16_t>* check_rows = nullptr) -> uint64_t {
+        auto req = f.request((int)item->expand.size() + 16, 1);
+        const uint64_t id = req->id;
+        req->media = std::make_shared<mm::PromptMedia>();
+        req->media->items.push_back(mm::Placed{item, 4});
+        req->media->layout();
+        CHECK_EQ(f.add(std::move(req)), id);
+        const RadBatch* b = f.sch.step();
+        if (!b) return id;
+        if (check_rows) {
+            CHECK_EQ(b->n_mm_rows, item->n_rows());
+            if (b->n_mm_rows == item->n_rows())
+                CHECK(std::memcmp(b->mm_embd, check_rows->data(),
+                                  check_rows->size() * sizeof(uint16_t)) == 0);
+        }
+        f.commit_plain();
+        while (f.sch.find(id)->state != ReqState::Finished) f.step_commit();
+        return id;
+    };
+
+    /* 1. Cold PNG misses pre-decode lookup and patch cache, then populates both. */
+    std::shared_ptr<mm::Item> cold, warm;
+    const auto image = server::MediaKind::Image;
+    CHECK_OK(bridge.prepare(image, file, {}, &cold, &why));
+    REQUIRE(cold && !cold->encoded && !cold->pixels.empty() && cold->source != nullptr);
+    const uint64_t cid = submit_and_finish(cold);
+    std::vector<std::shared_ptr<mm::Item>> queue;
+    f.sch.take_encodes(&queue);
+    REQUIRE(queue.size() == 1 && queue.front() == cold);
+    std::vector<uint16_t> reference((size_t)cold->n_rows() * (size_t)enc.n_embd);
+    for (size_t i = 0; i < reference.size(); ++i) reference[i] = (uint16_t)(i + 1);
+    cold->embd = reference;
+    cold->seg_done = 1;
+    cold->encoded = true;
+    f.sch.encodes_done(1, cold->n_patch);
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    f.commit_plain();
+    while (f.sch.find(cid)->state != ReqState::Finished) f.step_commit();
+    CHECK_EQ(f.sch.metrics().vision_file_misses, 1ll);
+    CHECK_EQ(f.sch.metrics().vision_cache_misses, 1ll);
+
+    /* 2. Exact repeat hits pre-decode lookup: zero decode, zero encode, exact rows staged. */
+    server::MediaOpts opts;
+    opts.several_pictures = true;
+    CHECK_OK(bridge.prepare(image, file, opts, &warm, &why));
+    REQUIRE(warm && warm->encoded && warm->pixels.empty());
+    CHECK(warm->expand == cold->expand && warm->seg_at == cold->seg_at);
+    CHECK(warm->rows_h == cold->rows_h && warm->rows_w == cold->rows_w);
+    CHECK(warm->key_hi == cold->key_hi && warm->key_lo == cold->key_lo);
+    CHECK(warm->shared_rows == cold->shared_rows);
+    submit_and_finish(warm, &reference);
+    CHECK(!f.sch.encodes_pending());
+    CHECK_EQ(f.sch.metrics().vision_file_hits, 1ll);
+    CHECK_EQ(f.sch.metrics().vision_cache_hits, 1ll);
+
+    /* 3. Invalid options and corrupt bytes still hit Processor::image()'s rejection path. */
+    opts.image_tokens = 70;
+    CHECK(bridge.prepare(image, file, opts, &warm, &why) < 0);
+    opts.image_tokens = 0;
+    opts.image_mode = 1;
+    CHECK(bridge.prepare(image, file, opts, &warm, &why) < 0);
+    CHECK(bridge.prepare(image, {0, 1, 2}, {}, &warm, &why) < 0);
+    CHECK_EQ(f.sch.metrics().vision_file_hits, 1ll);
+
+    /* 4. Recompressed file spelling misses early lookup, hits patch cache, promotes alias. */
+    file.push_back(0);
+    CHECK_OK(bridge.prepare(image, file, {}, &warm, &why));
+    REQUIRE(warm && !warm->encoded && warm->key_lo == cold->key_lo);
+    submit_and_finish(warm, &reference);
+    CHECK(warm->encoded && warm->shared_rows == cold->shared_rows);
+    CHECK_OK(bridge.prepare(image, file, {}, &warm, &why));
+    REQUIRE(warm && warm->encoded);
+    CHECK_EQ(f.sch.metrics().vision_file_hits, 2ll);
+
+    /* 5. Recompressed file under a PR #7 media_below KV prefix hit also promotes the alias
+     * without counting a vision cache hit or miss, so the next turn skips CPU decode too. */
+    file.push_back(0);
+    CHECK_OK(bridge.prepare(image, file, {}, &warm, &why));
+    REQUIRE(warm && !warm->encoded && warm->source != nullptr);
+    const int64_t hits_before = f.sch.metrics().vision_cache_hits;
+    const int64_t misses_before = f.sch.metrics().vision_cache_misses;
+    f.seed_pc(256, 256, 0);
+    {
+        auto req = f.request(300, 1);
+        const uint64_t id = req->id;
+        req->media = std::make_shared<mm::PromptMedia>();
+        req->media->items.push_back(mm::Placed{warm, 4});
+        req->media->layout();
+        REQUIRE_EQ(f.add(std::move(req)), id);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        while (f.sch.find(id)->state != ReqState::Finished) f.step_commit();
+    }
+    CHECK(!warm->encoded);
+    CHECK_EQ(f.sch.metrics().vision_cache_hits, hits_before);
+    CHECK_EQ(f.sch.metrics().vision_cache_misses, misses_before);
+    f.pc.seed(0);
+    CHECK_OK(bridge.prepare(image, file, {}, &warm, &why));
+    REQUIRE(warm && warm->encoded);
+    CHECK_EQ(f.sch.metrics().vision_file_hits, 3ll);
+
+    /* 6. Concurrent readers get isolated request-local clones that outlive cache reset. */
+    std::vector<std::shared_ptr<mm::Item>> held(8);
+    std::vector<std::thread> readers;
+    for (size_t i = 0; i < held.size(); ++i)
+        readers.emplace_back([&, i] {
+            std::string error;
+            if (bridge.prepare(image, file, {}, &held[i], &error) == RAD_OK)
+                held[i]->cancelled = (i == 0);
+        });
+    for (auto& t : readers) t.join();
+    CHECK(f.sch.reset_prefix_cache() >= 0);
+    for (size_t i = 0; i < held.size(); ++i) {
+        REQUIRE(held[i] && held[i]->shared_rows == cold->shared_rows);
+        CHECK(held[i]->cancelled == (i == 0));
+        CHECK(held[i]->embeddings() == reference);
+    }
+    CHECK_OK(bridge.prepare(image, file, {}, &warm, &why));
+    CHECK(!warm->encoded && !warm->pixels.empty());
+}
+
+TEST(vision_file_lookup_isolates_hash_collision_max_pixels_and_gemma4_tokens) {
+    if (!mm::decoder_available()) return;
+    mm::VisionConfig c;
+    c.family = mm::Family::Gemma4;
+    c.patch = 16; c.temporal = 1; c.merge = 2;
+    c.image_soft_tokens = 70; c.video_soft_tokens = 70;
+    c.tok_start = 10; c.tok_image = 11; c.tok_end = 12;
+    c.image_min_pixels = 32 * 32; c.image_max_pixels = 512 * 512;
+    c.video_min_pixels = 32 * 32; c.video_max_pixels = 512 * 512;
+    c.max_patches = 140 * 4;
+    c.min_frames = c.max_frames = 1; c.fps = 1.0;
+    mm::Processor processor;
+    CHECK_OK(processor.init(c, [](const std::string&) { return std::vector<int32_t>{1}; }));
+
+    Fixture f;
+    f.cfg.vision_cache_mib = 4;
+    auto& enc = f.prog.encoder;
+    enc.modalities = RAD_MM_IMAGE;
+    enc.n_embd = 4;
+    enc.patch_dim = 3 * 16 * 16;
+    enc.merge = c.merge;
+    enc.max_patches = c.max_patches;
+    CHECK_OK(f.start());
+    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, &f.sch);
+
+    std::vector<uint8_t> rgb(256 * 256 * 3, 64), file;
+    std::string why;
+    CHECK_OK(mm::encode_image(rgb.data(), 256, 256, 3, "png", 0, &file, &why));
+
+    auto run_cold = [&](const std::shared_ptr<mm::Item>& it, uint16_t fill) {
+        auto req = f.request((int)it->expand.size() + 16, 1);
+        const uint64_t id = req->id;
+        req->media = std::make_shared<mm::PromptMedia>();
+        req->media->items.push_back(mm::Placed{it, 4});
+        req->media->layout();
+        REQUIRE_EQ(f.add(std::move(req)), id);
+        CHECK(f.sch.step() == nullptr);
+        std::vector<std::shared_ptr<mm::Item>> q;
+        f.sch.take_encodes(&q);
+        REQUIRE_EQ(q.size(), 1u);
+        it->embd.assign((size_t)it->n_rows() * 4, fill);
+        it->seg_done = 1;
+        it->encoded = true;
+        f.sch.encodes_done(1, it->n_patch);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain();
+        while (f.sch.find(id)->state != ReqState::Finished) f.step_commit();
+    };
+
+    std::shared_ptr<mm::Item> g70, g0, g140;
+    const auto image = server::MediaKind::Image;
+    CHECK_OK(bridge.prepare(image, file, {}, &g0, &why));
+    run_cold(g0, 70);
+
+    /* Explicit 70 matches default (image_soft_tokens = 70), while 140 and different max_pixels miss. */
+    server::MediaOpts o70; o70.image_tokens = 70;
+    CHECK_OK(bridge.prepare(image, file, o70, &g70, &why));
+    REQUIRE(g70 && g70->encoded && g70->shared_rows == g0->shared_rows);
+
+    server::MediaOpts o140; o140.image_tokens = 140;
+    CHECK_OK(bridge.prepare(image, file, o140, &g140, &why));
+    REQUIRE(g140 && !g140->encoded && g140->n_rows() != g0->n_rows());
+
+    /* Hash collision and max_pixels mismatch are rejected by Scheduler::find_image. */
+    const size_t hash = mm::Item::ImageFile::digest(file);
+    std::vector<uint8_t> tampered = file;
+    tampered.back() ^= 1;
+    CHECK(!f.sch.find_image(tampered, hash, 0, 70));
+    CHECK(!f.sch.find_image(file, hash, 12345, 70));
+    CHECK(!f.sch.find_image(file, hash, 0, 140));
+    CHECK(f.sch.find_image(file, hash, 0, 70) != nullptr);
+}
+
+TEST(vision_file_lookup_restores_deepseek_typed_span) {
+    if (!mm::decoder_available()) return;
+    mm::VisionConfig c;
+    c.family = mm::Family::DeepSeek41;
+    c.patch = 14; c.temporal = 1; c.merge = 3;
+    c.max_image_tokens = 1024;
+    c.image_token = "<image>"; c.tok_image = 100;
+    c.image_min_pixels = c.video_min_pixels = 295936;
+    c.max_patches = 1024 * 9;
+    c.image_max_pixels = c.video_max_pixels = c.max_patches * 14 * 14;
+    c.min_frames = c.max_frames = 1; c.fps = 1.0;
+    mm::Processor processor;
+    CHECK_OK(processor.init(c, [](const std::string&) { return std::vector<int32_t>{1}; }));
+
+    Fixture f;
+    f.cfg.vision_cache_mib = 4;
+    auto& enc = f.prog.encoder;
+    enc.modalities = RAD_MM_IMAGE;
+    enc.n_embd = 4;
+    enc.patch_dim = 592;
+    enc.merge = c.merge;
+    enc.max_patches = c.max_patches;
+    CHECK_OK(f.start());
+    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, &f.sch);
+
+    std::vector<uint8_t> rgb(256 * 256 * 3, 127), file;
+    std::string why;
+    CHECK_OK(mm::encode_image(rgb.data(), 256, 256, 3, "png", 0, &file, &why));
+
+    std::shared_ptr<mm::Item> cold, warm;
+    CHECK_OK(bridge.prepare(server::MediaKind::Image, file, {}, &cold, &why));
+    REQUIRE(cold && !cold->encoded && !cold->types.empty());
+    auto req = f.request((int)cold->n_rows() + 16, 1);
+    const uint64_t cid = req->id;
+    req->media = std::make_shared<mm::PromptMedia>();
+    req->media->items.push_back(mm::Placed{cold, 4});
+    req->media->layout();
+    REQUIRE_EQ(f.add(std::move(req)), cid);
+    CHECK(f.sch.step() == nullptr);
+    std::vector<std::shared_ptr<mm::Item>> q;
+    f.sch.take_encodes(&q);
+    REQUIRE_EQ(q.size(), 1u);
+    std::vector<uint16_t> reference((size_t)cold->n_rows() * 4);
+    for (size_t i = 0; i < reference.size(); ++i) reference[i] = (uint16_t)i;
+    cold->embd = reference;
+    cold->seg_done = 1;
+    cold->encoded = true;
+    f.sch.encodes_done(1, cold->n_rows());
+    REQUIRE(f.sch.step() != nullptr);
+    f.commit_plain();
+    while (f.sch.find(cid)->state != ReqState::Finished) f.step_commit();
+
+    CHECK_OK(bridge.prepare(server::MediaKind::Image, file, {}, &warm, &why));
+    REQUIRE(warm && warm->encoded && warm->pixels.empty());
+    CHECK(warm->types == cold->types && warm->row_tokens == cold->row_tokens);
+    CHECK(warm->expand == cold->expand && warm->shared_rows == cold->shared_rows);
+    auto req2 = f.request((int)warm->n_rows() + 16, 1);
+    req2->media = std::make_shared<mm::PromptMedia>();
+    req2->media->items.push_back(mm::Placed{warm, 4});
+    req2->media->layout();
+    REQUIRE(f.add(std::move(req2)) != 0);
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 && b2->n_mm_rows == warm->n_rows());
+    CHECK(std::memcmp(b2->mm_embd, reference.data(), reference.size() * sizeof(uint16_t)) == 0);
+    f.commit_plain();
 }

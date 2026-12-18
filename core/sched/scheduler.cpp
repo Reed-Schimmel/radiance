@@ -3631,11 +3631,48 @@ void Scheduler::expire_vision_locked() {
     }
 }
 
+/* The hash only selects a candidate. Compare even adversarial collisions byte for byte,
+ * outside mu_. A reset or eviction during comparison turns this into a normal decode. */
+std::shared_ptr<mm::Item> Scheduler::find_image(const std::vector<uint8_t>& bytes, size_t hash,
+                                                int64_t max_pixels, int32_t image_tokens) {
+    if (cfg_.vision_cache_mib <= 0 || !cfg_.prefix_cache) return {};
+    std::unique_lock<std::mutex> lock(mu_);
+    expire_vision_locked();
+    std::shared_ptr<const mm::Item::ImageFile> file;
+    for (const auto& row : vision_rows_) {
+        if (row.file && row.file->hash == hash && row.file->max_pixels == max_pixels &&
+            row.file->image_tokens == image_tokens && row.file->bytes.size() == bytes.size()) {
+            file = row.file;
+            break;
+        }
+    }
+    if (file) {
+        lock.unlock();
+        const bool match = file->bytes == bytes;
+        lock.lock();
+        expire_vision_locked();
+        if (match) {
+            for (auto pos = vision_rows_.begin(); pos != vision_rows_.end(); ++pos) {
+                if (pos->file != file) continue;
+                auto span = pos->span;
+                pos->used_us = mono_us();
+                vision_rows_.splice(vision_rows_.begin(), vision_rows_, pos);
+                ++m_.vision_cache_hits;
+                ++m_.vision_file_hits;
+                lock.unlock();
+                return span->clone_span();
+            }
+        }
+    }
+    ++m_.vision_file_misses;
+    return {};
+}
+
 /* Reuse complete single-grid BF16 image embeddings across requests (both untyped VisionTower
  * grids such as Qwen-VL / Gemma 4 / Pixtral and typed spans such as DeepSeek-V4.1). Share only
  * the immutable BF16 row buffer, never the mm::Item itself (cancellation and queue state belong
  * to each request). */
-void Scheduler::reuse_vision(mm::Item& it) {
+void Scheduler::reuse_vision(mm::Item& it, bool alias_only) {
     const auto& enc = prog_->encoder;
     if (it.kind != mm::Kind::Image || it.n_seg != 1 || !it.segments.empty() ||
         (!it.types.empty() && it.types.size() != it.expand.size()) ||
@@ -3645,8 +3682,12 @@ void Scheduler::reuse_vision(mm::Item& it) {
     const int64_t n_rows = it.n_rows();
     if (n_rows <= 0) return;
     const size_t cap = (size_t)cfg_.vision_cache_mib << 20;
-    if (it.types.size() >= cap || sizeof(VisionEntry) >= cap - it.types.size()) return;
-    const size_t overhead = sizeof(VisionEntry) + it.types.size();
+    const size_t meta_vecs = it.expand.size() + it.seg_at.size() + it.row_tokens.size();
+    const size_t fixed = sizeof(VisionEntry) + sizeof(mm::Item);
+    if (fixed >= cap || it.types.size() >= cap - fixed ||
+        meta_vecs > (cap - fixed - it.types.size()) / sizeof(int32_t))
+        return;
+    const size_t overhead = fixed + it.types.size() + meta_vecs * sizeof(int32_t);
     const size_t max_elems = (cap - overhead) / sizeof(uint16_t);
     if ((uint64_t)n_rows > max_elems / (uint64_t)enc.n_embd) return;
     const size_t n = (size_t)n_rows * (size_t)enc.n_embd;
@@ -3654,49 +3695,48 @@ void Scheduler::reuse_vision(mm::Item& it) {
     expire_vision_locked();
     const int64_t now = mono_us();
     for (auto pos = vision_rows_.begin(); pos != vision_rows_.end(); ++pos) {
-        if (pos->key_hi != it.key_hi || pos->key_lo != it.key_lo ||
-            pos->n_rows != n_rows || pos->grid_h != it.grid_h || pos->grid_w != it.grid_w ||
-            pos->rows_h != it.rows_h || pos->rows_w != it.rows_w ||
-            pos->seg_rows != it.seg_rows || pos->seg_prefix != it.seg_prefix ||
-            pos->patch_raster != it.patch_raster ||
-            pos->prefix_at_origin != it.prefix_at_origin || pos->types != it.types)
+        const mm::Item& span = *pos->span;
+        if (span.key_hi != it.key_hi || span.key_lo != it.key_lo ||
+            span.n_rows() != n_rows || span.grid_h != it.grid_h || span.grid_w != it.grid_w ||
+            span.rows_h != it.rows_h || span.rows_w != it.rows_w ||
+            span.seg_rows != it.seg_rows || span.seg_prefix != it.seg_prefix ||
+            span.patch_raster != it.patch_raster ||
+            span.prefix_at_origin != it.prefix_at_origin || span.types != it.types)
             continue;
-        if (!it.encoded) {
-            it.shared_rows = pos->rows;
-            it.seg_done = it.n_seg;
-            it.encoded = true;
-            std::vector<uint16_t>().swap(it.pixels);
-            ++m_.vision_cache_hits;
-            RAD_DEBUG("encoder: reused %lld cached image rows", (long long)n_rows);
-        } else if (!it.shared_rows && pos->rows) {
-            it.shared_rows = pos->rows;
-            std::vector<uint16_t>().swap(it.embd);
+        if (!alias_only) {
+            if (!it.encoded) {
+                it.shared_rows = span.shared_rows;
+                it.seg_done = it.n_seg;
+                it.encoded = true;
+                std::vector<uint16_t>().swap(it.pixels);
+                ++m_.vision_cache_hits;
+                RAD_DEBUG("encoder: reused %lld cached image rows", (long long)n_rows);
+            } else if (!it.shared_rows && span.shared_rows) {
+                it.shared_rows = span.shared_rows;
+                std::vector<uint16_t>().swap(it.embd);
+            }
+        }
+        /* A recompressed PNG can hit the patch key. Remember its latest spelling if it fits. */
+        if (it.source) {
+            const size_t old = pos->bytes();
+            auto previous = std::exchange(pos->file, std::move(it.source));
+            if (pos->bytes() > cap - (vision_bytes_ - old))
+                pos->file = std::move(previous);
+            vision_bytes_ = vision_bytes_ - old + pos->bytes();
         }
         pos->used_us = now;
         vision_rows_.splice(vision_rows_.begin(), vision_rows_, pos);
         return;
     }
+    if (alias_only) return;
     if (!it.encoded) {
         ++m_.vision_cache_misses;
         return;
     }
     if (it.seg_done != it.n_seg || it.embd.size() != n) return;
     it.shared_rows = std::make_shared<const std::vector<uint16_t>>(std::move(it.embd));
-    VisionEntry entry;
-    entry.used_us = now;
-    entry.key_hi = it.key_hi;
-    entry.key_lo = it.key_lo;
-    entry.n_rows = n_rows;
-    entry.grid_h = it.grid_h;
-    entry.grid_w = it.grid_w;
-    entry.rows_h = it.rows_h;
-    entry.rows_w = it.rows_w;
-    entry.seg_rows = it.seg_rows;
-    entry.seg_prefix = it.seg_prefix;
-    entry.patch_raster = it.patch_raster;
-    entry.prefix_at_origin = it.prefix_at_origin;
-    entry.types = it.types;
-    entry.rows = it.shared_rows;
+    VisionEntry entry{now, it.clone_span(), std::move(it.source)};
+    if (entry.bytes() > cap) entry.file.reset();
     const size_t bytes = entry.bytes();
     if (bytes > cap) return;
     while (!vision_rows_.empty() && vision_bytes_ > cap - bytes) {
@@ -3736,7 +3776,12 @@ bool Scheduler::media_ready(SchedReq& s) {
     bool ready = true;
     for (mm::Placed& p : items) {
         mm::Item& it = *p.item;
-        if (!it.encoded && media_below(p, s.media_from)) continue;
+        if (!it.encoded && media_below(p, s.media_from)) {
+            /* If a recompressed file missed pre-decode lookup on an item covered by KV reuse,
+             * still promote its latest compressed alias so the next turn skips CPU decode too. */
+            if (vision_cache_ok && it.source) reuse_vision(it, /*alias_only=*/true);
+            continue;
+        }
         /* An item another request shares (n > 1, a scoring trunk) was marked cancelled when that
          * request closed, and dropped from the queue; this request still reads it. The walk runs
          * on the thread that runs the encoder, so no pass holds it now. */

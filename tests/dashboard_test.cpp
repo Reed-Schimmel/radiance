@@ -158,6 +158,8 @@ struct Dash {
         sched.m.encode_ns = 1500000000;
         sched.m.encode_pending = 1;
         sched.m.vision_cache_hits = 9;
+        sched.m.vision_file_hits = 7;
+        sched.m.vision_file_misses = 5;
         sched.m.vision_cache_misses = 3;
         sched.m.vision_cache_evictions = 2;
         sched.m.vision_cache_bytes = 8123456;
@@ -235,6 +237,8 @@ TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     CHECK_EQ(s.value("encode_ns", (int64_t)0), (int64_t)1500000000);
     CHECK_EQ(s.value("encode_pending", (int64_t)0), (int64_t)1);
     CHECK_EQ(s.value("vision_cache_hits", (int64_t)0), (int64_t)9);
+    CHECK_EQ(s.value("vision_file_hits", (int64_t)0), (int64_t)7);
+    CHECK_EQ(s.value("vision_file_misses", (int64_t)0), (int64_t)5);
     CHECK_EQ(s.value("vision_cache_misses", (int64_t)0), (int64_t)3);
     CHECK_EQ(s.value("vision_cache_evictions", (int64_t)0), (int64_t)2);
     CHECK_EQ(s.value("vision_cache_bytes", (int64_t)0), (int64_t)8123456);

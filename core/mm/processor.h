@@ -31,6 +31,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct RadModelMeta;
@@ -385,6 +386,35 @@ struct Item {
      * flight so prefill chunks can read safely without copying. */
     std::shared_ptr<const std::vector<uint16_t>> shared_rows;
     const std::vector<uint16_t>& embeddings() const { return shared_rows ? *shared_rows : embd; }
+
+    struct ImageFile {
+        std::vector<uint8_t> bytes;
+        size_t hash = 0;
+        int64_t max_pixels = 0;
+        int32_t image_tokens = 0;
+        static size_t digest(const std::vector<uint8_t>& data) {
+            return std::hash<std::string_view>{}({(const char*)data.data(), data.size()});
+        }
+    };
+    std::shared_ptr<const ImageFile> source;
+
+    /* Clone an encoded single-grid image item with shared immutable BF16 rows and fresh
+     * request-local queue/cancellation state. */
+    std::shared_ptr<Item> clone_span() const {
+        auto dst = std::make_shared<Item>();
+        dst->kind = kind;
+        dst->grid_t = grid_t; dst->grid_h = grid_h; dst->grid_w = grid_w;
+        dst->n_patch = n_patch; dst->patch_dim = patch_dim;
+        dst->n_seg = dst->seg_done = n_seg; dst->seg_rows = seg_rows;
+        dst->rows_w = rows_w; dst->rows_h = rows_h;
+        dst->rope_1d = rope_1d; dst->patch_raster = patch_raster;
+        dst->seg_prefix = seg_prefix; dst->prefix_at_origin = prefix_at_origin;
+        dst->expand = expand; dst->seg_at = seg_at; dst->row_tokens = row_tokens;
+        dst->types = types; dst->key_hi = key_hi; dst->key_lo = key_lo;
+        dst->shared_rows = shared_rows;
+        dst->encoded = true;
+        return dst;
+    }
     /* Same row order as embd; preserved across encoder passes and prefill chunks. */
     std::vector<std::vector<uint16_t>> aux_embd;
     bool encoded = false;
