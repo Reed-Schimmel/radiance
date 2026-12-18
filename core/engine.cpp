@@ -568,6 +568,10 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
             while ((!pump_->copy.empty() || ranks_[0]->tiers.writeback_waiting()) && flush_copies()) {}
         }
         (void)sched_.drop_vram_prefix_cache();
+    } else if (cfg_.vision_cache_mib > 0) {
+        /* Models without a KV prefix cache (e.g. multimodal embeddings/rerankers) still return
+         * their optional vision cache's host memory when parked. */
+        (void)sched_.drop_vram_prefix_cache();
     }
     {
         std::string merge_err;
@@ -4115,14 +4119,16 @@ void Engine::expire_tick(uint64_t now_ns) {
     PrefixCache& pc = ranks_[0]->prefix;
     if (!pc.enabled()) {
         prefix_ttl_stop_pending_.store(false, std::memory_order_release);
-        return;
+        if (cfg_.vision_cache_mib <= 0) return;
     }
     const auto lk = sched_.hold();
     sched_.expire_vision_locked();
-    bool stopped = false;
-    (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull,
-                    cfg_.prefix_cache_ttl_stop, &stopped);
-    prefix_ttl_stop_pending_.store(stopped, std::memory_order_release);
+    if (pc.enabled()) {
+        bool stopped = false;
+        (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull,
+                        cfg_.prefix_cache_ttl_stop, &stopped);
+        prefix_ttl_stop_pending_.store(stopped, std::memory_order_release);
+    }
 }
 
 bool Engine::flush_copies() {
