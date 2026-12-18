@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace rad {
 
@@ -488,6 +489,10 @@ public:
     int64_t  reset_prefix_cache();
     /* Expire cached image embeddings past --prefix-cache-ttl. Caller holds the step lock. */
     void     expire_vision_locked();
+    /* Pre-decode lookup by compressed image bytes and effective sizing options. Byte-for-byte
+     * comparison runs outside mu_; returns an isolated encoded clone or null on miss. */
+    std::shared_ptr<mm::Item> find_image(const std::vector<uint8_t>& bytes, size_t hash,
+                                         int64_t max_pixels, int32_t image_tokens = 0);
     /* Drop only VRAM-resident prefix-cache entries (used by Engine::park before discarding
      * elastic VRAM), keeping host-tiered entries and their reachable checkpoints intact. */
     int64_t  drop_vram_prefix_cache();
@@ -1054,28 +1059,24 @@ private:
     /* True when every media run of `it` ends at or before `reuse`. */
     bool    media_item_covered(const Request& r, const mm::Item& it, int64_t reuse) const;
     /* Per-model LRU cache of single-grid BF16 image embeddings (--vision-cache-mib), protected
-     * by mu_. Immutable shared row buffers outlive eviction while any prefill still reads them. */
+     * by mu_. Immutable shared row buffers outlive eviction while any prefill still reads them.
+     * Each entry may also retain one compressed-file alias for pre-decode lookup (find_image). */
     struct VisionEntry {
         int64_t  used_us = 0;
-        uint64_t key_hi = 0, key_lo = 0;
-        int64_t  n_rows = 0;
-        int32_t  grid_h = 0, grid_w = 0;
-        int32_t  rows_h = 0, rows_w = 0;
-        int32_t  seg_rows = 0;
-        int32_t  seg_prefix = 0;
-        bool     patch_raster = false;
-        bool     prefix_at_origin = false;
-        std::vector<uint8_t> types;
-        std::shared_ptr<const std::vector<uint16_t>> rows;
+        std::shared_ptr<const mm::Item> span;
+        std::shared_ptr<const mm::Item::ImageFile> file;
 
         size_t bytes() const {
-            return sizeof(VisionEntry) + types.size() +
-                   (rows ? rows->size() * sizeof(uint16_t) : 0);
+            return sizeof(VisionEntry) + sizeof(mm::Item) + span->types.size() +
+                   (span->expand.size() + span->seg_at.size() + span->row_tokens.size()) *
+                       sizeof(int32_t) +
+                   span->embeddings().size() * sizeof(uint16_t) +
+                   (file ? sizeof(*file) + file->bytes.size() : 0);
         }
     };
     std::list<VisionEntry> vision_rows_;
     size_t vision_bytes_ = 0;
-    void reuse_vision(mm::Item& it);
+    void reuse_vision(mm::Item& it, bool alias_only = false);
     /* Are all of this request's items encoded? A prefix hit may mark the rows it covers as
      * encoded without running the tower; the rest check the vision cache and are queued as needed,
      * one Item::queued at a time. */
