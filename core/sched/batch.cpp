@@ -678,7 +678,7 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
         }
         const mm::Item& it = *pm.items[(size_t)run->item].item;
         if (!it.encoded || n_embd_ <= 0 || it.n_rows() < 0 ||
-            (uint64_t)it.n_rows() > it.embd.size() / (uint64_t)n_embd_) {
+            (uint64_t)it.n_rows() > it.embeddings().size() / (uint64_t)n_embd_) {
             RAD_ERR("step batch: request %llu reaches a media item that has not been encoded",
                     (unsigned long long)e.seq);
             return RAD_E_STATE;
@@ -696,7 +696,7 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
                     (long long)(n_rows + added), (long long)max_tok_);
             return RAD_E_STATE;
         }
-        std::memcpy(mm_host_ + (n_rows + added) * n_embd_, it.embd.data() + row * n_embd_,
+        std::memcpy(mm_host_ + (n_rows + added) * n_embd_, it.embeddings().data() + row * n_embd_,
                     (size_t)(take * n_embd_) * sizeof(uint16_t));
         if (!it.types.empty() && vl) {
             /* A typed span is one flat run of placeholder positions: every position is inside an
@@ -716,11 +716,11 @@ int64_t BatchBuilder::stage_mm_rows(const StepEntry& e, int64_t k, int64_t shift
             if (tap < encoder.n_aux) {
                 const auto& plane = it.aux_embd[(size_t)tap];
                 if (row < 0 || take < 0 || row + take > it.n_rows() ||
-                    plane.size() != it.embd.size()) {
+                    plane.size() != it.embeddings().size()) {
                     RAD_ERR("step batch: request %llu media item %d aux plane %d size %zu "
                             "disagrees with embedding size %zu (rows [%lld, %lld) / %lld)",
                             (unsigned long long)e.seq, (int)run->item, tap, plane.size(),
-                            it.embd.size(), (long long)row, (long long)(row + take),
+                            it.embeddings().size(), (long long)row, (long long)(row + take),
                             (long long)it.n_rows());
                     return RAD_E_STATE;
                 }

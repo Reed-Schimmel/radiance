@@ -78,6 +78,10 @@ struct SchedMetricsCommon {
     int64_t encode_patches = 0;
     int64_t encode_ns = 0;
     int64_t encode_pending = 0;
+    int64_t vision_cache_hits = 0;
+    int64_t vision_cache_misses = 0;
+    int64_t vision_cache_evictions = 0;
+    int64_t vision_cache_bytes = 0;
 
     /* The step under way: its phase (RAD_PHASE_*, -1 when none) and how long it has run. */
     int     step_open_phase = -1;

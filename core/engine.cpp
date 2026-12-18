@@ -3957,6 +3957,7 @@ void Engine::expire_tick(uint64_t now_ns) {
         return;
     }
     const auto lk = sched_.hold();
+    sched_.expire_vision_locked();
     bool stopped = false;
     (void)pc.expire(now_ns, (uint64_t)cfg_.prefix_cache_ttl * 1000000000ull,
                     cfg_.prefix_cache_ttl_stop, &stopped);
