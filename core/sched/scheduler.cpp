@@ -1032,9 +1032,16 @@ static server::Finish finish_of(ReqState st, const std::string& reason) {
  * the idle tiers hold a copy of. */
 int64_t Scheduler::reset_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
+    const int64_t vision_dropped = (int64_t)vision_rows_.size();
     vision_rows_.clear();
     vision_bytes_ = 0;
-    if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+    if (!pc_ || !cfg_.prefix_cache) {
+        if (vision_cache_enabled()) {
+            RAD_INFO("vision cache: reset, %lld entries dropped", (long long)vision_dropped);
+            return vision_dropped;
+        }
+        return RAD_E_UNSUPPORTED;
+    }
     const int64_t dropped = pc_->reset();
     RAD_INFO("prefix cache: reset, %lld entries dropped", (long long)dropped);
     return dropped;
@@ -1043,9 +1050,11 @@ int64_t Scheduler::reset_prefix_cache() {
 int64_t Scheduler::drop_vram_prefix_cache() {
     std::lock_guard<std::mutex> lk(mu_);
     /* Parking returns the optional image cache's host budget too. */
+    const int64_t vision_dropped = (int64_t)vision_rows_.size();
     vision_rows_.clear();
     vision_bytes_ = 0;
-    if (!pc_ || !cfg_.prefix_cache) return RAD_E_UNSUPPORTED;
+    if (!pc_ || !cfg_.prefix_cache)
+        return vision_cache_enabled() ? vision_dropped : (int64_t)RAD_E_UNSUPPORTED;
     const int64_t dropped = pc_->drop_vram();
     const int64_t kept = pc_->entry_count();
     if (kept > 0)
@@ -2647,7 +2656,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
      * restore cut, an adoption or window-seed failure, a capacity rewrite) invalidates that; clear
      * the covered marks, keep the hit for the retry, and let the encoder run. */
     if (r.media) {
-        const bool vision_cache_ok = cfg_.vision_cache_mib > 0 && cfg_.prefix_cache && !r.embed &&
+        const bool vision_cache_ok = vision_cache_enabled() &&
                                      r.lora_slot < 0 && !r.lora_uid && !r.cvec_salt;
         bool need_encoder = false;
         for (const mm::Placed& p : r.media->items) {
@@ -3895,7 +3904,7 @@ void Scheduler::expire_vision_locked() {
  * outside mu_. A reset or eviction during comparison turns this into a normal decode. */
 std::shared_ptr<mm::Item> Scheduler::find_image(const std::vector<uint8_t>& bytes, size_t hash,
                                                 int64_t max_pixels, int32_t image_tokens) {
-    if (cfg_.vision_cache_mib <= 0 || !cfg_.prefix_cache) return {};
+    if (!vision_cache_enabled()) return {};
     std::unique_lock<std::mutex> lock(mu_);
     expire_vision_locked();
     /* Collect every metadata match, not only the first: a hash collision with different bytes
@@ -3964,8 +3973,10 @@ void Scheduler::reuse_vision(mm::Item& it, bool alias_only) {
             span.n_rows() != n_rows || span.grid_h != it.grid_h || span.grid_w != it.grid_w ||
             span.rows_h != it.rows_h || span.rows_w != it.rows_w ||
             span.seg_rows != it.seg_rows || span.seg_prefix != it.seg_prefix ||
-            span.patch_raster != it.patch_raster ||
-            span.prefix_at_origin != it.prefix_at_origin || span.types != it.types)
+            span.rope_1d != it.rope_1d || span.patch_raster != it.patch_raster ||
+            span.prefix_at_origin != it.prefix_at_origin || span.types != it.types ||
+            span.expand != it.expand || span.seg_at != it.seg_at ||
+            span.row_tokens != it.row_tokens)
             continue;
         if (!alias_only) {
             if (!it.encoded) {
@@ -4055,7 +4066,7 @@ bool Scheduler::media_ready(SchedReq& s) {
     const bool can_probe = !s.media_skip_checked && !s.media_no_skip &&
                            cfg_.prefix_cache && pc_ && r.n_computed == 0 &&
                            !r.media->rope.runs.empty();
-    const bool vision_cache_ok = cfg_.vision_cache_mib > 0 && cfg_.prefix_cache && !r.embed &&
+    const bool vision_cache_ok = vision_cache_enabled() &&
                                  r.lora_slot < 0 && !r.lora_uid && !r.cvec_salt;
     int64_t reuse = -1;
     for (mm::Placed& p : r.media->items) {

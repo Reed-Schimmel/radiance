@@ -1018,6 +1018,9 @@ private:
     };
     std::list<VisionEntry> vision_rows_;
     size_t vision_bytes_ = 0;
+    bool vision_cache_enabled() const {
+        return cfg_.vision_cache_mib > 0 && !cfg_.kld() && !cfg_.calib();
+    }
     void reuse_vision(mm::Item& it, bool alias_only = false);
     /* Are all of this request's items encoded? A prefix hit may mark the rows it covers as
      * encoded without running the tower; the rest check the vision cache and are queued as needed,
