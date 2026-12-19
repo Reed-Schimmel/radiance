@@ -27397,6 +27397,49 @@ static void f32_forms(const Plugin& pl, int64_t M, int64_t N, int64_t K, int ite
  * generated once as bf16 and the f32 tensor is exactly their widening, so both runs have identical
  * operands; the row must widen on load without changing the per-lane fmaf order or the fold.
  * Shapes are the compressor GEMM (N=2*hd, K=D) at decode and prefill row counts. */
+/* r2d_shape_gemm_nt_f32 must validate w_dtype exactly as the launcher (absent/f32 -> RAD_F32,
+ * bf16 -> RAD_BF16, anything else -> RAD_E_UNSUPPORTED) and report the operand descriptors the
+ * launcher sizes: operand 0 X bf16 [M,K], operand 1 W [N,K], operand 2 Y f32 [M,N]. */
+static void gemm_nt_f32_shape_hook_forms(const Plugin& pl) {
+    typedef int (*ShapeFn)(const RadParam*, int, int, RadOpdDesc*);
+    ShapeFn shape = nullptr;
+    if (!sym(pl.h, "r2d_shape_gemm_nt_f32", &shape)) return;
+    const int64_t M = 8, N = 1024, K = 5120;
+    auto wdt_of = [&](const char* wdt, uint32_t* dtype, int64_t* dims, int* rc) {
+        std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K) };
+        if (wdt) ps.push_back(PS("w_dtype", wdt));
+        RadOpdDesc d{};
+        *rc = shape(ps.data(), (int)ps.size(), 1, &d);
+        *dtype = d.dtype;
+        if (dims) { dims[0] = d.rank; dims[1] = d.shape[0]; dims[2] = d.shape[1]; }
+    };
+    uint32_t dt = 0; int64_t sh[3] = { 0, 0, 0 }; int rc = 0;
+    wdt_of(nullptr, &dt, sh, &rc);
+    ok("shape gemm_nt_f32 absent w_dtype -> W RAD_F32 [N,K]",
+       rc == RAD_OK && dt == (uint32_t)RAD_F32 && sh[0] == 2 && sh[1] == N && sh[2] == K,
+       fmt("rc=%d dtype=%u rank=%lld", rc, dt, (long long)sh[0]));
+    wdt_of("f32", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 w_dtype f32 -> W RAD_F32",
+       rc == RAD_OK && dt == (uint32_t)RAD_F32, fmt("rc=%d dtype=%u", rc, dt));
+    wdt_of("bf16", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 w_dtype bf16 -> W RAD_BF16",
+       rc == RAD_OK && dt == (uint32_t)RAD_BF16, fmt("rc=%d dtype=%u", rc, dt));
+    wdt_of("q4", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 w_dtype q4 -> RAD_E_UNSUPPORTED", rc == RAD_E_UNSUPPORTED, fmt("rc=%d", rc));
+    wdt_of("f16", &dt, sh, &rc);
+    ok("shape gemm_nt_f32 w_dtype f16 -> RAD_E_UNSUPPORTED", rc == RAD_E_UNSUPPORTED, fmt("rc=%d", rc));
+    std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K) };
+    RadOpdDesc d{};
+    const int rc0 = shape(ps.data(), (int)ps.size(), 0, &d);
+    ok("shape gemm_nt_f32 operand0 X bf16 [M,K]",
+       rc0 == RAD_OK && d.dtype == (uint32_t)RAD_BF16 && d.shape[0] == M && d.shape[1] == K,
+       fmt("rc=%d dtype=%u", rc0, d.dtype));
+    const int rc2 = shape(ps.data(), (int)ps.size(), 2, &d);
+    ok("shape gemm_nt_f32 operand2 Y f32 [M,N]",
+       rc2 == RAD_OK && d.dtype == (uint32_t)RAD_F32 && d.shape[0] == M && d.shape[1] == N,
+       fmt("rc=%d dtype=%u", rc2, d.dtype));
+}
+
 static void f32_weight_dtype_forms(const Plugin& pl) {
     const RadKernelInfo* r = find(pl, "gemm_nt_f32_bf16");
     if (!r) { ok("gemm_nt_f32_bf16 bf16-weight forms", false, "row absent"); return; }
@@ -42883,6 +42926,7 @@ static void device_phase(const Plugin& pl) {
         for (int64_t rows : { 1, 7, 33 })
             for (int64_t cols : { 512, 1024 }) f32_forms(pl, rows, cols, 4096, 0, false);
         f32_weight_dtype_forms(pl);
+        gemm_nt_f32_shape_hook_forms(pl);
     }
     if (sel("dsa_score_fp8")) {
         dsa_score_check(pl, 1, 17);
