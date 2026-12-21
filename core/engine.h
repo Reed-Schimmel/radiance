@@ -1318,33 +1318,6 @@ private:
      * inside one. */
     int  run_encodes();
     int32_t enc_step_ = 0;
-    /* Cross-request encoded media LRU cache (core/engine_mm.cpp): keyed by content hash and output
-     * span geometry so multi-turn agentic chats reuse image embeddings without re-running the ViT. */
-    struct MmCacheKey {
-        uint64_t key_hi = 0, key_lo = 0, types_hash = 0;
-        int64_t  n_rows = 0, n_expand = 0;
-        int32_t  n_aux = 0;
-        bool     audio = false;
-        bool operator<(const MmCacheKey& o) const {
-            if (key_hi != o.key_hi) return key_hi < o.key_hi;
-            if (key_lo != o.key_lo) return key_lo < o.key_lo;
-            if (types_hash != o.types_hash) return types_hash < o.types_hash;
-            if (n_rows != o.n_rows) return n_rows < o.n_rows;
-            if (n_expand != o.n_expand) return n_expand < o.n_expand;
-            if (n_aux != o.n_aux) return n_aux < o.n_aux;
-            return audio < o.audio;
-        }
-    };
-    struct MmCacheEntry {
-        MmCacheKey key;
-        std::vector<uint16_t> embd;
-        std::vector<std::vector<uint16_t>> aux_embd;
-        int64_t bytes = 0;
-    };
-    std::list<MmCacheEntry> mm_cache_;
-    std::map<MmCacheKey, std::list<MmCacheEntry>::iterator> mm_cache_idx_;
-    int64_t mm_cache_bytes_ = 0;
-    static constexpr int64_t kMmCacheBudget = 256LL << 20;
     void drain_completed();
     /* Terminal ids drain_completed() took, reused so steady state allocates nothing. */
     std::vector<uint64_t> done_;
