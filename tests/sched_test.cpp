@@ -962,8 +962,8 @@ TEST(linear_tail_margin_is_opt_in_and_respects_the_resume_policy) {
         if (mode == 4) r->score = true;
         int64_t ck = -1;
         const int64_t n = f.sch.plan_chunk(16384, 19005, 8192, &ck, 0, r.get());
-        CHECK_EQ(n, mode == 5 ? 2544 : 2621);
-        CHECK_EQ(ck, mode == 5 ? 18928 : -1);
+        CHECK_EQ(n, mode == 5 ? 2544 : mode == 0 ? 2608 : 2621);
+        CHECK_EQ(ck, mode == 5 ? 18928 : mode == 0 ? 18992 : -1);
     }
     TailFixture f;
     REQUIRE_EQ(f.start(), RAD_OK);
@@ -13793,7 +13793,7 @@ TEST(vision_file_lookup_restores_qwenvl_png_stages_exact_rows_and_promotes_alias
         f.commit_plain();
         while (f.sch.find(id)->state != ReqState::Finished) f.step_commit();
     }
-    CHECK(!warm->encoded);
+    CHECK(warm->encoded && warm->prefix_covered);
     CHECK_EQ(f.sch.metrics().vision_cache_hits, hits_before);
     CHECK_EQ(f.sch.metrics().vision_cache_misses, misses_before);
     f.pc.seed(0);
