@@ -13478,28 +13478,33 @@ TEST(vision_cache_composes_with_prefix_media_resume_and_shorter_hit) {
     CHECK_EQ(f.sch.metrics().vision_cache_misses, 2ll);
     f.commit_plain();
 
-    /* Turn 3: media_resume sees a restorable hit at 16, then restore comes back cut to 0.
-     * Exposing pic 1 hits the vision cache immediately without giving back admission or encoding. */
-    f.pc.seed(0);
-    auto s1 = make_pic(1, 4), s2 = make_pic(2, 4);
+    /* Turn 3: media_prefix_reuse marks pic 1 prefix_covered while pic 3 waits on the encoder;
+     * then the KV prefix is evicted before admission. Exposing pic 1 hits the vision cache
+     * immediately in admit_one without giving back admission or re-encoding pic 1. */
+    f.seed_pc(16, 16, 0);
+    auto s1 = make_pic(1, 4), s2 = make_pic(2, 4), s3 = make_pic(3, 4);
     {
         auto req = f.request(64, 1);
         const uint64_t sid = req->id;
         req->media = std::make_shared<mm::PromptMedia>();
         req->media->items.push_back(mm::Placed{s1, 4});
         req->media->items.push_back(mm::Placed{s2, 20});
+        req->media->items.push_back(mm::Placed{s3, 36});
         req->media->layout();
-        f.pc.probes[sid] = { 0, 16 };
-        f.pc.restore_result = RestoreResult::Cut;
-        f.pc.on_restore = [&](const Request&) { f.pc.seed(0); };
         REQUIRE_EQ(f.add(std::move(req)), sid);
     }
+    CHECK(f.sch.step() == nullptr);
+    CHECK(s1->encoded && s1->prefix_covered);
+    CHECK(s2->encoded && s2->shared_rows == c2->shared_rows);
+    CHECK_EQ(encode_all(), 1);               /* only cold pic 3 is encoded */
+    f.seed_pc(0, 0, -1);                     /* KV prefix evicted before admission */
     const RadBatch* b3 = f.sch.step();
     REQUIRE(b3 != nullptr);
     CHECK(!f.sch.encodes_pending());
-    CHECK(s1->encoded && s1->shared_rows == c1->shared_rows);
+    CHECK(s1->encoded && !s1->prefix_covered && s1->shared_rows == c1->shared_rows);
     CHECK(s2->encoded && s2->shared_rows == c2->shared_rows);
-    CHECK_EQ(b3->n_mm_rows, 8ll);
+    CHECK(s3->encoded && s3->shared_rows != nullptr);
+    CHECK_EQ(b3->n_mm_rows, 12ll);
     CHECK_EQ(f.sch.metrics().vision_cache_hits, 3ll);
     f.commit_plain();
 }
@@ -13686,7 +13691,8 @@ TEST(vision_file_lookup_restores_qwenvl_png_stages_exact_rows_and_promotes_alias
     enc.merge = c.merge;
     enc.max_patches = c.max_patches;
     CHECK_OK(f.start());
-    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, &f.sch);
+    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, mm::AudioConfig{}, nullptr, nullptr,
+                                    &f.sch);
 
     std::vector<uint8_t> rgb(128 * 128 * 3, 99), file;
     std::string why;
@@ -13838,7 +13844,8 @@ TEST(vision_file_lookup_isolates_hash_collision_max_pixels_and_gemma4_tokens) {
     enc.merge = c.merge;
     enc.max_patches = c.max_patches;
     CHECK_OK(f.start());
-    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, &f.sch);
+    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, mm::AudioConfig{}, nullptr, nullptr,
+                                    &f.sch);
 
     std::vector<uint8_t> rgb(256 * 256 * 3, 64), file;
     std::string why;
@@ -13911,7 +13918,8 @@ TEST(vision_file_lookup_restores_deepseek_typed_span) {
     enc.merge = c.merge;
     enc.max_patches = c.max_patches;
     CHECK_OK(f.start());
-    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, &f.sch);
+    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, mm::AudioConfig{}, nullptr, nullptr,
+                                    &f.sch);
 
     std::vector<uint8_t> rgb(256 * 256 * 3, 127), file;
     std::string why;
@@ -14045,7 +14053,8 @@ TEST(vision_cache_reuses_pixtral_embed_and_early_lookup_without_prefix_cache) {
     enc.merge = c.merge;
     enc.max_patches = c.max_patches;
     CHECK_OK(f.start());
-    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, &f.sch);
+    server::MultimodalBridge bridge(&processor, RAD_MM_IMAGE, mm::AudioConfig{}, nullptr, nullptr,
+                                    &f.sch);
 
     /* 84x56 -> 3x2 merged rows (6 rows), expand has 2 rows of [IMG]*3 + [IMG_BREAK]/[IMG_END] (8 tokens). */
     std::vector<uint8_t> rgb(84 * 56 * 3);
