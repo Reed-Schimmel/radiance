@@ -2143,7 +2143,7 @@ int64_t Scheduler::tail_checkpoint(int64_t target, bool in_step) const {
      * the gain-over-interval floor at kWindowSnapshotMin so prompts shorter than I write a tail
      * snapshot while short prompts below the floor do not consume snapshot slots. */
     const int64_t rem = tail - tail / I * I;
-    if (geo_.has_window) {
+    if (geo_.has_window && cfg_.prefix_cache && !cfg_.prefill_tail_64) {
         const int64_t floor = std::min<int64_t>(I, kWindowSnapshotMin);
         if (tail < floor || rem == 0) return -1;
         if (in_step) return tail;
