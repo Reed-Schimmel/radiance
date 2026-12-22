@@ -108,7 +108,8 @@ int Engine::run_encodes() {
 
     /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
      * sequences are not stalled across a multi-item or multi-segment backlog. */
-    const bool reuse = ds41vision::budget() && !(dump_dir && *dump_dir) &&
+    const bool reuse = cfg_.vision_cache_mib <= 0 && ds41vision::budget() &&
+                       !(dump_dir && *dump_dir) &&
                        prog.encoder.out && prog.encoder.modalities == RAD_MM_IMAGE &&
                        prog.encoder.n_aux == 0;
     if (reuse && !vision_cache_) {
