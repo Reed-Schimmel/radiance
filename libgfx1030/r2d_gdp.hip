@@ -1232,7 +1232,10 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
   {
     const int mq = w >> 2, nt = w & 3;
     v8f acc = {};
-#pragma unroll
+    /* Keep the 4-step ks loop rolled on gfx1030: unrolling 12 consecutive dpp8-emulated
+     * WMMA calls bloats r2d_gdp_prep_kernel past 21k ISA lines and triggers an AMDGPU
+     * register-allocation/address-calc fault on gfx1030 (caught by gdp_device_test [split]). */
+#pragma nounroll
     for (int ks = 0; ks < GCL / 16; ++ks) {
       const v16bf ah = frag(&sm.u.pr.ph[0][0], GWTP, mq * 16, ks * 16, lane);
       const v16bf al = frag(&sm.u.pr.pl[0][0], GWTP, mq * 16, ks * 16, lane);
