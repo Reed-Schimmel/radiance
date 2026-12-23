@@ -57,7 +57,57 @@ constexpr uint32_t kGroup = 128;
 // had_quant_act_iq8r), where a wave owns both blocks of a group, rotates each on its own (the
 // rotation stays 128 wide) and takes the amax over the pair. `nkb` counts scale groups. libr4d's
 // form, by the rename transform, inside this file's group-chunk grid.
-template <bool ROT, bool I8 = false, bool CHAIN = false, uint32_t SUB = 1>
+/* libref's ue8m0_ceil (ref_common.h): scale rounded up to a power of two (E8M0 exponent),
+ * the MXFP8 activation's scale (`ue8m0`, NemoChonk's expert inputs). */
+__device__ __forceinline__ float qaf_ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    uint32_t bits = __float_as_uint(raw);
+    if (bits > 0x7f000000u) bits = 0x7f000000u;
+    return __uint_as_float((bits + 0x7fffffu) & 0x7f800000u);
+}
+
+template <bool UE8M0>
+__global__ __launch_bounds__(kThreads) void quant_act_fp8_g32_kernel(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
+    /* Eight lanes per 32-column group, four groups per wave, four consecutive columns per lane. */
+    const uint32_t row = blockIdx.x;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t sub = lane & 7u;
+    const uint32_t g_in_blk = (threadIdx.x >> 3);
+    constexpr uint32_t kGrpsPerBlk = kThreads / 8u;
+    const size_t xrow = (size_t)row * x_ld;
+    const size_t qrow = (size_t)row * q_ld;
+
+    for (uint32_t kb = blockIdx.y * kGrpsPerBlk + g_in_blk; kb < nkb;
+         kb += gridDim.y * kGrpsPerBlk) {
+        const uint32_t c0 = kb * 32u + sub * 4u;
+        float v[4];
+        float m = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t c = c0 + (uint32_t)j;
+            v[j] = c < K ? __uint_as_float((uint32_t)x[xrow + c] << 16) : 0.0f;
+            m = fmaxf(m, fabsf(v[j]));
+        }
+        m = fmaxf(m, __shfl_xor(m, 4, 32));
+        m = fmaxf(m, __shfl_xor(m, 2, 32));
+        m = fmaxf(m, __shfl_xor(m, 1, 32));
+        const float sc = m > 0.0f
+            ? (UE8M0 ? qaf_ue8m0_ceil(m * (1.0f / 448.0f)) : m * (1.0f / 448.0f))
+            : 1.0f;
+        if (sub == 0) s[(size_t)row * s_ld + kb] = sc;
+        const float inv = 1.0f / sc;
+        int pk = 0;
+        pk = r2d_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[0] * inv, -448.0f), 448.0f),
+                                      fminf(fmaxf(v[1] * inv, -448.0f), 448.0f), pk, false);
+        pk = r2d_fp8::cvt_pk_fp8_f32(fminf(fmaxf(v[2] * inv, -448.0f), 448.0f),
+                                      fminf(fmaxf(v[3] * inv, -448.0f), 448.0f), pk, true);
+        if (c0 < K) *(uint32_t*)(q + qrow + c0) = (uint32_t)pk;
+    }
+}
+
+template <bool ROT, bool I8 = false, bool CHAIN = false, uint32_t SUB = 1, bool UE8M0 = false>
 __device__ __forceinline__ void quant_act_fp8_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
@@ -87,7 +137,9 @@ __device__ __forceinline__ void quant_act_fp8_body(
         }
         m = r2d_wave_max(m);
         constexpr float kTop = I8 ? 127.0f : 448.0f;
-        const float sc = m > 0.0f ? m * (1.0f / kTop) : 1.0f;
+        const float sc = m > 0.0f
+            ? ((!I8 && UE8M0) ? qaf_ue8m0_ceil(m * (1.0f / kTop)) : m * (1.0f / kTop))
+            : 1.0f;
         if (lane == 0) s[(size_t)row * s_ld + kb] = sc;
         const float inv = 1.0f / sc;
 #pragma unroll
@@ -120,13 +172,13 @@ __device__ __forceinline__ void quant_act_fp8_body(
 
 #define R2D_QAF_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,                  \
     float* __restrict__ s, uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld
-template <bool ROT, bool I8 = false, uint32_t SUB = 1>
+template <bool ROT, bool I8 = false, uint32_t SUB = 1, bool UE8M0 = false>
 __global__ __launch_bounds__(kThreads) void quant_act_fp8_kernel(R2D_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, false, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+    quant_act_fp8_body<ROT, I8, false, SUB, UE8M0>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
-template <bool ROT, bool I8 = false, uint32_t SUB = 1>
+template <bool ROT, bool I8 = false, uint32_t SUB = 1, bool UE8M0 = false>
 __global__ __launch_bounds__(kThreads) void r2d_r4dchain_quant_act_fp8(R2D_QAF_PARAMS) {
-    quant_act_fp8_body<ROT, I8, true, SUB>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
+    quant_act_fp8_body<ROT, I8, true, SUB, UE8M0>(x, q, s, K, nkb, x_ld, q_ld, s_ld);
 }
 #undef R2D_QAF_PARAMS
 
@@ -136,24 +188,44 @@ extern "C" int r2d_quant_act_fp8_group(void) { return (int)kGroup; }
 
 //   a  [M][K]                bf16, `x_ld` elements a row (0 = K)
 //   q  [M][K]                E4M3, `q_ld` bytes a row (0 = K), rounded up to 4
-//   s  [M][ceil(K/128)]      f32,  `s_ld` elements a row (0 = ceil(K/128))
+//   s  [M][ceil(K/grp)]      f32,  `s_ld` elements a row (0 = ceil(K/grp))
 //
 // `rot` runs the 128-wide Hadamard first and additionally requires K % 128 == 0 (see the kernel).
 // `wide` (int8 only): one scale per 256 columns (IQ8R), K a multiple of 256, `s` [M][K/256].
+// `g32` (fp8 only, !rot): one scale per 32 columns (MXFP8 activations), K a multiple of 32.
 static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
                                 int x_ld, int q_ld, int s_ld, RadStream stream, bool rot,
-                                bool i8 = false, bool chain = false, bool wide = false) {
+                                bool i8 = false, bool chain = false, bool wide = false,
+                                bool g32 = false, bool ue8m0 = false) {
     int emit_rc = RAD_OK;
     if (!a || !q || !s) return -1;
     if (M <= 0 || K <= 0) return -2;
     if (K % 4) return -3;              // a lane owns four columns; see the kernel
     if (rot && (K % (int)kGroup)) return -5;
     if (wide && (!i8 || K % (2 * (int)kGroup))) return -5;
+    if (g32 && (i8 || rot || (K % 32))) return -5;
     if (!x_ld) x_ld = K;
     if (!q_ld) q_ld = K;
-    const int grp = wide ? 2 * (int)kGroup : (int)kGroup;
+    const int grp = g32 ? 32 : (wide ? 2 * (int)kGroup : (int)kGroup);
     const int nkb = (K + grp - 1) / grp;
     if (!s_ld) s_ld = nkb;
+    if (g32) {
+        constexpr int kGrpsPerBlk = (int)(kThreads / 8u);
+        const int max_chunks = (nkb + kGrpsPerBlk - 1) / kGrpsPerBlk;
+        int chunks = (320 + M - 1) / M;
+        if (chunks > max_chunks) chunks = max_chunks;
+        if (chunks < 1) chunks = 1;
+        const dim3 grid((uint32_t)M, (uint32_t)chunks);
+        emit_rc = ue8m0
+            ? R2D_EMIT(stream, quant_act_fp8_g32_kernel<true>, grid, dim3(kThreads), 0,
+                       (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, (uint32_t)nkb,
+                       (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)
+            : R2D_EMIT(stream, quant_act_fp8_g32_kernel<false>, grid, dim3(kThreads), 0,
+                       (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, (uint32_t)nkb,
+                       (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld);
+        if (emit_rc != RAD_OK) return -4;
+        return (hipGetLastError() != hipSuccess) ? -4 : 0;
+    }
     /* The chained form at decode heights, where the row resolved with `chain`. */
     const bool ch = chain && M <= 64;
     /* Split each row into enough group chunks to put ~two resident rounds of workgroups on the
@@ -164,16 +236,17 @@ static int quant_act_fp8_launch(long a, long q, long s, int M, int K,
     if (chunks > max_chunks) chunks = max_chunks;
     if (chunks < 1) chunks = 1;
     const dim3 grid((uint32_t)M, (uint32_t)chunks);
-#define R2D_QA(ROT_, I8_, SUB_)                                                               \
-    (ch ? R2D_EMIT(stream, (r2d_r4dchain_quant_act_fp8<ROT_, I8_, SUB_>), grid,              \
+#define R2D_QA(ROT_, I8_, SUB_, UE_)                                                           \
+    (ch ? R2D_EMIT(stream, (r2d_r4dchain_quant_act_fp8<ROT_, I8_, SUB_, UE_>), grid,          \
                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld)               \
-        : R2D_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_, SUB_>), grid,                      \
+        : R2D_EMIT(stream, (quant_act_fp8_kernel<ROT_, I8_, SUB_, UE_>), grid,                 \
                    dim3(kThreads), 0, (const uint16_t*)a, (uint8_t*)q, (float*)s, (uint32_t)K, \
                    (uint32_t)nkb, (uint32_t)x_ld, (uint32_t)q_ld, (uint32_t)s_ld))
-    if (wide)    emit_rc = rot ? R2D_QA(true, true, 2u) : R2D_QA(false, true, 2u);
-    else if (i8) emit_rc = rot ? R2D_QA(true, true, 1u) : R2D_QA(false, true, 1u);
-    else         emit_rc = rot ? R2D_QA(true, false, 1u) : R2D_QA(false, false, 1u);
+    if (wide)    emit_rc = rot ? R2D_QA(true, true, 2u, false) : R2D_QA(false, true, 2u, false);
+    else if (i8) emit_rc = rot ? R2D_QA(true, true, 1u, false) : R2D_QA(false, true, 1u, false);
+    else if (ue8m0 && !rot) emit_rc = R2D_QA(false, false, 1u, true);
+    else         emit_rc = rot ? R2D_QA(true, false, 1u, false) : R2D_QA(false, false, 1u, false);
 #undef R2D_QA
     if (emit_rc != RAD_OK) return -4;
     return (hipGetLastError() != hipSuccess) ? -4 : 0;
@@ -196,7 +269,8 @@ extern "C" int r2d_had_quant_act_fp8(long a, long q, long s, int M, int K,
 // The shared operand reader is r2d_fp8_args.h; see libr2d/r2d_args.h.
 /* ================================================================== the fp8 activation quantiser */
 
-static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool i8 = false) {
+static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool i8 = false,
+                             bool ue8m0 = false) {
     const RadTensor* x  = r2d_opt(a, QF_X);
     const RadTensor* q  = r2d_opt(a, QF_Q);
     const RadTensor* sc = r2d_opt(a, QF_S);
@@ -207,12 +281,13 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
      * `q` and `sc` are written for the GEMM and stay rank 2. */
     if (x->rank < 2 || q->rank != 2 || sc->rank != 2) return R2D_NO(RAD_E_SHAPE);
     const long long M = x->shape[0], K = r2d_numel(x) / (x->shape[0] > 0 ? x->shape[0] : 1);
-    /* The group is fixed by the weight's scale grid: 128, or 256 for the int8 quantisers (IQ8R).
-     * Any other declared group is refused. */
+    /* The group is fixed by the weight's scale grid: 128, 32 (MXFP8 fp8 activations, !rot),
+     * or 256 for the int8 quantisers (IQ8R). Any other declared group is refused. */
     const long long g0 = r2d_quant_act_fp8_group();
     const long long grp = r2d_geti_or(a, "group", g0);
     const bool wide = i8 && grp == R2D_I8_GROUP_WIDE;
-    if (grp != g0 && !wide) return R2D_NO(RAD_E_SHAPE);
+    const bool g32  = !i8 && !rot && grp == 32;
+    if (grp != g0 && !wide && !g32) return R2D_NO(RAD_E_SHAPE);
     const long long nkb = (K + grp - 1) / grp;
     if (q->shape[0] != M || q->shape[1] != K) return R2D_NO(RAD_E_SHAPE);
     if (sc->shape[0] != M || sc->shape[1] != nkb) return R2D_NO(RAD_E_SHAPE);
@@ -220,14 +295,13 @@ static int rad_quant_act_fp8(const RadArgs* a, RadStream stream, bool rot, bool 
     if (xp < 0 || qp < 0 || sp < 0) return R2D_NO(RAD_E_STRIDE);
     const int e = quant_act_fp8_launch(r2d_addr(x), r2d_addr(q), r2d_addr(sc), (int)M, (int)K,
                                        (int)xp, (int)qp, (int)sp, stream, rot, i8,
-                                       r2d_geti_or(a, "chain", 0) != 0, wide);
+                                       r2d_geti_or(a, "chain", 0) != 0, wide, g32, ue8m0);
     return e == 0 ? RAD_OK : RAD_E_SHAPE;
 }
 
 extern "C" int r2d_rad_quant_act_fp8(const RadArgs* a, RadStream stream) {
-    // `ue8m0` (power-of-two scales, libr4d's MXFP8 activations): only the default, 0, is here.
-    if (r2d_geti_or(a, "ue8m0", 0) != 0) return R2D_NO(RAD_E_UNSUPPORTED);
-    return rad_quant_act_fp8(a, stream, false);
+    const bool ue8m0 = r2d_geti_or(a, "ue8m0", 0) != 0;
+    return rad_quant_act_fp8(a, stream, false, false, ue8m0);
 }
 
 /* The rotated form is a separate op, not a parameter: it writes different numbers, so a swapped
