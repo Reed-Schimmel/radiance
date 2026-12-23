@@ -277,6 +277,9 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                                   : (txt_tok > txt_cap);
             if (over) return no("the prompt with its pictures exceeds the conditioning token limit");
         }
+        if (d.text_rows > 0 && (int64_t)b->tokens.size() - b->n_drop > d.text_rows)
+            return no("the prompt is " + std::to_string(b->tokens.size() - b->n_drop) +
+                      " tokens; this model conditions on at most " + std::to_string(d.text_rows));
         if ((int64_t)b->tokens.size() > max_tok_)
             return no("the prompt is " + std::to_string(b->tokens.size()) + " tokens with its "
                       "pictures; a conditioning pass carries " + std::to_string(max_tok_));

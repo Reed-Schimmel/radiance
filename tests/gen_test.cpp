@@ -694,6 +694,36 @@ TEST(a_long_prompt_is_cut_and_its_padding_sits_at_its_own_positions) {
     }
 }
 
+/* `text_rows` refuses a prompt longer than it after the dropped prefix, though `cond_rows` has room
+ * for it beside pictures the request does not carry. */
+TEST(a_prompt_past_text_rows_is_refused_not_cut) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 64;
+    d.text_rows = 4;
+    d.rope_hw_scale = 1.0;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    gen::Driver drv;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    for (int n : { 5, 6 }) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 32;
+        r->n = 1;
+        for (int i = 0; i < n; ++i) r->pos.tokens.push_back(i + 1);
+        r->pos.n_drop = 1;
+        r->ticket = std::make_shared<gen::Ticket>();
+        std::string why;
+        const int st = drv.submit(std::move(r), &why);
+        CHECK_EQ(st == RAD_OK, n == 5);
+        if (n == 6) CHECK(why.find("at most 4") != std::string::npos);
+    }
+}
+
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to
  * the declared multiple (padding at position 1, valid_cu bounding the prompt), the reference
  * picture's tokens after it with its own l and scaled positions, and stored for every lane of the

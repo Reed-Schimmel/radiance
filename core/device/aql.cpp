@@ -46,6 +46,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/kfd_ioctl.h>
 #include <time.h>
@@ -263,6 +264,7 @@ struct Global {
     bool ok = false;
     std::string why;
     hsa_agent_t cpu{};
+    std::vector<hsa_agent_t> cpus;            /* every CPU agent, one a NUMA node */
     hsa_amd_memory_pool_t host_fine{};
     bool has_host_fine = false;
     std::deque<Dev> dev;                      /* by HIP ordinal */
@@ -374,7 +376,10 @@ hsa_status_t collect_gpu(hsa_agent_t a, void* data) {
     if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
     auto* v = static_cast<std::vector<hsa_agent_t>*>(data);
     if (t == HSA_DEVICE_TYPE_GPU) v->push_back(a);
-    else if (t == HSA_DEVICE_TYPE_CPU && !G().cpu.handle) G().cpu = a;
+    else if (t == HSA_DEVICE_TYPE_CPU) {
+        if (!G().cpu.handle) G().cpu = a;
+        G().cpus.push_back(a);
+    }
     return HSA_STATUS_SUCCESS;
 }
 
@@ -753,8 +758,9 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * another computes on the card, so a model's queues outlive it here and the next engine on that
  * card takes them over. A kept queue holds its context save area on the card, about 41 MiB on an
  * R9700 (24 of them 0.99 GiB, measured). The queues of a card are destroyed at process exit, and
- * where the caller answers for nothing computing on the card (a_stream_trim). Keyed by card and
- * priority.
+ * where the caller answers for nothing computing on the card (a_stream_trim). One oldest-first
+ * pool per card; priority is updated on reuse via hsa_amd_queue_set_priority so a high-priority
+ * caller reuses an existing queue instead of opening an extra one and breaking pipe order.
  *
  * Handed out oldest first. The firmware puts a card's queues on its pipes in the order they were
  * created, alternating; an engine's two compute lanes on one pipe run ~50% slower in decode than on
@@ -764,7 +770,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * the stock plugins (27B with DFlash2, Gemma 4 31B with MTP, tp 2): the same step times either way,
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
-std::vector<Stream*>      g_spare[kMaxDevices][2];
+std::vector<Stream*>      g_spare[kMaxDevices];
 
 /* The queue an id names, or null once it is destroyed. The slot's id is stored before its queue
  * (release), so a queue read here that belongs to a later generation is seen with that
@@ -1398,6 +1404,9 @@ struct Tape {
     std::vector<TapeRec> rec;
     std::vector<unsigned char> karg_host;   /* the argument blocks, kept to compare tapes by */
     char*                karg = nullptr;    /* placed at the end of the capture */
+    /* Every dispatch's argument block fits one queue argument slot: play writes it beside the
+     * packet instead of giving the tape a VRAM copy of its own. */
+    bool                 queue_kargs = false;
     std::string          bad;               /* why this tape cannot be played, if it cannot */
     /* Last packet the latest play wrote on each queue; the argument block is freed only after
      * all of them are consumed. */
@@ -1514,10 +1523,11 @@ inline bool chain_bare(const Stream* s) {
  * once. Nothing advances from there: Qwen3.8-27B prefilling beside Gemma 4 12B decoding, both on
  * the same two R9700, stopped within 12 s.
  *
- * So on a card that more than one engine has claimed (a_cards_claim), a chained packet
- * keeps its barrier bit while a collective's packet may be running on its queue. Only the
- * collectives' own blocks then wait on the card for another card; everything else waiting there
- * waits for kernels that finish by themselves. An engine alone on its cards pays nothing. */
+ * So a chained packet keeps its barrier bit while a collective's packet may be running on its
+ * queue. Only the collectives' own blocks then wait on the card for another card; everything else
+ * waiting there waits for kernels that finish by themselves. Those need no bound on how many slots
+ * the waiting blocks take: the packet processor launches a queue's packets in order, so by the time
+ * a chained block holds a slot, every block it waits for already holds one or has finished. */
 std::atomic<int> g_card_claims[kMaxDevices];
 inline bool card_shared(const Stream* s) {
     return s->ord < kMaxDevices && g_card_claims[s->ord].load(std::memory_order_relaxed) > 1;
@@ -1668,10 +1678,12 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int rel = ((fence & kFenceReleaseSystem) || has_ride) ? HSA_FENCE_SCOPE_SYSTEM
                                                                 : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. Also keep the bit once
-     * `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg slot. */
+     * the bit, since its completion must cover everything before it. Also keep the bit behind a
+     * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
+     * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
+     * slot. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && card_shared(s)) && s->unbarred < kChainUnbarredMax);
+                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1789,20 +1801,25 @@ struct PlayRun {
          * this one runs. */
         const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
                            r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem);
+        const bool qkarg = tape && (tape->queue_kargs || (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF));
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as
          * dependent while the frontier is open: the analysis let it start beside the last
          * dependent packet because that packet's barrier held both behind everything earlier, and
          * a chained packet that dropped the bit holds only itself, in its prologue. */
         const bool dependent = foreign || !r.overlap || done.handle || (!chain && s->frontier_open);
-        if (r.chain && tape) {
+        if (r.kind == kTapeDispatch && qkarg) {
             char* slot = s->karg + (size_t)(idx & s->mask) * kKargSlot;
+            std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
+            p->kernarg_address = slot;
             if (chain) {
-                std::memcpy(slot, tape->karg_host.data() + r.karg_off, r.karg_len);
-                p->kernarg_address = slot;
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
+            } else if (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF) {
+                /* Clear any stale chain record in this recycled queue slot so a non-chained play
+                 * of a chain-capable kernel does not spin on or touch s->chain_ctr. */
+                chain_record(s, slot, false, 0);
             }
         }
         bool asked = false;
@@ -1819,9 +1836,9 @@ struct PlayRun {
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
-         * prologue waits for blocks that may be the collective's. */
-        if (chain && s->peer_inflight && card_shared(s)) ordered = true;
+        /* Keep a barrier behind any peer collective (single- or multi-engine) so downstream
+         * spinning blocks cannot starve it. */
+        if (chain && s->peer_inflight) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
@@ -2027,6 +2044,7 @@ void loc_keep(const void* host_base, size_t bytes, intptr_t shift, uint64_t owne
 struct Pinned {
     int64_t len = 0;
     void* pool = nullptr;
+    int target_node = -1;
 };
 std::mutex g_pinned_mu;
 std::map<uintptr_t, Pinned> g_pinned;
@@ -2175,7 +2193,7 @@ int a_stream_create(RadStream* out, int high_priority) {
         int downgraded_open = 0;
         {
             std::lock_guard<std::mutex> lk(g_spare_mu);
-            auto& v = g_spare[ord][high_priority ? 1 : 0];
+            auto& v = g_spare[ord];
             if (!v.empty()) {
                 r = v.front();
                 v.erase(v.begin());
@@ -2188,8 +2206,6 @@ int a_stream_create(RadStream* out, int high_priority) {
                 if (rad::dev_downgrade_high_priority(n_open, d.hws_queue_cap, hp_env)) {
                     high_priority = 0;
                     downgraded_open = n_open;
-                    auto& vn = g_spare[ord][0];
-                    if (!vn.empty()) { r = vn.front(); vn.erase(vn.begin()); }
                 }
             }
         }
@@ -2217,6 +2233,12 @@ int a_stream_create(RadStream* out, int high_priority) {
                 r->peer_inflight = false;
                 r->ride.handle = 0;
                 r->link_hold = 0;
+                const bool want_high = high_priority != 0;
+                if (r->high != want_high &&
+                    hsa_amd_queue_set_priority(r->q, want_high ? HSA_AMD_QUEUE_PRIORITY_HIGH
+                                                               : HSA_AMD_QUEUE_PRIORITY_NORMAL) == HSA_STATUS_SUCCESS) {
+                    r->high = want_high;
+                }
                 *reinterpret_cast<volatile uint64_t*>(r->chain_ctr) = 0;
                 _mm_sfence();
                 {
@@ -2385,7 +2407,7 @@ void a_stream_destroy(RadStream rs) {
         tape_reap();
         std::lock_guard<std::mutex> lk(g_spare_mu);
         s->in_spare.store(true, std::memory_order_release);
-        g_spare[s->ord][s->high ? 1 : 0].push_back(s);
+        g_spare[s->ord].push_back(s);
         return;
     }
     stream_close(s);
@@ -2401,7 +2423,7 @@ void a_stream_counts(int ord, int* open, int* idle) {
             for (const Stream* s : G().streams) n += s->ord == ord;
         }
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        k = (int)(g_spare[ord][0].size() + g_spare[ord][1].size());
+        k = (int)g_spare[ord].size();
     }
     if (open) *open = n;
     if (idle) *idle = k;
@@ -2435,16 +2457,14 @@ int a_stream_trim(int ord, int keep) {
                     return 0;
             }
         }
-        left = g_spare[ord][0].size() + g_spare[ord][1].size();
-        for (int hi = 1; hi >= 0; --hi) {
-            auto& v = g_spare[ord][hi];
-            for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
-                Stream* cand = v[i - 1];
-                if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
-                go.push_back(cand);
-                v.erase(v.begin() + (long)(i - 1));
-                --left;
-            }
+        left = g_spare[ord].size();
+        auto& v = g_spare[ord];
+        for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
+            Stream* cand = v[i - 1];
+            if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            go.push_back(cand);
+            v.erase(v.begin() + (long)(i - 1));
+            --left;
         }
     }
     for (Stream* s : go) stream_close(s);
@@ -2857,6 +2877,18 @@ RadTape a_tape_end(int keep) {
             return nullptr;
         }
     }
+    bool all_fit = true;
+    for (const TapeRec& r : t->rec)
+        if (r.kind == kTapeDispatch && r.karg_len > (r.chain ? RAD_CHAIN_KARG_OFF : kKargSlot)) {
+            all_fit = false;
+            break;
+        }
+    if (!t->karg_host.empty() && all_fit) {
+        t->queue_kargs = true;
+        for (TapeRec& r : t->rec)
+            if (r.kind == kTapeDispatch) r.pkt.kernarg_address = nullptr;
+        return t;
+    }
     if (!t->karg_host.empty()) {
         Dev& d = G().dev[(size_t)ord];
         void* ka = nullptr;
@@ -2953,6 +2985,7 @@ struct Stamps {
     std::mutex   mu;
     int          every = 0;
     std::string  path;
+    bool         default_path = false;
     FILE*        out = nullptr;
     bool         out_failed = false;
     bool         full_told = false;
@@ -2973,7 +3006,10 @@ Stamps& stamps() {
         const char* n = std::getenv("RADIANCE_AQL_STAMP");
         x->every = n ? std::max(0, std::atoi(n)) : 0;
         const char* o = std::getenv("RADIANCE_AQL_STAMP_OUT");
-        x->path = o && *o ? std::string(o) : fmt("/tmp/radiance-stamps-%d.csv", (int)getpid());
+        x->default_path = !(o && *o);
+        x->path = o && *o
+            ? std::string(o)
+            : fmt("/tmp/radiance-stamps-%d-%llu.csv", (int)getpid(), (unsigned long long)rad_mono_ns());
         if (x->every) {
             RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
                      "into %s", x->every, x->path.c_str());
@@ -2987,7 +3023,19 @@ Stamps& stamps() {
 bool stamps_file(Stamps& st) {
     if (st.out) return true;
     if (st.out_failed) return false;
-    st.out = std::fopen(st.path.c_str(), "a");
+    int flags = O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC;
+    if (st.default_path) flags |= O_EXCL;
+    const int fd = ::open(st.path.c_str(), flags, 0600);
+    if (fd >= 0) {
+        struct stat sb{};
+        if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+            ::close(fd);
+            errno = EINVAL;
+        } else {
+            st.out = ::fdopen(fd, "a");
+            if (!st.out) ::close(fd);
+        }
+    }
     if (!st.out) {
         st.out_failed = true;
         RAD_WARN("device: RADIANCE_AQL_STAMP: %s cannot be opened (%s); the times are dropped",
@@ -5353,9 +5401,12 @@ int a_vmem_swap(void* a, void* b, int64_t bytes) {
         device_set_error("vmem: a swap of %lld bytes at %p and %p failed", (long long)bytes, a, b);
         return RAD_E_DEVICE;
     }
-    std::lock_guard<std::mutex> lk(g_vres_mu);
-    g_vmaps[(uintptr_t)a] = mb;
-    g_vmaps[(uintptr_t)b] = ma;
+    {
+        std::lock_guard<std::mutex> lk(g_vres_mu);
+        g_vmaps[(uintptr_t)a] = mb;
+        g_vmaps[(uintptr_t)b] = ma;
+    }
+    loc_forget();
     G().dev[(size_t)da].host_epoch.fetch_add(1, std::memory_order_acq_rel);
     if (db != da) G().dev[(size_t)db].host_epoch.fetch_add(1, std::memory_order_acq_rel);
     return RAD_OK;
@@ -5400,6 +5451,7 @@ int a_vmem_decommit(void* addr, int64_t bytes) {
         std::lock_guard<std::mutex> lk(g_vres_mu);
         for (const uintptr_t k : keys) g_vmaps.erase(k);
     }
+    loc_forget();
     /* Card memory is kept as spares (see "spare device memory"), except on a card that shares
      * the host's; host memory goes back. */
     const int dev = vres_ord(addr);
@@ -5525,56 +5577,54 @@ int pinned_host_numa_node() {
     return env_node;
 }
 
-/* Reclaimable bytes on NUMA node `node` (MemFree + FilePages) from sysfs meminfo, or -1 if
- * unavailable. Used to decide whether strict MPOL_BIND is safe without exhausting the node. */
-static int64_t numa_node_reclaimable_bytes(int node) {
-    char path[96];
-    std::snprintf(path, sizeof path, "/sys/devices/system/node/node%d/meminfo", node);
-    FILE* f = std::fopen(path, "r");
-    if (!f) return -1;
-    int64_t free_kb = 0, file_kb = 0;
-    bool have_free = false, have_file = false;
-    char line[256];
-    while (std::fgets(line, sizeof line, f)) {
-        long long kb = 0;
-        if (std::sscanf(line, "Node %*d MemFree: %lld kB", &kb) == 1) {
-            free_kb = kb;
-            have_free = true;
-        } else if (std::sscanf(line, "Node %*d FilePages: %lld kB", &kb) == 1) {
-            file_kb = kb;
-            have_file = true;
-        }
+/* Policy for pinned host allocations: `memory.pinned-numa-policy` sets dev_pinned_numa_bind
+ * (false = MPOL_PREFERRED, true = MPOL_BIND); RADIANCE_PINNED_NUMA_POLICY answers for tools and
+ * standalone runs. MPOL_BIND forces the kernel to reclaim clean page cache on the target node
+ * instead of spilling pinned DMA pages onto a remote socket when vm.zone_reclaim_mode is 0. */
+std::atomic<int> g_mbind_errno{0};
+
+bool pinned_host_numa_bind() {
+    static const int env_bind = [] {
+        const char* e = std::getenv("RADIANCE_PINNED_NUMA_POLICY");
+        if (!e || !*e) return -1;
+        if (std::strcmp(e, "bind") == 0) return 1;
+        if (std::strcmp(e, "prefer") == 0) return 0;
+        RAD_WARN("device: RADIANCE_PINNED_NUMA_POLICY='%s' is not prefer or bind; keeping prefer", e);
+        return -1;
+    }();
+    if (dev_pinned_numa_bind.load(std::memory_order_relaxed)) return true;
+    if (env_bind == 1) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            RAD_INFO("device: pinned host memory binds to its target NUMA node "
+                     "(RADIANCE_PINNED_NUMA_POLICY=bind)");
+        return true;
     }
-    std::fclose(f);
-    if (!have_free) return -1;
-    return (free_kb + (have_file ? file_kb : 0)) * 1024LL;
+    return false;
 }
 
-/* Bind large pinned host pools locally to `node` (reclaiming clean page cache instead of spilling
- * across sockets) when the node has >= len + 4 GiB reclaimable memory, falling back to
- * MPOL_PREFERRED | MPOL_F_STATIC_NODES otherwise. */
+/* MPOL_PREFERRED or MPOL_BIND with MPOL_F_STATIC_NODES. On refusal (seccomp blocking mbind, a
+ * node without memory) pages land on the first-touching node, a placement cost only: record errno
+ * for the startup report, warn once and continue. */
 void prefer_numa_node(void* p, int64_t len, int node) {
     constexpr int kMaxNodes = 1024;
     constexpr int kBits = 8 * (int)sizeof(unsigned long);
     if (node < 0 || node >= kMaxNodes) return;
     unsigned long mask[kMaxNodes / kBits] = {};
     mask[node / kBits] |= 1ul << (node % kBits);
+    const bool bind = pinned_host_numa_bind();
     constexpr int kMpolPreferred = 1, kMpolBind = 2, kMpolStaticNodes = 1 << 15;
-    if (len >= (16LL << 20)) {
-        const int64_t avail = numa_node_reclaimable_bytes(node);
-        if (avail >= len + (4LL << 30) &&
-            ::syscall(SYS_mbind, p, (unsigned long)len, kMpolBind | kMpolStaticNodes, mask,
-                      (unsigned long)kMaxNodes + 1, 0u) == 0)
-            return;
-    }
-    if (::syscall(SYS_mbind, p, (unsigned long)len, kMpolPreferred | kMpolStaticNodes, mask,
+    const int mode = (bind ? kMpolBind : kMpolPreferred) | kMpolStaticNodes;
+    if (::syscall(SYS_mbind, p, (unsigned long)len, mode, mask,
                   (unsigned long)kMaxNodes + 1, 0u) == 0)
         return;
+    const int err = errno;
+    g_mbind_errno.store(err, std::memory_order_relaxed);
     static std::atomic<bool> said{false};
     if (!said.exchange(true))
-        RAD_WARN("device: pinned host memory could not prefer NUMA node %d, the one nearest the "
-                 "card (mbind: %s); its pages land on whichever node touches them first", node,
-                 std::strerror(errno));
+        RAD_WARN("device: pinned host memory could not %s NUMA node %d (mbind: %s); its pages "
+                 "land on whichever node touches them first",
+                 bind ? "bind to" : "prefer", node, std::strerror(err));
 }
 
 /* With transparent huge pages off, pinned ranges get 4 KiB pages whatever they advise. Warned
@@ -5651,6 +5701,33 @@ bool svm_in_place() {
     return on;
 }
 
+/* The fine-grained pool of the CPU agent on NUMA node `node` (its KFD node, which is the NUMA
+ * node's number for a CPU), or the first CPU agent's pool when no agent there has one with memory.
+ * ROCr places a pool's allocations on its agent's node, and the first agent is node 0: on a
+ * multi-node host whose card hangs off another node, every transfer from the pinned range then
+ * crossed the fabric. */
+hsa_amd_memory_pool_t host_fine_near(int node) {
+    if (node < 0) return G().host_fine;
+    for (hsa_agent_t a : G().cpus) {
+        uint32_t id = UINT32_MAX;
+        if (hsa_agent_get_info(a, HSA_AGENT_INFO_NODE, &id) != HSA_STATUS_SUCCESS || id != (uint32_t)node)
+            continue;
+        struct Find { hsa_amd_memory_pool_t p{}; bool ok = false; } f;
+        hsa_amd_agent_iterate_memory_pools(a, [](hsa_amd_memory_pool_t p, void* d) {
+            auto* f = static_cast<Find*>(d);
+            size_t size = 0;
+            hsa_amd_memory_pool_get_info(p, HSA_AMD_MEMORY_POOL_INFO_SIZE, &size);
+            if (!f->ok && size > 0 && allocatable_global_pool(p, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED)) {
+                f->p = p;
+                f->ok = true;
+            }
+            return HSA_STATUS_SUCCESS;
+        }, &f);
+        if (f.ok) return f.p;
+    }
+    return G().host_fine;
+}
+
 /* The range as one host-pool allocation, for a driver without the SVM API. The pool aligns only
  * a buffer's end to 2 MiB, so one extra alignment is requested and the base rounded up within it. */
 void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
@@ -5658,7 +5735,7 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
     const int64_t len = align_up(bytes, 4096);
     const int64_t ask = align_up(len, align) + align;
     void* q = nullptr;
-    hsa_status_t st = hsa_amd_memory_pool_allocate(G().host_fine, (size_t)ask, 0, &q);
+    hsa_status_t st = hsa_amd_memory_pool_allocate(host_fine_near(pinned_host_numa_node()), (size_t)ask, 0, &q);
     if (st != HSA_STATUS_SUCCESS) {
         device_set_error("rad_dev_alloc(%s): the kernel driver offers no SVM API, so a pinned "
                          "range has to be one allocation of the host pool (locked pieces would "
@@ -5675,7 +5752,7 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
     }
     char* const p = (char*)(((uintptr_t)q + (uintptr_t)align - 1) & ~((uintptr_t)align - 1));
     std::lock_guard<std::mutex> lk(g_pinned_mu);
-    g_pinned.emplace((uintptr_t)p, Pinned{len, q});
+    g_pinned.emplace((uintptr_t)p, Pinned{len, q, -1});
     return p;
 }
 
@@ -5737,7 +5814,8 @@ void* pin_pieces(int64_t bytes) {
     if (lo + (uintptr_t)align > at) ::munmap((void*)(at + (uintptr_t)len), lo + (uintptr_t)align - at);
     char* const p = (char*)at;
 
-    prefer_numa_node(p, len, pinned_host_numa_node());
+    const int target_node = pinned_host_numa_node();
+    prefer_numa_node(p, len, target_node);
     if (len >= ((int64_t)2 << 20)) {
         ::madvise(p, (size_t)len, MADV_HUGEPAGE);
         warn_if_no_huge_pages();
@@ -5751,7 +5829,7 @@ void* pin_pieces(int64_t bytes) {
         return nullptr;
     }
     std::lock_guard<std::mutex> lk(g_pinned_mu);
-    g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr});
+    g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
     return p;
 }
 
@@ -5796,14 +5874,15 @@ void* pin_pieces_file(int64_t bytes, int fd, int64_t foff) {
     if (len >= ((int64_t)2 << 20)) (void)::madvise(p, (size_t)len, MADV_HUGEPAGE);
     (void)::madvise(p, (size_t)len, MADV_DONTFORK);
     lock_against_swap(p, len, "the shared file range");
-    prefer_numa_node(p, len, pinned_host_numa_node());
+    const int target_node = pinned_host_numa_node();
+    prefer_numa_node(p, len, target_node);
 
     if (!lock_pieces(p, len, bytes, cards, "rad_dev_map_file")) {
         ::munmap(p, (size_t)len);
         return nullptr;
     }
     std::lock_guard<std::mutex> lk(g_pinned_mu);
-    g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr});
+    g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
     return p;
 }
 
@@ -5881,6 +5960,7 @@ void a_free(void* p, int kind) {
     note_free(p);
     if (pinned_kind(kind)) unpin_pieces(p);
     else if (g_hip_free) g_hip_free(p, kind);
+    loc_forget();
 }
 
 /* A pinned range has the same address on host and device, interior addresses included. */
@@ -5980,6 +6060,85 @@ const char* chain_blocked_why() {
     if (any_low_cu)
         return "device has fewer than 16 CUs (RADIANCE_AQL_HOST_CHAIN=1 forces them on)";
     return nullptr;
+}
+
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno) {
+    if (target_node) *target_node = -1;
+    if (spilled_node) *spilled_node = -1;
+    if (total_bytes) *total_bytes = 0;
+    if (spilled_bytes) *spilled_bytes = 0;
+    if (mbind_errno) *mbind_errno = g_mbind_errno.load(std::memory_order_relaxed);
+    if (!G().ok) return;
+
+    const int target = pinned_host_numa_node();
+    if (target_node) *target_node = target;
+
+    struct Range { uintptr_t addr; int64_t len; int target; };
+    std::vector<Range> ranges;
+    {
+        std::lock_guard<std::mutex> lk(g_pinned_mu);
+        ranges.reserve(g_pinned.size());
+        for (const auto& [addr, rec] : g_pinned) {
+            if (!rec.pool && rec.len > 0 && rec.target_node >= 0)
+                ranges.push_back({addr, rec.len, rec.target_node});
+        }
+    }
+    if (ranges.empty()) return;
+    if (target_node && *target_node < 0) *target_node = ranges.front().target;
+
+    constexpr size_t kBatch = 4096;
+    constexpr int64_t kStep = (int64_t)RAD_ALIGN_POOL;
+    std::vector<void*> ptrs;
+    std::vector<int64_t> spans;
+    std::vector<int> targets;
+    std::vector<int> nodes;
+    ptrs.reserve(kBatch);
+    spans.reserve(kBatch);
+    targets.reserve(kBatch);
+    nodes.reserve(kBatch);
+
+    int64_t total = 0;
+    int64_t spilled = 0;
+    std::map<int, int64_t> by_node;
+
+    auto flush = [&]() {
+        if (ptrs.empty()) return;
+        nodes.assign(ptrs.size(), -1);
+        if (::syscall(SYS_move_pages, 0, (unsigned long)ptrs.size(), ptrs.data(),
+                      nullptr, nodes.data(), 0) == 0) {
+            for (size_t i = 0; i < ptrs.size(); ++i) {
+                total += spans[i];
+                if (nodes[i] >= 0 && nodes[i] != targets[i]) {
+                    spilled += spans[i];
+                    by_node[nodes[i]] += spans[i];
+                }
+            }
+        }
+        ptrs.clear();
+        spans.clear();
+        targets.clear();
+    };
+
+    for (const Range& r : ranges) {
+        const int64_t step = r.len >= kStep ? kStep : 4096;
+        for (int64_t off = 0; off < r.len; off += step) {
+            ptrs.push_back(reinterpret_cast<void*>(r.addr + (uintptr_t)off));
+            spans.push_back(std::min(step, r.len - off));
+            targets.push_back(r.target);
+            if (ptrs.size() == kBatch) flush();
+        }
+    }
+    flush();
+
+    int worst_node = -1;
+    int64_t worst_bytes = 0;
+    for (const auto& [nd, b] : by_node) {
+        if (b > worst_bytes) { worst_bytes = b; worst_node = nd; }
+    }
+    if (total_bytes) *total_bytes = total;
+    if (spilled_bytes) *spilled_bytes = spilled;
+    if (spilled_node) *spilled_node = worst_node;
 }
 
 int chain_asks(void* stream, const void* src, void* dst, uint64_t bytes, unsigned* seen, unsigned n) {
@@ -6374,6 +6533,14 @@ bool chain_env_off() { return false; }
 const char* chain_blocked_why() { return nullptr; }
 int chain_asks(void*, const void*, void*, uint64_t, unsigned*, unsigned) { return RAD_E_UNSUPPORTED; }
 bool copy_lists_on_engine(int) { return false; }
+void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes,
+                       int64_t* spilled_bytes, int* mbind_errno) {
+    if (target_node) *target_node = -1;
+    if (spilled_node) *spilled_node = -1;
+    if (total_bytes) *total_bytes = 0;
+    if (spilled_bytes) *spilled_bytes = 0;
+    if (mbind_errno) *mbind_errno = 0;
+}
 }  // namespace aql
 }  // namespace rad
 

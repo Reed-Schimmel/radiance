@@ -322,6 +322,27 @@ TEST(a_video_card_states_the_steps_a_request_may_give) {
     CHECK(!c.contains("video_default_steps") && !c.contains("video_max_steps"));
 }
 
+/* A video card states the recommended ranges the plugin gave, and a latent upscaler's largest
+ * factor and default refine steps; a model without them has none of these fields. */
+TEST(a_video_card_states_its_recommendations_and_its_upscaler) {
+    Videos v;
+    const auto caps = [&] { return json::parse(v.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    json c = caps();
+    for (const char* k : { "video_recommended_steps", "video_recommended_guidance",
+                           "video_latent_upscale_max", "video_upscale_refine_steps" })
+        CHECK(!c.contains(k));
+    v.gen.inf.recommended = { 8, 8, -1.0, -1.0 };
+    v.gen.inf.upscale_max = 2.0;
+    v.gen.inf.upscale_refine = 3;
+    c = caps();
+    CHECK_EQ(c["video_recommended_steps"], json::array({ 8, 8 }));
+    CHECK(!c.contains("video_recommended_guidance"));
+    CHECK_EQ(c.value("video_latent_upscale_max", 0.0), 2.0);
+    CHECK_EQ(c.value("video_upscale_refine_steps", 0), 3);
+    v.gen.inf.recommended = { 30, 50, 4.0, 6.0 };
+    CHECK_EQ(caps()["video_recommended_guidance"], json::array({ 4.0, 6.0 }));
+}
+
 TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     Videos v;
     auto& d = v.gen.inf;
@@ -693,12 +714,17 @@ TEST(ref2va_videos_and_audios_are_encoded_and_spoken) {
     CHECK_EQ((int)g.refs[3].kind, (int)gen::VideoRefMedia::AUDIO);
     CHECK_EQ(g.refs[3].enc_n, (int64_t)850);
 
-    /* The prompt speaks every reference before the words, in the reference's order. */
+    /* The prompt speaks every reference before the words, in the reference's order, with the
+     * picture's and video's vision token runs placed right after their labels. */
     std::vector<int32_t> want;
     append_chars(want, "<v><Picture 1>: ");
     want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
-    append_chars(want, "<Audio 1>: <Video 1>: <Audio 2>: fox");
+    append_chars(want, "<Audio 1>: <Video 1>: ");
+    want.insert(want.end(), s.mm.expand.begin(), s.mm.expand.end());
+    append_chars(want, "<Audio 2>: fox");
     CHECK(g.tokens == want);
+    REQUIRE(g.media != nullptr);
+    CHECK_EQ(g.media->items.size(), (size_t)2);
 }
 
 /* Keyframes (task fl2va): a first and a last frame reach the generator as FIRST_FRAME and

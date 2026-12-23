@@ -12,6 +12,7 @@
 #include "../rad_internal.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -708,12 +709,27 @@ int HostCopy::alloc(int64_t n) {
 
 int HostCopy::spill(const std::string& dir, const std::function<int()>& gate) {
     if (on_disk || !host || bytes <= 0) return RAD_OK;
-    /* Not the page files' name: their counter is another one (paging.cpp). */
-    const std::string path = dir + "/radiance-vmem-" + std::to_string((long long)getpid()) + "-" +
-                             std::to_string((unsigned long long)g_copy_seq.fetch_add(1)) + ".bin";
+    /* Not the page files' name: their counter is another one (paging.cpp). Create exclusively
+     * (O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600) with a monotonic timestamp + sequence suffix so a
+     * predictable filename in a shared directory cannot be pre-planted. */
+    std::string path;
     DirectFile f;
-    if (const int rc = f.open(path.c_str(), RAD_DIO_WRITE | RAD_DIO_CREATE | RAD_DIO_TRUNC); rc < 0)
-        return rc;
+    int open_rc = RAD_E_IO;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        path = dir + "/radiance-vmem-" + std::to_string((long long)getpid()) + "-" +
+               std::to_string((unsigned long long)rad_mono_ns()) + "-" +
+               std::to_string((unsigned long long)g_copy_seq.fetch_add(1)) + ".bin";
+        open_rc = f.open_named(path.c_str(), RAD_DIO_WRITE);
+        if (open_rc == RAD_OK) break;
+        if (errno != EEXIST) return open_rc;
+    }
+    if (open_rc < 0) return open_rc;
+    uint64_t dev = 0, ino = 0;
+    if (!f.is_owned_regular(&dev, &ino)) {
+        f.close();
+        ::unlink(path.c_str());
+        return RAD_E_IO;
+    }
     const int64_t n = align_up(bytes, DirectFile::alignment());
     int rc = RAD_OK;
     for (int64_t at = 0; at < n; at += kCopyPiece) {
@@ -731,6 +747,8 @@ int HostCopy::spill(const std::string& dir, const std::function<int()>& gate) {
         return rc;
     }
     file = path;
+    file_dev = dev;
+    file_ino = ino;
     on_disk = true;
     return RAD_OK;
 }
@@ -761,13 +779,23 @@ int HostCopy::load() {
         return rc;
     };
     DirectFile f;
-    if (const int rc = f.open(file.c_str(), RAD_DIO_READ); rc < 0) return fail(rc);
+    if (const int rc = f.open(file.c_str(), RAD_DIO_READ | RAD_DIO_NOFOLLOW); rc < 0) return fail(rc);
+    uint64_t dev = 0, ino = 0;
+    if (!f.is_owned_regular(&dev, &ino) || dev != file_dev || ino != file_ino) {
+        device_set_error("parking: %s changed owner, mode, or inode since spill", file.c_str());
+        return fail(RAD_E_IO);
+    }
     /* Four readers over the file: one stream of O_DIRECT reads leaves an NVMe drive half idle. */
     std::atomic<int64_t> next{0};
     std::atomic<int> err{RAD_OK};
     auto reader = [&] {
         DirectFile g;
-        if (g.open(file.c_str(), RAD_DIO_READ) < 0) { err.store(RAD_E_IO); return; }
+        uint64_t gdev = 0, gino = 0;
+        if (g.open(file.c_str(), RAD_DIO_READ | RAD_DIO_NOFOLLOW) < 0 ||
+            !g.is_owned_regular(&gdev, &gino) || gdev != file_dev || gino != file_ino) {
+            err.store(RAD_E_IO);
+            return;
+        }
         for (;;) {
             const int64_t at = next.fetch_add(kCopyPiece);
             if (at >= n || err.load() < 0) return;
@@ -789,6 +817,8 @@ void HostCopy::release() {
     host = nullptr;
     if (!file.empty()) ::unlink(file.c_str());
     file.clear();
+    file_dev = 0;
+    file_ino = 0;
     on_disk = false;
     bytes = 0;
 }
@@ -948,6 +978,13 @@ std::string dev_pci_address(int device) {
 std::atomic<int64_t> dev_stuck_exit_ms{60000};
 std::atomic<bool> dev_engine_ready{false};
 std::atomic<int> dev_pinned_numa_node{-1};
+std::atomic<bool> dev_pinned_numa_bind{false};
+PinnedNumaStats dev_pinned_numa_stats() {
+    PinnedNumaStats s;
+    aql::pinned_numa_stats(&s.target_node, &s.spilled_node, &s.total_bytes, &s.spilled_bytes,
+                           &s.mbind_errno);
+    return s;
+}
 int64_t dev_stuck_ms() {
     const auto f = dev()->stuck_ms;
     return f ? f() : 0;

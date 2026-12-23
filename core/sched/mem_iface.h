@@ -228,12 +228,17 @@ struct IPrefixCache {
      * null, ends the hit early (HitCap, core/mem/prefix.h). */
     virtual CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* blocks_out,
                             const HitCap* cap) const = 0;
-    /* For ordering the waiting queue (--sched-policy throughput): the hit a lookup would find now,
+    /* For ordering the waiting queue (throughput admission): the hit a lookup would find now,
      * and in *off_device how many tokens past it the idle tiers would bring back. Takes nothing
      * over and asks for no blocks; an estimate, so it ignores the caps admission applies. */
     virtual CacheHit probe(const Request& r, int64_t* off_device) const {
         *off_device = 0;
         return lookup(r, nullptr, nullptr);
+    }
+    /* Read-only, and unlike probe() it also sees entries whose VRAM copy has been given up to the
+     * host tier. Used before encoding to decide whether media rows are already covered. */
+    virtual CacheHit probe_cached(const Request& r, const HitCap* cap) const {
+        return lookup(r, nullptr, cap);
     }
     virtual const std::vector<int32_t>& cached_groups() const = 0;
     /* The drafter's refill window (Scheduler::init): retention keeps a snapshot that deep below a
@@ -622,6 +627,12 @@ struct PCBinding final : IPrefixCache {
         *off_device = restore_fn
             ? (int64_t)m->restorable_from(r.prompt, mm_).size() * m->block_size() : 0;
         return h;
+    }
+    CacheHit probe_cached(const Request& r, const HitCap* cap) const override {
+        media_keys(r, &mm_, salt_id);
+        /* Read-only, including host-only entries: restore() would bring them back before the
+         * admission's lookup(), so media coverage may count them. */
+        return m->probe_hit(r.prompt, mm_, cap, /*include_host=*/true);
     }
 
     /* Installed by the engine when the idle tiers are on; empty otherwise. */

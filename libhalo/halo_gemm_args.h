@@ -154,10 +154,16 @@ static inline int cfg_for(const RadArgs* a, long long K, long long M, long long 
      * divide or that overruns the bound falls back to pick_sk, since the auto path must serve
      * every shape. */
     int sk_pin = 0;
-    if (br == BR_W2A8 && c->mb <= 0 && out->mb >= 2) {
-        out->mb  = 2;
-        out->npw = 4;
-        sk_pin   = 8;
+    if (br == BR_W2A8 && c->mb <= 0) {
+        if (out->mb >= 2) {
+            out->mb  = 2;
+            out->npw = 4;
+            sk_pin   = 8;
+        } else if (c->sk <= 0 && out->wv == 1 && n_tiles >= kFlatTileTarget) {
+            /* M <= 16 wide draft head: wv=1, sk=1 launches 1-wave workgroups capped at 16
+             * waves/CU (50% occupancy on gfx1151); sk=2 reaches 32 waves/CU (~221 vs ~201 GB/s). */
+            sk_pin   = 2;
+        }
     }
     const int bound = block_bound(br, out->mb, out->npw);
     if (sk_pin && (out->wv * sk_pin * 32 > bound ||

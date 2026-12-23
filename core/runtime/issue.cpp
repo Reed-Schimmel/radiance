@@ -216,6 +216,17 @@ int Ctx::ensure_weight_table(uint64_t key, rad_weight first, int64_t n, size_t* 
         }
     }
     std::memset(t.host, 0, (size_t)n * sizeof(void*));
+    /* The device array is uploaded whole at the op's first issue. Until then it holds nulls, not
+     * what its block held before (rad_dev_alloc does not clear; after a reload that can be an
+     * earlier context's pointers into the same pools): the expert prefetch reads every table a
+     * weight is in, an op's that has not been issued included (xp_unit_slot). */
+    if (rad_memset_async(t.dev, 0, arr, cur_stream()) < 0) {
+        if (!t.carved) {
+            rad_dev_free(t.host, RAD_MEM_HOST_PINNED);
+            rad_dev_free(t.dev,  RAD_MEM_DEVICE);
+        }
+        return RAD_E_DEVICE;
+    }
     t.pend.reserve((size_t)n);
     *slot_out = wtabs_.size();
     if (wmemb_head_.size() < program_->weights.size())
@@ -340,8 +351,13 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
     ce.slot = slot;
     WeightTable& t = wtabs_[slot];
     /* While recording, the refresh is host work: cut the tape and name the table, so a play
-     * refreshes it on this lane with whatever the mover has changed by then. */
-    if (rec_) {
+     * refreshes it on this lane with whatever the mover has changed by then. A table that can
+     * never move (no stager and no residency table, e.g. --placement all_vram) needs no named
+     * refresh point, but its first issue still uploads the pointer array; keep that host copy out
+     * of the recording, or the first pass carries dispatches a later pass does not and the audit
+     * refuses it. */
+    const bool tape_table = rec_ && (stager_ || residency_);
+    if (tape_table) {
         tape_cut();
         TapeStep st;
         st.kind = kTapeTable;
@@ -350,8 +366,8 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
         st.a = (int32_t)slot;
         st.b = (int32_t)h;
         rec_->steps.push_back(st);
-        tape_pause(true);
     }
+    if (rec_) tape_pause(true);
     int rc = RAD_OK;
     if (!t.checked || t.full || !t.pend.empty()) rc = table_refresh(h, operand, t);
     if (rec_) tape_pause(false);

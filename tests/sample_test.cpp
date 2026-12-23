@@ -2136,6 +2136,71 @@ TEST(a_greedy_row_over_a_split_vocabulary_is_staged_as_a_chain_row) {
     CHECK_EQ(p[1].top_k, 1);
 }
 
+TEST(compact_traversal_requires_fully_bound_rows_and_a_small_positive_topk) {
+    DeviceSampleParams p[25]{};
+    for (auto& r : p) { r.temp = 0.7f; r.top_k = 32; }
+    for (int n = 1; n <= 8; ++n) {
+        for (int depth = 1; depth <= 5; ++depth) {
+            const int rows = (depth + 1) * n;
+            CHECK_EQ(Sampler::compact_traversal(p, rows, n * depth, n), rows <= 24);
+            CHECK(!Sampler::compact_traversal(p, rows, n * depth - 1, n));
+        }
+    }
+    CHECK(!Sampler::compact_traversal(p, 2, 2, 0));
+    CHECK(!Sampler::compact_traversal(p, 3, 1, 2));
+    for (int k : {0, 1, 33, 1024}) {
+        p[23].top_k = k;
+        CHECK(!Sampler::compact_traversal(p, 24, 16, 8));
+    }
+    p[23].top_k = 2;
+    CHECK(Sampler::compact_traversal(p, 24, 16, 8));
+    p[23].temp = 0;
+    CHECK(!Sampler::compact_traversal(p, 24, 16, 8));
+}
+
+TEST(short_traversal_preserves_full_candidate_admission_and_sizes_the_collective_per_rank) {
+    Registry reg;
+    for (const char* name : { "libref.so", "spechub.so" }) {
+        const auto path = home() + "/kernels/" + name;
+        if (reg.load_plugin(path, 0) < 0) ARTIFACT_MISSING(path);
+    }
+    for (int world : {2, 3, 4, 6, 8}) {
+        RadModelMeta meta{};
+        meta.arch_id = meta.name = "short_candidates";
+        RadBuildCtx bc{};
+        bc.world_size = world;
+        bc.max_seqs = 8;
+        bc.max_tok = 48;
+        bc.max_ctx = 64;
+        bc.max_spec = 5;
+        bc.scope = "";
+        Builder b(reg, meta, bc);
+        Sampler s;
+        SamplerConfig cfg;
+        cfg.n_vocab = 2048 * world;
+        cfg.n_vocab_local = 2048;
+        cfg.world_size = world;
+        cfg.max_seqs = 8;
+        cfg.max_hist = 16;
+        cfg.max_spec = 5;
+        cfg.max_tok = 48;
+        cfg.draft_coupling = cfg.draft_verify_traversal = true;
+        REQUIRE_EQ(s.declare(&b, cfg), RAD_OK);
+        int found = 0;
+        for (const auto& buf : b.program().buffers) {
+            if (buf.name != "sampler.short_gathered") continue;
+            ++found;
+            CHECK_EQ(buf.decl.shape[0], 24);
+            CHECK_EQ(buf.decl.shape[1], 2 * 32 * world);
+        }
+        CHECK_EQ(found, 1);
+        auto sp = greedy_params();
+        sp.top_k = 33;
+        std::string why;
+        CHECK_OK(s.check_request(sp, &why));
+    }
+}
+
 /* Over a split vocabulary the merge holds every rank's candidates in one workgroup, 4096 pairs at
  * most (kSampleMergeCandidates, libr4d's sample_merge_topk). At two and four ranks the default
  * width of 1024 a rank fits; at eight it would ask 8192 and the step's merge would find no kernel,

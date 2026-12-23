@@ -142,9 +142,9 @@ VideoSchedule video_schedule(const RadVideoGenDecl& d, int32_t steps, int64_t vi
 /* ================================================================== sizing */
 namespace {
 
-/* The segment boundaries a step with references may have: text, keyframes, a segment or two a
- * reference at nine pictures, three videos and three soundtracks, the two latents, the end. */
-constexpr int64_t kSegCap = 64;
+/* The segment boundaries a step with references may have: text (split by picture and 2 fps video
+ * vision blocks), keyframes, references, the two latents, and the end. */
+constexpr int64_t kSegCap = 128;
 /* An encode pass's geometry, rad_arch_encode_geom's int32s at most. */
 constexpr int64_t kEncGeomCap = 32;
 
@@ -419,16 +419,38 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, std::s
     j.ref_tab[1] = (int32_t)keys.size() / 3;
     j.ref_tab.insert(j.ref_tab.end(), keys.begin(), keys.end());
     j.enc_pre = j.enc_q.size();
-    /* The prompt's vision pads: each picture's tokens, which ComfyUI modulates as video. */
+    /* The prompt's vision pads: each picture's tokens, and each temporal block of a video
+     * (including its flanking vision markers, leaving `<T.T seconds>` timestamp text as text),
+     * which ComfyUI modulates as video (modality 0). */
     const size_t at = j.ref_tab.size();
     j.ref_tab.push_back(0);
     if (r.media)
         for (const mm::Placed& pl : r.media->items) {
-            if (!pl.item || pl.item->kind != mm::Kind::Image) continue;
-            const int64_t n = (int64_t)pl.item->expand.size();
-            if (pl.tok < 0 || n < 1 || pl.tok + n > j.geom.n_text) continue;
-            ++j.ref_tab[at];
-            j.ref_tab.insert(j.ref_tab.end(), { pl.tok, (int32_t)n });
+            if (!pl.item) continue;
+            if (pl.item->kind == mm::Kind::Image) {
+                const int64_t n = (int64_t)pl.item->expand.size();
+                if (pl.tok < 0 || n < 1 || pl.tok + n > j.geom.n_text) continue;
+                ++j.ref_tab[at];
+                j.ref_tab.insert(j.ref_tab.end(), { pl.tok, (int32_t)n });
+            } else if (pl.item->kind == mm::Kind::Video) {
+                if (!pl.item->seg_at.empty() && pl.item->seg_rows > 0) {
+                    const int64_t esz = (int64_t)pl.item->expand.size();
+                    for (int32_t off : pl.item->seg_at) {
+                        const int64_t s0 = std::max<int64_t>(0, (int64_t)off - 1);
+                        const int64_t s1 = std::min<int64_t>(esz, (int64_t)off + pl.item->seg_rows + 1);
+                        const int64_t start = (int64_t)pl.tok + s0;
+                        const int64_t len = s1 - s0;
+                        if (start < 0 || len < 1 || start + len > j.geom.n_text) continue;
+                        ++j.ref_tab[at];
+                        j.ref_tab.insert(j.ref_tab.end(), { (int32_t)start, (int32_t)len });
+                    }
+                } else {
+                    const int64_t n = (int64_t)pl.item->expand.size();
+                    if (pl.tok < 0 || n < 1 || pl.tok + n > j.geom.n_text) continue;
+                    ++j.ref_tab[at];
+                    j.ref_tab.insert(j.ref_tab.end(), { pl.tok, (int32_t)n });
+                }
+            }
         }
     return RAD_OK;
 }

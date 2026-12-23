@@ -2287,7 +2287,11 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
 
 int64_t Engine::fill_host(int64_t max_bytes) {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
-    int64_t n = dev_page_fill_host(owner_, max_bytes);
+    int64_t n = 0;
+    {
+        TpCardPause pause(rank_devices());
+        n = dev_page_fill_host(owner_, max_bytes);
+    }
     if (n < 0 || n >= max_bytes || !file_) return n;
     std::vector<PageSpan> pend = dev_page_refill_chunks(owner_);
     if (pend.empty()) return n;
@@ -2316,11 +2320,15 @@ int64_t Engine::fill_host(int64_t max_bytes) {
     }
     bool mapped = false;
     const int rc = refill_weights(spans, "host fill", [&] {
+        TpCardPause pause(rank_devices());
         const int status = dev_page_fill_begin(owner_, chosen);
         mapped = status >= 0;
         return status;
     }, RefillDestination::Host);
-    if (mapped) dev_page_fill_end(owner_, chosen, rc == RAD_OK);
+    if (mapped) {
+        TpCardPause pause(rank_devices());
+        dev_page_fill_end(owner_, chosen, rc == RAD_OK);
+    }
     return rc < 0 ? rc : n + got;
 }
 

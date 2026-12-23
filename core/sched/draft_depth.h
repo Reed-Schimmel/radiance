@@ -140,7 +140,7 @@ struct DraftDepthRow {
 /* Round `round`'s statistic from its state, or a negative number when the state carries no law
  * (status != 1: a greedy row or a shortlist the proposer could not turn into Q). */
 inline double draft_depth_stat(const RadMtpCoupleState& s, int round, int stat) {
-    if (s.status != 1 || s.round != round || s.count < 1 || s.count > 8) return -1.0;
+    if ((s.status != 1 && s.status != 2) || s.round != round || s.count < 1 || s.count > 8) return -1.0;
     double top = 0.0, own = -1.0;
     for (int i = 0; i < s.count; ++i) {
         const double q = s.q[i];
@@ -642,6 +642,14 @@ inline int draft_depth_block_cut(const RadMtpCoupleState* st, int64_t pitch, int
         }
     }
     return k;
+}
+
+/* The block cut when it cannot depend on the states: with mn >= mx every row verifies mx drafts
+ * (rounds 1 .. mx are all within the minimum, and a lawless round keeps at least mn), so the host
+ * need not wait for the drafter's states before issuing the verify. 0: the states decide. */
+inline int draft_depth_block_cut_fixed(int mn, int mx) {
+    if (mx < 1) return 0;
+    return mn >= mx ? mx : 0;
 }
 
 }  /* namespace rad */

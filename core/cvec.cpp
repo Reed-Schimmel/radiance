@@ -1824,9 +1824,9 @@ int control_vector_load_upload(const std::string& path, const std::string& arch,
         if (err) *err = "control vector " + path + ": " + why;
         return RAD_E_INVAL;
     };
-    /* Non-blocking, so a FIFO is refused below rather than waited on. */
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return fail(std::string("cannot open it: ") + std::strerror(errno));
+    /* Non-blocking and O_NOFOLLOW, so a FIFO or symlink is refused below rather than waited on or followed. */
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return fail("cannot open file");
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);

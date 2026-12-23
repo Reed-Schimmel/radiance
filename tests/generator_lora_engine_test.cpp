@@ -80,6 +80,8 @@ TEST(discovered_replacements_and_explicit_reload_keep_in_flight_combinations) {
     config.lora.max_loras = 3; // Each held revision remains live; no synthetic epoch advance.
     rad::Engine engine(std::move(config));
     REQUIRE_EQ(engine.start(), RAD_OK);
+    CHECK(engine.gen_loras().count("local"));
+    CHECK(engine.lora_names().empty());
     int32_t first_slot = -1, second_slot = -1, reloaded_slot = -1;
     std::shared_ptr<void> first_hold, second_hold, reloaded_hold;
     std::string note, why;
@@ -87,6 +89,7 @@ TEST(discovered_replacements_and_explicit_reload_keep_in_flight_combinations) {
     REQUIRE_EQ(engine.gen_lora_acquire(uses, &first_slot, &first_hold, &note, &why), RAD_OK);
     REQUIRE(first_slot >= 0);
     REQUIRE(first_hold.use_count() > 0);
+    CHECK(engine.lora_names().empty());
     REQUIRE(write_adapter(replacement, 2));
     REQUIRE_EQ(::rename(replacement.c_str(), path.c_str()), 0);
     REQUIRE_EQ(engine.gen_lora_acquire(uses, &second_slot, &second_hold, &note, &why), RAD_OK);

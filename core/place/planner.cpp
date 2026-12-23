@@ -515,6 +515,7 @@ void Planner::build_classes(Plan* p) {
             SlabClass sc;
             sc.name = kind == 2 ? "expert" : (kind == 1 ? "layer" : "model");
             sc.name += "/" + humanb(stride);
+            sc.kind = kind;
             sc.stride = stride;
             p->classes.push_back(sc);
             mu.slab_class = c;
@@ -788,6 +789,7 @@ int Planner::assign_expert_tiered(Plan* p) {
             mu.tier = Tier::VRAM;
             mu.site = Site::Device;
             mu.reason = "fits in vram";
+            mu.copy = false;
         }
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
@@ -798,20 +800,10 @@ int Planner::assign_expert_tiered(Plan* p) {
         for (int32_t ui : order) {
             MoveUnit& mu = p->units[(size_t)ui];
             if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
-            /* Copyless-resident model (--copyless-residents): a resident's host copy is
-             * best-effort-funded. The pool is this model's second tier - cold units live there,
-             * and an eviction there is a blocking file read inside a dispatch - so a copy that
-             * would evict placement must not be taken: the unit keeps FULL residency (slab
-             * only), MoveUnit::copy stays false, and its demotion runs the classic path (D2H,
-             * donor first). Funded units demote as a copyless drop; Mover::init allocates pool
-             * slots from these same flags, so the two cannot drift. Classic model (off): only
-             * the slab is charged, exactly as before. */
+            /* Residents are placed first, without host copies; the copies are funded below, out
+             * of the pool room LEFT after every unit has its tier. */
             if (k.residents < cap && k.used + mu.slot_bytes <= room) {
                 k.used += mu.slot_bytes;
-                if (copyless && fall.host_used + mu.slot_bytes <= fall.host_budget) {
-                    mu.copy = true;
-                    fall.host_used += mu.slot_bytes;
-                }
                 ++k.residents;
                 mu.tier = Tier::VRAM;
                 mu.site = Site::Device;
@@ -840,6 +832,26 @@ int Planner::assign_expert_tiered(Plan* p) {
              * no pool slot to promote from; the file stager reads it a layer at a time. */
             mu.movable = p->dynamic && mu.tier != Tier::SSD;
         }
+
+        /* Copyless-resident model (--copyless-residents): a resident's host copy is funded out of
+         * the pool room left after every expert has its placed tier. Funding it while the fill
+         * was still running took the slot a later expert needed: on a plan with little pool
+         * slack, the copies pushed the cold tail out to the file tier, or left it unfit with
+         * --weights-disk-tier off. A resident whose copy the spare room cannot hold keeps FULL
+         * residency (slab only), MoveUnit::copy stays false, and its demotion runs the classic
+         * path (D2H, donor first). Funded units demote as a copyless drop; Mover::init allocates
+         * pool slots from these same flags, so the two cannot drift. Classic model (off): only
+         * the slab is charged, exactly as before. */
+        if (copyless)
+            for (int32_t ui : order) {
+                MoveUnit& mu = p->units[(size_t)ui];
+                if (mu.access != RAD_ACCESS_CONDITIONAL || mu.preplaced()) continue;
+                if (mu.tier != Tier::VRAM || !mu.movable) continue;
+                if (fall.host_used + mu.slot_bytes <= fall.host_budget) {
+                    mu.copy = true;
+                    fall.host_used += mu.slot_bytes;
+                }
+            }
 
         /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots. */
         std::vector<int64_t> resident(p->classes.size(), 0), staged(p->classes.size(), 0),
@@ -1046,6 +1058,26 @@ void Planner::finish(const Program& prog, Plan* p) {
                               p->classes[c].n_stage;
         p->slab_overhead += (p->classes[c].n_shadow + p->classes[c].n_stage) * p->classes[c].stride;
         if (slots > 0) p->slab_overhead += RAD_ALIGN_UNIT;   /* the slab's tail pad */
+    }
+
+    /* Two-frontier mixed-width expert pool: engage under dynamic expert_tiered whenever a
+     * routed expert kind splits into exactly two size classes with n_stage == 0, at least one
+     * expert is offloaded, and all experts fit in VRAM+RAM (file_stage_vram == 0). Uniform
+     * single-class models, 3+ width mixes, and SSD-spilling plans keep sc.pooled == false. */
+    for (SlabClass& sc : p->classes) sc.pooled = false;
+    if (p->strategy == Strategy::ExpertTiered && p->dynamic && p->file_stage_vram == 0) {
+        int n_expert_classes = 0;
+        bool stage_ok = true;
+        bool any_offloaded = false;
+        for (const SlabClass& sc : p->classes) {
+            if (sc.kind != 2) continue;
+            ++n_expert_classes;
+            if (sc.n_stage > 0) stage_ok = false;
+            if (sc.n_slots < sc.n_units) any_offloaded = true;
+        }
+        if (n_expert_classes == 2 && stage_ok && any_offloaded) {
+            for (SlabClass& sc : p->classes) sc.pooled = (sc.kind == 2);
+        }
     }
 
     /* Host runs, from the final assignment. */

@@ -3288,6 +3288,67 @@ TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {
     CHECK_EQ(f.pc.stats().ckpt_evictions, 2ll);
 }
 
+/* Issue #1506: clearing the cache while a checkpoint is pinned in handed_ or reserved_ must
+ * never allow that checkpoint to be resurrected once the prefix is republished. While pinned it
+ * remains held for the in-flight step, is invisible to lookup, and is retired as soon as the pin
+ * clears (begin_step or commit/abort). */
+TEST(reset_must_not_resurrect_a_handed_or_reserved_checkpoint) {
+    /* Handed checkpoint: drained vs mid-step reset. */
+    for (bool drained : { false, true }) {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
+        PCBinding<PrefixCache> bind(&f.pc);
+        const auto a = tok_run(5151, 16 * 9);
+        publish(f, 1, a, 128);
+        const int32_t s = ckpt_at(f, 1, chain_of(a), 64);
+
+        f.pc.begin_step();
+        std::vector<std::vector<int32_t>> hit;
+        REQUIRE_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, s);
+        if (drained) f.pc.begin_step();
+
+        const int64_t dropped = bind.reset();
+        CHECK_EQ(dropped, 8ll);
+        if (drained) {
+            CHECK(!f.kv.checkpoint_held(s));
+        } else {
+            /* Still pinned for the current step, but already doomed and invisible to lookup. */
+            CHECK(f.kv.checkpoint_held(s));
+        }
+
+        /* Even if republished before begin_step, a doomed checkpoint must never resurrect. */
+        f.pc.begin_step();
+        CHECK(!f.kv.checkpoint_held(s));
+        hit.clear();
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+
+        publish(f, 2, a, 128);
+        hit.clear();
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+    }
+
+    /* Reserved checkpoint: clear() while save is in flight retires it on commit_checkpoint(). */
+    {
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/2);
+        const auto a = tok_run(5252, 16 * 9);
+        publish(f, 1, a, 128);
+        const auto ch = chain_of(a);
+        f.pc.begin_step();
+        int32_t s = -1;
+        CHECK_OK(f.pc.reserve_checkpoint(1, 64, ch[3], &s));
+        REQUIRE(s >= 0);
+
+        f.pc.clear();
+        CHECK(f.kv.checkpoint_held(s));
+
+        f.pc.commit_checkpoint(ch[3]);
+        CHECK(!f.kv.checkpoint_held(s));
+
+        publish(f, 2, a, 128);
+        std::vector<std::vector<int32_t>> hit;
+        CHECK_EQ(f.pc.lookup(a, {}, &hit).checkpoint_slot, -1);
+    }
+}
+
 TEST(a_snapshot_handed_out_this_step_is_not_evicted) {
     Fixture f(/*with_linear=*/true, /*ckpt_slots=*/1);
     const auto a = tok_run(5151, 16 * 9);
@@ -5906,6 +5967,7 @@ struct TransferCase {
     /* The key cache at 8-token blocks: an entry is one attention block and two key blocks, and
      * the slot, the staging entry and the jobs all go by the entry's blocks. */
     bool mixed = false;
+    bool empty_follower = false;
 };
 static void run_transfer(const TransferCase& tc) {
     const int world = tc.world;
@@ -5928,8 +5990,22 @@ static void run_transfer(const TransferCase& tc) {
         /* The zero group is the one not replicated: attention, or the key cache beside a
          * replicated attention group, which leaves that rank's own window empty. */
         if (zero_last && r == world - 1) groups[tc.replicated ? 2 : 1].zero = true;
+        if (tc.empty_follower && r == world - 1) groups[1].zero = groups[2].zero = true;
         if (tc.replicated) groups[1].replicated = true;
         if (tc.mixed) groups[2].block_size = 8;
+        if (tc.empty_follower && r == world - 1) {
+            // Mirror configure_kv: an empty follower inherits the leader's
+            // block count before it carves its logical tables.
+            auto& follower = *fx.back();
+            const auto* lead = fx.front()->kv.plan(1);
+            REQUIRE(lead != nullptr);
+            REQUIRE_EQ(configure_pools(follower.pools, follower.cfg), RAD_OK);
+            REQUIRE_EQ(follower.kv.plan_groups(groups, follower.cfg), RAD_OK);
+            follower.kv.cap_paged_tokens(lead->n_blocks * lead->block_size);
+            REQUIRE_EQ(follower.kv.carve(follower.pools.kv()), RAD_OK);
+            REQUIRE_EQ(follower.pc.configure(follower.cfg, &follower.kv, follower.cfg.checkpoint_interval), RAD_OK);
+            continue;
+        }
         REQUIRE_EQ(fx.back()->build_groups(groups), RAD_OK);
     }
     Fixture& f = *fx[0];
@@ -5979,6 +6055,28 @@ static void run_transfer(const TransferCase& tc) {
                                        /*max_copy=*/64, /*max_chain=*/64, /*leader=*/r == 0,
                                        /*device=*/0, /*slot_off=*/win_off[(size_t)r],
                                        /*shared=*/nullptr), RAD_OK);
+    }
+
+    RadStream shared = nullptr;
+    if (tc.empty_follower) {
+        REQUIRE_EQ(rad_stream_create(&shared, 0), RAD_OK);
+        REQUIRE(!x.front()->borrow_transfer_stream(compute.front(), compute.front(), nullptr));
+        REQUIRE(!x.front()->borrow_transfer_stream(shared, compute.front(), shared));
+        REQUIRE(x.front()->borrow_transfer_stream(shared, compute.front(), nullptr));
+        REQUIRE(!x.front()->borrow_transfer_stream(shared, compute.front(), nullptr));
+        REQUIRE(!x.back()->borrow_transfer_stream(shared, compute.back(), nullptr));
+        REQUIRE(x.back()->enabled());
+        CHECK_EQ(L.own_bytes.back(), 0);
+        CHECK_EQ(x.back()->copy_state(), 1);
+        std::vector<TierJob> partial(3);
+        partial[0].blocks.resize(cg.size(), 1);
+        partial[2].blocks.resize(cg.size(), 2);
+        std::vector<char> ok;
+        CHECK_OK(x.back()->issue_restore(partial, compute.back(), &ok));
+        CHECK((ok == std::vector<char>{1, 0, 0}));
+        TierExec leader;
+        CHECK_EQ(leader.configure(&reg, &fx.back()->kv, &t, cg, 3, 64, 64, true, 0, 0, nullptr),
+                 RAD_E_UNSUPPORTED);
     }
 
     /* Skew the groups' block ids: they allocate in step, so an index row read for the wrong group
@@ -6066,9 +6164,25 @@ static void run_transfer(const TransferCase& tc) {
     for (const BlockHash& k : keys) CHECK(t.droppable(k));
 
     for (auto& xp : x) xp->close();
+    if (shared) {
+        CHECK_OK(rad_stream_sync(shared));
+        rad_stream_destroy(shared);
+    }
     for (RadStream s : compute) rad_stream_destroy(s);
     f.pc.set_tiers(nullptr);
     unsetenv("RADIANCE_DEBUG_TIER_VERIFY");
+}
+
+TEST(host_prefix_reuse_survives_a_follower_with_only_zero_groups) {
+    for (int world : {2, 3, 4, 6, 8}) {
+        TransferCase tc;
+        tc.world = world;
+        tc.empty_follower = true;
+        tc.mixed = true;
+        run_transfer(tc);
+        tc.fragment = true;
+        run_transfer(tc);
+    }
 }
 
 TEST(a_conversation_restored_from_host_is_byte_identical_in_new_blocks) {

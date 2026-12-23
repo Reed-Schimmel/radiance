@@ -35,6 +35,7 @@ TEST(h3_probe_reports_deployment_bounds_and_rejects_impossible_canvases) {
     RadModelMeta meta{};
     RadArchProbe baseline{};
     REQUIRE_EQ(minimaxh3::probe(&meta, &baseline), RAD_OK);
+    CHECK_EQ(baseline.ar_slots_bounded, 1);
     CHECK_EQ(baseline.gen_video, 1);
     CHECK(baseline.gen_rows > 0);
     RadArchProbe capped{};
@@ -424,6 +425,51 @@ TEST(h3_rotated_w4a8_selects_matching_modulation_producers_or_refuses) {
         }
 }
 
+/* Rotated four-bit modulation projections (DenseQ w4a8i8_asym) and text encoder weights share the
+ * rotated int8 activation path and add their bias into the lane's modulation table. */
+TEST(h3_rotated_w4a8_conditioning_and_modulation_select_w4a8i8_asym) {
+    auto meta = h3_fixture();
+    auto encoding = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
+    rad_enc_copy_str(encoding.transform, "fwht128");
+    rad_enc_add_plane(&encoding, "zero", RAD_U8, 1, 128);
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        RadBuilder builder;
+        for (const char* projection : {"attn_qkv", "attn_output", "ffn_gate_up", "ffn_down"}) {
+            for (int l = 0; l < 50; ++l)
+                builder.encs.push_back({"te.blk." + std::to_string(l) + "." + projection + ".weight",
+                                        encoding});
+            for (int l = 0; l < 2; ++l)
+                builder.encs.push_back({"ref.blk." + std::to_string(l) + "." + projection + ".weight",
+                                        encoding});
+        }
+        for (int md = 0; md < 3; ++md)
+            builder.encs.push_back({"dit.blk.0.ada" + std::to_string(md) + ".weight", encoding});
+        h3_encodings(builder);
+        auto ctx = build_ctx(rank, world);
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        CHECK(model.te_i8);
+        CHECK_EQ(model.te_g8, 128);
+        CHECK(model.ref_i8);
+        CHECK_EQ(model.ref_g8, 128);
+        CHECK(model.ada_i8);
+        CHECK_EQ(model.ada_g8, 128);
+        const auto* te_gemm = builder.op_of(model.te[0].qkv.op);
+        REQUIRE(te_gemm);
+        CHECK_EQ(pstr(te_gemm, "dtype"), std::string("w4a8i8_asym"));
+        const auto* ada_quant = builder.op_of(model.q_temb.op);
+        REQUIRE(ada_quant);
+        CHECK_EQ(ada_quant->op, std::string("had_quant_act_i8g"));
+        const auto* ada_gemm = builder.op_of(model.dit[0].op_ada[0]);
+        REQUIRE(ada_gemm);
+        CHECK_EQ(pstr(ada_gemm, "dtype"), std::string("w4a8i8_asym"));
+        const auto* ada_bias = builder.op_of(model.dit[0].op_ada_b[0]);
+        REQUIRE(ada_bias);
+        CHECK_EQ(ada_bias->op, std::string("table_add"));
+    }
+}
+
 /* Reference clips and pictures use the same device encoder graph on every rank. */
 TEST(h3_reference_encoder_issues_complete_device_geometry_on_each_rank) {
     for (bool same_final_width : {false, true}) {
@@ -583,6 +629,14 @@ TEST(h3_image_declares_a_six_step_generator_with_a_head_a_step) {
     CHECK_EQ(d.max_tokens, 5024 * 3360 / 1024);
     CHECK_EQ(d.max_lanes, 1);
     CHECK_EQ(d.default_cfg, 1.0);
+    /* The reference's canvas and short-edge sizing; 4:1 references at most. */
+    CHECK_EQ(d.min_gen_area, 2048 * 2048);
+    CHECK_EQ(d.ref_short_min, 1024);
+    CHECK_EQ(d.ref_short_max, 2048);
+    CHECK_EQ(d.ref_area, 2048 * 8192);
+    CHECK_EQ(d.ref_crop_top_left, 1);
+    CHECK_EQ(d.vit_short_min, 1024);
+    CHECK_EQ(d.vit_short_max, 1024);
     /* The terminal 0 is the core's. */
     REQUIRE_EQ(d.n_sigmas, 6);
     CHECK_EQ(d.image_out, (rad_buf)(image_buffer(builder, "frames_out") - builder.bufs.data() + 1));
@@ -832,9 +886,83 @@ TEST(h3_image_probe_bounds_its_step_and_vision_patches) {
     auto meta = h3_image_fixture();
     RadArchProbe probe{};
     REQUIRE_EQ(minimaxh3::probe(meta.meta(), &probe), RAD_OK);
+    CHECK_EQ(probe.ar_slots_bounded, 1);
     CHECK_EQ(probe.gen_video, 0);
     CHECK_EQ(probe.gen_rows, minimaxh3::img_step_rows(5024 * 3360, 4));
     CHECK(probe.gen_patches >= 4 * 1024 * 1024 / 256);
+}
+
+TEST(h3_comfyui_and_transformer_ref_layouts_map_expected_sources) {
+    auto find_map = [](const RadBuilder& b, const char* decl) -> const RecMap* {
+        for (const RecMap& m : b.maps)
+            if (m.declared == decl) return &m;
+        return nullptr;
+    };
+
+    /* 1. Diffusers transformer_ref/ selection (even when transformer.* keys are absent). */
+    {
+        auto base = h3_fixture();
+        RadModelMeta raw = *base.meta();
+        raw.n_kv = 0; raw.kv_key = nullptr; raw.kv_val = nullptr;
+        MetaKV meta(raw);
+        for (int64_t i = 0; i < base.meta()->n_kv; ++i) {
+            std::string k = base.meta()->kv_key[i];
+            if (k.starts_with("transformer.")) k = "transformer_ref." + k.substr(12);
+            meta.set(k.c_str(), base.meta()->kv_val[i]);
+        }
+        meta.set("minimaxh3.transformer", "transformer_ref");
+        RadBuilder builder;
+        h3_encodings(builder);
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const RecMap* qkv = find_map(builder, "dit.blk.0.attn_qkv.weight");
+        const RecMap* ctxm = find_map(builder, "ref.ctx.weight");
+        REQUIRE(qkv && ctxm);
+        REQUIRE_EQ(qkv->src.size(), (size_t)3);
+        CHECK_EQ(qkv->src[0], std::string("transformer_ref.transformer_blocks.0.attn.to_q.weight"));
+        CHECK_EQ(ctxm->src[0], std::string("transformer_ref.context_embedder.weight"));
+        REQUIRE_EQ(builder.lora_roots.size(), (size_t)1);
+        CHECK_EQ(builder.lora_roots[0].first, std::string("transformer_ref."));
+        CHECK(!builder.lora_aliases.empty());
+    }
+
+    /* 2. ComfyUI layout, both full timestep MLP and pruned curve-form (adaln_t_table). */
+    for (bool curve : { false, true }) {
+        auto meta = h3_fixture();
+        meta.set("minimaxh3.transformer_layout", "comfy")
+            .set("minimaxh3.transformer_prefix", "model.diffusion_model.");
+        if (curve) {
+            meta.set("transformer.adaln_curve_grid", "1025")
+                .set("transformer.time_embed_dim", "8");
+        }
+        RadBuilder builder;
+        h3_encodings(builder);
+        RadBuildCtx ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const RecMap* qkv = find_map(builder, "dit.blk.0.attn_qkv.weight");
+        const RecMap* ffn = find_map(builder, "dit.blk.0.ffn_gate_up.weight");
+        const RecMap* vout = find_map(builder, "dit.video_out.weight");
+        REQUIRE(qkv && ffn && vout);
+        CHECK_EQ(qkv->mode, (int)RAD_MAP_COPY);
+        CHECK_EQ(qkv->src[0], std::string("model.diffusion_model.blocks.0.attn.qkv_proj.weight"));
+        CHECK_EQ(ffn->mode, (int)RAD_MAP_COPY);   /* already [gate | value], no row swap */
+        CHECK_EQ(ffn->src[0], std::string("model.diffusion_model.blocks.0.mlp.fc1.weight"));
+        CHECK_EQ(vout->src[0], std::string("model.diffusion_model.final_layer.video_out.weight"));
+        if (curve) {
+            const RecMap* tab = find_map(builder, "tmb.table");
+            REQUIRE(tab);
+            CHECK_EQ(tab->src[0], std::string("model.diffusion_model.adaln_t_table"));
+        } else {
+            const RecMap* t1 = find_map(builder, "tmb.l1.weight");
+            REQUIRE(t1);
+            CHECK_EQ(t1->src[0], std::string("model.diffusion_model.time_embedder.proj_in.weight"));
+        }
+        REQUIRE_EQ(builder.lora_roots.size(), (size_t)1);
+        CHECK_EQ(builder.lora_roots[0].first, std::string("model.diffusion_model."));
+        CHECK(builder.lora_aliases.empty());
+    }
 }
 
 RAD_TEST_MAIN()
