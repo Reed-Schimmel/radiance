@@ -2512,6 +2512,9 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              in->world == 4 && tail_nbt == 0 &&
                              rows * n * 2 <= in->host_slot_bytes;
+    /* Through the host mailbox the fold reads the peers' bytes across the link, so the launch
+     * keeps the link hold and the engine releases it behind the launch (as the one-shot does). */
+    const long early_x = use_host_mb ? 0L : early;
 #define R2D_AMP_REST                                                                               \
         (use_host_mb ? in->my_scratch_host : in->my_scratch),                                      \
         (use_host_mb ? in->my_flags_host : in->my_flags),                                          \
@@ -2523,8 +2526,8 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
         w.dtype == RAD_F32 ? 1 : 0, r2d_addr(&y), (long)y_ld,                                      \
         (int)rows, (int)n, (int)hc, (float)r2d_getf(a, "eps", 1e-6),                              \
         (float)r2d_getf(a, "wadd", 0.0), (float)r2d_getf(a, "mult", 1.0),                          \
-        (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early,         \
-        early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
+        (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early_x,       \
+        early_x ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
     const int e = in->world == 3
         ? r2d_ar_mhc_pcn_3rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0],
                                in->peer_flags[1], R2D_AMP_REST)
@@ -2537,7 +2540,7 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
                                R2D_AMP_REST);
 #undef R2D_AMP_REST
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
 }
 
 /* Three or four ranks, wire 0 exact (or 4-rank wire 6 tiered-int8): `all_reduce` of `x` fused
@@ -2608,6 +2611,7 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
                              expect_world == 4 && tail_nbt == 0 &&
                              rows * n * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
     const int e =
         expect_world == 4
             ? r2d_ar_mhc_post_4rank(
@@ -2625,7 +2629,7 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
                   r2d_addr(&po), (long)po.stride[0], r2d_addr(&cb),
                   (long)cb.stride[0], r2d_addr(&o), (long)o.stride[0], (int)rows, (int)n,
                   (int)hc, (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq,
-                  cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain)
+                  cfgv.pub, early_x, early_x ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain)
             : r2d_ar_mhc_post_3rank(
                   in->peer_scratch[0], in->peer_scratch[1], in->peer_flags[0], in->peer_flags[1],
                   in->my_scratch, in->my_flags, in->my_seq, in->slot16, r2d_addr(&xi),
@@ -2635,7 +2639,7 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
                   cfgv.drain, cfgv.acq, cfgv.pub, early, early ? in->gate_ctr : 0L, tail_ctr,
                   tail_nbt, chain);
     if (e != 0) return (e == -4 || e == -8) ? RAD_E_DEVICE : RAD_E_SHAPE;
-    return early ? RAD_LINK_ENDED : RAD_OK;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
 }
 
 extern "C" int r2d_rad_ar_mhc_post_3rank(const RadArgs* a, RadStream s) {
