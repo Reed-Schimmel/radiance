@@ -1162,6 +1162,40 @@ int     r2d_shape_mla_kv_split            (const RadParam*, int, int, RadOpdDesc
 int     r2d_shape_mla_project_kv          (const RadParam*, int, int, RadOpdDesc*);
 int     r2d_shape_rmsnorm_ihc_junction    (const RadParam*, int, int, RadOpdDesc*);
 
+/* -- Mistral 5 / NemoChonk (arch/mistrallarge5) & sparse DSA/MLA rows (ported from libr3d) -- */
+int     r2d_rad_dsa_quant_pow2        (const RadArgs*, RadStream);
+int     r2d_rad_kv_store_fp8ds        (const RadArgs*, RadStream);
+int     r2d_rad_relu2_clamped         (const RadArgs*, RadStream);
+int     r2d_rad_relu2_clamped_quant_fp8(const RadArgs*, RadStream);
+int     r2d_rad_relu2_clamped_had_quant_i8g(const RadArgs*, RadStream);
+int     r2d_rad_wres_read_had_quant_i8g(const RadArgs*, RadStream);
+int     r2d_rad_wres_read             (const RadArgs*, RadStream);
+int     r2d_rad_wres_write            (const RadArgs*, RadStream);
+int     r2d_rad_gdp_update            (const RadArgs*, RadStream);
+int64_t r2d_rad_gdp_update_scratch    (const RadArgs*);
+int     r2d_rad_gdp_chunk             (const RadArgs*, RadStream);
+int64_t r2d_rad_gdp_chunk_scratch     (const RadArgs*);
+int     r2d_rad_gdp_gate_norm_had_quant_i8g(const RadArgs*, RadStream);
+int     r2d_rad_ernie_dsa_index_store (const RadArgs*, RadStream);
+int     r2d_rad_ernie_dsa_token_score (const RadArgs*, RadStream);
+int     r2d_rad_dsa_token_score_lanes (const RadArgs*, RadStream);
+int     r2d_rad_ernie_dsa_token_select(const RadArgs*, RadStream);
+int     r2d_rad_mla_attn_sparse       (const RadArgs*, RadStream);
+int64_t r2d_rad_mla_attn_sparse_scratch(const RadArgs*);
+int     r2d_rad_mqa_attn_sparse_h256  (const RadArgs*, RadStream);
+int64_t r2d_rad_mqa_attn_sparse_h256_scratch(const RadArgs*);
+
+int     r2d_shape_wres_read           (const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_wres_write          (const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_dsa_index_store     (const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_dsa_token_score     (const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_dsa_token_select    (const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_mla_attn_sparse     (const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_gdp_gate_norm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_relu2_clamped_quant_fp8(const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_relu2_clamped_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int     r2d_shape_wres_read_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+
 }  /* extern "C" */
 
 #endif /* RAD_R2D_PLUGIN_H */

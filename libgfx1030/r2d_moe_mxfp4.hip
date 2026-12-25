@@ -57,7 +57,7 @@ struct MxMeta {
     long wstep[2], sstep[2];
     int wrow[2], srow[2], n[2], k[2];
     long ar, asr, yr;
-    int T, Arows, N, K, experts, topk, sorted_a, parts;
+    int T, Arows, N, K, experts, topk, sorted_a, parts, ag32;
 };
 
 /* An expert's weight or exponent plane: a table entry (stride[0] == 0, the shipped form) or its
@@ -330,11 +330,13 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
                 __builtin_memcpy(&w1_16, wrow1 + (kb >> 1) + 16 * sub, 16);
                 if (sub == 0) __builtin_memcpy(&s1_4, srow1 + (kb >> 5), 4);
             }
-            if (tid < MX_RM_FDOT2)
+            if (!m.ag32 && tid < MX_RM_FDOT2)
                 sh_act[tid] = (sh_ar[tid] >= 0) ? as[(long)sh_ar[tid] * m.asr + (kb >> 7)] : 0.f;
 
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
+                if (m.ag32 && tid < MX_RM_FDOT2)
+                    sh_act[tid] = (sh_ar[tid] >= 0) ? as[(long)sh_ar[tid] * m.asr + (kb >> 5) + g] : 0.f;
                 /* Coalesced 32B sector loads for A[32][32] -> sh_a[32][16] (f16x2). */
                 uint2 a8 = make_uint2(0u, 0u);
                 if (ap_a) __builtin_memcpy(&a8, ap_a + kb + 32 * g + 8 * sub, 8);
@@ -519,17 +521,32 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
 #pragma unroll
         for (int ee = 0; ee < 8; ++ee) total[ee] = 0.f;
         for (int kb = 0; kb < kc; kb += 128) {
-            float act[8];
+            float act128[8];
+            float amax128 = 0.f;
+            if (!m.ag32) {
 #pragma unroll
-            for (int ee = 0; ee < 8; ++ee)
-                act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + kb / 128] : 1.f;
+                for (int ee = 0; ee < 8; ++ee) {
+                    act128[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + (kb >> 7)] : 1.f;
+                    amax128 = max(amax128, act128[ee]);
+                }
+            }
             unsigned exps = 0x7f7f7f7fu;
             __builtin_memcpy(&exps, srow + kb / 32, 4);
-            float amax = 0.f;
-#pragma unroll
-            for (int ee = 0; ee < 8; ++ee) amax = max(amax, act[ee]);
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
+                float act[8];
+                float amax = amax128;
+                if (m.ag32) {
+                    amax = 0.f;
+#pragma unroll
+                    for (int ee = 0; ee < 8; ++ee) {
+                        act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + (kb >> 5) + g] : 1.f;
+                        amax = max(amax, act[ee]);
+                    }
+                } else {
+#pragma unroll
+                    for (int ee = 0; ee < 8; ++ee) act[ee] = act128[ee];
+                }
                 uint32_t fa[2][8], fw[2][8];
 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
@@ -699,9 +716,11 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
 
         for (int kb = 0; kb < kc; kb += 128) {
             float act[MX_RM_F32];
+            if (!m.ag32) {
 #pragma unroll
-            for (int ee = 0; ee < MX_RM_F32; ++ee)
-                act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + (kb >> 7)] : 0.0f;
+                for (int ee = 0; ee < MX_RM_F32; ++ee)
+                    act[ee] = asrow[ee] >= 0 ? as[(long)asrow[ee] * m.asr + (kb >> 7)] : 0.0f;
+            }
 
             unsigned exps[MX_COLS_W];
             uint32_t wword[MX_COLS_W];
@@ -739,7 +758,8 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
                     for (int ee = ee0; ee < ee1; ++ee) {
                         if (asrow[ee] >= 0) {
                             const float sub = r2d_wave_sum(wf * af_row[ee]);
-                            total[ee][nc] += (sub * act[ee]) * sb;
+                            const float sa = m.ag32 ? as[(long)asrow[ee] * m.asr + (kb >> 5) + g] : act[ee];
+                            total[ee][nc] += (sub * sa) * sb;
                         }
                     }
                 }
@@ -903,7 +923,9 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                                          ((uint32_t)sh_e4m3_h[(a8.y >> 8) & 255u] << 16);
                     const uint32_t ah3 = (uint32_t)sh_e4m3_h[(a8.y >> 16) & 255u] |
                                          ((uint32_t)sh_e4m3_h[a8.y >> 24] << 16);
-                    const float ai = as[(long)ar[i] * m.asr + (kb >> 7) + blk128];
+                    const float ai = m.ag32
+                        ? as[(long)ar[i] * m.asr + (kb >> 5) + grp]
+                        : as[(long)ar[i] * m.asr + (kb >> 7) + blk128];
 #pragma unroll
                     for (int nc = 0; nc < COLS_W; ++nc) {
                         if (!cok[nc]) continue;
@@ -956,7 +978,9 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                                      ((uint32_t)sh_e4m3_h[(a8.y >> 8) & 255u] << 16);
                 const uint32_t ah3 = (uint32_t)sh_e4m3_h[(a8.y >> 16) & 255u] |
                                      ((uint32_t)sh_e4m3_h[a8.y >> 24] << 16);
-                const float ai = as[(long)ar[i] * m.asr + (kb >> 7)];
+                const float ai = m.ag32
+                    ? (lane < 16 ? as[(long)ar[i] * m.asr + (kb >> 5) + grp] : 0.f)
+                    : as[(long)ar[i] * m.asr + (kb >> 7)];
 #pragma unroll
                 for (int nc = 0; nc < COLS_W; ++nc) {
                     if (!cok[nc]) continue;
@@ -1020,12 +1044,13 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const long nn[2] = { n0, r2d_geti_or(a, "N_odd", n0) },
                kk[2] = { k0, r2d_geti_or(a, "K_odd", k0) };
     const long ne = r2d_geti_or(a, "n_expert", 0), top = r2d_geti_or(a, "top_k", 0),
-               parts = r2d_geti_or(a, "parts", 1);
-    /* `group` is the activation scale's block along K (one f32 per 128 values), not the MX
-     * format's 32-value exponent group, which is fixed and not a parameter. */
+               parts = r2d_geti_or(a, "parts", 1), ag = r2d_geti_or(a, "a_group", 128);
+    /* `group` is the GEMM tile K-group (128); `a_group` is the activation scale's block along K
+     * (128 by default, or 32 for MXFP8 activations as in NemoChonk). */
     if (ne < 2 || ne > 512 || top < 1 || top > ne || parts < 1 || parts > INT_MAX ||
-        r2d_geti_or(a, "group", 0) != MX_AS_GROUP)
+        r2d_geti_or(a, "group", 0) != MX_AS_GROUP || (ag != 128 && ag != 32))
         return R2D_NO(RAD_E_SHAPE);
+    m.ag32 = (ag == 32) ? 1 : 0;
     const RadTensor* w[2] = { rad_arg_in(a, 2), rad_arg_in(a, 6) };
     const RadTensor* s[2] = { rad_arg_in(a, 3), rad_arg_in(a, 7) };
     for (int q = 0; q < 2; ++q) {
@@ -1049,7 +1074,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
         return R2D_NO(RAD_E_DTYPE);
     if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
         aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
-        as->shape[1] != m.K / 128 || as->stride[1] != 1 || as->stride[0] < m.K / 128 ||
+        as->shape[1] != m.K / ag || as->stride[1] != 1 || as->stride[0] < m.K / ag ||
         y->rank != 2 || y->shape[0] < 1 || y->shape[0] > INT_MAX || y->shape[1] != m.N ||
         y->stride[1] != 1 || y->stride[0] < m.N || sorted->rank != 1 || sorted->stride[0] != 1 ||
         sorted->shape[0] < y->shape[0] || off->rank != 1 || off->stride[0] != 1 ||
