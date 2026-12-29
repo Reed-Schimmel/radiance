@@ -2953,7 +2953,7 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
         // Fast path 2 (prefill / large-M): split-kernel coarse-barrier coded two-shot.
         if (!in->host && in->my_scratch_coarse != 0 && mm * n >= 65536L && chain == 0 &&
             r2d_ar_twoshot_coded_ok(mm * n, 0, 4, in->slot16, sw)) {
-            const int nb_c = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 16 : 32);
+            const int nb_c = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 16);
             R2D_TRY("ar_wres_write_4rank (coarse)",
                 r2d_ar_wres_write_4rank_coded_coarse(
                     in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
