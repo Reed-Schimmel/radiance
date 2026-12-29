@@ -1423,16 +1423,12 @@ __device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
     }
 }
 
-/* ====================================================================== fp8_ds h<=4 fdot2 path */
+/* ====================================================================== fp8_ds h<=4 exact path */
 
 typedef _Float16 mqa_f16x2 __attribute__((ext_vector_type(2)));
 
-__device__ __forceinline__ float mqa_fdot2(float acc, uint32_t a, uint32_t b) {
-    return __builtin_amdgcn_fdot2(__builtin_bit_cast(mqa_f16x2, a),
-                                  __builtin_bit_cast(mqa_f16x2, b), acc, false);
-}
-
-/* Branchless E4M3 -> FP16 (verified 0/256 mismatches vs rad_fp8e4m3_to_f32). */
+/* Branchless E4M3 -> FP16 (verified 0/256 mismatches vs rad_fp8e4m3_to_f32; every finite E4M3
+ * value is 100% bit-exact in FP16, so FP16->FP32 yields exact E4M3 FP32 values). */
 __device__ __forceinline__ uint16_t mqa_e4m3_to_f16(uint32_t b) {
     const uint32_t s = (b & 0x80u) << 8;
     const uint32_t a = b & 0x7Fu;
@@ -1451,15 +1447,33 @@ __device__ __forceinline__ uint32_t mqa_e4m3_pair_f16x2(uint32_t lo, uint32_t hi
     return (uint32_t)mqa_e4m3_to_f16(lo) | ((uint32_t)mqa_e4m3_to_f16(hi) << 16);
 }
 
-__device__ __forceinline__ uint32_t mqa_pk_f16(float a, float b) {
-    return __builtin_bit_cast(uint32_t, (mqa_f16x2)__builtin_amdgcn_cvt_pkrtz(a, b));
+__device__ __forceinline__ void mqa_e4m3x8_to_f32(u32x2_t w, float out[8]) {
+    const uint32_t h0 = mqa_e4m3_pair_f16x2(w[0] & 255u, (w[0] >> 8) & 255u);
+    const uint32_t h1 = mqa_e4m3_pair_f16x2((w[0] >> 16) & 255u, w[0] >> 24);
+    const uint32_t h2 = mqa_e4m3_pair_f16x2(w[1] & 255u, (w[1] >> 8) & 255u);
+    const uint32_t h3 = mqa_e4m3_pair_f16x2((w[1] >> 16) & 255u, w[1] >> 24);
+    const mqa_f16x2 p0 = __builtin_bit_cast(mqa_f16x2, h0);
+    const mqa_f16x2 p1 = __builtin_bit_cast(mqa_f16x2, h1);
+    const mqa_f16x2 p2 = __builtin_bit_cast(mqa_f16x2, h2);
+    const mqa_f16x2 p3 = __builtin_bit_cast(mqa_f16x2, h3);
+    out[0] = (float)p0[0]; out[1] = (float)p0[1];
+    out[2] = (float)p1[0]; out[3] = (float)p1[1];
+    out[4] = (float)p2[0]; out[5] = (float)p2[1];
+    out[6] = (float)p3[0]; out[7] = (float)p3[1];
 }
 
-/* Native gfx1030 v_dot2c_f32_f16 kernel for fp8_ds mqa_attn_sparse when heads <= 4.
+__device__ __forceinline__ float mqa_bf16_round_f32(float x) {
+    const uint32_t u = __builtin_bit_cast(uint32_t, x);
+    const uint32_t r = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    return __builtin_bit_cast(float, r);
+}
+
+/* Exact BF16-Q / E4M3-KV / BF16-P kernel for fp8_ds mqa_attn_sparse when heads <= 4.
  * Replaces 16-head software-emulated r2d::mma (75% wasted dummy heads + V^T LDS transpose)
- * with a zero-LDS, zero-barrier KV loop: each of 4 waves walks 1/4 of the keys, each lane owns
- * 8 contiguous dims (d0 = 8 * lane), 16 v_dot2c_f32_f16 for QK, 32 v_fmac_f32 for PV, and a
- * single 4-wave LDS merge at the end of the chunk. Uses vector loads only (chain_scalar_audit). */
+ * with a zero-LDS, zero-barrier KV loop: each of 4 waves owns contiguous 8-key chunks with
+ * coalesced 32B slot loads prefetched ahead, processes 2 batches of 4 keys in flight (4x VMEM
+ * MLP, 4x fewer online-softmax rescales), keeps exact BF16->FP32 Q in registers, and rounds
+ * P*s_v to BF16 before PV to match the reference numerics. Vector loads only (chain_scalar_audit). */
 template <class CH>
 __global__ __launch_bounds__(kThreads)
 void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
@@ -1484,7 +1498,7 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
     int  heads, bs, max_slots, align_flags, k0, k1, splits;
     float sscale;
     float* part;
-    uint32_t qh[4][4];
+    float qf[4][8];
     {
         MetaKarg* mk = meta_karg();
         if (r >= mk->rows) {
@@ -1557,11 +1571,13 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
                         qw[i] = (uint32_t)qp[2 * i] | ((uint32_t)qp[2 * i + 1] << 16);
                 }
 #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    qh[h][i] = mqa_pk_f16(bf16w_lo(qw[i]), bf16w_hi(qw[i]));
+                for (int i = 0; i < 4; ++i) {
+                    qf[h][2 * i + 0] = bf16w_lo(qw[i]);
+                    qf[h][2 * i + 1] = bf16w_hi(qw[i]);
+                }
             } else {
 #pragma unroll
-                for (int i = 0; i < 4; ++i) qh[h][i] = 0u;
+                for (int d = 0; d < 8; ++d) qf[h][d] = 0.0f;
             }
         }
     }
@@ -1575,98 +1591,114 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
         for (int d = 0; d < 8; ++d) o_h[h][d] = 0.0f;
     }
 
-    const int32_t* const sp_step = srow + (long)(k0 + sl) * sl_c;
-    const int n_iter = (k1 - (k0 + sl) + 3) >> 2;
     const bool flat32 = (align_flags & 32) != 0;
+    const bool sl_contig = (align_flags & 16) != 0;
     const uint32_t kv_t32 = (uint32_t)kv_t;
     const uint32_t max_sl32 = (uint32_t)max_slots;
+    const int k_wave0 = k0 + sl * 8;
+    const int n_chunks = (k_wave0 < k1) ? ((k1 - k_wave0 + 31) >> 5) : 0;
 
-    if (n_iter > 0) {
-        auto fetch_key = [&](int idx, u32x2_t& k8, u32x2_t& v8, float& sc_k, float& sc_v, bool& ok)
-            __attribute__((always_inline)) {
-            const int32_t sl_v = __builtin_amdgcn_readfirstlane(
-                mqa_vldg_i32(sp_step + (long)(idx * 4) * sl_c));
-            const uint8_t* rp = nullptr;
-            if (flat32) {
-                const uint32_t su = (uint32_t)sl_v;
-                ok = (su < max_sl32);
-                if (ok) rp = kv + (size_t)(su * kv_t32);
-            } else {
-                rp = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, sl_v);
-                ok = (rp != nullptr);
-            }
-            if (ok) {
-                k8   = *(const __attribute__((address_space(1))) u32x2_t*)(rp + d0);
-                v8   = *(const __attribute__((address_space(1))) u32x2_t*)(rp + kD + d0);
-                sc_k = *(const __attribute__((address_space(1))) float*)(rp + 2 * kD + 4 * grp);
-                sc_v = *(const __attribute__((address_space(1))) float*)(rp + 2 * kD + 8 + 4 * grp);
-            } else {
-                k8 = (u32x2_t){ 0u, 0u };
-                v8 = (u32x2_t){ 0u, 0u };
-                sc_k = 0.0f;
-                sc_v = 0.0f;
-            }
-        };
+    auto fetch_slots8 = [&](int k_base) -> int32_t {
+        if (lane < 8) {
+            const int k = k_base + lane;
+            if (k < k1)
+                return sl_contig ? *(g_ci32)(srow + k) : mqa_vldg_i32(srow + (long)k * sl_c);
+        }
+        return -1;
+    };
 
-        u32x2_t k_cur, v_cur;
-        float sck_cur, scv_cur;
-        bool ok_cur;
-        fetch_key(0, k_cur, v_cur, sck_cur, scv_cur, ok_cur);
+    if (n_chunks > 0) {
+        int32_t sl_cur = fetch_slots8(k_wave0);
+        for (int it = 0; it < n_chunks; ++it) {
+            const int k_base_nxt = k_wave0 + (it + 1) * 32;
+            const int32_t sl_nxt = (it + 1 < n_chunks) ? fetch_slots8(k_base_nxt) : -1;
 
-        for (int it = 0; it < n_iter; ++it) {
-            u32x2_t k_nxt, v_nxt;
-            float sck_nxt = 0.0f, scv_nxt = 0.0f;
-            bool ok_nxt = false;
-            if (it + 1 < n_iter)
-                fetch_key(it + 1, k_nxt, v_nxt, sck_nxt, scv_nxt, ok_nxt);
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                u32x2_t k8[4], v8[4];
+                float sck[4], scv[4];
+                uint32_t ok_mask = 0u;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int32_t sv = __builtin_amdgcn_readlane(sl_cur, half * 4 + b);
+                    const uint8_t* rp = nullptr;
+                    bool ok = false;
+                    if (flat32) {
+                        const uint32_t su = (uint32_t)sv;
+                        ok = (su < max_sl32);
+                        if (ok) rp = kv + (size_t)(su * kv_t32);
+                    } else {
+                        rp = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, sv);
+                        ok = (rp != nullptr);
+                    }
+                    if (ok) {
+                        ok_mask |= (1u << b);
+                        k8[b]  = *(const __attribute__((address_space(1))) u32x2_t*)(rp + d0);
+                        v8[b]  = *(const __attribute__((address_space(1))) u32x2_t*)(rp + kD + d0);
+                        sck[b] = *(const __attribute__((address_space(1))) float*)(rp + 2 * kD + 4 * grp);
+                        scv[b] = *(const __attribute__((address_space(1))) float*)(rp + 2 * kD + 8 + 4 * grp);
+                    } else {
+                        k8[b] = (u32x2_t){ 0u, 0u };
+                        v8[b] = (u32x2_t){ 0u, 0u };
+                        sck[b] = 0.0f;
+                        scv[b] = 0.0f;
+                    }
+                }
+                if (ok_mask == 0u) continue;
 
-            if (ok_cur) {
-                const uint32_t kh0 = mqa_e4m3_pair_f16x2(k_cur[0] & 255u, (k_cur[0] >> 8) & 255u);
-                const uint32_t kh1 = mqa_e4m3_pair_f16x2((k_cur[0] >> 16) & 255u, k_cur[0] >> 24);
-                const uint32_t kh2 = mqa_e4m3_pair_f16x2(k_cur[1] & 255u, (k_cur[1] >> 8) & 255u);
-                const uint32_t kh3 = mqa_e4m3_pair_f16x2((k_cur[1] >> 16) & 255u, k_cur[1] >> 24);
-
-                const uint32_t vh0 = mqa_e4m3_pair_f16x2(v_cur[0] & 255u, (v_cur[0] >> 8) & 255u);
-                const uint32_t vh1 = mqa_e4m3_pair_f16x2((v_cur[0] >> 16) & 255u, v_cur[0] >> 24);
-                const uint32_t vh2 = mqa_e4m3_pair_f16x2(v_cur[1] & 255u, (v_cur[1] >> 8) & 255u);
-                const uint32_t vh3 = mqa_e4m3_pair_f16x2((v_cur[1] >> 16) & 255u, v_cur[1] >> 24);
-
-                const mqa_f16x2 vp0 = __builtin_bit_cast(mqa_f16x2, vh0);
-                const mqa_f16x2 vp1 = __builtin_bit_cast(mqa_f16x2, vh1);
-                const mqa_f16x2 vp2 = __builtin_bit_cast(mqa_f16x2, vh2);
-                const mqa_f16x2 vp3 = __builtin_bit_cast(mqa_f16x2, vh3);
-                const float vf[8] = { (float)vp0[0], (float)vp0[1], (float)vp1[0], (float)vp1[1],
-                                      (float)vp2[0], (float)vp2[1], (float)vp3[0], (float)vp3[1] };
-                const float kscale = sck_cur * sscale;
+                float scores[4][4];
+                float vf[4][8];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    if ((ok_mask >> b) & 1u) {
+                        float kf[8];
+                        mqa_e4m3x8_to_f32(k8[b], kf);
+                        mqa_e4m3x8_to_f32(v8[b], vf[b]);
+                        const float kscale = sck[b] * sscale;
+#pragma unroll
+                        for (int h = 0; h < 4; ++h) {
+                            if (h < heads) {
+                                float dot = 0.0f;
+#pragma unroll
+                                for (int d = 0; d < 8; ++d) dot = fmaf(qf[h][d], kf[d], dot);
+                                scores[h][b] = r2d_wave_sum(dot * kscale);
+                            } else {
+                                scores[h][b] = -__builtin_inff();
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int h = 0; h < 4; ++h) scores[h][b] = -__builtin_inff();
+                    }
+                }
 
 #pragma unroll
                 for (int h = 0; h < 4; ++h) {
-                    if (h < heads) {
-                        float dot = mqa_fdot2(0.0f, qh[h][0], kh0);
-                        dot = mqa_fdot2(dot, qh[h][1], kh1);
-                        dot = mqa_fdot2(dot, qh[h][2], kh2);
-                        dot = mqa_fdot2(dot, qh[h][3], kh3);
-                        const float score = r2d_wave_sum(dot * kscale);
-                        float p;
-                        if (score > m_h[h]) {
-                            const float corr = (m_h[h] == -__builtin_inff()) ? 0.0f : ex2(m_h[h] - score);
-                            l_h[h] = l_h[h] * corr + 1.0f;
-                            m_h[h] = score;
+                    if (h >= heads) continue;
+                    const float m4 = max4_f32(scores[h]);
+                    if (m4 > m_h[h]) {
+                        const float corr = (m_h[h] == -__builtin_inff()) ? 0.0f : ex2(m_h[h] - m4);
+                        l_h[h] *= corr;
+                        m_h[h] = m4;
 #pragma unroll
-                            for (int d = 0; d < 8; ++d) o_h[h][d] *= corr;
-                            p = 1.0f;
-                        } else {
-                            p = ex2(score - m_h[h]);
-                            l_h[h] += p;
-                        }
-                        const float ps = p * scv_cur;
-#pragma unroll
-                        for (int d = 0; d < 8; ++d) o_h[h][d] = fmaf(ps, vf[d], o_h[h][d]);
+                        for (int d = 0; d < 8; ++d) o_h[h][d] *= corr;
                     }
+                    const float mh = m_h[h];
+                    float lp = 0.0f;
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        if ((ok_mask >> b) & 1u) {
+                            const float p = ex2(scores[h][b] - mh);
+                            lp += p;
+                            const float ps = mqa_bf16_round_f32(p * scv[b]);
+#pragma unroll
+                            for (int d = 0; d < 8; ++d) o_h[h][d] = fmaf(ps, vf[b][d], o_h[h][d]);
+                        }
+                    }
+                    l_h[h] += lp;
                 }
             }
-            k_cur = k_nxt; v_cur = v_nxt;
-            sck_cur = sck_nxt; scv_cur = scv_nxt; ok_cur = ok_nxt;
+            sl_cur = sl_nxt;
         }
     }
 
