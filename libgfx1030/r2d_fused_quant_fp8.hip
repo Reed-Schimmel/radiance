@@ -2280,27 +2280,27 @@ __global__ __launch_bounds__(512) void coded4_assemble_wres_write_read_i8g_kerne
                 const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
                 const int c = (row - ro.v[owner]) * c_per_row + c_in_row;
                 const long cbase = (long)c * (kNu4 * kW) + lane;
-                const uint4 bu = r2d_ar_load_nt_u4(&src_base[c]);
+                const uint4 bu = src_base[c];
                 unsigned bw, w0, w1, w2;
                 if (t == 0) {
-                    const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase + 0 * kW]);
+                    const uint4 q0 = src_pay[cbase + 0 * kW];
                     bw = bu.x; w0 = q0.x; w1 = q0.y; w2 = q0.z;
                 } else if (t == 1) {
-                    const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase + 0 * kW]);
-                    const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + 1 * kW]);
+                    const uint4 q0 = src_pay[cbase + 0 * kW];
+                    const uint4 q1 = src_pay[cbase + 1 * kW];
                     bw = bu.y; w0 = q0.w; w1 = q1.x; w2 = q1.y;
                 } else if (t == 2) {
-                    const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + 1 * kW]);
-                    const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kW]);
+                    const uint4 q1 = src_pay[cbase + 1 * kW];
+                    const uint4 q2 = src_pay[cbase + 2 * kW];
                     bw = bu.z; w0 = q1.z; w1 = q1.w; w2 = q2.x;
                 } else {
-                    const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kW]);
+                    const uint4 q2 = src_pay[cbase + 2 * kW];
                     bw = bu.w; w0 = q2.y; w1 = q2.z; w2 = q2.w;
                 }
                 const unsigned base = (bw >> (gw * 8)) & 0xFFu;
                 if (base == 0xFFu) {
                     u_word = make_int4((int)w0, (int)w1, (int)w2,
-                                       (int)r2d_ar_load_nt_u1(&src_spill[((size_t)c * 4 + t) * kW + lane]));
+                                       (int)src_spill[((size_t)c * 4 + t) * kW + lane]);
                 } else {
                     u_word = r2d_c4_dec_fast(w0, w1, w2, base);
                 }

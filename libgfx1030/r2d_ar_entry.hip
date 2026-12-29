@@ -3138,7 +3138,7 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
         R2dArCfg cfg_pf;
         r2d_cfg_ar(a, &cfg_pf);
         const bool can_coded4_fuse =
-            !in->host && in->my_scratch_coarse != 0 && !chain_req &&
+            !in->host && in->my_scratch_coarse != 0 &&
             (M > 64) && ((n % 1024) == 0) && (n <= 4096) &&
             (msg_bytes >= 262144L) && (msg_bytes <= in->slot_bytes) &&
             ((size_t)ports * (size_t)n * 2u <= 32768u);
