@@ -3046,7 +3046,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const bool dec_k768 = (m.k[0] == 768 && m.k[1] == 768);
     const bool dec_n768_k4k = (m.N < 2048 && (m.k[0] % 1024) == 0 && (m.k[1] % 1024) == 0 &&
                                m.k[0] >= 2048 && m.k[1] >= 2048 && m.T >= 160);
-    const bool dec_narrow = (m.N < 2048) && (m.experts <= 256);
+    const bool dec_narrow = m.N < 2048;
     const long gy_dec = dec_k768 ? (((long)m.N + 31) / 32)
                       : dec_n768_k4k ? (((long)m.N + 15) / 16)
                       : (dec_narrow ? (((long)m.N + 7) / 8) : (((long)m.N + 15) / 16));
@@ -3129,7 +3129,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
         }
     } else {
         if (m.N >= 128) {
-            const bool use_v7 = ((m.N >= 2048) || (m.N >= 1024 && m.k[0] == 768 && m.k[1] == 768)) && (m.T >= 2048);
+            const bool use_v7 = ((m.N >= 2048) || (m.N >= 768 && m.k[0] <= 1024 && m.k[1] <= 1024)) && (m.T >= 2048);
             const bool use_v6 = !use_v7 && (m.N >= 256) && (m.T >= 4096 || (m.N >= 2048 && m.T >= 2048));
             if (use_v7) {
                 const long gx = ((long)m.T + 31) / 32 + m.experts;
