@@ -3196,12 +3196,11 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_gated_kernel(
         }
     }
     __syncthreads();
-    if (s_last && threadIdx.x < 32) {
+    if (s_last) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        const int ql = threadIdx.x;
+        const int ql = lane;
         const int c0 = ggrp * 128 + ql * 4;
-#pragma unroll
-        for (int m = 0; m < MR; ++m) {
+        for (int m = ks; m < MR; m += SK) {
             const uint2 hv = *(const uint2*)(y_buf + (size_t)m * y_ld + c0);
             float v[4] = {
                 i8g_bf2f((uint16_t)(hv.x & 0xffffu)),
@@ -3491,30 +3490,28 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_quant_fp8_kernel(
     }
     __syncthreads();
 
-    if (wave == 0) {
-        const int lh = lane >> 4, lc = lane & 15;
-        const int col = (int)blockIdx.x * 32 + lane;
-#pragma unroll
-        for (int m = 0; m < MR; ++m) {
-            float sum = 0.f;
-            for (int k = 0; k < SK; ++k)
-                sum += red[((lh * SK + k) * 16 + lc) * MR + m];
-            const uint16_t hb = i8g_f2bf(sum);
-            const float vf = i8g_bf2f(hb);
-            if (Yb) Yb[(size_t)m * y_ld + col] = hb;
-            const float amax = r2d_xor_max<32>(fabsf(vf));
-            float sc = amax > 0.0f
-                ? (ue8m0 ? i8g_ue8m0_ceil(amax * (1.0f / 448.0f)) : amax * (1.0f / 448.0f))
-                : 1.0f;
-            float inv = (sc > 0.0f && isfinite(sc))
-                ? (ue8m0 ? i8g_ue8m0_inv(sc) : (1.0f / sc))
-                : 0.0f;
-            if (!isfinite(inv)) { sc = 1.0f; inv = 0.0f; }
-            if (lane == 0) Qs[(size_t)m * s_ld + blockIdx.x] = sc;
-            const float vc = fminf(fmaxf(vf * inv, -448.0f), 448.0f);
-            const int pk = r2d_fp8::cvt_pk_fp8_f32(vc, vc, 0, false);
-            Q[(size_t)m * q_ld + col] = (uint8_t)(pk & 0xFF);
-        }
+    const int lh = lane >> 4, lc = lane & 15;
+    const int col = (int)blockIdx.x * 32 + lane;
+    const int nwaves = 2 * SK;
+    for (int m = wave; m < MR; m += nwaves) {
+        float sum = 0.f;
+        for (int k = 0; k < SK; ++k)
+            sum += red[((lh * SK + k) * 16 + lc) * MR + m];
+        const uint16_t hb = i8g_f2bf(sum);
+        const float vf = i8g_bf2f(hb);
+        if (Yb) Yb[(size_t)m * y_ld + col] = hb;
+        const float amax = r2d_xor_max<32>(fabsf(vf));
+        float sc = amax > 0.0f
+            ? (ue8m0 ? i8g_ue8m0_ceil(amax * (1.0f / 448.0f)) : amax * (1.0f / 448.0f))
+            : 1.0f;
+        float inv = (sc > 0.0f && isfinite(sc))
+            ? (ue8m0 ? i8g_ue8m0_inv(sc) : (1.0f / sc))
+            : 0.0f;
+        if (!isfinite(inv)) { sc = 1.0f; inv = 0.0f; }
+        if (lane == 0) Qs[(size_t)m * s_ld + blockIdx.x] = sc;
+        const float vc = fminf(fmaxf(vf * inv, -448.0f), 448.0f);
+        const int pk = r2d_fp8::cvt_pk_fp8_f32(vc, vc, 0, false);
+        Q[(size_t)m * q_ld + col] = (uint8_t)(pk & 0xFF);
     }
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -3646,12 +3643,11 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
         }
     }
     __syncthreads();
-    if (s_last && threadIdx.x < 32) {
+    if (s_last) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        const int ql = threadIdx.x;
+        const int ql = lane;
         const int c0 = ggrp * 128 + ql * 4;
-#pragma unroll
-        for (int m = 0; m < MR; ++m) {
+        for (int m = ks; m < MR; m += SK) {
             const uint2 hv = *(const uint2*)(y_buf + (size_t)m * y_ld + c0);
             float v[4] = {
                 i8g_bf2f((uint16_t)(hv.x & 0xffffu)),
@@ -3725,12 +3721,12 @@ extern "C" int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream s) {
 #define I8Q8_M(CH_) do { switch ((int)M) { \
             case 1:  I8Q8_L(1,  2, CH_); break; case 2:  I8Q8_L(2,  2, CH_); break; \
             case 3:  I8Q8_L(3,  2, CH_); break; case 4:  I8Q8_L(4,  2, CH_); break; \
-            case 5:  I8Q8_L(5,  2, CH_); break; case 6:  I8Q8_L(6,  2, CH_); break; \
-            case 7:  I8Q8_L(7,  2, CH_); break; case 8:  I8Q8_L(8,  2, CH_); break; \
-            case 9:  I8Q8_L(9,  2, CH_); break; case 10: I8Q8_L(10, 2, CH_); break; \
-            case 11: I8Q8_L(11, 2, CH_); break; case 12: I8Q8_L(12, 2, CH_); break; \
-            case 13: I8Q8_L(13, 2, CH_); break; case 14: I8Q8_L(14, 2, CH_); break; \
-            case 15: I8Q8_L(15, 2, CH_); break; default: I8Q8_L(16, 2, CH_); break; } } while (0)
+            case 5:  I8Q8_L(5,  1, CH_); break; case 6:  I8Q8_L(6,  1, CH_); break; \
+            case 7:  I8Q8_L(7,  1, CH_); break; case 8:  I8Q8_L(8,  1, CH_); break; \
+            case 9:  I8Q8_L(9,  1, CH_); break; case 10: I8Q8_L(10, 1, CH_); break; \
+            case 11: I8Q8_L(11, 1, CH_); break; case 12: I8Q8_L(12, 1, CH_); break; \
+            case 13: I8Q8_L(13, 1, CH_); break; case 14: I8Q8_L(14, 1, CH_); break; \
+            case 15: I8Q8_L(15, 1, CH_); break; default: I8Q8_L(16, 1, CH_); break; } } while (0)
         if (chain) I8Q8_M(r4dchain); else I8Q8_M(R2dUnchained);
 #undef I8Q8_M
 #undef I8Q8_L
@@ -3818,12 +3814,12 @@ extern "C" int r2d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream s) {
 #define I8R2_M(CH_) do { switch ((int)M) { \
             case 1:  I8R2_L(1,  2, CH_); break; case 2:  I8R2_L(2,  2, CH_); break; \
             case 3:  I8R2_L(3,  2, CH_); break; case 4:  I8R2_L(4,  2, CH_); break; \
-            case 5:  I8R2_L(5,  2, CH_); break; case 6:  I8R2_L(6,  2, CH_); break; \
-            case 7:  I8R2_L(7,  2, CH_); break; case 8:  I8R2_L(8,  2, CH_); break; \
-            case 9:  I8R2_L(9,  2, CH_); break; case 10: I8R2_L(10, 2, CH_); break; \
-            case 11: I8R2_L(11, 2, CH_); break; case 12: I8R2_L(12, 2, CH_); break; \
-            case 13: I8R2_L(13, 2, CH_); break; case 14: I8R2_L(14, 2, CH_); break; \
-            case 15: I8R2_L(15, 2, CH_); break; default: I8R2_L(16, 2, CH_); break; } } while (0)
+            case 5:  I8R2_L(5,  1, CH_); break; case 6:  I8R2_L(6,  1, CH_); break; \
+            case 7:  I8R2_L(7,  1, CH_); break; case 8:  I8R2_L(8,  1, CH_); break; \
+            case 9:  I8R2_L(9,  1, CH_); break; case 10: I8R2_L(10, 1, CH_); break; \
+            case 11: I8R2_L(11, 1, CH_); break; case 12: I8R2_L(12, 1, CH_); break; \
+            case 13: I8R2_L(13, 1, CH_); break; case 14: I8R2_L(14, 1, CH_); break; \
+            case 15: I8R2_L(15, 1, CH_); break; default: I8R2_L(16, 1, CH_); break; } } while (0)
         if (chain) I8R2_M(r4dchain); else I8R2_M(R2dUnchained);
 #undef I8R2_M
 #undef I8R2_L
