@@ -4177,6 +4177,443 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
   }
 }
 
+// =============================================================================== Native F32 scan (gfx1030)
+// Eliminates r2d_gfx12_wmma_emu.h emulation (ds_bpermute gather/scatter + 3-pass BF16-pair split)
+// and splits head_v=64 into GVS8=8-row workgroups (48 WGs for H=6, V=64, N=1 vs 12 previously).
+#define GVS8 8
+
+template <int HN>
+struct alignas(16) ScanSmemF32V8 {
+  static constexpr int kMaxQ = (GCL + HN - 1) / HN;
+  unsigned short kr[GCL][132];
+  alignas(16) float h[GVS8][132];
+  alignas(16) float x[GVS8][68];
+  alignas(16) float u[GVS8][68];
+  alignas(16) union {
+    struct {
+      unsigned short qr[kMaxQ][132];
+      float egr[GCL];
+      float egq[kMaxQ];
+      float egl;
+    } p1;
+    struct {
+      float tw[GLT];
+      float pt[kMaxQ][68];
+    } p2;
+  } u2;
+};
+static_assert(sizeof(ScanSmemF32V8<2>) <= 65536, "ScanSmemF32V8<2> exceeds 64 KiB LDS");
+static_assert(sizeof(ScanSmemF32V8<3>) <= 65536, "ScanSmemF32V8<3> exceeds 64 KiB LDS");
+static_assert(sizeof(ScanSmemF32V8<4>) <= 65536, "ScanSmemF32V8<4> exceeds 64 KiB LDS");
+
+__device__ __forceinline__ float gdp_bf2f_pair(uint16_t hi, uint16_t lo) {
+  return bf2f(hi) + bf2f(lo);
+}
+
+__device__ __forceinline__ float4 gdp_unpack_bf16x4(uint2 p) {
+  return make_float4(
+      bf2f((uint16_t)p.x),
+      bf2f((uint16_t)(p.x >> 16)),
+      bf2f((uint16_t)p.y),
+      bf2f((uint16_t)(p.y >> 16)));
+}
+
+__device__ __forceinline__ float gdp_sum4_shfl(float v) {
+  v += __shfl_xor(v, 1, 32);
+  v += __shfl_xor(v, 2, 32);
+  return v;
+}
+
+template <int HN>
+__global__ __launch_bounds__(128, 2) void r2d_gdp_scan_f32_v8_kernel(GdpArgs g, GdpScr sc) {
+  __shared__ ScanSmemF32V8<HN> sm;
+  constexpr int kMaxQ = ScanSmemF32V8<HN>::kMaxQ;
+  const int h = blockIdx.x, sl = blockIdx.y, s = blockIdx.z;
+  const int tid = threadIdx.x;
+  const int b0 = g.cu[s], e0 = g.cu[s + 1];
+  if (e0 <= b0 || g.iw < 1) return;
+  const int slot = g.sidx[(long)s * g.is0];
+  if (slot < 0) {
+    for (int idx = tid; idx < (e0 - b0) * GVS8; idx += 128)
+      g.o[(long)(b0 + idx / GVS8) * g.op + (long)h * g.V + sl * GVS8 + idx % GVS8] = 0;
+    return;
+  }
+  if (slot >= g.slots) return;
+  const bool warm = !g.init || g.init[s] != 0;
+  const long sbase_st = (long)slot * g.ss0 + (long)h * g.ss1;
+
+  // Persistent state H[8][128]: 4 waves x 32 lanes, each thread holds 2 V-rows x 4 K-cols.
+  const int h_e0 = (tid >> 5) * 2;
+  const int h_k0 = (tid & 31) * 4;
+  float st[2][4];
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    if (warm) {
+      const float4 v = *(const float4*)(g.state + sbase_st + (long)(sl * GVS8 + h_e0 + r) * GKD + h_k0);
+      st[r][0] = v.x; st[r][1] = v.y; st[r][2] = v.z; st[r][3] = v.w;
+    } else {
+      st[r][0] = st[r][1] = st[r][2] = st[r][3] = 0.f;
+    }
+  }
+
+  // Tile mapping for Phases 1 & 2: ks=tid&3 (4-way K-split inside warp), ec=(tid>>2)&1, ir=tid>>3.
+  const int ks = tid & 3;
+  const int ec = (tid >> 2) & 1;
+  const int ir = tid >> 3;
+  const int row0 = ir * 4;
+  const int col0 = ec * 4;
+
+  const int steps = (e0 - b0) * HN;
+  const long srow0 = (long)h * sc.S + (long)b0 * HN;
+  const r2d_u32x4 z4 = { 0u, 0u, 0u, 0u };
+
+  for (int c0 = 0; c0 < steps; c0 += GCL) {
+    const int Lc = steps - c0 < GCL ? steps - c0 : GCL;
+    const int c0_div = divn_c<HN>(c0);
+    const int qbase = HN - 1 - (c0 - c0_div * HN);
+    const int qtok0 = b0 + c0_div;
+    const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
+
+    // --------------------------------------------------- Stage H, K, Q, egr, egq, egl
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+      *(float4*)&sm.h[h_e0 + r][h_k0] = make_float4(st[r][0], st[r][1], st[r][2], st[r][3]);
+
+    // K[64][128]: 128 threads x 8 uint4 (8 bf16 each) = 1024 uint4 = 64 * 16.
+    for (int idx = tid; idx < GCL * 16; idx += 128) {
+      const int kr = idx >> 4;
+      const int kc = (idx & 15) * 8;
+      r2d_u32x4 kv = z4;
+      if (kr < Lc) {
+        const int st_i = c0 + kr;
+        const int tq = divn_c<HN>(st_i);
+        const int sub = st_i - tq * HN;
+        kv = *(const r2d_u32x4*)(g.k + (long)(b0 + tq) * g.kp + (long)(h * HN + sub) * GKD + kc);
+      }
+      *(r2d_u32x4*)&sm.kr[kr][kc] = kv;
+    }
+
+    // Q[kMaxQ][128]
+    for (int idx = tid; idx < kMaxQ * 16; idx += 128) {
+      const int qr = idx >> 4;
+      const int qc = (idx & 15) * 8;
+      r2d_u32x4 qv = z4;
+      if (qr < nq)
+        qv = *(const r2d_u32x4*)(g.q + (long)(qtok0 + qr) * g.qp + (long)h * GKD + qc);
+      *(r2d_u32x4*)&sm.u2.p1.qr[qr][qc] = qv;
+    }
+
+    if (tid < GCL) sm.u2.p1.egr[tid] = (tid < Lc) ? sc.fac[srow0 + c0 + tid].x : 0.f;
+    if (tid < kMaxQ) sm.u2.p1.egq[tid] = (tid < nq) ? sc.eq[(long)h * sc.T + qtok0 + tid] : 0.f;
+    if (tid == 0) sm.u2.p1.egl = sc.fac[srow0 + c0].y;
+    __syncthreads();
+
+    const float el = __builtin_bit_cast(
+        float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, sm.u2.p1.egl)));
+
+    // --------------------------------------------------- Phase 1A: R = K @ H^T, X = V - egr * R
+    {
+      float acc[4][4] = {};
+#pragma unroll
+      for (int k0 = ks * 4; k0 < GKD; k0 += 16) {
+        float4 hv[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) hv[c] = *(const float4*)&sm.h[col0 + c][k0];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const float4 kv = gdp_unpack_bf16x4(*(const uint2*)&sm.kr[row0 + r][k0]);
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            acc[r][c] = __builtin_fmaf(kv.x, hv[c].x, acc[r][c]);
+            acc[r][c] = __builtin_fmaf(kv.y, hv[c].y, acc[r][c]);
+            acc[r][c] = __builtin_fmaf(kv.z, hv[c].z, acc[r][c]);
+            acc[r][c] = __builtin_fmaf(kv.w, hv[c].w, acc[r][c]);
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          acc[r][c] = gdp_sum4_shfl(acc[r][c]);
+
+      if (ks == 0) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int ri = row0 + r;
+          const float egr_i = sm.u2.p1.egr[ri];
+          if (ri < Lc) {
+            const int st_i = c0 + ri;
+            const int tq = divn_c<HN>(st_i);
+            const int sub = st_i - tq * HN;
+            const unsigned short* vp =
+                g.v + (long)(b0 + tq) * g.vp + (long)(h * HN + sub) * g.V + sl * GVS8 + col0;
+            const uint2 v4 = *(const uint2*)vp;
+            const float4 vf = gdp_unpack_bf16x4(v4);
+            sm.x[col0 + 0][ri] = __builtin_fmaf(-egr_i, acc[r][0], vf.x);
+            sm.x[col0 + 1][ri] = __builtin_fmaf(-egr_i, acc[r][1], vf.y);
+            sm.x[col0 + 2][ri] = __builtin_fmaf(-egr_i, acc[r][2], vf.z);
+            sm.x[col0 + 3][ri] = __builtin_fmaf(-egr_i, acc[r][3], vf.w);
+          } else {
+            sm.x[col0 + 0][ri] = 0.f;
+            sm.x[col0 + 1][ri] = 0.f;
+            sm.x[col0 + 2][ri] = 0.f;
+            sm.x[col0 + 3][ri] = 0.f;
+          }
+        }
+      }
+    }
+
+    // --------------------------------------------------- Phase 1B: Qh = eq * (Q @ H^T) (held in regs)
+    float qh[4][4] = {};
+    {
+      const bool q_live = (row0 < kMaxQ && row0 < nq);
+      if (q_live) {
+#pragma unroll
+        for (int k0 = ks * 4; k0 < GKD; k0 += 16) {
+          float4 hv[4];
+#pragma unroll
+          for (int c = 0; c < 4; ++c) hv[c] = *(const float4*)&sm.h[col0 + c][k0];
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            const int qi = row0 + r;
+            if (qi < nq) {
+              const float4 qv = gdp_unpack_bf16x4(*(const uint2*)&sm.u2.p1.qr[qi][k0]);
+#pragma unroll
+              for (int c = 0; c < 4; ++c) {
+                qh[r][c] = __builtin_fmaf(qv.x, hv[c].x, qh[r][c]);
+                qh[r][c] = __builtin_fmaf(qv.y, hv[c].y, qh[r][c]);
+                qh[r][c] = __builtin_fmaf(qv.z, hv[c].z, qh[r][c]);
+                qh[r][c] = __builtin_fmaf(qv.w, hv[c].w, qh[r][c]);
+              }
+            }
+          }
+        }
+      }
+      // Uniform per 4-lane ks group (all 4 share row0).
+#pragma unroll
+      for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          qh[r][c] = gdp_sum4_shfl(qh[r][c]);
+      if (ks == 0 && q_live) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int qi = row0 + r;
+          const float eq_i = (qi < nq) ? sm.u2.p1.egq[qi] : 0.f;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) qh[r][c] *= eq_i;
+        }
+      }
+    }
+
+    __syncthreads();  // u2.p1 is dead; load Tw & Pt as exact F32 into u2.p2.
+
+    // --------------------------------------------------- Load Tw (LT packed) & Pt as F32
+    {
+      const unsigned short* twb = sc.tw + (srow0 + c0) * 128;
+      for (int idx = tid; idx < 640; idx += 128) {
+        int i_row = 0;
+        const unsigned short *dh = nullptr, *dl = nullptr;
+        if (idx < 64) {
+          const int r = idx >> 2, j0 = (idx & 3) * 4;
+          i_row = r;
+          dh = twb + r * 32 + j0;
+          dl = dh + 16;
+        } else if (idx < 192) {
+          const int u = idx - 64, r = u >> 3, j0 = (u & 7) * 4;
+          i_row = 16 + r;
+          dh = twb + 512 + r * 64 + j0;
+          dl = dh + 32;
+        } else if (idx < 384) {
+          const int u = idx - 192;
+          const int r = (int)(__umulhi((unsigned)u, 0xAAAAAAABu) >> 3);  // u / 12
+          const int j0 = (u - r * 12) * 4;
+          i_row = 32 + r;
+          dh = (j0 < 32) ? (twb + 1536 + r * 32 + j0) : (twb + 2048 + r * 64 + (j0 - 32));
+          dl = twb + 2048 + r * 64 + 16 + j0;
+        } else {
+          const int u = idx - 384, r = u >> 4, j0 = (u & 15) * 4;
+          i_row = 48 + r;
+          dh = twb + 3072 + r * 128 + j0;
+          dl = dh + 64;
+        }
+        float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (i_row < Lc) {
+          const uint2 h4 = *(const uint2*)dh;
+          const uint2 l4 = *(const uint2*)dl;
+          fv.x = gdp_bf2f_pair((uint16_t)h4.x, (uint16_t)l4.x);
+          fv.y = gdp_bf2f_pair((uint16_t)(h4.x >> 16), (uint16_t)(l4.x >> 16));
+          fv.z = gdp_bf2f_pair((uint16_t)h4.y, (uint16_t)l4.y);
+          fv.w = gdp_bf2f_pair((uint16_t)(h4.y >> 16), (uint16_t)(l4.y >> 16));
+        }
+        *(float4*)&sm.u2.p2.tw[idx * 4] = fv;
+      }
+
+      const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
+      for (int idx = tid; idx < kMaxQ * 16; idx += 128) {
+        const int qi = idx >> 4;
+        const int j0 = (idx & 15) * 4;
+        float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (qi < nq) {
+          const unsigned short *dh = nullptr, *dl = nullptr;
+          bool valid = true;
+          if (qi < 16) {
+            if constexpr (HN == 2) {
+              valid = (j0 < 32);
+              dh = ptb + qi * 64 + j0;
+              dl = dh + 32;
+            } else if constexpr (HN == 3) {
+              valid = (j0 < 48);
+              dh = ptb + qi * 96 + j0;
+              dl = dh + 48;
+            } else {
+              dh = ptb + qi * 128 + j0;
+              dl = dh + 64;
+            }
+          } else {
+            if constexpr (HN == 2) {
+              dh = ptb + 1024 + (qi - 16) * 128 + j0;
+              dl = dh + 64;
+            } else {
+              dh = ptb + 1536 + (qi - 16) * 128 + j0;
+              dl = dh + 64;
+            }
+          }
+          if (valid) {
+            const uint2 h4 = *(const uint2*)dh;
+            const uint2 l4 = *(const uint2*)dl;
+            fv.x = gdp_bf2f_pair((uint16_t)h4.x, (uint16_t)l4.x);
+            fv.y = gdp_bf2f_pair((uint16_t)(h4.x >> 16), (uint16_t)(l4.x >> 16));
+            fv.z = gdp_bf2f_pair((uint16_t)h4.y, (uint16_t)l4.y);
+            fv.w = gdp_bf2f_pair((uint16_t)(h4.y >> 16), (uint16_t)(l4.y >> 16));
+          }
+        }
+        *(float4*)&sm.u2.p2.pt[qi][j0] = fv;
+      }
+    }
+    __syncthreads();
+
+    // --------------------------------------------------- Phase 2A: U = Tw @ X^T
+    {
+      const int k_lim = ((row0 >> 4) + 1) * 16;
+      float acc[4][4] = {};
+      for (int k0 = ks * 4; k0 < k_lim; k0 += 16) {
+        float4 xv[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) xv[c] = *(const float4*)&sm.x[col0 + c][k0];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const float4 tv = *(const float4*)&sm.u2.p2.tw[LT(row0 + r, k0)];
+#pragma unroll
+          for (int c = 0; c < 4; ++c) {
+            acc[r][c] = __builtin_fmaf(tv.x, xv[c].x, acc[r][c]);
+            acc[r][c] = __builtin_fmaf(tv.y, xv[c].y, acc[r][c]);
+            acc[r][c] = __builtin_fmaf(tv.z, xv[c].z, acc[r][c]);
+            acc[r][c] = __builtin_fmaf(tv.w, xv[c].w, acc[r][c]);
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          acc[r][c] = gdp_sum4_shfl(acc[r][c]);
+      if (ks == 0) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+          for (int c = 0; c < 4; ++c)
+            sm.u[col0 + c][row0 + r] = acc[r][c];
+      }
+    }
+
+    // --------------------------------------------------- Phase 2B: O = Qh + Pt @ X^T
+    {
+      const bool q_live = (row0 < kMaxQ && row0 < nq);
+      float oa[4][4] = {};
+      if (q_live) {
+#pragma unroll
+        for (int k0 = ks * 4; k0 < GCL; k0 += 16) {
+          float4 xv[4];
+#pragma unroll
+          for (int c = 0; c < 4; ++c) xv[c] = *(const float4*)&sm.x[col0 + c][k0];
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            const int qi = row0 + r;
+            if (qi < nq) {
+              const float4 pv = *(const float4*)&sm.u2.p2.pt[qi][k0];
+#pragma unroll
+              for (int c = 0; c < 4; ++c) {
+                oa[r][c] = __builtin_fmaf(pv.x, xv[c].x, oa[r][c]);
+                oa[r][c] = __builtin_fmaf(pv.y, xv[c].y, oa[r][c]);
+                oa[r][c] = __builtin_fmaf(pv.z, xv[c].z, oa[r][c]);
+                oa[r][c] = __builtin_fmaf(pv.w, xv[c].w, oa[r][c]);
+              }
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          oa[r][c] = gdp_sum4_shfl(oa[r][c]);
+      if (ks == 0 && q_live) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const int qi = row0 + r;
+          if (qi < nq) {
+            const float o0 = qh[r][0] + oa[r][0];
+            const float o1 = qh[r][1] + oa[r][1];
+            const float o2 = qh[r][2] + oa[r][2];
+            const float o3 = qh[r][3] + oa[r][3];
+            unsigned short* dst =
+                g.o + (long)(qtok0 + qi) * g.op + (long)h * g.V + sl * GVS8 + col0;
+            if (g.o_aligned) {
+              *(uint2*)dst = make_uint2(bf16x2_rne_nan(o0, o1), bf16x2_rne_nan(o2, o3));
+            } else {
+              dst[0] = (unsigned short)(bf16_hi_rne_nan(o0) >> 16);
+              dst[1] = (unsigned short)(bf16_hi_rne_nan(o1) >> 16);
+              dst[2] = (unsigned short)(bf16_hi_rne_nan(o2) >> 16);
+              dst[3] = (unsigned short)(bf16_hi_rne_nan(o3) >> 16);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+
+    // --------------------------------------------------- Phase 3: H = el * H + U @ K
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+      for (int c = 0; c < 4; ++c)
+        st[r][c] *= el;
+#pragma unroll 4
+    for (int j = 0; j < GCL; ++j) {
+      const float u0 = sm.u[h_e0 + 0][j];
+      const float u1 = sm.u[h_e0 + 1][j];
+      const float4 kv = gdp_unpack_bf16x4(*(const uint2*)&sm.kr[j][h_k0]);
+      st[0][0] = __builtin_fmaf(u0, kv.x, st[0][0]);
+      st[0][1] = __builtin_fmaf(u0, kv.y, st[0][1]);
+      st[0][2] = __builtin_fmaf(u0, kv.z, st[0][2]);
+      st[0][3] = __builtin_fmaf(u0, kv.w, st[0][3]);
+      st[1][0] = __builtin_fmaf(u1, kv.x, st[1][0]);
+      st[1][1] = __builtin_fmaf(u1, kv.y, st[1][1]);
+      st[1][2] = __builtin_fmaf(u1, kv.z, st[1][2]);
+      st[1][3] = __builtin_fmaf(u1, kv.w, st[1][3]);
+    }
+    if (c0 + GCL < steps) __syncthreads();
+  }
+
+  // Write final state H back.
+#pragma unroll
+  for (int r = 0; r < 2; ++r)
+    *(float4*)(g.state + sbase_st + (long)(sl * GVS8 + h_e0 + r) * GKD + h_k0) =
+        make_float4(st[r][0], st[r][1], st[r][2], st[r][3]);
+}
+
 // =============================================================================== the shim
 //
 // Operands: q k v a b A_log dt_bias state state_idx cu [num_accepted] [has_init] o; gdp_chunk has
@@ -4505,7 +4942,15 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
                            (hipStream_t)s, g, sc);
       const long long nh_tot_scan = (long long)N * H;
       const long long nh_lim = (n == 2) ? 16 : 24;
-      if (nh_tot_scan <= 16 && V == 64 && (n == 3 || n == 4)) {
+      if (nh_tot_scan <= 24 && (V % GVS8) == 0 && (n == 2 || n == 3 || n == 4)) {
+        const dim3 grid8((unsigned)H, (unsigned)(V / GVS8), (unsigned)N);
+        if (n == 3)
+          hipLaunchKernelGGL((r2d_gdp_scan_f32_v8_kernel<3>), grid8, dim3(128), 0, (hipStream_t)s, g, sc);
+        else if (n == 2)
+          hipLaunchKernelGGL((r2d_gdp_scan_f32_v8_kernel<2>), grid8, dim3(128), 0, (hipStream_t)s, g, sc);
+        else
+          hipLaunchKernelGGL((r2d_gdp_scan_f32_v8_kernel<4>), grid8, dim3(128), 0, (hipStream_t)s, g, sc);
+      } else if (nh_tot_scan <= 16 && V == 64 && (n == 3 || n == 4)) {
         const dim3 grid32((unsigned)H, (unsigned)(V / GVS), (unsigned)N);
         if (n == 3)
           hipLaunchKernelGGL((r2d_gdp_scan_v32_16w_kernel<3>), grid32, dim3(512), 0, (hipStream_t)s, g, sc);
