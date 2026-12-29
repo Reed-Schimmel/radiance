@@ -1812,6 +1812,12 @@ static const RadConstraint cArRmsNormHadQuantI8g4Rank[] = {
     C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
+static const RadConstraint cArGatherRmsNormHadQuantI8g4Rank[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("n", R2D_FP8_BLOCK), C_LE("n", 4096),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("group", "128 256"),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0), C_EQ("inv_given", 1),
+    C_P2P,
+};
 static const RadConstraint cArRmsNormPostHadQuantI8g4Rank[] = {
     C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_EQ("wire", 0),
@@ -7156,6 +7162,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr,
   nullptr, nullptr, r2d_shape_ar_rmsnorm_had_quant_i8g },
 
+{ "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g", "quant",
+  "moe_gather_inv, four-rank exact all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128/256) "
+  "int8 quantisation in one chained kernel (NemoChonk / latent MoE TP4 decode)",
+  "exactly 4 ranks, wire 0 (exact), inv_given 1; M<=64, n<=4096 multiple of group (128/256), top_k<=32",
+  "bf16 in, int8 out with f32 scale per (row, group) and optional bf16 norm/x_out; "
+  "bit-identical to moe_gather_inv -> all_reduce(exact, 4rank) -> rmsnorm_had_quant_i8g",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArGatherRmsNormHadQuantI8g4Rank), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank, nullptr,
+  nullptr, nullptr, r2d_shape_ar_gather_rmsnorm_had_quant_i8g },
+
 { "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g", "quant",
   "the four-rank exact all-reduce and branch post-norm (post_eps), residual add, next pre-norm "
   "(eps), 128-wide Hadamard and per-(row, 128) int8 quantisation in one chained kernel (DFly2.1 TP4)",
@@ -8263,7 +8280,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
@@ -8333,6 +8350,7 @@ extern "C" int rad_kernel_collective(int i) {
         r2d_rad_ar_rmsnorm_quant_i8_4rank,
         r2d_rad_ar_rmsnorm_ihc_junction_4rank,
         r2d_rad_ar_rmsnorm_had_quant_i8g_4rank,
+        r2d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank,
         r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank,
         r2d_rad_ar_mhc_post_collapse_rmsnorm, r2d_rad_ar_mhc_post_4rank,
         r2d_rad_hc_wread_ar,

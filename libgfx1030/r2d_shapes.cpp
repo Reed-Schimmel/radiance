@@ -1249,6 +1249,26 @@ extern "C" int r2d_shape_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, in
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_ar_gather_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                         RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), k = pi(p, n_p, "top_k"),
+                  g = pi(p, n_p, "group", R2D_FP8_BLOCK);
+    if (M <= 0 || n <= 0 || k <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    if (g != R2D_FP8_BLOCK && g != R2D_I8_GROUP_WIDE) return RAD_E_UNSUPPORTED;
+    const int64_t ng = n / g;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_BF16, M * k, n),
+        opd((uint32_t)RAD_F32,  M, k),
+        opd((uint32_t)RAD_I32,  M * k),
+        opd((uint32_t)RAD_F32,  n),
+        opd((uint32_t)RAD_I8,   M, n),
+        opd((uint32_t)RAD_F32,  M, ng),
+        opd((uint32_t)RAD_BF16, M, n),
+        opd((uint32_t)RAD_BF16, M, n),
+    };
+    R2D_PICK(l);
+}
+
 extern "C" int r2d_shape_ar_wres_write_read_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                                           RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3),

@@ -631,6 +631,7 @@ int  r2d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
+int  r2d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at three and four ranks, exact wire only, on an instance of the wide family keyed by
@@ -1061,6 +1062,7 @@ int r2d_shape_ar_reduce_scatter    (const RadParam*, int, int operand, RadOpdDes
 int r2d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_ar_gather_rmsnorm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_wres_write_read_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_hc_write          (const RadParam*, int, int operand, RadOpdDesc*);
