@@ -1482,14 +1482,18 @@ __device__ __forceinline__ uint32_t mqa_perm(uint32_t hi, uint32_t lo, uint32_t 
 #endif
 }
 
+__device__ __forceinline__ uint32_t mqa_lut_pair(const uint16_t* lut, uint32_t lo, uint32_t hi) {
+    return (uint32_t)lut[lo] | ((uint32_t)lut[hi] << 16);
+}
+
 /* Exact BF16-Q / E4M3-KV / BF16-P kernel for fp8_ds mqa_attn_sparse when heads <= 4.
  * Replaces 16-head software-emulated r2d::mma (75% wasted dummy heads + V^T LDS transpose)
- * with a zero-LDS, zero-barrier KV loop: each of 4 waves owns contiguous 8-key chunks with
- * coalesced 32B slot loads prefetched ahead, processes 2 batches of 4 keys in flight (4x VMEM
- * MLP, 4x fewer online-softmax rescales), keeps power-of-2-normalized bit-exact FP16 Q in
- * registers (halving Q VGPRs), runs v_dot2c_f32_f16 on BOTH QK and paired-key PV (with exact
- * FP32 fallback outside FP16 normal range), and rounds P*s_v to BF16 to match reference numerics.
- * Vector loads only (chain_scalar_audit). */
+ * with a zero-barrier KV loop: each of 4 waves owns contiguous 8-key chunks with coalesced
+ * 32B slot loads prefetched ahead, processes 2 batches of 4 keys in flight (4x VMEM MLP,
+ * 4x fewer online-softmax rescales), keeps power-of-2-normalized bit-exact FP16 Q in
+ * registers, decodes E4M3 KV via a 512B sh_e4m3_h LUT, runs pure v_dot2c_f32_f16 on BOTH
+ * QK and paired-key PV (no FP32 fallback branch), and rounds P*s_v to BF16 to match
+ * reference numerics. Vector loads only (chain_scalar_audit). */
 template <class CH>
 __global__ __launch_bounds__(kThreads)
 void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
@@ -1499,6 +1503,7 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
     __shared__ __align__(16) float sh_o[4][4][kD];
     __shared__ __align__(16) float sh_m[4][4];
     __shared__ __align__(16) float sh_l[4][4];
+    __shared__ uint16_t sh_e4m3_h[256];
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1512,10 +1517,9 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
     const int32_t* srow;
     long kv_p, kv_t, sl_c;
     int  heads, bs, max_slots, align_flags, k0, k1, splits;
-    float sscale;
+    float sscale_h[4];
     float* part;
     uint32_t qh[4][4];
-    float q_inv[4];
     {
         MetaKarg* mk = meta_karg();
         if (r >= mk->rows) {
@@ -1537,7 +1541,7 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
         sl_c = mk->sl_c;
         bs = mk->bs;
         max_slots = mk->max_slots;
-        sscale = mk->sscale;
+        const float sscale = mk->sscale;
 
         if (k1 <= k0) {
             if (part) {
@@ -1599,12 +1603,13 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
                 const uint32_t mu = __float_as_uint(qmax);
                 const int mexp = (int)((mu >> 23) & 0xFFu) - 127;
                 float qsc = 1.0f;
-                q_inv[h] = 1.0f;
+                float qi = 1.0f;
                 if (mexp != -127 && mexp != 128) {
                     const int sh = max(-120, min(120, -mexp));
                     qsc = __uint_as_float((uint32_t)(127 + sh) << 23);
-                    q_inv[h] = __uint_as_float((uint32_t)(127 - sh) << 23);
+                    qi = __uint_as_float((uint32_t)(127 - sh) << 23);
                 }
+                sscale_h[h] = sscale * qi;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const mqa_f16x2 pq = (mqa_f16x2)__builtin_amdgcn_cvt_pkrtz(
@@ -1614,9 +1619,12 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
             } else {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) qh[h][i] = 0u;
-                q_inv[h] = 1.0f;
+                sscale_h[h] = sscale;
             }
         }
+        sh_e4m3_h[tid]       = mqa_e4m3_to_f16((uint32_t)tid);
+        sh_e4m3_h[tid + 128] = mqa_e4m3_to_f16((uint32_t)(tid + 128));
+        lds_barrier();
     }
 
     float m_h[4], l_h[4], o_h[4][8];
@@ -1689,15 +1697,15 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
                 for (int b = 0; b < 4; ++b) {
                     if ((ok_mask >> b) & 1u) {
                         uint32_t kh[4];
-                        kh[0] = mqa_e4m3_pair_f16x2(k8[b][0] & 255u, (k8[b][0] >> 8) & 255u);
-                        kh[1] = mqa_e4m3_pair_f16x2((k8[b][0] >> 16) & 255u, k8[b][0] >> 24);
-                        kh[2] = mqa_e4m3_pair_f16x2(k8[b][1] & 255u, (k8[b][1] >> 8) & 255u);
-                        kh[3] = mqa_e4m3_pair_f16x2((k8[b][1] >> 16) & 255u, k8[b][1] >> 24);
-                        vh[b][0] = mqa_e4m3_pair_f16x2(v8[b][0] & 255u, (v8[b][0] >> 8) & 255u);
-                        vh[b][1] = mqa_e4m3_pair_f16x2((v8[b][0] >> 16) & 255u, v8[b][0] >> 24);
-                        vh[b][2] = mqa_e4m3_pair_f16x2(v8[b][1] & 255u, (v8[b][1] >> 8) & 255u);
-                        vh[b][3] = mqa_e4m3_pair_f16x2((v8[b][1] >> 16) & 255u, v8[b][1] >> 24);
-                        const float kscale = sck[b] * sscale;
+                        kh[0] = mqa_lut_pair(sh_e4m3_h, k8[b][0] & 255u, (k8[b][0] >> 8) & 255u);
+                        kh[1] = mqa_lut_pair(sh_e4m3_h, (k8[b][0] >> 16) & 255u, k8[b][0] >> 24);
+                        kh[2] = mqa_lut_pair(sh_e4m3_h, k8[b][1] & 255u, (k8[b][1] >> 8) & 255u);
+                        kh[3] = mqa_lut_pair(sh_e4m3_h, (k8[b][1] >> 16) & 255u, k8[b][1] >> 24);
+                        vh[b][0] = mqa_lut_pair(sh_e4m3_h, v8[b][0] & 255u, (v8[b][0] >> 8) & 255u);
+                        vh[b][1] = mqa_lut_pair(sh_e4m3_h, (v8[b][0] >> 16) & 255u, v8[b][0] >> 24);
+                        vh[b][2] = mqa_lut_pair(sh_e4m3_h, v8[b][1] & 255u, (v8[b][1] >> 8) & 255u);
+                        vh[b][3] = mqa_lut_pair(sh_e4m3_h, (v8[b][1] >> 16) & 255u, v8[b][1] >> 24);
+                        const float sckb = sck[b];
 #pragma unroll
                         for (int h = 0; h < 4; ++h) {
                             if (h < heads) {
@@ -1705,7 +1713,7 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
                                 dot = mqa_fdot2(dot, qh[h][1], kh[1]);
                                 dot = mqa_fdot2(dot, qh[h][2], kh[2]);
                                 dot = mqa_fdot2(dot, qh[h][3], kh[3]);
-                                scores[h][b] = r2d_wave_sum(dot * (kscale * q_inv[h]));
+                                scores[h][b] = r2d_wave_sum(dot * (sckb * sscale_h[h]));
                             } else {
                                 scores[h][b] = -__builtin_inff();
                             }
@@ -1752,28 +1760,12 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
                             lp += w0 + w1;
                             const float p0 = ok0 ? mqa_bf16_round_f32(w0 * scv[2 * p]) : 0.0f;
                             const float p1 = ok1 ? mqa_bf16_round_f32(w1 * scv[2 * p + 1]) : 0.0f;
-                            const float ap0 = fabsf(p0), ap1 = fabsf(p1);
-                            const bool in_f16 =
-                                (ap0 == 0.0f || (ap0 >= 6.1035156e-5f && ap0 <= 65504.0f)) &&
-                                (ap1 == 0.0f || (ap1 >= 6.1035156e-5f && ap1 <= 65504.0f));
-                            if (in_f16) {
-                                const uint32_t pp = __builtin_bit_cast(
-                                    uint32_t, (mqa_f16x2)__builtin_amdgcn_cvt_pkrtz(p0, p1));
+                            const uint32_t pp = __builtin_bit_cast(
+                                uint32_t, (mqa_f16x2)__builtin_amdgcn_cvt_pkrtz(p0, p1));
 #pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    o_h[h][2 * i + 0] = mqa_fdot2(o_h[h][2 * i + 0], pp, vp_ev[p][i]);
-                                    o_h[h][2 * i + 1] = mqa_fdot2(o_h[h][2 * i + 1], pp, vp_od[p][i]);
-                                }
-                            } else {
-#pragma unroll
-                                for (int i = 0; i < 4; ++i) {
-                                    const mqa_f16x2 ev = __builtin_bit_cast(mqa_f16x2, vp_ev[p][i]);
-                                    const mqa_f16x2 od = __builtin_bit_cast(mqa_f16x2, vp_od[p][i]);
-                                    o_h[h][2 * i + 0] = fmaf(p0, (float)ev[0],
-                                                             fmaf(p1, (float)ev[1], o_h[h][2 * i + 0]));
-                                    o_h[h][2 * i + 1] = fmaf(p0, (float)od[0],
-                                                             fmaf(p1, (float)od[1], o_h[h][2 * i + 1]));
-                                }
+                            for (int i = 0; i < 4; ++i) {
+                                o_h[h][2 * i + 0] = mqa_fdot2(o_h[h][2 * i + 0], pp, vp_ev[p][i]);
+                                o_h[h][2 * i + 1] = mqa_fdot2(o_h[h][2 * i + 1], pp, vp_od[p][i]);
                             }
                         }
                     }
