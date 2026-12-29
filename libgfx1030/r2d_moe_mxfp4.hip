@@ -2460,14 +2460,16 @@ __global__ __launch_bounds__(128) void mx_moe_decode_k768_kernel(
         return;
     }
 
-    sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
-    sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
     const int e = mx_compact_expert_128(off, m.experts, live, (int)blockIdx.x,
                                         tid, wave, lane, sh_wbase, sh_expert);
     if (e < 0) return;
     const int s = max(0, off[e]);
     const int end = min(off[e + 1], live);
-    if (end <= s || n0 >= m.N) return;
+    if (end <= s) return;
+    sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
+    sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
+    __syncthreads();
+    if (n0 >= m.N) return;
 
     const int cls = e & 1;
     const int fy  = m.N / m.parts;
@@ -2677,13 +2679,14 @@ __global__ __launch_bounds__(256) void mx_moe_decode_n768_k4096_kernel(
         return;
     }
 
-    sh_e4m3_h[tid] = mx_e4m3_to_f16((uint32_t)tid);
     const int e = mx_compact_expert_256(off, m.experts, live, (int)blockIdx.x,
                                         tid, wave, lane, sh_wbase, sh_expert);
     if (e < 0) return;
     const int s   = max(0, off[e]);
     const int end = min(off[e + 1], live);
     if (end <= s) return;
+    sh_e4m3_h[tid] = mx_e4m3_to_f16((uint32_t)tid);
+    lds_barrier();
 
     const int cls = e & 1;
     const int kc  = m.k[cls];
@@ -2818,14 +2821,16 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
         return;
     }
 
-    sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
-    sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
     const int e = mx_compact_expert_128(off, m.experts, live, (int)blockIdx.x,
                                         tid, wave, lane, sh_wbase, sh_expert);
     if (e < 0) return;
     const int s = max(0, off[e]);
     const int end = min(off[e + 1], live);
-    if (end <= s || n0 >= m.N) return;
+    if (end <= s) return;
+    sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
+    sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
+    __syncthreads();
+    if (n0 >= m.N) return;
 
     const int cls = e & 1, kc = m.k[cls];
     const int fy = m.N / m.parts;
@@ -3041,7 +3046,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const bool dec_k768 = (m.k[0] == 768 && m.k[1] == 768);
     const bool dec_n768_k4k = (m.N < 2048 && (m.k[0] % 1024) == 0 && (m.k[1] % 1024) == 0 &&
                                m.k[0] >= 2048 && m.k[1] >= 2048 && m.T >= 160);
-    const bool dec_narrow = m.N < 2048;
+    const bool dec_narrow = (m.N < 2048) && (m.experts <= 256);
     const long gy_dec = dec_k768 ? (((long)m.N + 31) / 32)
                       : dec_n768_k4k ? (((long)m.N + 15) / 16)
                       : (dec_narrow ? (((long)m.N + 7) / 8) : (((long)m.N + 15) / 16));
@@ -3124,7 +3129,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
         }
     } else {
         if (m.N >= 128) {
-            const bool use_v7 = (m.N >= 2048) && (m.T >= 2048);
+            const bool use_v7 = ((m.N >= 2048) || (m.N >= 1024 && m.k[0] == 768 && m.k[1] == 768)) && (m.T >= 2048);
             const bool use_v6 = !use_v7 && (m.N >= 256) && (m.T >= 4096 || (m.N >= 2048 && m.T >= 2048));
             if (use_v7) {
                 const long gx = ((long)m.T + 31) / 32 + m.experts;
