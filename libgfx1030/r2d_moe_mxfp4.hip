@@ -2329,6 +2329,108 @@ __global__ __launch_bounds__(128) void mx_moe_prefill_fdot2_kernel(
  * the 32-lane general kernel's 25% wasted lanes on K=768). Each lane owns 3 contiguous
  * 128B-coalesced 32-K groups (koff = (sub + 8*g)*32, g=0..2), preloaded once per expert
  * and unpacked with branchless r2d_mx_frag8_f16. */
+// Active-expert compaction helpers supporting up to 512 experts (EP=4: 128, width-split: 512).
+// Fast-path when experts <= 256 avoids extra off[] loads and keeps 8-entry prefix sum.
+static __device__ __forceinline__ int mx_compact_expert_128(
+    const int* __restrict__ off, int experts, int live, int target,
+    int tid, int wave, int lane, uint16_t sh_wbase[16], int& sh_expert) {
+    const int e0 = tid;
+    const int e1 = tid + 128;
+    const bool act0 = (e0 < experts) && (min(off[e0 + 1], live) > max(0, off[e0]));
+    const bool act1 = (e1 < experts) && (min(off[e1 + 1], live) > max(0, off[e1]));
+    const uint32_t bm0 = (uint32_t)__ballot(act0);
+    const uint32_t bm1 = (uint32_t)__ballot(act1);
+    bool act2 = false, act3 = false;
+    uint32_t bm2 = 0u, bm3 = 0u;
+    const bool hi_half = (experts > 256);
+    const int e2 = tid + 256;
+    const int e3 = tid + 384;
+    if (hi_half) {
+        act2 = (e2 < experts) && (min(off[e2 + 1], live) > max(0, off[e2]));
+        act3 = (e3 < experts) && (min(off[e3 + 1], live) > max(0, off[e3]));
+        bm2 = (uint32_t)__ballot(act2);
+        bm3 = (uint32_t)__ballot(act3);
+    }
+    if (lane == 0) {
+        sh_wbase[wave]      = (uint16_t)__popc(bm0);
+        sh_wbase[wave + 4]  = (uint16_t)__popc(bm1);
+        if (hi_half) {
+            sh_wbase[wave + 8]  = (uint16_t)__popc(bm2);
+            sh_wbase[wave + 12] = (uint16_t)__popc(bm3);
+        }
+    }
+    if (tid == 0) sh_expert = -1;
+    __syncthreads();
+
+    int p0 = (wave > 0 ? sh_wbase[0] : 0) + (wave > 1 ? sh_wbase[1] : 0) +
+             (wave > 2 ? sh_wbase[2] : 0);
+    int b1 = sh_wbase[0] + sh_wbase[1] + sh_wbase[2] + sh_wbase[3];
+    int p1 = b1 + (wave > 0 ? sh_wbase[4] : 0) + (wave > 1 ? sh_wbase[5] : 0) +
+             (wave > 2 ? sh_wbase[6] : 0);
+    int total_act = b1 + sh_wbase[4] + sh_wbase[5] + sh_wbase[6] + sh_wbase[7];
+    int p2 = 0, p3 = 0;
+    if (hi_half) {
+        int b2 = total_act;
+        p2 = b2 + (wave > 0 ? sh_wbase[8] : 0) + (wave > 1 ? sh_wbase[9] : 0) +
+             (wave > 2 ? sh_wbase[10] : 0);
+        int b3 = b2 + sh_wbase[8] + sh_wbase[9] + sh_wbase[10] + sh_wbase[11];
+        p3 = b3 + (wave > 0 ? sh_wbase[12] : 0) + (wave > 1 ? sh_wbase[13] : 0) +
+             (wave > 2 ? sh_wbase[14] : 0);
+        total_act = b3 + sh_wbase[12] + sh_wbase[13] + sh_wbase[14] + sh_wbase[15];
+    }
+    if (target >= total_act) return -1;
+    const uint32_t mask = (1u << lane) - 1u;
+    if (act0 && (p0 + (int)__popc(bm0 & mask) == target)) sh_expert = e0;
+    if (act1 && (p1 + (int)__popc(bm1 & mask) == target)) sh_expert = e1;
+    if (hi_half) {
+        if (act2 && (p2 + (int)__popc(bm2 & mask) == target)) sh_expert = e2;
+        if (act3 && (p3 + (int)__popc(bm3 & mask) == target)) sh_expert = e3;
+    }
+    __syncthreads();
+    return sh_expert;
+}
+
+static __device__ __forceinline__ int mx_compact_expert_256(
+    const int* __restrict__ off, int experts, int live, int target,
+    int tid, int wave, int lane, uint16_t sh_wbase[16], int& sh_expert) {
+    const bool hi_half = (experts > 256);
+    const int e0 = tid;
+    const int e1 = tid + 256;
+    const bool act0 = (e0 < experts) && (min(off[e0 + 1], live) > max(0, off[e0]));
+    const bool act1 = hi_half && (e1 < experts) && (min(off[e1 + 1], live) > max(0, off[e1]));
+    const uint32_t bm0 = (uint32_t)__ballot(act0);
+    const uint32_t bm1 = hi_half ? (uint32_t)__ballot(act1) : 0u;
+    if (lane == 0) {
+        sh_wbase[wave] = (uint16_t)__popc(bm0);
+        if (hi_half) sh_wbase[wave + 8] = (uint16_t)__popc(bm1);
+    }
+    if (tid == 0) sh_expert = -1;
+    lds_barrier();
+
+    int p0 = 0, b1 = 0, p1 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i < wave) p0 += sh_wbase[i];
+        b1 += sh_wbase[i];
+    }
+    int total_act = b1;
+    if (hi_half) {
+        p1 = b1;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (i < wave) p1 += sh_wbase[8 + i];
+            total_act += sh_wbase[8 + i];
+        }
+    }
+    if (target < total_act) {
+        const uint32_t mask = (1u << lane) - 1u;
+        if (act0 && (p0 + (int)__popc(bm0 & mask) == target)) sh_expert = e0;
+        if (hi_half && act1 && (p1 + (int)__popc(bm1 & mask) == target)) sh_expert = e1;
+    }
+    lds_barrier();
+    return sh_expert;
+}
+
 template <int AG, bool MULTI_ROW = false>
 __global__ __launch_bounds__(128) void mx_moe_decode_k768_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
@@ -2336,7 +2438,7 @@ __global__ __launch_bounds__(128) void mx_moe_decode_k768_kernel(
     uint16_t* __restrict__ y, MxMeta m, int max_act) {
     static_assert(AG == 32 || AG == 128, "a_group must be 32 or 128");
     constexpr int COLS_W = 2;
-    __shared__ uint16_t sh_wbase[8];
+    __shared__ uint16_t sh_wbase[16];
     __shared__ uint16_t sh_e4m3_h[256];
     __shared__ int      sh_expert;
     const int tid  = (int)threadIdx.x;
@@ -2360,38 +2462,8 @@ __global__ __launch_bounds__(128) void mx_moe_decode_k768_kernel(
 
     sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
     sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
-    const int e0 = tid;
-    const int e1 = tid + 128;
-    const bool act0 = (e0 < m.experts) && (min(off[e0 + 1], live) > max(0, off[e0]));
-    const bool act1 = (e1 < m.experts) && (min(off[e1 + 1], live) > max(0, off[e1]));
-    const uint32_t bm0 = (uint32_t)__ballot(act0);
-    const uint32_t bm1 = (uint32_t)__ballot(act1);
-    if (lane == 0) {
-        sh_wbase[wave]     = (uint16_t)__popc(bm0);
-        sh_wbase[wave + 4] = (uint16_t)__popc(bm1);
-    }
-    if (tid == 0) sh_expert = -1;
-    __syncthreads();
-
-    const int target = (int)blockIdx.x;
-    const int w0_off = (wave > 0 ? sh_wbase[0] : 0) + (wave > 1 ? sh_wbase[1] : 0) +
-                       (wave > 2 ? sh_wbase[2] : 0);
-    const int w1_off = sh_wbase[0] + sh_wbase[1] + sh_wbase[2] + sh_wbase[3] +
-                       (wave > 0 ? sh_wbase[4] : 0) + (wave > 1 ? sh_wbase[5] : 0) +
-                       (wave > 2 ? sh_wbase[6] : 0);
-    const int total_act = sh_wbase[0] + sh_wbase[1] + sh_wbase[2] + sh_wbase[3] +
-                          sh_wbase[4] + sh_wbase[5] + sh_wbase[6] + sh_wbase[7];
-    if (target >= total_act) return;
-    if (act0) {
-        const uint32_t before = bm0 & ((1u << lane) - 1u);
-        if (w0_off + (int)__popc(before) == target) sh_expert = e0;
-    }
-    if (act1) {
-        const uint32_t before = bm1 & ((1u << lane) - 1u);
-        if (w1_off + (int)__popc(before) == target) sh_expert = e1;
-    }
-    __syncthreads();
-    const int e = sh_expert;
+    const int e = mx_compact_expert_128(off, m.experts, live, (int)blockIdx.x,
+                                        tid, wave, lane, sh_wbase, sh_expert);
     if (e < 0) return;
     const int s = max(0, off[e]);
     const int end = min(off[e + 1], live);
@@ -2582,7 +2654,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_n768_k4096_kernel(
     uint16_t* __restrict__ y, MxMeta m, int max_act) {
     static_assert(AG == 32 || AG == 128, "a_group must be 32 or 128");
     constexpr int COLS_W = 2;
-    __shared__ uint16_t sh_wbase[8];
+    __shared__ uint16_t sh_wbase[16];
     __shared__ uint16_t sh_e4m3_h[256];
     __shared__ int      sh_expert;
     __shared__ __attribute__((aligned(16))) uint32_t sh_a[4][512];
@@ -2606,32 +2678,8 @@ __global__ __launch_bounds__(256) void mx_moe_decode_n768_k4096_kernel(
     }
 
     sh_e4m3_h[tid] = mx_e4m3_to_f16((uint32_t)tid);
-    if (tid == 0) sh_expert = -1;
-    const int target = (int)blockIdx.x;
-    if (tid < 128) {
-        const int e0 = tid, e1 = tid + 128;
-        const bool act0 = (e0 < m.experts) && (min(off[e0 + 1], live) > max(0, off[e0]));
-        const bool act1 = (e1 < m.experts) && (min(off[e1 + 1], live) > max(0, off[e1]));
-        const uint32_t bm0 = (uint32_t)__ballot(act0);
-        const uint32_t bm1 = (uint32_t)__ballot(act1);
-        if (lane == 0) {
-            sh_wbase[wave]     = (uint16_t)__popc(bm0);
-            sh_wbase[wave + 4] = (uint16_t)__popc(bm1);
-        }
-        lds_barrier();
-        const int w0_off = (wave > 0 ? sh_wbase[0] : 0) + (wave > 1 ? sh_wbase[1] : 0) +
-                           (wave > 2 ? sh_wbase[2] : 0);
-        const int w1_off = sh_wbase[0] + sh_wbase[1] + sh_wbase[2] + sh_wbase[3] +
-                           (wave > 0 ? sh_wbase[4] : 0) + (wave > 1 ? sh_wbase[5] : 0) +
-                           (wave > 2 ? sh_wbase[6] : 0);
-        if (act0 && (w0_off + (int)__popc(bm0 & ((1u << lane) - 1u)) == target)) sh_expert = e0;
-        if (act1 && (w1_off + (int)__popc(bm1 & ((1u << lane) - 1u)) == target)) sh_expert = e1;
-    } else {
-        lds_barrier();
-    }
-    lds_barrier();
-
-    const int e = sh_expert;
+    const int e = mx_compact_expert_256(off, m.experts, live, (int)blockIdx.x,
+                                        tid, wave, lane, sh_wbase, sh_expert);
     if (e < 0) return;
     const int s   = max(0, off[e]);
     const int end = min(off[e + 1], live);
@@ -2752,7 +2800,7 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     uint16_t* __restrict__ y, MxMeta m, int max_act) {
     static_assert(AG == 32 || AG == 128, "a_group must be 32 or 128");
-    __shared__ uint16_t sh_wbase[8];
+    __shared__ uint16_t sh_wbase[16];
     __shared__ uint16_t sh_e4m3_h[256];
     __shared__ int      sh_expert;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -2772,39 +2820,8 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
 
     sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
     sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
-    // Compact active experts (min(off[e+1], live) > max(0, off[e])) across 4 wave32s x 2 chunks.
-    const int e0 = tid;
-    const int e1 = tid + 128;
-    const bool act0 = (e0 < m.experts) && (min(off[e0 + 1], live) > max(0, off[e0]));
-    const bool act1 = (e1 < m.experts) && (min(off[e1 + 1], live) > max(0, off[e1]));
-    const uint32_t bm0 = (uint32_t)__ballot(act0);
-    const uint32_t bm1 = (uint32_t)__ballot(act1);
-    if (lane == 0) {
-        sh_wbase[wave]     = (uint16_t)__popc(bm0);
-        sh_wbase[wave + 4] = (uint16_t)__popc(bm1);
-    }
-    if (tid == 0) sh_expert = -1;
-    __syncthreads();
-
-    const int target = (int)blockIdx.x;
-    const int w0_off = (wave > 0 ? sh_wbase[0] : 0) + (wave > 1 ? sh_wbase[1] : 0) +
-                       (wave > 2 ? sh_wbase[2] : 0);
-    const int w1_off = sh_wbase[0] + sh_wbase[1] + sh_wbase[2] + sh_wbase[3] +
-                       (wave > 0 ? sh_wbase[4] : 0) + (wave > 1 ? sh_wbase[5] : 0) +
-                       (wave > 2 ? sh_wbase[6] : 0);
-    const int total_act = sh_wbase[0] + sh_wbase[1] + sh_wbase[2] + sh_wbase[3] +
-                          sh_wbase[4] + sh_wbase[5] + sh_wbase[6] + sh_wbase[7];
-    if (target >= total_act) return;
-    if (act0) {
-        const uint32_t before = bm0 & ((1u << lane) - 1u);
-        if (w0_off + (int)__popc(before) == target) sh_expert = e0;
-    }
-    if (act1) {
-        const uint32_t before = bm1 & ((1u << lane) - 1u);
-        if (w1_off + (int)__popc(before) == target) sh_expert = e1;
-    }
-    __syncthreads();
-    const int e = sh_expert;
+    const int e = mx_compact_expert_128(off, m.experts, live, (int)blockIdx.x,
+                                        tid, wave, lane, sh_wbase, sh_expert);
     if (e < 0) return;
     const int s = max(0, off[e]);
     const int end = min(off[e + 1], live);
@@ -3028,7 +3045,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const long gy_dec = dec_k768 ? (((long)m.N + 31) / 32)
                       : dec_n768_k4k ? (((long)m.N + 15) / 16)
                       : (dec_narrow ? (((long)m.N + 7) / 8) : (((long)m.N + 15) / 16));
-    if ((long)m.T <= 4L * (long)m.experts && m.experts <= 256 && gy_dec >= 1 && gy_dec <= 65535L) {
+    if ((long)m.T <= 4L * (long)m.experts && m.T <= 512 && m.experts <= 512 && gy_dec >= 1 && gy_dec <= 65535L) {
         const int max_act = (m.T < m.experts) ? m.T : m.experts;
         const unsigned gx_dec = (unsigned)(m.no_zero_tail ? max_act : (max_act + 1));
         if (dec_k768) {
