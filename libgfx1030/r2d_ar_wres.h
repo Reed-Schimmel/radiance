@@ -138,3 +138,42 @@ __device__ __forceinline__ void r2d_ar_wres_word(
     *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
   }
 }
+
+struct R2dArWresI8gArgs {
+  const void* u;
+  const void* u2;
+  const void* wl;
+  const void* rl;
+  uint16_t*   s_buf;
+  const void* r[2];
+  const void* w[2];
+  uint8_t*    q[2];
+  float*      sc[2];
+  uint16_t*   y[2];
+  long        sld;
+  long        wst;
+  long        rst;
+  long        rst_p[2];
+  long        qld[2];
+  long        scld[2];
+  long        yld[2];
+  int         M;
+  int         n;
+  int         ns;
+  int         nkb;
+  int         wbf16;
+  int         rbf16;
+  int         pbf16[2];
+  int         wf32;
+  float       mf;
+  float       eps;
+  float       wadd;
+};
+
+extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
+    const R2dArWresI8gArgs* args,
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    int rank, int nblocks, int drain, int acq, int pub,
+    int ports, int group, int chain, long stream);

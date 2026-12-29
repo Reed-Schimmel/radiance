@@ -1854,6 +1854,12 @@ static const RadConstraint cArWresWrite4[] = {
     C_EQ("world_size", 4),
     C_P2P,
 };
+/* Four-rank wide-residual fused all-reduce + write + 1/2-port read + RMSNorm + FWHT128 + i8g. */
+static const RadConstraint cArWresWriteReadHadQuantI8g4[] = {
+    C_GE("M", 1), C_DIV("n", R2D_FP8_BLOCK), C_GE("streams", 1), C_LE("streams", 8),
+    C_IN("group", "128 256"), C_IN("dtype", "bf16"), C_EQ("world_size", 4),
+    C_P2P,
+};
 /* ar_hc_write's bounds and the gather's: top_k up to the 64 slots a row's table holds in LDS. */
 static const RadConstraint cArGatherHcWrite[] = {
     C_GE("M", 1), C_DIV("n", 8), C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"),
@@ -7192,6 +7198,19 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_wres_write_4rank, nullptr, nullptr, nullptr,
   r2d_shape_wres_write },
 
+{ "ar_wres_write_read_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g", "quant",
+  "four-rank exact all-reduce + NemoChonk wide-residual write + 1/2-port read + RMSNorm + FWHT128 "
+  "+ per-group int8 quantisation fused in one kernel for decode (M<=64), falling back to "
+  "ar_wres_write_4rank + wres_read_had_quant_i8g[_dual] at prefill",
+  "exactly 4 ranks, all peer-accessible; exact wire; n a multiple of group (128/256); streams 1..8; "
+  "bf16 streams and branch inputs; cudagraph-safe",
+  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; bit-identical to ar_wres_write + "
+  "wres_read_had_quant_i8g[_dual]",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArWresWriteReadHadQuantI8g4), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_wres_write_read_had_quant_i8g_4rank,
+  nullptr, nullptr, nullptr, r2d_shape_ar_wres_write_read_had_quant_i8g },
+
 { "ar_hc_write_4rank", "ar_hc_write", "norm",
   "the four-rank exact all-reduce and the gated residual's write that follows it, in one kernel: "
   "h[s] += inj[s] * y over the reduced y",
@@ -8210,7 +8229,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;

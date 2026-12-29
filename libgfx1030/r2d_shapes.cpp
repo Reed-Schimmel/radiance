@@ -1249,6 +1249,33 @@ extern "C" int r2d_shape_ar_rmsnorm_had_quant_i8g(const RadParam* p, int n_p, in
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_ar_wres_write_read_had_quant_i8g(const RadParam* p, int n_p, int operand,
+                                                          RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3),
+                  g = pi(p, n_p, "group", 128);
+    if (M <= 0 || n <= 0 || s <= 0 || g <= 0 || (n % g) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = (uint32_t)RAD_BF16;
+    const int64_t ng = n / g;
+    const RadOpdDesc l[] = {
+        opd(D, M, n),
+        opd(D, M, n),
+        opd((uint32_t)RAD_F32, s),
+        opd((uint32_t)RAD_F32, s),
+        opd(D, M, s * n),
+        opd((uint32_t)RAD_F32, s),
+        opd((uint32_t)RAD_F32, n),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, ng),
+        opd(D, M, n),
+        opd((uint32_t)RAD_F32, s),
+        opd((uint32_t)RAD_F32, n),
+        opd((uint32_t)RAD_I8, M, n),
+        opd((uint32_t)RAD_F32, M, ng),
+        opd(D, M, n),
+    };
+    R2D_PICK(l);
+}
+
 extern "C" int r2d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam* p, int n_p, int operand,
                                                        RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M");

@@ -37,6 +37,7 @@
 #include "r2d.h"
 #include "r2d_ar_seq.h"   // the all-reduce sequence step the fused all-reduce + norm takes
 #include "r2d_ar_wide.h"  // 4-rank wide one-shot transport for ar_rmsnorm_had_quant_i8g_4rank
+#include "r2d_ar_wres.h"  // 4-rank wide-residual write+read fusion
 #include "r2d_fp8_args.h"
 #include "r2d_emit.h"
 #include "r2d_chain.h"    // the chained forms of the rotated int8 producers
@@ -1425,6 +1426,250 @@ extern "C" int r2d_ar_rmsnorm_post_had_quant_i8g_4rank(
         x, res, w, wp, y, q, s, M, n, eps, post_eps, wadd, w_f32,
         r_ld, y_ld, q_ld, s_ld, rank, stream, nblocks, drain, acq, pub,
         group, chain, gate, gate_ctr);
+}
+
+// ===================================== ar_wres_write_read_had_quant_i8g_4rank
+// Exact 4-rank all-reduce + NemoChonk wide-residual write + 1- or 2-port read +
+// RMSNorm + FWHT-128 + per-(row, group) int8 quantisation in ONE kernel (zero HBM
+// re-read of the stream buffer `s_buf`).
+
+__device__ __forceinline__ int4 arw4_fold4(const int4* const* src4, int4 my_uw, size_t k,
+                                           int rank) {
+    int4 v[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) v[r] = (r == rank) ? my_uw : src4[r][k];
+    float acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[r]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] += bf16_to_f32(pv[j]);
+    }
+    int4 a;
+    uint16_t* pa = reinterpret_cast<uint16_t*>(&a);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) pa[j] = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
+    return a;
+}
+
+template <bool WF32, int PORTS, uint32_t THR, uint32_t SUB, class CH>
+__global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_kernel(
+    R2dArWresI8gArgs A, ArHq4Peers pa, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    int slot_stride16, int rank, int drain, int acq, int pub) {
+    constexpr int WS = 4, NPEERS = 3;
+    if constexpr (CH::on) r2d_chain_wait();
+    R2dArWidePeers<int4, NPEERS> peers;
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+        peers.scratch[p] = pa.scratch[p];
+        peers.flags[p] = pa.flags[p];
+        peers.rank[p] = pa.rank[p];
+    }
+    extern __shared__ uint16_t sh_dyn[];
+    __shared__ float lds[PORTS][THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    const int bk = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+    const int n = A.n, ns = A.ns;
+    const int r0 = (int)(((long)bk * A.M) / nb), r1 = (int)(((long)(bk + 1) * A.M) / nb);
+    const int wpr = n >> 3;
+    const int k0 = r0 * wpr, k1 = r1 * wpr;
+    const int4* const u4 = (const int4*)A.u;
+    const int4* const u2_4 = (const int4*)A.u2;
+
+    r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    const unsigned int sq = s_seq;
+    const int parity = (int)s_slot;
+    int4* ps[NPEERS];
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p)
+        ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+    const bool shared_mb = (peers.scratch[0] == my_base);
+    if (shared_mb) {
+        int4* const dst = ps[0];
+        for (int k = k0 + (int)tid; k < k1; k += (int)THR)
+            dst[k] = r2d_ar_wres_u_word(u4, u2_4, k);
+    } else {
+        const int kOff[NPEERS] = { 1, 3, 2 };
+        for (int k = k0 + (int)tid; k < k1; k += (int)THR) {
+            const int4 uw = r2d_ar_wres_u_word(u4, u2_4, k);
+#pragma unroll
+            for (int i = 0; i < NPEERS; ++i) {
+                const int dst_rank = (rank + kOff[i]) & 3;
+                const int p = dst_rank < rank ? dst_rank : dst_rank - 1;
+                int4* const dst = p == 0 ? ps[0] : (p == 1 ? ps[1] : ps[2]);
+                r2d_ar_store_nt_i4(&dst[k], uw);
+            }
+        }
+    }
+    r2d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * sq, drain, acq, pub);
+
+    const int4* src4[WS];
+#pragma unroll
+    for (int q_r = 0; q_r < WS; ++q_r)
+        src4[q_r] = (q_r == rank && !shared_mb)
+                        ? nullptr
+                        : my_base + ((size_t)parity * WS + q_r) * (size_t)slot_stride16;
+
+    R2dArWresCoeff wc;
+    r2d_ar_wres_load_coeffs(A.wl, A.rl, ns, A.wbf16, A.wst, A.rbf16, A.rst, A.mf, wc);
+    float rf[PORTS][R2D_ARWRES_MAX];
+#pragma unroll
+    for (int p = 0; p < PORTS; ++p) {
+#pragma unroll
+        for (int k = 0; k < R2D_ARWRES_MAX; ++k)
+            rf[p][k] = (k < ns) ? arw_rnd(arw_sigm(arw_coef_at(A.r[p], A.pbf16[p], A.rst_p[p], k)))
+                                : 0.0f;
+    }
+
+    uint16_t* const sh_h0 = sh_dyn;
+    uint16_t* const sh_h1 = (PORTS == 2) ? (sh_dyn + n) : nullptr;
+
+    for (int row = r0; row < r1; ++row) {
+        const int rk0 = row * wpr;
+        uint16_t* const srow = A.s_buf + (long)row * A.sld;
+        float ss[PORTS];
+#pragma unroll
+        for (int p = 0; p < PORTS; ++p) ss[p] = 0.0f;
+
+        for (int w_i = (int)tid; w_i < wpr; w_i += (int)THR) {
+            const int gk = rk0 + w_i;
+            const int4 my_uw = r2d_ar_wres_u_word(u4, u2_4, gk);
+            const int4 u_word = arw4_fold4(src4, my_uw, (size_t)gk, rank);
+            const uint32_t wu[4] = { (uint32_t)u_word.x, (uint32_t)u_word.y,
+                                     (uint32_t)u_word.z, (uint32_t)u_word.w };
+            float uv[8];
+#pragma unroll
+            for (int q_i = 0; q_i < 4; ++q_i) {
+                uv[2 * q_i]     = arw_bf((unsigned short)wu[q_i]);
+                uv[2 * q_i + 1] = arw_bf((unsigned short)(wu[q_i] >> 16));
+            }
+            float acc[PORTS][8];
+#pragma unroll
+            for (int p = 0; p < PORTS; ++p)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[p][j] = 0.0f;
+
+            const int i0 = w_i * 8;
+            for (int k = 0; k < ns; ++k) {
+                const float g = wc.gamma[k], b = wc.beta[k];
+                int4* const sp = reinterpret_cast<int4*>(srow + (long)k * n + i0);
+                const int4 in = *sp;
+                const uint32_t wd[4] = { (uint32_t)in.x, (uint32_t)in.y,
+                                         (uint32_t)in.z, (uint32_t)in.w };
+                uint32_t od[4];
+                float sn[8];
+#pragma unroll
+                for (int q_i = 0; q_i < 4; ++q_i) {
+                    const float k_lo = arw_rnd(arw_bf((unsigned short)wd[q_i]) * g);
+                    const float k_hi = arw_rnd(arw_bf((unsigned short)(wd[q_i] >> 16)) * g);
+                    const unsigned short h_lo = arw_rne(k_lo + uv[2 * q_i] * b);
+                    const unsigned short h_hi = arw_rne(k_hi + uv[2 * q_i + 1] * b);
+                    od[q_i] = (uint32_t)h_lo | ((uint32_t)h_hi << 16);
+                    sn[2 * q_i]     = arw_bf(h_lo);
+                    sn[2 * q_i + 1] = arw_bf(h_hi);
+                }
+                *sp = make_int4((int)od[0], (int)od[1], (int)od[2], (int)od[3]);
+#pragma unroll
+                for (int p = 0; p < PORTS; ++p) {
+                    const float fk = rf[p][k];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[p][j] = acc[p][j] + fk * sn[j];
+                }
+            }
+#pragma unroll
+            for (int p = 0; p < PORTS; ++p) {
+                uint16_t* const dst_h = (p == 0 ? sh_h0 : sh_h1) + i0;
+                uint32_t pk[4];
+#pragma unroll
+                for (int q_i = 0; q_i < 4; ++q_i) {
+                    const uint16_t h0 = arw_rne(acc[p][2 * q_i]);
+                    const uint16_t h1 = arw_rne(acc[p][2 * q_i + 1]);
+                    const float v0 = bf2f(h0), v1 = bf2f(h1);
+                    ss[p] += v0 * v0 + v1 * v1;
+                    pk[q_i] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                }
+                *reinterpret_cast<uint4*>(dst_h) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+            }
+        }
+
+        const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
+        norm_quant_row<WF32, THR, true, SUB>(
+            sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
+            A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
+            (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+        if constexpr (PORTS == 2) {
+            const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+            norm_quant_row<WF32, THR, true, SUB>(
+                sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
+                A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
+                (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+        }
+        if (row + 1 < r1) __syncthreads();
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
+    const R2dArWresI8gArgs* args,
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    int rank, int nblocks, int drain, int acq, int pub,
+    int ports, int group, int chain, long stream) {
+    constexpr int WS = 4, NPEERS = 3;
+    if (!args || !args->u || !args->s_buf || !my_scratch || !my_flags || !seq_ctrs) return -1;
+    if (!peer_scratch0 || !peer_scratch1 || !peer_scratch2 ||
+        !peer_flags0 || !peer_flags1 || !peer_flags2) return -1;
+    if (rank < 0 || rank >= WS || (ports != 1 && ports != 2)) return -1;
+    if (group != (int)kGroup && group != 2 * (int)kGroup) return -2;
+    if (args->M <= 0 || args->n <= 0 || (args->n % group) != 0) return -2;
+    if (args->ns < 1 || args->ns > R2D_ARWRES_MAX) return -2;
+    const size_t sh_bytes = (size_t)ports * (size_t)args->n * sizeof(uint16_t);
+    if (sh_bytes > 32768u) return -2;
+    if ((long)args->M * args->n / 8 > slot_stride16) return -2;
+
+    ArHq4Peers pa{};
+    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+    for (int i = 0; i < NPEERS; ++i) {
+        pa.scratch[i] = (int4*)ps[i];
+        pa.flags[i] = (unsigned int*)pf[i];
+        pa.rank[i] = i < rank ? i : i + 1;
+    }
+    int nb = nblocks < 1 ? 1 : nblocks;
+    if (nb > args->M) nb = args->M;
+    if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+    const int thr = (args->n >= 3072 && ports == 1) ? 512 : 256;
+    const bool wide = (group == 2 * (int)kGroup);
+    const bool wf32 = args->wf32 != 0;
+    RadStream rs_st = (RadStream)(uintptr_t)stream;
+    int rc = RAD_OK;
+
+#define R2D_ARWR4_E(WF, P, T, SUB)                                                                 \
+    do {                                                                                           \
+        rc = chain ? R2D_EMIT(rs_st, (ar_wres_write_read_had_quant_i8g_4rank_kernel<WF, P, T, SUB, r4dchain>), \
+                              dim3((uint32_t)nb), dim3(T), sh_bytes, *args, pa,                    \
+                              (const int4*)my_scratch, (unsigned int*)my_flags,                    \
+                              (unsigned int*)seq_ctrs, (int)slot_stride16, rank, drain, acq, pub)  \
+                   : R2D_EMIT(rs_st, (ar_wres_write_read_had_quant_i8g_4rank_kernel<WF, P, T, SUB, R2dUnchained>), \
+                              dim3((uint32_t)nb), dim3(T), sh_bytes, *args, pa,                    \
+                              (const int4*)my_scratch, (unsigned int*)my_flags,                    \
+                              (unsigned int*)seq_ctrs, (int)slot_stride16, rank, drain, acq, pub); \
+    } while (0)
+#define R2D_ARWR4_S(WF, P, T) do { if (wide) R2D_ARWR4_E(WF, P, T, 2u); else R2D_ARWR4_E(WF, P, T, 1u); } while (0)
+#define R2D_ARWR4_T(WF, P) do { if (thr == 512) R2D_ARWR4_S(WF, P, 512); else R2D_ARWR4_S(WF, P, 256); } while (0)
+#define R2D_ARWR4_P(WF) do { if (ports == 2) R2D_ARWR4_T(WF, 2); else R2D_ARWR4_T(WF, 1); } while (0)
+    if (wf32) R2D_ARWR4_P(true);
+    else      R2D_ARWR4_P(false);
+#undef R2D_ARWR4_P
+#undef R2D_ARWR4_T
+#undef R2D_ARWR4_S
+#undef R2D_ARWR4_E
+    return (rc == RAD_OK && hipGetLastError() == hipSuccess) ? 0 : -4;
 }
 
 // ============================================================== the plugin ABI entry points

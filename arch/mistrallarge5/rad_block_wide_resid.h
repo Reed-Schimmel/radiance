@@ -298,7 +298,7 @@ struct WideJunction {
                                 const WideWrite* wr, const WideRead* rd0, const WideRead* rd1) {
         if (!wr || !wr->reduce || !rd0) return false;
         if (wr->S != rd0->S || (rd1 && rd1->S != rd0->S)) return false;
-        if (g.world != 2 || !g.wire_exact || !WideResid::config_ok(c)) return false;
+        if ((g.world != 2 && g.world != 4) || !g.wire_exact || !WideResid::config_ok(c)) return false;
         if (!rd0->i8g_fusable(g)) return false;
         if (rd1 && (!rd1->i8g_fusable(g) || rd1->out_act.cg() != rd0->out_act.cg())) return false;
         return rad_op_declared(b, "ar_wres_write_read_had_quant_i8g") != 0;
