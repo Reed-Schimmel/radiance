@@ -889,6 +889,286 @@ void mx_moe_prefill_fdot2_v6_bn256_kernel(
     }
 }
 
+/* Wave 9 v7: BM=32, BN=256, BK=32 (single 32-K group -> ~19.8 KiB LDS -> 3 WGs/WGP on gfx1030!),
+ * 256 threads (8 waves/WG, 2x4 wave / 4x8 thread layout), 512B sh_e4m3_h LUT,
+ * coalesced uint4 W loads + r2d_mx_frag8_f16 (zero __shfl), overlapped global prefetch. */
+template <int AG>
+__global__ __launch_bounds__(256)
+void mx_moe_prefill_fdot2_v7_bn256_bk32_kernel(
+    const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
+    const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
+    uint16_t* __restrict__ y, MxMeta m) {
+    static_assert(AG == 32 || AG == 128, "a_group must be 32 or 128");
+    constexpr int BM = 32;
+    constexpr int BN = 256;
+
+    __shared__ __attribute__((aligned(16))) uint32_t sh_a[16 * BM];
+    __shared__ __attribute__((aligned(16))) uint32_t sh_w[16 * BN];
+    __shared__ uint16_t sh_e4m3_h[256];
+    __shared__ float sh_act[BM];
+    __shared__ float sh_sb[BN];
+    __shared__ int   sh_ar[BM];
+    __shared__ int   sh_expert, sh_rs, sh_re;
+
+    const int tid  = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int n0   = (int)blockIdx.y * BN;
+    const int live = max(0, min(off[m.experts], m.T));
+    sh_e4m3_h[tid] = mx_e4m3_to_f16((uint32_t)tid);
+
+    if (!m.no_zero_tail) {
+        const int rt0 = (int)blockIdx.x * BM;
+        const int rt1 = min(rt0 + BM, m.T);
+        if (rt0 < m.T && rt1 > live) {
+            const int z0 = max(rt0, live);
+            const int n_cols = min(BN, max(0, m.N - n0));
+            const int total_z = (rt1 - z0) * n_cols;
+            for (int idx = tid; idx < total_z; idx += 256) {
+                const int rr = z0 + idx / n_cols;
+                const int cc = n0 + idx % n_cols;
+                y[(long)rr * m.yr + cc] = (uint16_t)0;
+            }
+        }
+    }
+
+    const int first_live = max(0, min(off[0], live));
+    if (live <= first_live) return;
+
+    if (tid < 32) {
+        int found_e = -1, found_rs = 0, found_re = 0;
+        int base_tile = 0;
+        const int bx = (int)blockIdx.x;
+        for (int eb = 0; eb < m.experts; eb += 32) {
+            const int ei = eb + lane;
+            int nt = 0, es = 0, ee = 0;
+            if (ei < m.experts) {
+                es = max(0, off[ei]);
+                ee = min(off[ei + 1], live);
+                const int cnt = ee - es;
+                if (cnt > 0) nt = (cnt + BM - 1) / BM;
+            }
+            int inc = nt;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const int up = __shfl_up(inc, d, 32);
+                if (lane >= d) inc += up;
+            }
+            const int start = base_tile + inc - nt;
+            const int end_t = base_tile + inc;
+            if (nt > 0 && bx >= start && bx < end_t) {
+                found_e  = ei;
+                found_rs = es + (bx - start) * BM;
+                found_re = min(ee, found_rs + BM);
+            }
+            base_tile += __shfl(inc, 31, 32);
+            if (__any(found_e >= 0) || base_tile > bx) break;
+        }
+        const bool any_hit = __any(found_e >= 0);
+        if (found_e >= 0) {
+            sh_expert = found_e;
+            sh_rs     = found_rs;
+            sh_re     = found_re;
+        } else if (!any_hit && lane == 0) {
+            sh_expert = -1;
+        }
+    }
+    lds_barrier();
+
+    const int e = sh_expert;
+    if (e < 0) return;
+    const int rs = sh_rs;
+    const int re = sh_re;
+    const int nr = re - rs;
+
+    if (tid < BM) {
+        int t = -1;
+        if (tid < nr) {
+            const int r = rs + tid;
+            const int sv = sorted[r];
+            if (sv >= 0) {
+                const int tt = m.sorted_a ? r : (sv / m.topk);
+                if (tt < m.Arows) t = tt;
+            }
+        }
+        sh_ar[tid] = t;
+    }
+
+    const int cls = e & 1;
+    const int kc  = m.k[cls];
+    const int fy  = m.N / m.parts;
+    const int fc  = m.n[cls] / m.parts;
+    const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
+    const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
+
+    /* W loader: 256 threads load W[256][32] (1 row/thread x 1 uint4 = 16 B). */
+    const int w_row = tid;
+    const int nw = n0 + w_row;
+    const bool cin = nw < m.N;
+    const int part = cin ? (nw / fy) : 0, wth = cin ? (nw % fy) : 0;
+    const bool cok = cin && (wth < fc);
+    const int wn = cok ? (part * fc + wth) : 0;
+    const uint8_t* wptr = wbase + (long)wn * m.wrow[cls];
+    const uint8_t* sptr = sbase + (long)wn * m.srow[cls];
+
+    /* A loader: BM=32, BK=32 -> 1 uint32_t/thread (a_row=tid>>3, a_sub=tid&7, 32 B/row). */
+    const int a_row = tid >> 3;
+    const int a_sub = tid & 7;
+    const int a_koff = a_sub * 4;
+    const int a_k2_base = a_sub * 2;
+
+    lds_barrier();
+    const int ar_a = sh_ar[a_row];
+    const uint8_t* ap_a = (ar_a >= 0) ? (aq + (long)ar_a * m.ar + a_koff) : nullptr;
+    const int ar_t = (tid < BM) ? sh_ar[tid] : -1;
+
+    /* Compute layout: 2x4 waves -> 4x8 thread tile (32x256 output tile). */
+    const int wave_m = wave >> 2;
+    const int wave_n = wave & 3;
+    const bool m_active = (wave_m == 0) || (nr > 16);
+    const int lm = lane >> 3;
+    const int ln = lane & 7;
+    const int r_base  = wave_m * 16 + lm * 4;
+    const int c_base0 = wave_n * 64 + ln * 4;
+    const int c_base1 = c_base0 + 32;
+
+    float total[4][8];
+#pragma unroll
+    for (int ri = 0; ri < 4; ++ri)
+#pragma unroll
+        for (int ci = 0; ci < 8; ++ci) total[ri][ci] = 0.f;
+
+    auto load_all = [&](int kb, uint4& wv, uint8_t& sb, uint32_t& av, float& ac) {
+        wv = make_uint4(0u, 0u, 0u, 0u);
+        sb = 0x7fu;
+        if (cok) { __builtin_memcpy(&wv, wptr + (kb >> 1), 16); sb = sptr[kb >> 5]; }
+        av = 0u;
+        if (ap_a) __builtin_memcpy(&av, ap_a + kb, 4);
+        ac = 0.f;
+        if (tid < BM && ar_t >= 0)
+            ac = as[(long)ar_t * m.asr + ((AG == 32) ? (kb >> 5) : (kb >> 7))];
+    };
+
+    uint4 w_cur;
+    uint8_t s_cur;
+    uint32_t a_cur;
+    float ac_cur;
+    load_all(0, w_cur, s_cur, a_cur, ac_cur);
+
+    for (int kb = 0; kb < kc; kb += 32) {
+        uint32_t wh[4];
+        r2d_mx_frag8_f16(w_cur.x, wh);
+        sh_w[0 * BN + w_row] = wh[0]; sh_w[1 * BN + w_row] = wh[1];
+        sh_w[2 * BN + w_row] = wh[2]; sh_w[3 * BN + w_row] = wh[3];
+        r2d_mx_frag8_f16(w_cur.y, wh);
+        sh_w[4 * BN + w_row] = wh[0]; sh_w[5 * BN + w_row] = wh[1];
+        sh_w[6 * BN + w_row] = wh[2]; sh_w[7 * BN + w_row] = wh[3];
+        r2d_mx_frag8_f16(w_cur.z, wh);
+        sh_w[8 * BN + w_row] = wh[0]; sh_w[9 * BN + w_row] = wh[1];
+        sh_w[10 * BN + w_row] = wh[2]; sh_w[11 * BN + w_row] = wh[3];
+        r2d_mx_frag8_f16(w_cur.w, wh);
+        sh_w[12 * BN + w_row] = wh[0]; sh_w[13 * BN + w_row] = wh[1];
+        sh_w[14 * BN + w_row] = wh[2]; sh_w[15 * BN + w_row] = wh[3];
+        sh_sb[w_row] = cok ? mx_e8m0(s_cur) : 0.f;
+        sh_a[(a_k2_base + 0) * BM + a_row] = mx_lut_pair(sh_e4m3_h, a_cur & 255u, (a_cur >> 8) & 255u);
+        sh_a[(a_k2_base + 1) * BM + a_row] = mx_lut_pair(sh_e4m3_h, (a_cur >> 16) & 255u, a_cur >> 24);
+        if (tid < BM) sh_act[tid] = ac_cur;
+        lds_barrier();
+
+        const bool has_nxt = (kb + 32 < kc);
+        if (has_nxt) load_all(kb + 32, w_cur, s_cur, a_cur, ac_cur);
+
+        if (m_active) {
+            float sub_acc[4][8];
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri)
+#pragma unroll
+                for (int ci = 0; ci < 8; ++ci) sub_acc[ri][ci] = 0.f;
+#pragma unroll 4
+            for (int k2 = 0; k2 < 16; ++k2) {
+                const uint4 a4  = *reinterpret_cast<const uint4*>(&sh_a[k2 * BM + r_base]);
+                const uint4 w0v = *reinterpret_cast<const uint4*>(&sh_w[k2 * BN + c_base0]);
+                const uint4 w1v = *reinterpret_cast<const uint4*>(&sh_w[k2 * BN + c_base1]);
+                sub_acc[0][0] = mx_fdot2(sub_acc[0][0], a4.x, w0v.x);
+                sub_acc[0][1] = mx_fdot2(sub_acc[0][1], a4.x, w0v.y);
+                sub_acc[0][2] = mx_fdot2(sub_acc[0][2], a4.x, w0v.z);
+                sub_acc[0][3] = mx_fdot2(sub_acc[0][3], a4.x, w0v.w);
+                sub_acc[0][4] = mx_fdot2(sub_acc[0][4], a4.x, w1v.x);
+                sub_acc[0][5] = mx_fdot2(sub_acc[0][5], a4.x, w1v.y);
+                sub_acc[0][6] = mx_fdot2(sub_acc[0][6], a4.x, w1v.z);
+                sub_acc[0][7] = mx_fdot2(sub_acc[0][7], a4.x, w1v.w);
+
+                sub_acc[1][0] = mx_fdot2(sub_acc[1][0], a4.y, w0v.x);
+                sub_acc[1][1] = mx_fdot2(sub_acc[1][1], a4.y, w0v.y);
+                sub_acc[1][2] = mx_fdot2(sub_acc[1][2], a4.y, w0v.z);
+                sub_acc[1][3] = mx_fdot2(sub_acc[1][3], a4.y, w0v.w);
+                sub_acc[1][4] = mx_fdot2(sub_acc[1][4], a4.y, w1v.x);
+                sub_acc[1][5] = mx_fdot2(sub_acc[1][5], a4.y, w1v.y);
+                sub_acc[1][6] = mx_fdot2(sub_acc[1][6], a4.y, w1v.z);
+                sub_acc[1][7] = mx_fdot2(sub_acc[1][7], a4.y, w1v.w);
+
+                sub_acc[2][0] = mx_fdot2(sub_acc[2][0], a4.z, w0v.x);
+                sub_acc[2][1] = mx_fdot2(sub_acc[2][1], a4.z, w0v.y);
+                sub_acc[2][2] = mx_fdot2(sub_acc[2][2], a4.z, w0v.z);
+                sub_acc[2][3] = mx_fdot2(sub_acc[2][3], a4.z, w0v.w);
+                sub_acc[2][4] = mx_fdot2(sub_acc[2][4], a4.z, w1v.x);
+                sub_acc[2][5] = mx_fdot2(sub_acc[2][5], a4.z, w1v.y);
+                sub_acc[2][6] = mx_fdot2(sub_acc[2][6], a4.z, w1v.z);
+                sub_acc[2][7] = mx_fdot2(sub_acc[2][7], a4.z, w1v.w);
+
+                sub_acc[3][0] = mx_fdot2(sub_acc[3][0], a4.w, w0v.x);
+                sub_acc[3][1] = mx_fdot2(sub_acc[3][1], a4.w, w0v.y);
+                sub_acc[3][2] = mx_fdot2(sub_acc[3][2], a4.w, w0v.z);
+                sub_acc[3][3] = mx_fdot2(sub_acc[3][3], a4.w, w0v.w);
+                sub_acc[3][4] = mx_fdot2(sub_acc[3][4], a4.w, w1v.x);
+                sub_acc[3][5] = mx_fdot2(sub_acc[3][5], a4.w, w1v.y);
+                sub_acc[3][6] = mx_fdot2(sub_acc[3][6], a4.w, w1v.z);
+                sub_acc[3][7] = mx_fdot2(sub_acc[3][7], a4.w, w1v.w);
+            }
+            const float act0 = sh_act[r_base + 0];
+            const float act1 = sh_act[r_base + 1];
+            const float act2 = sh_act[r_base + 2];
+            const float act3 = sh_act[r_base + 3];
+#pragma unroll
+            for (int ci = 0; ci < 4; ++ci) {
+                const float sb0 = sh_sb[c_base0 + ci];
+                const float sb1 = sh_sb[c_base1 + ci];
+                total[0][ci]     += (sub_acc[0][ci]     * act0) * sb0;
+                total[1][ci]     += (sub_acc[1][ci]     * act1) * sb0;
+                total[2][ci]     += (sub_acc[2][ci]     * act2) * sb0;
+                total[3][ci]     += (sub_acc[3][ci]     * act3) * sb0;
+                total[0][ci + 4] += (sub_acc[0][ci + 4] * act0) * sb1;
+                total[1][ci + 4] += (sub_acc[1][ci + 4] * act1) * sb1;
+                total[2][ci + 4] += (sub_acc[2][ci + 4] * act2) * sb1;
+                total[3][ci + 4] += (sub_acc[3][ci + 4] * act3) * sb1;
+            }
+        }
+        if (has_nxt) lds_barrier();
+    }
+
+    if (m_active) {
+#pragma unroll
+        for (int ri = 0; ri < 4; ++ri) {
+            const int r = rs + r_base + ri;
+            if (r >= re) continue;
+            const bool a_ok = sh_ar[r_base + ri] >= 0;
+#pragma unroll
+            for (int ci = 0; ci < 4; ++ci) {
+                const int col0 = n0 + c_base0 + ci;
+                if (col0 < m.N) {
+                    const bool cok = (col0 % fy) < fc;
+                    y[(long)r * m.yr + col0] = (cok && a_ok) ? r2d::f32_to_bf16(total[ri][ci]) : (uint16_t)0;
+                }
+                const int col1 = n0 + c_base1 + ci;
+                if (col1 < m.N) {
+                    const bool cok = (col1 % fy) < fc;
+                    y[(long)r * m.yr + col1] = (cok && a_ok) ? r2d::f32_to_bf16(total[ri][ci + 4]) : (uint16_t)0;
+                }
+            }
+        }
+    }
+}
+
 /* Wave 2B v4: BM=32, BN=128, 128 threads (4 waves), 4x8 thread tile, v_dot2c_f32_f16.
  * Mirrors r2d_gemm_i8a8_pf_dot4_kernel's conflict-free wave/lane mapping (lm=lane>>2, ln=lane&3),
  * single-buffered transposed LDS (~11 KiB), coalesced 32B-sector 64-K W loads, lds_barrier(),
@@ -2557,8 +2837,23 @@ int mx_body(const RadArgs* a, RadStream stream) {
         }
     } else {
         if (m.N >= 128) {
-            const bool use_v6 = (m.N >= 256) && (m.T >= 4096 || (m.N >= 2048 && m.T >= 2048));
-            if (use_v6) {
+            const bool use_v7 = (m.N >= 2048) && (m.T >= 2048);
+            const bool use_v6 = !use_v7 && (m.N >= 256) && (m.T >= 4096 || (m.N >= 2048 && m.T >= 2048));
+            if (use_v7) {
+                const long gx = ((long)m.T + 31) / 32 + m.experts;
+                const long gy = ((long)m.N + 255) / 256;
+                if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return R2D_NO(RAD_E_SHAPE);
+                if (a_group == 32)
+                    hipLaunchKernelGGL((mx_moe_prefill_fdot2_v7_bn256_bk32_kernel<32>), dim3((unsigned)gx, (unsigned)gy),
+                                       dim3(256), 0, st, (const uint8_t*)aq->data, (const float*)as->data,
+                                       w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                                       (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+                else
+                    hipLaunchKernelGGL((mx_moe_prefill_fdot2_v7_bn256_bk32_kernel<128>), dim3((unsigned)gx, (unsigned)gy),
+                                       dim3(256), 0, st, (const uint8_t*)aq->data, (const float*)as->data,
+                                       w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                                       (const int*)sorted->data, (const int*)off->data, (uint16_t*)y->data, m);
+            } else if (use_v6) {
                 const long gx = ((long)m.T + 31) / 32 + m.experts;
                 const long gy = ((long)m.N + 255) / 256;
                 if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return R2D_NO(RAD_E_SHAPE);
