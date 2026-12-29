@@ -64,8 +64,27 @@ __device__ __forceinline__ v8bf fragT(const unsigned short* src, int pitch,
     }
     return u.f;
 }
+__device__ __forceinline__ v16hf gdp_bf16_to_f16(v16bf a) {
+    uint32_t u[8], h[8];
+    __builtin_memcpy(u, &a, 32);
+    typedef _Float16 gdp_f16x2 __attribute__((ext_vector_type(2)));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float lo = __uint_as_float((u[i] & 0xFFFFu) << 16);
+        const float hi = __uint_as_float(u[i] & 0xFFFF0000u);
+        h[i] = __builtin_bit_cast(uint32_t, (gdp_f16x2)__builtin_amdgcn_cvt_pkrtz(lo, hi));
+    }
+    v16hf out;
+    __builtin_memcpy(&out, h, 32);
+    return out;
+}
+__device__ __forceinline__ v8f gdp_mma_f16(v16bf a16, v16bf b16, v8f c_r2d) {
+    return r2d_wmma_f16(gdp_bf16_to_f16(a16), gdp_bf16_to_f16(b16), c_r2d);
+}
 __device__ __forceinline__ v8f mma(v8bf a, v8bf b, v8f c) {
-    return r2d_gfx12::wmma_bf16(a, b, c);
+    const v8f z = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
+    return c + r2d_gfx12::r2d_to_gfx12(
+                   gdp_mma_f16(r2d_gfx12::gather_k16(a), r2d_gfx12::gather_k16(b), z));
 }
 __device__ __forceinline__ v16bf gather_k16(v8bf a) {
     return r2d_gfx12::gather_k16(a);
@@ -74,14 +93,14 @@ __device__ __forceinline__ v8f r2d_to_gfx12(v8f d) {
     return r2d_gfx12::r2d_to_gfx12(d);
 }
 __device__ __forceinline__ v8f mma_raw(v16bf a, v16bf b, v8f c) {
-    return r2d_gfx12::wmma_bf16_raw(a, b, c);
+    return gdp_mma_f16(a, b, c);
 }
 __device__ __forceinline__ v8f mma_raw(v16bf a, v8bf b, v8f c) {
-    return r2d_gfx12::wmma_bf16_raw(a, b, c);
+    return gdp_mma_f16(a, r2d_gfx12::gather_k16(b), c);
 }
 __device__ __forceinline__ v8f mma_raw(v8bf a, v16bf b, v8f c) {
-    return r2d_gfx12::wmma_bf16_raw(a, b, c);
+    return gdp_mma_f16(r2d_gfx12::gather_k16(a), b, c);
 }
 __device__ __forceinline__ v8f mma_raw(v8bf a, v8bf b, v8f c) {
-    return r2d_gfx12::wmma_bf16_raw(a, b, c);
+    return gdp_mma_f16(r2d_gfx12::gather_k16(a), r2d_gfx12::gather_k16(b), c);
 }
