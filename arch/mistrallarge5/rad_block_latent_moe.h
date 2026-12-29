@@ -370,7 +370,7 @@ struct NemoChonkMoe {
     int64_t           fc1_qfp8_rows = 0;
     NormQuantPair     ln_nq{};
     ActQ              ln_act{};
-    rad_op            op_ar_ln = 0, op_ar_gather_ln = 0;
+    rad_op            op_ar_ln = 0, op_ar_gather_ln = 0, op_lat_ar = 0;
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
     rad_op            op_add = 0, op_shared_ar = 0, op_trunk_ar = 0;
@@ -904,6 +904,7 @@ struct NemoChonkMoe {
          * the hidden width (§4.3). */
         op_ar_ln = 0;
         op_ar_gather_ln = 0;
+        op_lat_ar = 0;
         {
             const char* nn = nm.f("blk.%d.ffn_latent_norm.weight", l);
             RAD_ARCH_TRY(map_copy(b, nn, nm.ckpt("%s.routed_expert_norm.weight", pre)));
@@ -950,10 +951,18 @@ struct NemoChonkMoe {
                         RAD_INT("overlap", 1),
                     };
                     const int nlp = (int)(sizeof lps / sizeof lps[0]) - (cfg.overlap_lane ? 0 : 1);
-                    op_ar_ln = rw(b, rad_decl_op(b, "ar_rmsnorm_had_quant_i8g",
-                                                 lps, nlp, &w_lnorm, 1),
+                    op_ar_ln = rw(b, rad_decl_op_optional(b, "ar_rmsnorm_had_quant_i8g",
+                                                          lps, nlp, &w_lnorm, 1),
                                   { w.lat.x }, { w.ln.cq(), w.ln.cs(), w.ln.x, w.lat.x });
-                    if (!op_ar_ln) return RAD_E_INVAL;
+                    if (!op_ar_ln) {
+                        /* Fallback when P2P fused row is unavailable (e.g. non-P2P host or rad-kbench). */
+                        op_lat_ar = decl_all_reduce(b, g, w.lat.x);
+                        if (!op_lat_ar) return RAD_E_INVAL;
+                        Geom gn = g;
+                        gn.eps = (float)s.eps;
+                        ln_act = w.ln;
+                        RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, ln_act, s.latent));
+                    }
                 }
             } else {
                 Geom gn = g;
@@ -1090,6 +1099,8 @@ struct NemoChonkMoe {
                         brows(w.ln.cq(), T), brows(w.ln.cs(), T),
                         fc2_write_x_ ? brows(w.ln.x, T) : RAD_NONE);
         } else {
+            if (op_lat_ar)
+                RAD_ISSUE_N(c, op_lat_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
             ln_nq.step(c, T, w_lnorm, w.lat.x, ln_act);
         }
     }
