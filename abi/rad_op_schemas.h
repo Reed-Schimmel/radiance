@@ -792,8 +792,8 @@ static const RadParamSpec kRadSp_mqa_sparse[] = { RAD_SP_I("M"), RAD_SP_I("heads
 static const RadOperandSpec kRadSo_mqa_sparse[] = { RAD_SO_IN("q"), RAD_SO_IN("kv"), RAD_SO_IN("slots"), RAD_SO_IN("length"), RAD_SO_OUT("out"), RAD_SO_OUTO("o_q"), RAD_SO_OUTO("o_scale") };
 /* NemoChonk's wide residual (wres_read, wres_read_had_quant_i8g, wres_write) and GDP output gate-norm-quant. */
 static const RadParamSpec kRadSp_wres_w[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_S("dtype") };
-static const RadParamSpec kRadSp_ar_wres_w[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_I("world_size"), RAD_SP_S("dtype") };
-static const RadParamSpec kRadSp_ar_wres_wr_hi8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_F("eps"), RAD_SP_FO("wadd"), RAD_SP_I("group"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_IO("overlap") };
+static const RadParamSpec kRadSp_ar_wres_w[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_IO("overlap"), RAD_SP_IO("u2_rep") };
+static const RadParamSpec kRadSp_ar_wres_wr_hi8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_F("eps"), RAD_SP_FO("wadd"), RAD_SP_I("group"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_IO("overlap"), RAD_SP_IO("u2_rep") };
 static const RadParamSpec kRadSp_wres_r_hi8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("eps"), RAD_SP_FO("wadd"), RAD_SP_I("group"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_gdp_gn_hi8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("head_dim"), RAD_SP_F("eps"), RAD_SP_I("group"), RAD_SP_S("dtype") };
 static const RadOperandSpec kRadSo_wres_r[] = { RAD_SO_IN("s"), RAD_SO_WGT("r"), RAD_SO_OUT("y") };
