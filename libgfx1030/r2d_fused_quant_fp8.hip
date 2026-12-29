@@ -1536,6 +1536,74 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
 
     const int nwords = rb * wpr;
     const int k0 = r0 * wpr;
+    if (rb == 1 && wpr <= (int)THR) {
+        int4 my_lv{};
+        const bool active = ((int)tid < wpr);
+        if (active) {
+            float acc[8] = {};
+            for (uint32_t j = 0; j < top_k; ++j) {
+                const int32_t pos = s_inv[0][j];
+                if (pos < 0) continue;
+                const float wj = s_ew[0][j];
+                const int4 yv =
+                    *reinterpret_cast<const int4*>(ye + (size_t)pos * ye_ld + (size_t)tid * 8u);
+                const uint16_t* yp = reinterpret_cast<const uint16_t*>(&yv);
+#pragma unroll
+                for (int c = 0; c < 8; ++c) acc[c] += wj * bf2f(yp[c]);
+            }
+            uint16_t* lp = reinterpret_cast<uint16_t*>(&my_lv);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) lp[c] = (uint16_t)(bf16_hi_rne_nan(acc[c]) >> 16);
+            const int gk = k0 + (int)tid;
+            if (shared_mb) {
+                ps[0][gk] = my_lv;
+            } else {
+#pragma unroll
+                for (int i = 0; i < NPEERS; ++i) r2d_ar_store_nt_i4(&dsts[i][gk], my_lv);
+            }
+        }
+        r2d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * sq, drain, acq, pub);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
+
+        float ss = 0.0f;
+        if (active) {
+            const int gk = k0 + (int)tid;
+            int4 v[WS];
+#pragma unroll
+            for (int q_r = 0; q_r < WS; ++q_r) {
+                v[q_r] = (q_r == rank)
+                             ? my_lv
+                             : my_base[((size_t)parity * WS + q_r) * (size_t)slot_stride16 +
+                                       (size_t)gk];
+            }
+            float acc[8] = {};
+#pragma unroll
+            for (int q_r = 0; q_r < WS; ++q_r) {
+                const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[q_r]);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] += bf16_to_f32(pv[j]);
+            }
+            int4 folded;
+            uint16_t* pf = reinterpret_cast<uint16_t*>(&folded);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t h = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
+                pf[j] = h;
+                const float fv = bf2f(h);
+                ss += fv * fv;
+            }
+            sh_x4[tid] = folded;
+            if (x_out4) x_out4[(size_t)r0 * x_wpr + tid] = folded;
+        }
+        __syncthreads();
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+        norm_quant_row<WF32, THR, true, SUB>(sh_x, w, y ? y + (size_t)r0 * y_ld : nullptr,
+                                             q + (size_t)r0 * q_ld, s, (size_t)r0 * s_ld, n, nkb,
+                                             rs, wadd);
+        if constexpr (CH::on) r2d_chain_done();
+        return;
+    }
+
     for (int wi = (int)tid; wi < nwords; wi += (int)THR) {
         const int lr = wi / wpr;
         const int q_w = wi - lr * wpr;

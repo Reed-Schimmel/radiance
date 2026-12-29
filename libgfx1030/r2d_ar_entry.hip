@@ -2140,7 +2140,6 @@ static int rad_ar_rmsnorm_had_quant_i8g_4rank_impl(const RadArgs* a, RadStream s
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
     if (nb > (int)M) nb = (int)M;
     if (overlap && cfgv.nblocks <= 0 && nb > 8) nb = 8;
-    if (use_host_mb && cfgv.nblocks <= 0 && (long)M * K / 8 <= 1024) nb = 1;
     if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
     if (nb > in->max_blocks) nb = in->max_blocks;
     if (nb < 1) nb = 1;
@@ -2261,13 +2260,12 @@ extern "C" int r2d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank(const RadArgs* a, R
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
-    if (use_host_mb && cfgv.nblocks <= 0 && (long)M * K / 8 <= 1024 && M <= 8) {
-        nb = 1;
-    } else if (cfgv.nblocks <= 0) {
+    if (cfgv.nblocks <= 0) {
+        if (nb > 16) nb = 16;
         const int min_nb_rows = ((int)M + 7) / 8;
         const int min_nb_lds = (int)(((long)M * K * 2L + 24575L) / 24576L);
-        nb = min_nb_rows > min_nb_lds ? min_nb_rows : min_nb_lds;
-        if (nb < 1) nb = 1;
+        if (nb < min_nb_rows) nb = min_nb_rows;
+        if (nb < min_nb_lds) nb = min_nb_lds;
     }
     if (nb > (int)M) nb = (int)M;
     if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
