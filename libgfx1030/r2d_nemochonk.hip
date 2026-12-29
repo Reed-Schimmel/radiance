@@ -1130,6 +1130,234 @@ __global__ __launch_bounds__(128) void dsa_token_score_h4_n128_fdot2_kernel(
     }
 }
 
+/* 4-row Q-tiled variant for NemoChonk DSA (heads=4, n=128, rows>=4).
+ * Amortizes K loads, block-table lookup, and E4M3->FP16x2 unpack across 4 query rows whenever
+ * all valid rows in the tile share the same sequence (100% of prefill). */
+__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_q4_fdot2_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    constexpr int kKeysPerWave = 16;
+    constexpr int kBlockKeys   = 4 * kKeysPerWave;
+    __shared__ int sh_seq[4], sh_rem[4], sh_all_same, sh_max_rem;
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int o_r0 = (int)blockIdx.y * 4;
+    const int nq   = min(4, m.rows - o_r0);
+    const int tb   = (int)blockIdx.x * kBlockKeys;
+
+    if (tid < 4) {
+        int s = -1, rem = 0;
+        if (tid < nq) {
+            const int r = m.row0 + o_r0 + tid;
+            for (int i = 0; i < m.seqs; ++i) {
+                if (r >= cu[(long)i * m.cur] && r < cu[(long)(i + 1) * m.cur]) {
+                    s = i;
+                    break;
+                }
+            }
+            const int p = (s >= 0) ? pos[(long)r * m.pos_s] : -1;
+            rem = (s >= 0 && p >= 0) ? max(0, p - m.window + 1) : 0;
+        }
+        sh_seq[tid] = s;
+        sh_rem[tid] = rem;
+    }
+    lds_barrier();
+
+    if (tid == 0) {
+        int s0 = sh_seq[0];
+        bool same = (s0 >= 0);
+        int mrem = 0;
+        for (int qi = 0; qi < nq; ++qi) {
+            if (sh_rem[qi] > mrem) mrem = sh_rem[qi];
+            if (sh_seq[qi] != s0) same = false;
+        }
+        sh_all_same = same ? 1 : 0;
+        sh_max_rem  = mrem;
+    }
+    lds_barrier();
+
+    const int max_rem = sh_max_rem;
+    if (tb >= max_rem) {
+        for (int qi = 0; qi < nq; ++qi) {
+            for (int i = tid; i < kBlockKeys; i += 128)
+                if (tb + i < m.cols) out[(long)(o_r0 + qi) * m.op + tb + i] = -INFINITY;
+        }
+        return;
+    }
+
+    const int d = lane << 2;
+    const int bs = m.bs;
+    const bool bs_pow2 = (bs & (bs - 1)) == 0;
+    const int bs_shift = bs_pow2 ? __builtin_ctz((unsigned)bs) : 0;
+    const int bs_mask  = bs - 1;
+    const int wbase = tb + wave * kKeysPerWave;
+
+    if (sh_all_same) {
+        uint32_t qh[4][4][2];
+        float cf[4][4];
+#pragma unroll
+        for (int qi = 0; qi < 4; ++qi) {
+            if (qi < nq) {
+                const int r = m.row0 + o_r0 + qi;
+                const uint8_t* q_row = q + (long)r * m.qr + d;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const uint32_t qw = nc_bytes4(q_row + (long)h * m.qh);
+                    qh[qi][h][0] = nc_e4m3_pair_f16x2(qw & 0xffu, (qw >> 8) & 0xffu);
+                    qh[qi][h][1] = nc_e4m3_pair_f16x2((qw >> 16) & 0xffu, qw >> 24);
+                    cf[qi][h] = qs[(long)r * m.qsr + (long)h * m.qsc] *
+                                gate[(long)r * m.gr + (long)h * m.gc];
+                }
+            } else {
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    qh[qi][h][0] = 0u;
+                    qh[qi][h][1] = 0u;
+                    cf[qi][h] = 0.0f;
+                }
+            }
+        }
+
+        const int32_t* bt_row = bt + (long)sh_seq[0] * m.btr;
+        for (int kb = 0; kb < kKeysPerWave; kb += 4) {
+            int tok[4], pg[4];
+            uint32_t kw[4];
+            float ksc[4];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                tok[t] = wbase + kb + t;
+                int p = -1;
+                if (tok[t] < m.cols && tok[t] < max_rem) {
+                    const int blk = bs_pow2 ? (tok[t] >> bs_shift) : (tok[t] / bs);
+                    p = bt_row[(long)blk * m.btc];
+                    if (p >= m.pages) p = -1;
+                }
+                pg[t] = p;
+                if (p >= 0) {
+                    const int off = bs_pow2 ? (tok[t] & bs_mask) : (tok[t] % bs);
+                    const uint8_t* kp = cache + (long)p * m.kp + (long)off * m.kt;
+                    kw[t] = nc_bytes4(kp + d);
+                    ksc[t] = *(const float*)(kp + 128);
+                } else {
+                    kw[t] = 0u;
+                    ksc[t] = 0.0f;
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (tok[t] >= m.cols) continue;
+                if (pg[t] < 0) {
+                    if (lane == 0) {
+                        for (int qi = 0; qi < nq; ++qi)
+                            out[(long)(o_r0 + qi) * m.op + tok[t]] = -INFINITY;
+                    }
+                    continue;
+                }
+                const uint32_t kh0 = nc_e4m3_pair_f16x2(kw[t] & 0xffu, (kw[t] >> 8) & 0xffu);
+                const uint32_t kh1 = nc_e4m3_pair_f16x2((kw[t] >> 16) & 0xffu, kw[t] >> 24);
+                const float kn = ksc[t] * m.norm;
+                for (int qi = 0; qi < nq; ++qi) {
+                    if (tok[t] >= sh_rem[qi]) {
+                        if (lane == 0) out[(long)(o_r0 + qi) * m.op + tok[t]] = -INFINITY;
+                        continue;
+                    }
+                    float d0 = nc_fdot2(nc_fdot2(0.0f, qh[qi][0][0], kh0), qh[qi][0][1], kh1);
+                    float d1 = nc_fdot2(nc_fdot2(0.0f, qh[qi][1][0], kh0), qh[qi][1][1], kh1);
+                    float d2 = nc_fdot2(nc_fdot2(0.0f, qh[qi][2][0], kh0), qh[qi][2][1], kh1);
+                    float d3 = nc_fdot2(nc_fdot2(0.0f, qh[qi][3][0], kh0), qh[qi][3][1], kh1);
+                    d0 = r2d_wave_sum(d0);
+                    d1 = r2d_wave_sum(d1);
+                    d2 = r2d_wave_sum(d2);
+                    d3 = r2d_wave_sum(d3);
+                    if (lane == 0) {
+                        const float sum = fmaxf(d0, 0.0f) * cf[qi][0] + fmaxf(d1, 0.0f) * cf[qi][1]
+                                        + fmaxf(d2, 0.0f) * cf[qi][2] + fmaxf(d3, 0.0f) * cf[qi][3];
+                        out[(long)(o_r0 + qi) * m.op + tok[t]] = sum * kn;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* Mixed-seq boundary fallback: process each row with its own block table. */
+    for (int qi = 0; qi < nq; ++qi) {
+        const int o_r = o_r0 + qi;
+        const int seq = sh_seq[qi];
+        const int rem = sh_rem[qi];
+        if (seq < 0 || tb >= rem) {
+            for (int i = tid; i < kBlockKeys; i += 128)
+                if (tb + i < m.cols) out[(long)o_r * m.op + tb + i] = -INFINITY;
+            continue;
+        }
+        const int r = m.row0 + o_r;
+        const uint8_t* q_row = q + (long)r * m.qr + d;
+        uint32_t qh[4][2];
+        float cf[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint32_t qw = nc_bytes4(q_row + (long)h * m.qh);
+            qh[h][0] = nc_e4m3_pair_f16x2(qw & 0xffu, (qw >> 8) & 0xffu);
+            qh[h][1] = nc_e4m3_pair_f16x2((qw >> 16) & 0xffu, qw >> 24);
+            cf[h] = qs[(long)r * m.qsr + (long)h * m.qsc] *
+                    gate[(long)r * m.gr + (long)h * m.gc];
+        }
+        const int32_t* bt_row = bt + (long)seq * m.btr;
+        for (int kb = 0; kb < kKeysPerWave; kb += 4) {
+            int tok[4], pg[4];
+            uint32_t kw[4];
+            float ksc[4];
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                tok[t] = wbase + kb + t;
+                int p = -1;
+                if (tok[t] < m.cols && tok[t] < rem) {
+                    const int blk = bs_pow2 ? (tok[t] >> bs_shift) : (tok[t] / bs);
+                    p = bt_row[(long)blk * m.btc];
+                    if (p >= m.pages) p = -1;
+                }
+                pg[t] = p;
+                if (p >= 0) {
+                    const int off = bs_pow2 ? (tok[t] & bs_mask) : (tok[t] % bs);
+                    const uint8_t* kp = cache + (long)p * m.kp + (long)off * m.kt;
+                    kw[t] = nc_bytes4(kp + d);
+                    ksc[t] = *(const float*)(kp + 128);
+                } else {
+                    kw[t] = 0u;
+                    ksc[t] = 0.0f;
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (tok[t] >= m.cols) continue;
+                if (pg[t] < 0) {
+                    if (lane == 0) out[(long)o_r * m.op + tok[t]] = -INFINITY;
+                    continue;
+                }
+                const uint32_t kh0 = nc_e4m3_pair_f16x2(kw[t] & 0xffu, (kw[t] >> 8) & 0xffu);
+                const uint32_t kh1 = nc_e4m3_pair_f16x2((kw[t] >> 16) & 0xffu, kw[t] >> 24);
+                float d0 = nc_fdot2(nc_fdot2(0.0f, qh[0][0], kh0), qh[0][1], kh1);
+                float d1 = nc_fdot2(nc_fdot2(0.0f, qh[1][0], kh0), qh[1][1], kh1);
+                float d2 = nc_fdot2(nc_fdot2(0.0f, qh[2][0], kh0), qh[2][1], kh1);
+                float d3 = nc_fdot2(nc_fdot2(0.0f, qh[3][0], kh0), qh[3][1], kh1);
+                d0 = r2d_wave_sum(d0);
+                d1 = r2d_wave_sum(d1);
+                d2 = r2d_wave_sum(d2);
+                d3 = r2d_wave_sum(d3);
+                if (lane == 0) {
+                    const float sum = fmaxf(d0, 0.0f) * cf[0] + fmaxf(d1, 0.0f) * cf[1]
+                                    + fmaxf(d2, 0.0f) * cf[2] + fmaxf(d3, 0.0f) * cf[3];
+                    out[(long)o_r * m.op + tok[t]] = sum * ksc[t] * m.norm;
+                }
+            }
+        }
+    }
+}
+
 /* Wave32 software-E4M3 Lightning Indexer scoring:
  * 4 waves per block, 1 block handles 32 key tokens of one query row (8 keys/wave).
  * Query row [heads, n] + combined head coefficients [heads] are staged once in LDS. */
@@ -2405,6 +2633,13 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
     meta.norm = 1.0f / std::sqrt((float)(h * n));
 
     if (h == 4 && n == 128) {
+        if (rows >= 512) {
+            const dim3 grid((unsigned)((out_cols + 63) / 64), (unsigned)((rows + 3) / 4));
+            return R2D_EMIT(stream, dsa_token_score_h4_n128_q4_fdot2_kernel, grid, dim3(128), 0,
+                            (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
+                            (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
+                            (const int32_t*)cu.data, (float*)out.data, meta);
+        }
         const dim3 grid((unsigned)((out_cols + 63) / 64), (unsigned)rows);
         return R2D_EMIT(stream, dsa_token_score_h4_n128_fdot2_kernel, grid, dim3(128), 0,
                         (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
