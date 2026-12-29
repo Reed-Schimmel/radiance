@@ -1788,7 +1788,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        const v16hf a = gather_k16(fragO(sbase, oA + ko));
         acc = mma_raw(a, fragO(sbase, oBh + ko), acc);
         acc = mma_raw(a, fragO(sbase, oBl + ko), acc);
       }
@@ -1820,7 +1820,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        const v16hf a = gather_k16(fragO(sbase, oA + ko));
         qh = mma_raw(a, fragO(sbase, oBh + ko), qh);
         qh = mma_raw(a, fragO(sbase, oBl + ko), qh);
       }
@@ -2019,7 +2019,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_chunk_kernel(GdpArgs g) {
 #pragma unroll
       for (int ks = 0; ks < GCL / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(
+        const v16hf a = gather_k16(
             fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP * 2), (unsigned)(GKP * 2), odd));
         dSt0 = mma_raw(a, fragO(sbase, oUh0 + ko), dSt0);
         dSt0 = mma_raw(a, fragO(sbase, oUl0 + ko), dSt0);
@@ -2100,10 +2100,10 @@ __device__ __forceinline__ void gdp_mma_pair_k(
 #pragma unroll
   for (int ks = 0; ks < KSTEPS; ++ks) {
     const unsigned ko = (unsigned)(ks * 32);
-    const v16bf ah = gather_k16(fragO(sbase, oAh + ko));
-    const v16bf al = gather_k16(fragO(sbase, oAl + ko));
-    const v16bf bh = gather_k16(fragO(sbase, oBh + ko));
-    const v16bf bl = gather_k16(fragO(sbase, oBl + ko));
+    const v16hf ah = gather_k16(fragO(sbase, oAh + ko));
+    const v16hf al = gather_k16(fragO(sbase, oAl + ko));
+    const v16hf bh = gather_k16(fragO(sbase, oBh + ko));
+    const v16hf bl = gather_k16(fragO(sbase, oBl + ko));
     d0 = mma_raw(ah, bh, d0);
     d1 = mma_raw(ah, bl, d1);
     d2 = mma_raw(al, bh, d2);
@@ -3091,7 +3091,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        const v16hf a = gather_k16(fragO(sbase, oA + ko));
         acc = mma_raw(a, fragO(sbase, oBh + ko), acc);
         acl = mma_raw(a, fragO(sbase, oBl + ko), acl);
       }
@@ -3123,7 +3123,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf b = gather_k16(fragO(sbase, oB + ko));
+        const v16hf b = gather_k16(fragO(sbase, oB + ko));
         qh  = mma_raw(fragO(sbase, oAh + ko), b, qh);
         qhl = mma_raw(fragO(sbase, oAl + ko), b, qhl);
       }
@@ -3251,7 +3251,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
       for (int ks = 0; ks < GCL / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(
+        const v16hf a = gather_k16(
             fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd));
         dSt[0] = mma_raw(a, fragO(sbase, oUh0 + ko), dSt[0]);
         Sl[0]  = mma_raw(a, fragO(sbase, oUl0 + ko), Sl[0]);
@@ -3561,7 +3561,7 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        const v16hf a = gather_k16(fragO(sbase, oA + ko));
         acc = mma_raw(a, fragO(sbase, oBh + ko), acc);
         acl = mma_raw(a, fragO(sbase, oBl + ko), acl);
       }
@@ -3593,7 +3593,7 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf b = gather_k16(fragO(sbase, oB + ko));
+        const v16hf b = gather_k16(fragO(sbase, oB + ko));
         acc = mma_raw(fragO(sbase, oAh + ko), b, acc);
         acl = mma_raw(fragO(sbase, oAl + ko), b, acl);
       }
@@ -3720,7 +3720,7 @@ __global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v
 #pragma unroll
       for (int ks = 0; ks < GCL / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(
+        const v16hf a = gather_k16(
             fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd));
         dSt = mma_raw(a, fragO(sbase, oUh + ko), dSt);
         Sl  = mma_raw(a, fragO(sbase, oUl + ko), Sl);
@@ -4021,7 +4021,7 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(fragO(sbase, oA + ko));
+        const v16hf a = gather_k16(fragO(sbase, oA + ko));
         acc = mma_raw(a, fragO(sbase, oBh + ko), acc);
         acl = mma_raw(a, fragO(sbase, oBl + ko), acl);
       }
@@ -4053,7 +4053,7 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
 #pragma unroll
       for (int ks = 0; ks < GKD / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf b = gather_k16(fragO(sbase, oB + ko));
+        const v16hf b = gather_k16(fragO(sbase, oB + ko));
         qh  = mma_raw(fragO(sbase, oAh + ko), b, qh);
         qhl = mma_raw(fragO(sbase, oAl + ko), b, qhl);
       }
@@ -4151,7 +4151,7 @@ __global__ __launch_bounds__(512) R2D_WAVES(4) void r2d_gdp_scan_v32_16w_kernel(
 #pragma unroll
       for (int ks = 0; ks < GCL / 16; ++ks) {
         const unsigned ko = (unsigned)(ks * 32);
-        const v16bf a = gather_k16(
+        const v16hf a = gather_k16(
             fragTO_b32(sbase, oKr + (unsigned)(ks * 16 * GKP16 * 2), (unsigned)(GKP16 * 2), odd));
         dSt = mma_raw(a, fragO(sbase, oUh + ko), dSt);
         Sl  = mma_raw(a, fragO(sbase, oUl + ko), Sl);
