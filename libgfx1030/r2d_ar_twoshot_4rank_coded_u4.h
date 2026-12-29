@@ -1270,7 +1270,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
     long base_off_bytes, long shad_off_bytes, int rank,
     int row_g = 0, int pitch_g = 0, int off_g = 0,
-    unsigned int row_mul = 0u, unsigned int row_sh = 0u) {
+    unsigned int row_mul = 0u, unsigned int row_sh = 0u,
+    const int4* __restrict__ u2_4 = nullptr) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const int parity = (int)((__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
@@ -1314,7 +1315,9 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
           const int c_loc = g - r_loc * row_g;
           sidx = ((size_t)r_loc * (size_t)pitch_g + (size_t)(off_g + c_loc)) * kLpg + lig;
         }
-        const int4 v = live ? r2d_ar_load_nt_i4(&src[sidx]) : make_int4(0, 0, 0, 0);
+        const int4 v = live ? (u2_4 ? r2d_ar_wres_u_word(src, u2_4 + (size_t)sh.off[owner] * kLpg, (int)sidx)
+                                    : r2d_ar_load_nt_i4(&src[sidx]))
+                            : make_int4(0, 0, 0, 0);
         Coded4Enc e = coded4_enc_dpp(v, live);
         b32 = pack_wave_bases(e.base);
         if (live && e.base == 0xFFu) {
@@ -1336,11 +1339,13 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
   }
 }
 
+template <bool WRES = false>
 __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers,
     const char* __restrict__ my_base, int4* __restrict__ out4,
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
-    long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank) {
+    long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank,
+    const int4* __restrict__ u2_4 = nullptr, Wres4Args wres = {}) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
@@ -1363,7 +1368,14 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
   if (cA >= cE) return;
 
   const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
+  const int4* my_u2  = u2_4 ? (u2_4 + (size_t)sh.off[rank] * kLpg) : nullptr;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
+
+  R2dArWresCoeff wcoef;
+  if constexpr (WRES) {
+    r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                            wres.rbf16, wres.rst, wres.mf, wcoef);
+  }
 
   char* pslot[NPEERS];
 #pragma unroll
@@ -1410,7 +1422,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
         for (int r = 0; r < WS; ++r) {
           int4 v;
           if (r == rank) {
-            v = my_in[(size_t)g * kLpg + lig];
+            v = my_u2 ? r2d_ar_wres_u_word(my_in, my_u2, (int)((size_t)g * kLpg + lig))
+                      : my_in[(size_t)g * kLpg + lig];
           } else {
             const int pi = (r < rank) ? r : (r - 1);
             const unsigned bw = (t == 0) ? pbase[pi].x :
@@ -1427,7 +1440,19 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
         }
       }
       const int4 o = live ? pack_bf16_f32(acc) : make_int4(0, 0, 0, 0);
-      if (live) my_out[(size_t)g * kLpg + lig] = o;
+      if (live) {
+        if constexpr (WRES) {
+          const uint32_t u = (uint32_t)((size_t)(sh.off[rank] + g) * kLpg + lig);
+          const uint32_t n8 = (uint32_t)wres.n8;
+          uint32_t row = __umulhi(u, wres.inv_n8);
+          if (row * n8 > u) --row;
+          while ((row + 1u) * n8 <= u) ++row;
+          const int col = (int)((u - row * n8) << 3);
+          r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, o, wcoef);
+        } else {
+          my_out[(size_t)g * kLpg + lig] = o;
+        }
+      }
       Coded4Enc e = coded4_enc_dpp(o, live);
       b32_out = pack_wave_bases(e.base);
       if (live && e.base == 0xFFu) {
@@ -1478,10 +1503,12 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
   }
 }
 
+template <bool WRES = false>
 __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
     const char* __restrict__ my_base, int4* __restrict__ out4,
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
-    long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank) {
+    long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank,
+    Wres4Args wres = {}) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
@@ -1497,6 +1524,12 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
   const int cpb = (sc_max + nb - 1) / nb;
   const int cA = b * cpb;
   const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
+
+  R2dArWresCoeff wcoef;
+  if constexpr (WRES) {
+    r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                            wres.rbf16, wres.rst, wres.mf, wcoef);
+  }
 
   for (int i = 0; i < NPEERS; ++i) {
     const int owner = (rank + 1 + i) % WS;
@@ -1523,7 +1556,17 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
           } else {
             v = coded4_dec_fast(w0, w1, w2, base);
           }
-          dst[(size_t)g * kLpg + lig] = v;
+          if constexpr (WRES) {
+            const uint32_t u = (uint32_t)((size_t)(sh.off[owner] + g) * kLpg + lig);
+            const uint32_t n8 = (uint32_t)wres.n8;
+            uint32_t row = __umulhi(u, wres.inv_n8);
+            if (row * n8 > u) --row;
+            while ((row + 1u) * n8 <= u) ++row;
+            const int col = (int)((u - row * n8) << 3);
+            r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, v, wcoef);
+          } else {
+            dst[(size_t)g * kLpg + lig] = v;
+          }
         }
       };
       const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase + 0 * kWave]);

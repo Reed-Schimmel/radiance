@@ -2688,6 +2688,23 @@ extern "C" void r2d_ar_wres_write_4rank_coded(
     long drain, long acq, long pub, long gate, long gate_ctr,
     const int* shard_weights, long chain, long host_bcast);
 
+extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, const int* shard_weights);
+
+extern "C" void r2d_ar_wres_write_4rank_oneshot(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, long nthreads,
+    long drain, long acq, long pub);
+
 extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
@@ -2733,6 +2750,44 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
     const long chain = (long)r2d_geti_or(a, "chain", 0);
+    const long msg_bytes = (long)M * (long)n * 2;
+    const long words16 = msg_bytes / 16;
+
+    // Fast path 1 (decode / small-M): one-shot P2P or shared host-mailbox.
+    const bool use_host = !in->host && in->my_scratch_host != 0 &&
+                          msg_bytes <= in->host_slot_bytes;
+    if ((use_host || ((long)M * (long)n <= 65536L && (long)M * (long)n <= wcap)) &&
+        words16 <= (use_host ? in->host_slot16 : in->slot16)) {
+        int nb = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
+        if (nb > in->max_blocks) nb = in->max_blocks;
+        int nt = cfgv.nthreads;
+        if (use_host && cfgv.nblocks <= 0 && words16 <= 512) {
+            nb = 1;
+            nt = 512;
+        }
+        R2dChainScope cs(chain != 0 && M <= 64);
+        R2D_TRY("ar_wres_write_4rank (oneshot)",
+            r2d_ar_wres_write_4rank_oneshot(
+                use_host ? in->peer_scratch_host[0] : in->peer_scratch[0],
+                use_host ? in->peer_scratch_host[1] : in->peer_scratch[1],
+                use_host ? in->peer_scratch_host[2] : in->peer_scratch[2],
+                use_host ? in->peer_flags_host[0] : in->peer_flags[0],
+                use_host ? in->peer_flags_host[1] : in->peer_flags[1],
+                use_host ? in->peer_flags_host[2] : in->peer_flags[2],
+                use_host ? in->my_scratch_host : in->my_scratch,
+                use_host ? in->my_flags_host : in->my_flags,
+                use_host ? in->my_seq_host : in->my_seq,
+                use_host ? in->host_slot16 : in->slot16,
+                r2d_addr(u), u2 ? r2d_addr(u2) : 0L,
+                r2d_addr(wl), r2d_addr(rl), r2d_addr(st),
+                (long)M, (long)n, (long)ns, (long)sld,
+                wl->dtype == RAD_BF16 ? 1L : 0L, wst,
+                rl->dtype == RAD_BF16 ? 1L : 0L, rst,
+                mf, in->rank, (long)(uintptr_t)s, nb, nt,
+                cfgv.drain, use_host ? 2 : cfgv.acq, cfgv.pub));
+        return RAD_OK;
+    }
+
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 32;
     if (nb > in->max_blocks) nb = in->max_blocks;
     if (nb < 1) nb = 1;
@@ -2743,6 +2798,24 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
         const int* sw = (in->shard_weighted && mm * n >= in->weights_min &&
                          r2d_ar_twoshot_coded_ok(mm * n, 0, in->world, in->slot16, in->shard_w))
                             ? in->shard_w : nullptr;
+        // Fast path 2 (prefill / large-M): split-kernel coarse-barrier coded two-shot.
+        if (!in->host && in->my_scratch_coarse != 0 && mm * n >= 65536L && chain == 0 &&
+            r2d_ar_twoshot_coded_ok(mm * n, 0, 4, in->slot16, sw)) {
+            const int nb_c = cfgv.nblocks > 0 ? cfgv.nblocks : 16;
+            R2D_TRY("ar_wres_write_4rank (coarse)",
+                r2d_ar_wres_write_4rank_coded_coarse(
+                    in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
+                    in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
+                    in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
+                    in->slot16, r2d_addr(u) + r0 * n * 2,
+                    u2 ? r2d_addr(u2) + r0 * n * 2 : 0L,
+                    r2d_addr(wl), r2d_addr(rl), r2d_addr(st) + r0 * sld * 2,
+                    mm, (long)n, (long)ns, (long)sld,
+                    wl->dtype == RAD_BF16 ? 1L : 0L, wst,
+                    rl->dtype == RAD_BF16 ? 1L : 0L, rst,
+                    mf, in->rank, (long)(uintptr_t)s, nb_c, sw));
+            continue;
+        }
         R2D_TRY("ar_wres_write_4rank",
             r2d_ar_wres_write_4rank_coded(
                 in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
