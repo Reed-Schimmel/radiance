@@ -1155,9 +1155,12 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
  * that give the card I8V_WAVES waves, at most 16 a tile. */
 static int i8v_sk(int K, int N, int sb) {
     const int tiles = N / 16, nu = K / sb;
-    /* Large cold weight matrices (>= 4.5 MiB) stream faster from GDDR6 with fewer splits
-     * (longer sequential K walks, less split-K LDS reduction & channel contention). */
-    const int want = ((long long)N * K >= 4500000LL) ? (nu >= 12 ? 256 : 192) : I8V_WAVES;
+    if (nu <= 3 && tiles >= 144) return 1;
+    /* Large cold weight matrices (>= 4.5 MiB) stream faster with fewer splits (old 192/256),
+     * except wide N (tiles >= 256, nu >= 12, e.g. 4608x3072) where SK=2 fills all 72 CUs. */
+    const int want = ((long long)N * K >= 4500000LL)
+        ? ((tiles >= 256 && nu >= 12) ? I8V_WAVES : (nu >= 12 ? 256 : 192))
+        : I8V_WAVES;
     int best = 1;
     if (tiles >= want) return 1;
     for (int s = 1; s <= 16 && s <= nu; ++s) {
