@@ -6860,7 +6860,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "gated_quant_fp8", "gated_quant_fp8", "quant",
   "an elementwise gated product and the fp8 activation quantiser in one pass; `act` silu is "
-  "down_proj's input and sigmoid is a gated o_proj's",
+  "down_proj's input, sigmoid is a gated o_proj's, and gelu_tanh is a GeGLU down_proj's (Gemma)",
   "n a multiple of 4; the gated operand is [M][2n], gate then up; no reduction across the row, so "
   "no barrier; group 128; strides in elements",
   "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes "
