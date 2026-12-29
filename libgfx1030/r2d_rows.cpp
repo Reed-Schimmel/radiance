@@ -1506,6 +1506,11 @@ static const RadConstraint cMoeMx[] = {
     C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
     C_EQ("group", 128), C_IN("dtype", "mxfp4a8"),
 };
+static const RadConstraint cMoeMxRelu2Fp8[] = {
+    C_GE("M", 1), C_LE("M", 32767), C_DIV("N", 32), C_DIV("K", 128),
+    C_GE("n_expert", 2), C_LE("n_expert", 512), C_GE("top_k", 1), C_LE("top_k", 32),
+    C_EQ("group", 128), C_IN("a_order", "token"), C_IN("dtype", "mxfp4a8"),
+};
 /* The same op at a four-bit expert weight: same band and operands, only the stored weight plane
  * and scale grid differ, so the dtype string alone separates the rows.
  *
@@ -6413,6 +6418,14 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMoeMx), NOTUNE,
   nullptr, nullptr, r2d_rad_moe_mxfp4, nullptr, r2d_rad_layout_moe_mxfp4, nullptr,
   r2d_shape_moe_mxfp4 },
+
+{ "moe_mxfp4_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
+  "fused canonical MXFP4 grouped GEMM + clamped relu^2 + per-32 E4M3 activation quantisation",
+  "N multiple 32, K multiple 128, group 128, parts 1, out_group 32, n_expert 2..512, a_order token, dtype mxfp4a8, a_group 128 or 32",
+  "E2M1 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out (ue8m0 optional)",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMoeMxRelu2Fp8), NOTUNE,
+  nullptr, nullptr, r2d_rad_moe_mxfp4_relu2_fp8, nullptr, r2d_rad_layout_moe_mxfp4, nullptr,
+  r2d_shape_moe_mxfp4_relu2_fp8 },
 
 { "moe_gemm_fp8a8", "moe_gemm_q", "moe",
   "the grouped block-scaled fp8 GEMM: one contiguous range of expert-sorted rows a block, looping "

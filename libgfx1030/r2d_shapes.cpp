@@ -360,6 +360,40 @@ extern "C" int r2d_shape_moe_mxfp4(const RadParam* p, int n_p, int operand, RadO
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_moe_mxfp4_relu2_fp8(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    if (!out) return RAD_E_INVAL;
+    const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N), K1 = rad_param_geti(p, n_p, "K_odd", K);
+    const int64_t ne = pi(p, n_p, "n_expert"), top = pi(p, n_p, "top_k");
+    const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
+    const int64_t og = rad_param_geti(p, n_p, "out_group", 32);
+    const int64_t parts = rad_param_geti(p, n_p, "parts", 1);
+    if (M <= 0 || N <= 0 || K <= 0 || N1 <= 0 || K1 <= 0 || ne < 2 || top <= 0 ||
+        (ag != 128 && ag != 32) || og != 32 || parts != 1 || (K % 128) || (K1 % 128))
+        return RAD_E_UNSUPPORTED;
+    const int64_t nk = std::max(K, K1), nn = std::max(N, N1);
+    if (nn % 32) return RAD_E_UNSUPPORTED;
+    const char* order = rad_param_gets(p, n_p, "a_order", "");
+    const int64_t ar = !std::strcmp(order, "sorted") ? M * top : M;
+    RadOpdDesc s0 = opd((uint32_t)RAD_U8, (ne + 1) / 2, N, K / 32);
+    RadOpdDesc s1 = opd((uint32_t)RAD_U8, ne / 2, N1, K1 / 32);
+    s0.fill = s1.fill = RAD_FILL_INDEX;
+    s0.idx_const = s1.idx_const = 127;
+    const RadOpdDesc l[] = { opd((uint32_t)RAD_F8E4M3, ar, nk),
+                             opd((uint32_t)RAD_F32, ar, nk / ag),
+                             opd((uint32_t)RAD_FP4E2M1, (ne + 1) / 2, N, K),
+                             s0,
+                             opd_idx(M * top, 0, M * top),
+                             opd_idx(ne + 1, 0, M * top + 1),
+                             opd((uint32_t)RAD_FP4E2M1, ne / 2, N1, K1),
+                             s1,
+                             opd((uint32_t)RAD_F8E4M3, M * top, nn),
+                             opd((uint32_t)RAD_F32, M * top, nn / og),
+                             opd_none() };
+    R2D_PICK(l);
+}
+
 /* ---- the gated residual (r2d_hc_bf16.hip's three shims). `inject` and `group` default on, so a
  * query naming neither describes what every trunk connection runs; 0 for either describes one of
  * the two exceptions: the final mixer, and a read whose consumer wants bf16. */
