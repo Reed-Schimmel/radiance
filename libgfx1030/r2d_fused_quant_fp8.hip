@@ -1168,24 +1168,41 @@ struct ArHq4Peers {
     int pad;
 };
 
-__device__ __forceinline__ int4 arhq4_fold4(const int4* const* src4, size_t k) {
-    int4 v[4];
+__device__ __forceinline__ int4 arw4_fold4_exact(int4 v0, int4 v1, int4 v2, int4 v3) {
+    const uint32_t x[4][4] = {
+        { (uint32_t)v0.x, (uint32_t)v0.y, (uint32_t)v0.z, (uint32_t)v0.w },
+        { (uint32_t)v1.x, (uint32_t)v1.y, (uint32_t)v1.z, (uint32_t)v1.w },
+        { (uint32_t)v2.x, (uint32_t)v2.y, (uint32_t)v2.z, (uint32_t)v2.w },
+        { (uint32_t)v3.x, (uint32_t)v3.y, (uint32_t)v3.z, (uint32_t)v3.w },
+    };
+    uint32_t o[4];
 #pragma unroll
-    for (int r = 0; r < 4; ++r) v[r] = src4[r][k];
-    float acc[8];
+    for (int q = 0; q < 4; ++q) {
+        float a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[r]);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) acc[j] += bf16_to_f32(pv[j]);
+        for (int r = 0; r < 4; ++r) {
+            a0 += bf16w_lo(x[r][q]);
+            a1 += bf16w_hi(x[r][q]);
+        }
+        o[q] = bf16x2_rne_nan(a0, a1);
     }
-    int4 a;
-    uint16_t* pa = reinterpret_cast<uint16_t*>(&a);
+    return make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+}
+
+__device__ __forceinline__ float arw4_bf16x8_ss(int4 w) {
+    const uint32_t u[4] = { (uint32_t)w.x, (uint32_t)w.y, (uint32_t)w.z, (uint32_t)w.w };
+    float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) pa[j] = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
-    return a;
+    for (int q = 0; q < 4; ++q) {
+        const float lo = bf16w_lo(u[q]), hi = bf16w_hi(u[q]);
+        ss += lo * lo;
+        ss += hi * hi;
+    }
+    return ss;
+}
+
+__device__ __forceinline__ int4 arhq4_fold4(const int4* const* src4, size_t k) {
+    return arw4_fold4_exact(src4[0][k], src4[1][k], src4[2][k], src4[3][k]);
 }
 
 template <bool WF32, bool RES, bool POST, uint32_t THR, uint32_t SUB, class CH>
@@ -1263,12 +1280,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_4rank_kernel(
                     const int4 folded = arhq4_fold4(src4, (size_t)(rk0 + q_w));
                     a4[rk0 + q_w] = folded;
                     sh_x4[q_w] = folded;
-                    const uint16_t* pf = reinterpret_cast<const uint16_t*>(&folded);
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const float v = bf2f(pf[j]);
-                        ss += v * v;
-                    }
+                    ss += arw4_bf16x8_ss(folded);
                 }
                 __syncthreads();
                 const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds[1]) / (float)n + eps);
@@ -1540,20 +1552,24 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
         int4 my_lv{};
         const bool active = ((int)tid < wpr);
         if (active) {
-            float acc[8] = {};
+            float a0[4] = {}, a1[4] = {};
             for (uint32_t j = 0; j < top_k; ++j) {
                 const int32_t pos = s_inv[0][j];
                 if (pos < 0) continue;
                 const float wj = s_ew[0][j];
                 const int4 yv =
                     *reinterpret_cast<const int4*>(ye + (size_t)pos * ye_ld + (size_t)tid * 8u);
-                const uint16_t* yp = reinterpret_cast<const uint16_t*>(&yv);
+                const uint32_t yu[4] = { (uint32_t)yv.x, (uint32_t)yv.y, (uint32_t)yv.z, (uint32_t)yv.w };
 #pragma unroll
-                for (int c = 0; c < 8; ++c) acc[c] += wj * bf2f(yp[c]);
+                for (int q = 0; q < 4; ++q) {
+                    a0[q] += wj * bf16w_lo(yu[q]);
+                    a1[q] += wj * bf16w_hi(yu[q]);
+                }
             }
-            uint16_t* lp = reinterpret_cast<uint16_t*>(&my_lv);
-#pragma unroll
-            for (int c = 0; c < 8; ++c) lp[c] = (uint16_t)(bf16_hi_rne_nan(acc[c]) >> 16);
+            my_lv = make_int4((int)bf16x2_rne_nan(a0[0], a1[0]),
+                              (int)bf16x2_rne_nan(a0[1], a1[1]),
+                              (int)bf16x2_rne_nan(a0[2], a1[2]),
+                              (int)bf16x2_rne_nan(a0[3], a1[3]));
             const int gk = k0 + (int)tid;
             if (shared_mb) {
                 ps[0][gk] = my_lv;
@@ -1568,30 +1584,12 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
         float ss = 0.0f;
         if (active) {
             const int gk = k0 + (int)tid;
-            int4 v[WS];
-#pragma unroll
-            for (int q_r = 0; q_r < WS; ++q_r) {
-                v[q_r] = (q_r == rank)
-                             ? my_lv
-                             : my_base[((size_t)parity * WS + q_r) * (size_t)slot_stride16 +
-                                       (size_t)gk];
-            }
-            float acc[8] = {};
-#pragma unroll
-            for (int q_r = 0; q_r < WS; ++q_r) {
-                const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[q_r]);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) acc[j] += bf16_to_f32(pv[j]);
-            }
-            int4 folded;
-            uint16_t* pf = reinterpret_cast<uint16_t*>(&folded);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uint16_t h = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
-                pf[j] = h;
-                const float fv = bf2f(h);
-                ss += fv * fv;
-            }
+            const int4 v0 = (0 == rank) ? my_lv : my_base[((size_t)parity * WS + 0) * (size_t)slot_stride16 + (size_t)gk];
+            const int4 v1 = (1 == rank) ? my_lv : my_base[((size_t)parity * WS + 1) * (size_t)slot_stride16 + (size_t)gk];
+            const int4 v2 = (2 == rank) ? my_lv : my_base[((size_t)parity * WS + 2) * (size_t)slot_stride16 + (size_t)gk];
+            const int4 v3 = (3 == rank) ? my_lv : my_base[((size_t)parity * WS + 3) * (size_t)slot_stride16 + (size_t)gk];
+            const int4 folded = arw4_fold4_exact(v0, v1, v2, v3);
+            ss += arw4_bf16x8_ss(folded);
             sh_x4[tid] = folded;
             if (x_out4) x_out4[(size_t)r0 * x_wpr + tid] = folded;
         }
@@ -1607,21 +1605,24 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
     for (int wi = (int)tid; wi < nwords; wi += (int)THR) {
         const int lr = wi / wpr;
         const int q_w = wi - lr * wpr;
-        float acc[8] = {};
+        float a0[4] = {}, a1[4] = {};
         for (uint32_t j = 0; j < top_k; ++j) {
             const int32_t pos = s_inv[lr][j];
             if (pos < 0) continue;
             const float wj = s_ew[lr][j];
             const int4 yv =
                 *reinterpret_cast<const int4*>(ye + (size_t)pos * ye_ld + (size_t)q_w * 8u);
-            const uint16_t* yp = reinterpret_cast<const uint16_t*>(&yv);
+            const uint32_t yu[4] = { (uint32_t)yv.x, (uint32_t)yv.y, (uint32_t)yv.z, (uint32_t)yv.w };
 #pragma unroll
-            for (int c = 0; c < 8; ++c) acc[c] += wj * bf2f(yp[c]);
+            for (int q = 0; q < 4; ++q) {
+                a0[q] += wj * bf16w_lo(yu[q]);
+                a1[q] += wj * bf16w_hi(yu[q]);
+            }
         }
-        int4 lv;
-        uint16_t* lp = reinterpret_cast<uint16_t*>(&lv);
-#pragma unroll
-        for (int c = 0; c < 8; ++c) lp[c] = (uint16_t)(bf16_hi_rne_nan(acc[c]) >> 16);
+        const int4 lv = make_int4((int)bf16x2_rne_nan(a0[0], a1[0]),
+                                  (int)bf16x2_rne_nan(a0[1], a1[1]),
+                                  (int)bf16x2_rne_nan(a0[2], a1[2]),
+                                  (int)bf16x2_rne_nan(a0[3], a1[3]));
         sh_loc4[wi] = lv;
         const int gk = k0 + wi;
         if (shared_mb) {
@@ -1641,30 +1642,13 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
         float ss = 0.0f;
         for (int q_w = (int)tid; q_w < wpr; q_w += (int)THR) {
             const int gk = rk0 + q_w;
-            int4 v[WS];
-#pragma unroll
-            for (int q_r = 0; q_r < WS; ++q_r) {
-                v[q_r] = (q_r == rank)
-                             ? sh_loc4[(size_t)lr * wpr + q_w]
-                             : my_base[((size_t)parity * WS + q_r) * (size_t)slot_stride16 +
-                                       (size_t)gk];
-            }
-            float acc[8] = {};
-#pragma unroll
-            for (int q_r = 0; q_r < WS; ++q_r) {
-                const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[q_r]);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) acc[j] += bf16_to_f32(pv[j]);
-            }
-            int4 folded;
-            uint16_t* pf = reinterpret_cast<uint16_t*>(&folded);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const uint16_t h = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
-                pf[j] = h;
-                const float fv = bf2f(h);
-                ss += fv * fv;
-            }
+            const int4 my_v = sh_loc4[(size_t)lr * wpr + q_w];
+            const int4 v0 = (0 == rank) ? my_v : my_base[((size_t)parity * WS + 0) * (size_t)slot_stride16 + (size_t)gk];
+            const int4 v1 = (1 == rank) ? my_v : my_base[((size_t)parity * WS + 1) * (size_t)slot_stride16 + (size_t)gk];
+            const int4 v2 = (2 == rank) ? my_v : my_base[((size_t)parity * WS + 2) * (size_t)slot_stride16 + (size_t)gk];
+            const int4 v3 = (3 == rank) ? my_v : my_base[((size_t)parity * WS + 3) * (size_t)slot_stride16 + (size_t)gk];
+            const int4 folded = arw4_fold4_exact(v0, v1, v2, v3);
+            ss += arw4_bf16x8_ss(folded);
             sh_x4[q_w] = folded;
             if (x_out4) x_out4[(size_t)row * x_wpr + q_w] = folded;
         }
@@ -1791,23 +1775,11 @@ extern "C" int r2d_ar_gather_rmsnorm_had_quant_i8g_4rank(
 
 __device__ __forceinline__ int4 arw4_fold4(const int4* const* src4, int4 my_uw, size_t k,
                                            int rank) {
-    int4 v[4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) v[r] = (r == rank) ? my_uw : src4[r][k];
-    float acc[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
-#pragma unroll
-    for (int r = 0; r < 4; ++r) {
-        const uint16_t* pv = reinterpret_cast<const uint16_t*>(&v[r]);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) acc[j] += bf16_to_f32(pv[j]);
-    }
-    int4 a;
-    uint16_t* pa = reinterpret_cast<uint16_t*>(&a);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) pa[j] = (uint16_t)(bf16_hi_rne_nan(acc[j]) >> 16);
-    return a;
+    const int4 v0 = (0 == rank) ? my_uw : src4[0][k];
+    const int4 v1 = (1 == rank) ? my_uw : src4[1][k];
+    const int4 v2 = (2 == rank) ? my_uw : src4[2][k];
+    const int4 v3 = (3 == rank) ? my_uw : src4[3][k];
+    return arw4_fold4_exact(v0, v1, v2, v3);
 }
 
 template <bool WF32, int PORTS, uint32_t THR, uint32_t SUB, class CH>

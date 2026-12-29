@@ -198,10 +198,12 @@ __global__ void twoshot_4rank_coded_u4_kernel(
   const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
 
-  R2dArWresCoeff wcoef;
+  __shared__ R2dArWresCoeff sh_wcoef;
   if constexpr (WRES) {
-    r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
-                            wres.rbf16, wres.rst, wres.mf, wcoef);
+    if (tid == 0)
+      r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                              wres.rbf16, wres.rst, wres.mf, sh_wcoef);
+    __syncthreads();
   }
   auto wres_store = [&](size_t idx, int4 val) {
     if constexpr (WRES) {
@@ -212,7 +214,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       while ((row + 1u) * n8 <= u) ++row;
       const int col = (int)((u - row * n8) << 3);
       const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, sh_wcoef);
     }
   };
 
@@ -598,10 +600,12 @@ __global__ void twoshot_4rank_q6_kernel(
   const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
 
-  R2dArWresCoeff wcoef;
+  __shared__ R2dArWresCoeff sh_wcoef;
   if constexpr (WRES) {
-    r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
-                            wres.rbf16, wres.rst, wres.mf, wcoef);
+    if (tid == 0)
+      r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                              wres.rbf16, wres.rst, wres.mf, sh_wcoef);
+    __syncthreads();
   }
   auto wres_store = [&](size_t idx, int4 val) {
     if constexpr (WRES) {
@@ -612,7 +616,7 @@ __global__ void twoshot_4rank_q6_kernel(
       while ((row + 1u) * n8 <= u) ++row;
       const int col = (int)((u - row * n8) << 3);
       const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, sh_wcoef);
     }
   };
 
@@ -908,10 +912,12 @@ __global__ void twoshot_4rank_q4_kernel(
   const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
 
-  R2dArWresCoeff wcoef;
+  __shared__ R2dArWresCoeff sh_wcoef;
   if constexpr (WRES) {
-    r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
-                            wres.rbf16, wres.rst, wres.mf, wcoef);
+    if (tid == 0)
+      r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                              wres.rbf16, wres.rst, wres.mf, sh_wcoef);
+    __syncthreads();
   }
   auto wres_store = [&](size_t idx, int4 val) {
     if constexpr (WRES) {
@@ -922,7 +928,7 @@ __global__ void twoshot_4rank_q4_kernel(
       while ((row + 1u) * n8 <= u) ++row;
       const int col = (int)((u - row * n8) << 3);
       const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, sh_wcoef);
     }
   };
 
@@ -1374,10 +1380,12 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
   const int4* my_u2  = u2_4 ? (u2_4 + (size_t)sh.off[rank] * kLpg) : nullptr;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
 
-  R2dArWresCoeff wcoef;
+  __shared__ R2dArWresCoeff sh_wcoef;
   if constexpr (WRES) {
-    r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
-                            wres.rbf16, wres.rst, wres.mf, wcoef);
+    if (tid == 0)
+      r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                              wres.rbf16, wres.rst, wres.mf, sh_wcoef);
+    __syncthreads();
   }
 
   char* pslot[NPEERS];
@@ -1452,7 +1460,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
           while ((row + 1u) * n8 <= u) ++row;
           const int col = (int)((u - row * n8) << 3);
           const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(o, wres.u2_4[u]) : o;
-          r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+          r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, sh_wcoef);
         } else {
           my_out[(size_t)g * kLpg + lig] = o;
         }
@@ -1529,10 +1537,12 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
   const int cA = b * cpb;
   const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
 
-  R2dArWresCoeff wcoef;
+  __shared__ R2dArWresCoeff sh_wcoef;
   if constexpr (WRES) {
-    r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
-                            wres.rbf16, wres.rst, wres.mf, wcoef);
+    if (tid == 0)
+      r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
+                              wres.rbf16, wres.rst, wres.mf, sh_wcoef);
+    __syncthreads();
   }
 
   for (int i = 0; i < NPEERS; ++i) {
@@ -1568,7 +1578,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
             while ((row + 1u) * n8 <= u) ++row;
             const int col = (int)((u - row * n8) << 3);
             const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(v, wres.u2_4[u]) : v;
-            r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+            r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, sh_wcoef);
           } else {
             dst[(size_t)g * kLpg + lig] = v;
           }

@@ -126,20 +126,39 @@ __device__ __forceinline__ void r2d_ar_wres_word(
     uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
   }
   unsigned short* srow = s + (long)row * sld + i0;
-  for (int k = 0; k < ns; ++k) {
-    const float g = c.gamma[k], b = c.beta[k];
-    int4* sp = reinterpret_cast<int4*>(srow + (long)k * n);
-    const int4 in = *sp;
-    const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
-    uint32_t o[4];
+  if (ns == 3) {
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
-      const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
-      const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
-      o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+    for (int k = 0; k < 3; ++k) {
+      const float g = c.gamma[k], b = c.beta[k];
+      int4* sp = reinterpret_cast<int4*>(srow + (long)k * n);
+      const int4 in = *sp;
+      const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+      uint32_t o[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
+        const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
+        const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
+        o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+      }
+      *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
     }
-    *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+  } else {
+    for (int k = 0; k < ns; ++k) {
+      const float g = c.gamma[k], b = c.beta[k];
+      int4* sp = reinterpret_cast<int4*>(srow + (long)k * n);
+      const int4 in = *sp;
+      const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+      uint32_t o[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
+        const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
+        const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
+        o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+      }
+      *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+    }
   }
 }
 
