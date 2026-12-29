@@ -786,6 +786,10 @@ int r2d_rad_gemm_i8a8h_gated_init(const RadParam*, int, int rank, int world, voi
 void r2d_rad_gemm_i8a8h_gated_fini(void*);
 int r2d_rad_gemm_i8a8h_gated_m16(const RadArgs*, RadStream);
 int64_t r2d_rad_gemm_i8a8h_gated_m16_scratch(const RadArgs*);
+int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs*, RadStream);
+int64_t r2d_rad_gemm_i8a8_quant_fp8_scratch(const RadArgs*);
+int r2d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs*, RadStream);
+int64_t r2d_rad_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*);
 int r2d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r2d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (r2d_logits_vocab.hip). */
@@ -1066,6 +1070,8 @@ int r2d_shape_gemm_nt        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q      (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q_bias (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q_gated(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_gemm_nt_q_quant_fp8(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_gemm_nt_q_relu2_had_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_row_topk       (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_router_topk    (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_router_topk_scatter(const RadParam*, int, int, RadOpdDesc*);

@@ -1409,6 +1409,57 @@ extern "C" int r2d_shape_gemm_nt_q_gated(const RadParam* p, int n_p, int operand
     R2D_PICK(l);
 }
 
+extern "C" int r2d_shape_gemm_nt_q_quant_fp8(const RadParam* p, int n_p, int operand,
+                                             RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t N = pi(p, n_p, "N");
+    const int64_t K = pi(p, n_p, "K");
+    const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
+    const int64_t og = pi(p, n_p, "out_group", 32);
+    const char* q = r2d_pgets(p, n_p, "dtype");
+    if (!q || std::strcmp(q, "i8a8h") || g != R2D_FP8_BLOCK || og != 32)
+        return RAD_E_UNSUPPORTED;
+    if (M <= 0 || N <= 0 || (N % 32) || K <= 0 || (K % R2D_FP8_BLOCK))
+        return RAD_E_UNSUPPORTED;
+    const int64_t kb = K / g;
+    const int64_t nsb = N / og;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_I8, M, K),
+        opd((uint32_t)RAD_F32, M, kb),
+        opd((uint32_t)RAD_I8, N, K),
+        opd((uint32_t)RAD_BF16, N, kb),
+        opd((uint32_t)RAD_F8E4M3, M, N),
+        opd((uint32_t)RAD_F32, M, nsb),
+        opd((uint32_t)RAD_BF16, M, N),
+    };
+    R2D_PICK(l);
+}
+
+extern "C" int r2d_shape_gemm_nt_q_relu2_had_i8g(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M");
+    const int64_t N = pi(p, n_p, "N");
+    const int64_t K = pi(p, n_p, "K");
+    const int64_t g = pi(p, n_p, "group", R2D_FP8_BLOCK);
+    const char* q = r2d_pgets(p, n_p, "dtype");
+    if (!q || std::strcmp(q, "i8a8h") || g != R2D_FP8_BLOCK)
+        return RAD_E_UNSUPPORTED;
+    if (M <= 0 || N <= 0 || (N % R2D_FP8_BLOCK) || K <= 0 || (K % R2D_FP8_BLOCK))
+        return RAD_E_UNSUPPORTED;
+    const int64_t kb = K / g;
+    const int64_t nb = N / g;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_I8, M, K),
+        opd((uint32_t)RAD_F32, M, kb),
+        opd((uint32_t)RAD_I8, N, K),
+        opd((uint32_t)RAD_BF16, N, kb),
+        opd((uint32_t)RAD_I8, M, N),
+        opd((uint32_t)RAD_F32, M, nb),
+        opd((uint32_t)RAD_BF16, M, N),
+    };
+    R2D_PICK(l);
+}
+
 /* ---- the routed mixture of experts (shims in r2d_moe.hip) --------------------------------------
  *
  * `expert_offset` is moe_scatter's output, a non-decreasing prefix array ending at the live row
