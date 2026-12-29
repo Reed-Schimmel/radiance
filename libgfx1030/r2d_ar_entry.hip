@@ -3174,6 +3174,9 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     r2d_cfg_ar(a, &cfgv);
     const int chain = (r2d_geti_or(a, "chain", 0) != 0 && M <= 64) ? 1 : 0;
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (use_host_mb && cfgv.nblocks <= 0) {
+        nb = (M <= 4) ? 1 : (M <= 8 ? 2 : (M <= 16 ? 4 : 8));
+    }
     const int nb_cap = (chain && M <= 32) ? 16 : 32;
     if (nb > nb_cap) nb = nb_cap;
     if (nb > in->max_blocks) nb = in->max_blocks;
