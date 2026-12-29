@@ -2033,6 +2033,8 @@ extern "C" int r2d_ar_rmsnorm_had_quant_i8g_4rank(
     int rank, long stream, int nblocks, int drain, int acq, int pub,
     int group, int chain, long gate, long gate_ctr);
 
+extern "C" int r2d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s);
+
 extern "C" int r2d_ar_rmsnorm_post_had_quant_i8g_4rank(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2,
@@ -2094,23 +2096,56 @@ static int rad_ar_rmsnorm_had_quant_i8g_4rank_impl(const RadArgs* a, RadStream s
     if (wire != 0) return RAD_E_UNSUPPORTED;
     if (post && r2d_geti_or(a, "sp", 0) != 0) return RAD_E_UNSUPPORTED;
 
+    const int overlap = r2d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
+    const float eps = (float)r2d_getf(a, "eps", 1e-6);
+    const float post_eps = (float)r2d_getf(a, "post_eps", eps);
+    const float wadd = (float)r2d_getf(a, "wadd", 0.0);
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const bool use_host_mb = !in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+                             M * K * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
+    const long slot16 = use_host_mb ? in->host_slot16 : in->slot16;
+
+    // Large-M / prefill fallback: coded 4-rank two-shot all-reduce + rmsnorm_had_quant_i8g.
+    if (!post && !rs && (M > 64 || (long)M * K / 8 > slot16)) {
+        RadParam ap[3] = {};
+        int nap = 0;
+        ap[nap].key = "world_size"; ap[nap].kind = RAD_P_INT; ap[nap++].ival = 4;
+        ap[nap].key = "exact";      ap[nap].kind = RAD_P_INT; ap[nap++].ival = 1;
+        if (overlap) {
+            ap[nap].key = "overlap"; ap[nap].kind = RAD_P_INT; ap[nap++].ival = 1;
+        }
+        RadTensor at[1] = { *x };
+        RadArgs aa{};
+        aa.instance = a->instance;
+        aa.t = at; aa.n_t = 1;
+        aa.p = ap; aa.n_p = nap;
+        int rc = r2d_rad_ar_twoshot_4rank_exact(&aa, s);
+        if (rc != RAD_OK && rc != RAD_LINK_ENDED) return rc;
+
+        RadParam np_p[3] = {};
+        int nnp = 0;
+        np_p[nnp].key = "eps";   np_p[nnp].kind = RAD_P_F64; np_p[nnp++].dval = (double)eps;
+        np_p[nnp].key = "wadd";  np_p[nnp].kind = RAD_P_F64; np_p[nnp++].dval = (double)wadd;
+        np_p[nnp].key = "group"; np_p[nnp].kind = RAD_P_INT; np_p[nnp++].ival = grp;
+        RadTensor nt[6] = { *x, RadTensor{}, *w, *q, *sc, ob ? *ob : RadTensor{} };
+        RadArgs na{};
+        na.t = nt; na.n_t = ob ? 6 : 5;
+        na.p = np_p; na.n_p = nnp;
+        return r2d_rad_rmsnorm_had_quant_i8g(&na, s);
+    }
+
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
     if (nb > (int)M) nb = (int)M;
+    if (overlap && cfgv.nblocks <= 0 && nb > 8) nb = 8;
     if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
     if (nb > in->max_blocks) nb = in->max_blocks;
     if (nb < 1) nb = 1;
 
     const int chain = r2d_geti_or(a, "chain", 0) != 0 && r2d_chain_rows_ok(M) ? 1 : 0;
-    const long gate = link_gate(a), early = in->host ? 0L : gate;
-    const bool use_host_mb = in->shared_host_mb && in->my_scratch_host != 0 &&
-                             M * K * 2 <= in->host_slot_bytes;
-    const long early_x = use_host_mb ? 0L : early;
 
-    const float eps = (float)r2d_getf(a, "eps", 1e-6);
-    const float post_eps = (float)r2d_getf(a, "post_eps", eps);
-    const float wadd = (float)r2d_getf(a, "wadd", 0.0);
     const long ps0 = use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0];
     const long ps1 = use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1];
     const long ps2 = use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2];
@@ -2120,7 +2155,7 @@ static int rad_ar_rmsnorm_had_quant_i8g_4rank_impl(const RadArgs* a, RadStream s
     const long msc = use_host_mb ? in->my_scratch_host      : in->my_scratch;
     const long mfl = use_host_mb ? in->my_flags_host        : in->my_flags;
     const long msq = use_host_mb ? in->my_seq_host          : in->my_seq;
-    const long s16 = use_host_mb ? in->host_slot16          : in->slot16;
+    const long s16 = slot16;
 
     const int e = post
         ? r2d_ar_rmsnorm_post_had_quant_i8g_4rank(
@@ -2687,7 +2722,7 @@ extern "C" void r2d_ar_wres_write_4rank_coded(
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
     double mf, long rank, long stream, long nblocks, long nthreads,
     long drain, long acq, long pub, long gate, long gate_ctr,
-    const int* shard_weights, long chain, long host_bcast);
+    const int* shard_weights, long chain, long host_bcast, long u2_rep);
 
 extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -2695,7 +2730,8 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
     long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
     long u, long u2, long wl, long rl, long s_buf,
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
-    double mf, long rank, long stream, long nblocks, const int* shard_weights);
+    double mf, long rank, long stream, long nblocks, const int* shard_weights,
+    long u2_rep);
 
 extern "C" void r2d_ar_wres_write_4rank_oneshot(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
@@ -2704,7 +2740,7 @@ extern "C" void r2d_ar_wres_write_4rank_oneshot(
     long u, long u2, long wl, long rl, long s_buf,
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
     double mf, long rank, long stream, long nblocks, long nthreads,
-    long drain, long acq, long pub);
+    long drain, long acq, long pub, long u2_rep);
 
 extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
@@ -2751,6 +2787,8 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
     const long chain = (long)r2d_geti_or(a, "chain", 0);
+    const long u2_rep = (long)r2d_geti_or(a, "u2_rep", 0);
+    const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     const long msg_bytes = (long)M * (long)n * 2;
     const long words16 = msg_bytes / 16;
 
@@ -2785,11 +2823,11 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
                 wl->dtype == RAD_BF16 ? 1L : 0L, wst,
                 rl->dtype == RAD_BF16 ? 1L : 0L, rst,
                 mf, in->rank, (long)(uintptr_t)s, nb, nt,
-                cfgv.drain, use_host ? 2 : cfgv.acq, cfgv.pub));
+                cfgv.drain, use_host ? 2 : cfgv.acq, cfgv.pub, u2_rep));
         return RAD_OK;
     }
 
-    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : 32;
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 32);
     if (nb > in->max_blocks) nb = in->max_blocks;
     if (nb < 1) nb = 1;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
@@ -2802,7 +2840,7 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
         // Fast path 2 (prefill / large-M): split-kernel coarse-barrier coded two-shot.
         if (!in->host && in->my_scratch_coarse != 0 && mm * n >= 65536L && chain == 0 &&
             r2d_ar_twoshot_coded_ok(mm * n, 0, 4, in->slot16, sw)) {
-            const int nb_c = cfgv.nblocks > 0 ? cfgv.nblocks : 16;
+            const int nb_c = cfgv.nblocks > 0 ? cfgv.nblocks : (lane ? 8 : 16);
             R2D_TRY("ar_wres_write_4rank (coarse)",
                 r2d_ar_wres_write_4rank_coded_coarse(
                     in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
@@ -2814,7 +2852,7 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
                     mm, (long)n, (long)ns, (long)sld,
                     wl->dtype == RAD_BF16 ? 1L : 0L, wst,
                     rl->dtype == RAD_BF16 ? 1L : 0L, rst,
-                    mf, in->rank, (long)(uintptr_t)s, nb_c, sw));
+                    mf, in->rank, (long)(uintptr_t)s, nb_c, sw, u2_rep));
             continue;
         }
         R2D_TRY("ar_wres_write_4rank",
@@ -2831,7 +2869,7 @@ extern "C" int r2d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
                 rl->dtype == RAD_BF16 ? 1L : 0L, rst,
                 mf, in->rank, (long)(uintptr_t)s, nb, 256L,
                 cfgv.drain, cfgv.acq, cfgv.pub, ew,
-                ew ? in->gate_ctr : 0L, sw, chain, in->host ? 1L : 0L));
+                ew ? in->gate_ctr : 0L, sw, chain, in->host ? 1L : 0L, u2_rep));
         if (ew) return RAD_LINK_ENDED;
     }
     return RAD_OK;
@@ -2908,6 +2946,8 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
         (u2 && ((uintptr_t)u2->data & 15u)))
         return RAD_E_ALIGN;
 
+    const int u2_rep = r2d_geti_or(a, "u2_rep", 0) != 0 ? 1 : 0;
+    const int overlap = r2d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
     const long msg_bytes = (long)M * (long)n * 2;
     const long words16 = msg_bytes / 16;
     const bool use_host_mb = !in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
@@ -2920,13 +2960,19 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     if (!can_fuse) {
         // Large-M / prefill fallback: keep W1's fast coded two-shot write + existing read op.
         RadTensor wt[5] = { *u, u2 ? *u2 : RadTensor{}, *wl, *rl, *st };
-        RadParam wp_p[5] = {};
+        RadParam wp_p[7] = {};
         int nw_p = 0;
         wp_p[nw_p].key = "n";          wp_p[nw_p].kind = RAD_P_INT; wp_p[nw_p++].ival = n;
         wp_p[nw_p].key = "streams";    wp_p[nw_p].kind = RAD_P_INT; wp_p[nw_p++].ival = ns;
         wp_p[nw_p].key = "max_forget"; wp_p[nw_p].kind = RAD_P_F64; wp_p[nw_p++].dval = mf;
         wp_p[nw_p].key = "world_size"; wp_p[nw_p].kind = RAD_P_INT; wp_p[nw_p++].ival = 4;
         wp_p[nw_p].key = "dtype";      wp_p[nw_p].kind = RAD_P_STR; wp_p[nw_p++].sval = "bf16";
+        if (u2_rep) {
+            wp_p[nw_p].key = "u2_rep";  wp_p[nw_p].kind = RAD_P_INT; wp_p[nw_p++].ival = 1;
+        }
+        if (overlap) {
+            wp_p[nw_p].key = "overlap"; wp_p[nw_p].kind = RAD_P_INT; wp_p[nw_p++].ival = 1;
+        }
         RadArgs wa{};
         wa.instance = a->instance;
         wa.t = wt;
@@ -2978,6 +3024,7 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     A.wbf16 = wl->dtype == RAD_BF16 ? 1 : 0;
     A.rbf16 = rl->dtype == RAD_BF16 ? 1 : 0;
     A.wf32 = wp[0]->dtype == RAD_F32 ? 1 : 0;
+    A.u2_rep = u2_rep;
     A.mf = (float)mf;
     A.eps = (float)eps;
     A.wadd = (float)wadd;

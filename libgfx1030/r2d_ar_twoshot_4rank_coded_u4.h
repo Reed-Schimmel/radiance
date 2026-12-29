@@ -151,7 +151,7 @@ struct Wres4Args {
   int             wbf16;
   int             rbf16;
   float           mf;
-  int             pad_;
+  int             u2_rep;
 };
 static_assert(sizeof(Wres4Args) == 88, "Wres4Args layout padding");
 
@@ -211,7 +211,8 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       if (row * n8 > u) --row;
       while ((row + 1u) * n8 <= u) ++row;
       const int col = (int)((u - row * n8) << 3);
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, val, wcoef);
+      const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
+      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
     }
   };
 
@@ -236,7 +237,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
           const int g = c * kCg + t * kGpw + gw;
           const bool live = (g < g_len);
           const int4 v = live
-              ? (WRES ? r2d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
+              ? (WRES ? r2d_ar_wres_u_word(in4, wres.u2_rep ? nullptr : wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
                       : src[(size_t)g * kLpg + lig])
               : make_int4(0, 0, 0, 0);
           Coded4Enc e = coded4_enc_dpp(v, live);
@@ -308,7 +309,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
             for (int r = 0; r < WS; ++r) {
               int4 v;
               if (r == rank) {
-                v = WRES ? r2d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
+                v = WRES ? r2d_ar_wres_u_word(in4, wres.u2_rep ? nullptr : wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
                          : my_in[(size_t)g * kLpg + lig];
               } else {
                 const int pi = (r < rank) ? r : (r - 1);
@@ -610,7 +611,8 @@ __global__ void twoshot_4rank_q6_kernel(
       if (row * n8 > u) --row;
       while ((row + 1u) * n8 <= u) ++row;
       const int col = (int)((u - row * n8) << 3);
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, val, wcoef);
+      const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
+      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
     }
   };
 
@@ -634,7 +636,7 @@ __global__ void twoshot_4rank_q6_kernel(
           const int g = c * kCg + t * kGpw + gw;
           const bool live = (g < g_len);
           const int4 v = live
-              ? (WRES ? r2d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
+              ? (WRES ? r2d_ar_wres_u_word(in4, wres.u2_rep ? nullptr : wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
                       : src[(size_t)g * kLpg + lig])
               : make_int4(0, 0, 0, 0);
           Q6Enc e = q6_enc_dpp(v, live);
@@ -692,7 +694,7 @@ __global__ void twoshot_4rank_q6_kernel(
 #pragma unroll
           for (int r = 0; r < WS; ++r) {
             if (r == rank) {
-              const int4 v = WRES ? r2d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
+              const int4 v = WRES ? r2d_ar_wres_u_word(in4, wres.u2_rep ? nullptr : wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
                                   : my_in[(size_t)g * kLpg + lig];
               unpack_bf16_add(v, acc);
             } else {
@@ -919,7 +921,8 @@ __global__ void twoshot_4rank_q4_kernel(
       if (row * n8 > u) --row;
       while ((row + 1u) * n8 <= u) ++row;
       const int col = (int)((u - row * n8) << 3);
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, val, wcoef);
+      const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
+      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
     }
   };
 
@@ -941,7 +944,7 @@ __global__ void twoshot_4rank_q4_kernel(
           const int g = c * kCg + t * kGpw + gw;
           const bool live = (g < g_len);
           const int4 v = live
-              ? (WRES ? r2d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
+              ? (WRES ? r2d_ar_wres_u_word(in4, wres.u2_rep ? nullptr : wres.u2_4, (int)((size_t)(sh.off[owner] + g) * kLpg + lig))
                       : src[(size_t)g * kLpg + lig])
               : make_int4(0, 0, 0, 0);
           Q4Enc e = q4_enc_dpp(v, live);
@@ -992,7 +995,7 @@ __global__ void twoshot_4rank_q4_kernel(
 #pragma unroll
           for (int r = 0; r < WS; ++r) {
             if (r == rank) {
-              const int4 v = WRES ? r2d_ar_wres_u_word(in4, wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
+              const int4 v = WRES ? r2d_ar_wres_u_word(in4, wres.u2_rep ? nullptr : wres.u2_4, (int)((size_t)(sh.off[rank] + g) * kLpg + lig))
                                   : my_in[(size_t)g * kLpg + lig];
               unpack_bf16_add(v, acc);
             } else {
@@ -1448,7 +1451,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
           if (row * n8 > u) --row;
           while ((row + 1u) * n8 <= u) ++row;
           const int col = (int)((u - row * n8) << 3);
-          r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, o, wcoef);
+          const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(o, wres.u2_4[u]) : o;
+          r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
         } else {
           my_out[(size_t)g * kLpg + lig] = o;
         }
@@ -1563,7 +1567,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
             if (row * n8 > u) --row;
             while ((row + 1u) * n8 <= u) ++row;
             const int col = (int)((u - row * n8) << 3);
-            r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, v, wcoef);
+            const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(v, wres.u2_4[u]) : v;
+            r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
           } else {
             dst[(size_t)g * kLpg + lig] = v;
           }

@@ -656,19 +656,20 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     const void* __restrict__ wl, const void* __restrict__ rl, unsigned short* __restrict__ s_buf,
     int n16, int n, int ns, long sld, int wbf16, long wst, int rbf16, long rst, float mf,
-    int slot_stride16, int rank, int drain, int acq, int pub) {
+    int slot_stride16, int rank, int drain, int acq, int pub, int u2_rep) {
   if (CH::on) r2d_chain_wait();
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
+  __shared__ R2dArWresCoeff s_wc;
   r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
   const unsigned int s = s_seq;
   const int parity = (int)s_slot;
 
-  R2dArWresCoeff wc;
-  r2d_ar_wres_load_coeffs(wl, rl, ns, wbf16, wst, rbf16, rst, mf, wc);
+  if (tid == 0)
+    r2d_ar_wres_load_coeffs(wl, rl, ns, wbf16, wst, rbf16, rst, mf, s_wc);
 
   const int w = (n16 + nb - 1) / nb;
   const int start = b * w;
@@ -684,6 +685,7 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
 
   const bool shared_mb = (peers.scratch[0] == my_base);
   const int wpr = n >> 3;
+  const bool sum_u2_pre = HAS_U2 && !u2_rep;
 
   if (end - start <= nt) {
     const int k = start + tid;
@@ -691,7 +693,7 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
     R2dArWresPre pre;
     int row = 0, i0 = 0;
     if (k < end) {
-      my_val = HAS_U2 ? r2d_ar_wres_u_word(u4, u2_4, k) : u4[k];
+      my_val = sum_u2_pre ? r2d_ar_wres_u_word(u4, u2_4, k) : u4[k];
       if (shared_mb) {
         int4* dst = peers.scratch[0] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
         dst[k] = my_val;
@@ -730,7 +732,10 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
       __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&v);
 #pragma unroll
       for (int j = 0; j < 8; ++j) r2d_ar_from_f(acc[j], po[j]);
-      r2d_ar_wres_apply(s_buf, row, i0, n, ns, sld, v, wc, pre);
+      if constexpr (HAS_U2) {
+        if (u2_rep) v = r2d_ar_wres_add_word(v, u2_4[k]);
+      }
+      r2d_ar_wres_apply(s_buf, row, i0, n, ns, sld, v, s_wc, pre);
     }
     if (CH::on) r2d_chain_done();
     return;
@@ -739,10 +744,10 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
   if (shared_mb) {
     int4* dst = peers.scratch[0] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
     for (int k = start + tid; k < end; k += nt)
-      dst[k] = HAS_U2 ? r2d_ar_wres_u_word(u4, u2_4, k) : u4[k];
+      dst[k] = sum_u2_pre ? r2d_ar_wres_u_word(u4, u2_4, k) : u4[k];
   } else {
     for (int k = start + tid; k < end; k += nt) {
-      const int4 v = HAS_U2 ? r2d_ar_wres_u_word(u4, u2_4, k) : u4[k];
+      const int4 v = sum_u2_pre ? r2d_ar_wres_u_word(u4, u2_4, k) : u4[k];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
     }
@@ -762,7 +767,7 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
     for (int j = 0; j < 8; ++j) acc[j] = 0.0f;
 #pragma unroll
     for (int r = 0; r < WS; ++r) {
-      const int4 vr = (HAS_U2 && r == rank) ? r2d_ar_wres_u_word(u4, u2_4, k) : src[r][k];
+      const int4 vr = (sum_u2_pre && r == rank) ? r2d_ar_wres_u_word(u4, u2_4, k) : src[r][k];
       const __hip_bfloat16* pv = reinterpret_cast<const __hip_bfloat16*>(&vr);
 #pragma unroll
       for (int j = 0; j < 8; ++j) acc[j] += r2d_ar_to_f(pv[j]);
@@ -771,8 +776,11 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
     __hip_bfloat16* po = reinterpret_cast<__hip_bfloat16*>(&v);
 #pragma unroll
     for (int j = 0; j < 8; ++j) r2d_ar_from_f(acc[j], po[j]);
+    if constexpr (HAS_U2) {
+      if (u2_rep) v = r2d_ar_wres_add_word(v, u2_4[k]);
+    }
     const int row = k / wpr, i0 = (k - row * wpr) * 8;
-    r2d_ar_wres_word(s_buf, row, i0, n, ns, sld, v, wc);
+    r2d_ar_wres_word(s_buf, row, i0, n, ns, sld, v, s_wc);
   }
   if (CH::on) r2d_chain_done();
 }
@@ -784,7 +792,7 @@ extern "C" void r2d_ar_wres_write_4rank_oneshot(
     long u, long u2, long wl, long rl, long s_buf,
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
     double mf, long rank, long stream_i, long nblocks, long nthreads,
-    long drain, long acq, long pub) {
+    long drain, long acq, long pub, long u2_rep = 0) {
   constexpr int NPEERS = 3;
   const int n16 = (int)(M * n / 8);
   int nb = (int)nblocks;
@@ -813,7 +821,7 @@ extern "C" void r2d_ar_wres_write_4rank_oneshot(
       (unsigned int*)my_flags, (unsigned int*)seq_ctrs,                                            \
       (const void*)wl, (const void*)rl, (unsigned short*)s_buf,                                    \
       n16, (int)n, (int)ns, sld, (int)wbf16, wst, (int)rbf16, rst, (float)mf,                      \
-      (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub)
+      (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, (int)u2_rep)
   if (u2) {
     if (ch) R2D_ARW4_OS(true, r4dchain);
     else    R2D_ARW4_OS(true, R2dUnchained);

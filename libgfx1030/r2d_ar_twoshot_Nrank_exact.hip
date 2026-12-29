@@ -634,7 +634,8 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
     long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
     long u, long u2, long wl, long rl, long s_buf,
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
-    double mf, long rank, long stream, long nblocks, const int* shard_weights) {
+    double mf, long rank, long stream, long nblocks, const int* shard_weights,
+    long u2_rep = 0) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const long n_elem = M * n;
@@ -696,6 +697,8 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
   wres.wbf16  = (int)wbf16;
   wres.rbf16  = (int)rbf16;
   wres.mf     = (float)mf;
+  wres.u2_rep = (int)u2_rep;
+  const int4* const pre_u2 = u2_rep ? nullptr : (const int4*)u2;
 
   auto chk_launch = [](const char* what) {
     hipError_t e = hipGetLastError();
@@ -707,7 +710,7 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
   r2d_ar_aql_next_fence(st, kR2dArFenceRelSys);
   r2d_coded4::coded4_coarse_push1_kernel<<<nb, 512, 0, st>>>(
       (const int4*)u, peers, (const unsigned int*)seq_ctrs, sh, slot_stride_bytes,
-      base_off, shad_off, (int)rank, 0, 0, 0, 0u, 0u, (const int4*)u2);
+      base_off, shad_off, (int)rank, 0, 0, 0, 0u, 0u, pre_u2);
   chk_launch("push1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
@@ -719,7 +722,7 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
   r2d_coded4::coded4_coarse_reduce2_kernel<true><<<nb, 512, 0, st>>>(
       (const int4*)u, peers, (const char*)my_scratch, (int4*)u,
       (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
-      (int)rank, (const int4*)u2, wres);
+      (int)rank, pre_u2, wres);
   chk_launch("reduce2");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
@@ -744,7 +747,7 @@ extern "C" void r2d_ar_wres_write_4rank_coded(
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
     double mf, long rank, long stream, long nblocks, long nthreads,
     long drain, long acq, long pub, long gate, long gate_ctr,
-    const int* shard_weights, long chain, long host_bcast) {
+    const int* shard_weights, long chain, long host_bcast, long u2_rep = 0) {
   const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   const long n_elem = M * n;
@@ -764,6 +767,7 @@ extern "C" void r2d_ar_wres_write_4rank_coded(
   wres.wbf16  = (int)wbf16;
   wres.rbf16  = (int)rbf16;
   wres.mf     = (float)mf;
+  wres.u2_rep = (int)u2_rep;
   r2d_coded4::launch_4rank_coded_u4(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16 * 16,
                                     u, u, n_elem, 0L, rank, stream, nblocks, nthreads, drain,
                                     acq, pub, gate, gate_ctr, shard_weights, pieces, chain != 0,

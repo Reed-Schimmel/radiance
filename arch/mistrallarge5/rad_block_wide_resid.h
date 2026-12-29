@@ -185,6 +185,7 @@ struct WideWrite {
     int64_t    n_embd = 0;
     bool       reduce = false;
     bool       fused_ar = false;
+    bool       u2_replicated = false;
 
     static bool can_fuse_ar(RadBuilder* b, const Geom& g, const WideResid::Config& c) {
         if (g.world == 2)
@@ -197,17 +198,20 @@ struct WideWrite {
     }
 
     /* `u2` 0 for a plain branch; the shortcut MoE passes its shared expert's output there.
+     * When `u2_rep` is true, `u2` is already replicated across ranks and is added locally after
+     * reducing `u`.
      * Weights can be declared alone (`declare_weights`) so a WideJunction may fuse this write
      * with the following read port(s), or together with its op via `declare`. */
     int declare_weights(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c,
                         int layer, const char* name, const Src& src, rad_buf branch,
-                        rad_buf branch2, rad_buf streams, bool red = false) {
+                        rad_buf branch2, rad_buf streams, bool red = false, bool u2_rep = false) {
         (void)g;
         cfg = c;
         S = streams;
         u = branch;
         u2 = branch2;
         reduce = red;
+        u2_replicated = u2_rep && (branch2 != 0);
         op = 0;
         fused_ar = false;
         if (!WideResid::config_ok(c) || !name || !src.write_logit || !src.retention_logit || !S ||
@@ -232,15 +236,20 @@ struct WideWrite {
         const rad_weight ws[] = { wl, rl };
         if (reduce) {
             if (!can_fuse_ar(b, g, cfg)) return RAD_E_UNSUPPORTED;
-            const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                    RAD_INT("streams", cfg.streams),
-                                    RAD_F64("max_forget", cfg.max_forget),
-                                    RAD_INT("world_size", g.world), RAD_STR("dtype", "bf16") };
-            op = rad_decl_op_optional(b, "ar_wres_write", ps, (int)(sizeof ps / sizeof ps[0]), ws, 2);
+            RadParam ps[7];
+            int np = 0;
+            ps[np++] = RAD_RANGE("M", 1, g.max_tok);
+            ps[np++] = RAD_INT("n", g.n_embd);
+            ps[np++] = RAD_INT("streams", cfg.streams);
+            ps[np++] = RAD_F64("max_forget", cfg.max_forget);
+            ps[np++] = RAD_INT("world_size", g.world);
+            ps[np++] = RAD_STR("dtype", "bf16");
+            if (u2_replicated) ps[np++] = RAD_INT("u2_rep", 1);
+            op = rad_decl_op_optional(b, "ar_wres_write", ps, np, ws, 2);
             if (op) {
                 fused_ar = true;
             } else {
-                if (u2) {
+                if (u2 && !u2_replicated) {
                     op_add = rw(b, RAD_OP(b, "add",
                                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                                      RAD_INT("n", g.n_embd),
@@ -264,20 +273,21 @@ struct WideWrite {
                                     RAD_STR("dtype", "bf16") };
             op = rad_decl_op(b, "wres_write", ps, (int)(sizeof ps / sizeof ps[0]), ws, 2);
         }
-        if (u2 && !op_ar) op = rw(b, op, { u, u2, S }, { S });
-        else              op = rw(b, op, { u, S }, { S });
+        if (u2 && (!op_ar || u2_replicated)) op = rw(b, op, { u, u2, S }, { S });
+        else                                 op = rw(b, op, { u, S }, { S });
         return op ? RAD_OK : RAD_E_INVAL;
     }
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c, int layer,
                 const char* name, const Src& src, rad_buf branch, rad_buf branch2,
-                rad_buf streams, bool red = false) {
-        RAD_ARCH_TRY(declare_weights(b, nm, g, c, layer, name, src, branch, branch2, streams, red));
+                rad_buf streams, bool red = false, bool u2_rep = false) {
+        RAD_ARCH_TRY(declare_weights(b, nm, g, c, layer, name, src, branch, branch2, streams, red,
+                                     u2_rep));
         return declare_ops(b, g);
     }
     void step(RadCtx* c, int64_t T) const {
         if (op_add) RAD_ISSUE_N(c, op_add, T, brows(u, T), brows(u2, T), brows(u, T));
         if (op_ar)  RAD_ISSUE_N(c, op_ar, T * n_embd, brows(u, T), RAD_NONE);
-        RAD_ISSUE_N(c, op, T, brows(u, T), (u2 && !op_ar) ? brows(u2, T) : RAD_NONE,
+        RAD_ISSUE_N(c, op, T, brows(u, T), (u2 && (!op_ar || u2_replicated)) ? brows(u2, T) : RAD_NONE,
                     RAD_W(wl), RAD_W(rl), brows(S, T));
     }
 };
@@ -297,6 +307,7 @@ struct WideJunction {
     static bool can_fuse_ar_i8g(RadBuilder* b, const Geom& g, const WideResid::Config& c,
                                 const WideWrite* wr, const WideRead* rd0, const WideRead* rd1) {
         if (!wr || !wr->reduce || !rd0) return false;
+        if (wr->u2_replicated && g.world != 4) return false;
         if (wr->S != rd0->S || (rd1 && rd1->S != rd0->S)) return false;
         if ((g.world != 2 && g.world != 4) || !g.wire_exact || !WideResid::config_ok(c)) return false;
         if (!rd0->i8g_fusable(g)) return false;
@@ -313,18 +324,19 @@ struct WideJunction {
         op_dual = 0;
         if (!rd0) return RAD_E_INVAL;
         if (can_fuse_ar_i8g(b, g, c, wr, rd0, rd1)) {
-            const RadParam ps[] = {
-                RAD_RANGE("M", 1, g.max_tok),
-                RAD_INT("n", g.n_embd),
-                RAD_INT("streams", c.streams),
-                RAD_F64("max_forget", c.max_forget),
-                RAD_F64("eps", g.eps),
-                RAD_F64("wadd", g.wadd),
-                RAD_INT("group", rd0->out_act.cg()),
-                RAD_INT("world_size", g.world),
-                RAD_STR("dtype", "bf16"),
-                RAD_INT("overlap", 1),
-            };
+            RadParam ps[11];
+            int np = 0;
+            ps[np++] = RAD_RANGE("M", 1, g.max_tok);
+            ps[np++] = RAD_INT("n", g.n_embd);
+            ps[np++] = RAD_INT("streams", c.streams);
+            ps[np++] = RAD_F64("max_forget", c.max_forget);
+            ps[np++] = RAD_F64("eps", g.eps);
+            ps[np++] = RAD_F64("wadd", g.wadd);
+            ps[np++] = RAD_INT("group", rd0->out_act.cg());
+            ps[np++] = RAD_INT("world_size", g.world);
+            ps[np++] = RAD_STR("dtype", "bf16");
+            if (overlap) ps[np++] = RAD_INT("overlap", 1);
+            if (wr->u2_replicated) ps[np++] = RAD_INT("u2_rep", 1);
             rad_weight ws[6];
             int nw = 0;
             ws[nw++] = wr->wl;
@@ -335,7 +347,6 @@ struct WideJunction {
                 ws[nw++] = rd1->logit;
                 ws[nw++] = rd1->gain;
             }
-            const int np = (int)(sizeof ps / sizeof ps[0]) - (overlap ? 0 : 1);
             op_arw = rad_decl_op_optional(b, "ar_wres_write_read_had_quant_i8g",
                                           ps, np, ws, nw);
             if (op_arw) {

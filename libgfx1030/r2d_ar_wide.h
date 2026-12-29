@@ -120,7 +120,13 @@ __device__ __forceinline__ void r2d_ar_handshake(const R2dArWidePeers<S, NPEERS>
     }
   }
   if (tid < NPEERS) {
-    const int prank = peers.rank[tid];
+    int prank = peers.rank[0];
+    if constexpr (NPEERS <= 3) {
+      if constexpr (NPEERS >= 2) if (tid == 1) prank = peers.rank[1];
+      if constexpr (NPEERS >= 3) if (tid == 2) prank = peers.rank[2];
+    } else {
+      prank = peers.rank[tid];
+    }
     const unsigned int* f = shared_mb
         ? &my_flags[((size_t)b * WS + prank) * 16]
         : &my_flags[(size_t)b * WS + prank];

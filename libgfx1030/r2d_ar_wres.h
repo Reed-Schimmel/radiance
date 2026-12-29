@@ -52,12 +52,8 @@ __device__ __forceinline__ void r2d_ar_wres_load_coeffs(
   }
 }
 
-// Local message word: u[k], or exact bf16 RTNE sum u[k] + u2[k] when u2 is bound.
-__device__ __forceinline__ int4 r2d_ar_wres_u_word(const int4* __restrict__ u4,
-                                                   const int4* __restrict__ u2_4, int k) {
-  const int4 a = u4[k];
-  if (!u2_4) return a;
-  const int4 b = u2_4[k];
+// Exact bf16 RTNE sum of two int4 words (8 bf16 elements).
+__device__ __forceinline__ int4 r2d_ar_wres_add_word(int4 a, int4 b) {
   const uint32_t wa[4] = { (uint32_t)a.x, (uint32_t)a.y, (uint32_t)a.z, (uint32_t)a.w };
   const uint32_t wb[4] = { (uint32_t)b.x, (uint32_t)b.y, (uint32_t)b.z, (uint32_t)b.w };
   uint32_t o[4];
@@ -68,6 +64,14 @@ __device__ __forceinline__ int4 r2d_ar_wres_u_word(const int4* __restrict__ u4,
     o[q] = (uint32_t)arw_rne(s0) | ((uint32_t)arw_rne(s1) << 16);
   }
   return make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+}
+
+// Local message word: u[k], or exact bf16 RTNE sum u[k] + u2[k] when u2 is bound.
+__device__ __forceinline__ int4 r2d_ar_wres_u_word(const int4* __restrict__ u4,
+                                                   const int4* __restrict__ u2_4, int k) {
+  const int4 a = u4[k];
+  if (!u2_4) return a;
+  return r2d_ar_wres_add_word(a, u2_4[k]);
 }
 
 // Pre-load all `ns` stream words into registers ahead of the peer handshake.
@@ -165,6 +169,7 @@ struct R2dArWresI8gArgs {
   int         rbf16;
   int         pbf16[2];
   int         wf32;
+  int         u2_rep;
   float       mf;
   float       eps;
   float       wadd;

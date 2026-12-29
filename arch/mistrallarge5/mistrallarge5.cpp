@@ -1408,6 +1408,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         rad_buf u2 = 0;
         bool ffn_reduce = false;
+        bool u2_rep = false;
         if (bl.ffn == '-') {
             lay.dense.own_reduce = !fuse_ar_wres;
             Names lnm(nm.f("blk.%d", j));
@@ -1446,6 +1447,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                    : std::function<int()>(),
                                          headstart ? i : -1));
             lay.moe.shared_first = headstart;
+            u2_rep = lay.moe.u2_replicated();
             u2 = lay.moe.combined_out() ? 0 : m.moe_wire.sout;
             ffn_reduce = lay.moe.needs_reduce();
             if (lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {
@@ -1456,9 +1458,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 }
             }
         }
+        const rad_buf wr_u  = u2_rep ? m.moe_wire.sout : m.y;
+        const rad_buf wr_u2 = u2_rep ? m.y : u2;
         RAD_ARCH_TRY(lay.ffn_write.declare_weights(
             b, nm, g, s.wr, j, nm.f("blk.%d.ffn_write", j),
-            write_src(nm, j, "ffn_connection"), m.y, u2, m.S, ffn_reduce));
+            write_src(nm, j, "ffn_connection"), wr_u, wr_u2, m.S, ffn_reduce, u2_rep));
         pending = &lay.ffn_write;
     }
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
