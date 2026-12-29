@@ -1459,10 +1459,6 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     }
     if (!any_col) return;
 
-    const int grp    = lane >> 2;   /* 0..7 -> 32-K E8M0 scale group */
-    const int blk128 = lane >> 4;   /* 0..1 -> 128-K activation scale group */
-    const bool grp_lead = (lane & 3) == 0;
-
     for (int rb = s; rb < end; rb += 4) {
         const int nr = min(4, end - rb);
         int ar[4];
@@ -1486,110 +1482,117 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
 #pragma unroll
             for (int i = 0; i < 4; ++i) total[nc][i] = 0.f;
 
-        const int kc256 = kc & ~255;
-        if (kc256 > 0) {
-            uint2 exps_cur[COLS_W];
-            uint32_t w_cur[COLS_W];
+        auto load_w_grp = [&](int kb, uint4* wo, uint32_t* so) {
+            const int koff = kb + 32 * lane;
+            const bool active = koff < kc;
 #pragma unroll
             for (int nc = 0; nc < COLS_W; ++nc) {
-                exps_cur[nc] = make_uint2(0x7f7f7f7fu, 0x7f7f7f7fu);
-                w_cur[nc] = 0u;
-                if (cok[nc]) {
-                    __builtin_memcpy(&exps_cur[nc], srow[nc], 8);
-                    __builtin_memcpy(&w_cur[nc], wrow[nc] + 4 * lane, 4);
+                wo[nc] = make_uint4(0u, 0u, 0u, 0u);
+                so[nc] = 0x7fu;
+                if (active && cok[nc]) {
+                    __builtin_memcpy(&wo[nc], wrow[nc] + (koff >> 1), 16);
+                    so[nc] = (uint32_t)srow[nc][koff >> 5];
                 }
             }
-            for (int kb = 0; kb < kc256; kb += 256) {
-                uint2 exps_nxt[COLS_W];
-                uint32_t w_nxt[COLS_W];
-                if (kb + 256 < kc256) {
-                    const int kbn = kb + 256;
-#pragma unroll
-                    for (int nc = 0; nc < COLS_W; ++nc) {
-                        exps_nxt[nc] = make_uint2(0x7f7f7f7fu, 0x7f7f7f7fu);
-                        w_nxt[nc] = 0u;
-                        if (cok[nc]) {
-                            __builtin_memcpy(&exps_nxt[nc], srow[nc] + (kbn >> 5), 8);
-                            __builtin_memcpy(&w_nxt[nc], wrow[nc] + (kbn >> 1) + 4 * lane, 4);
-                        }
-                    }
-                }
+        };
+
+        uint4 w_cur[COLS_W];
+        uint32_t s_cur[COLS_W];
+        load_w_grp(0, w_cur, s_cur);
+
+        /* Each lane owns 1 complete 32-K E8M0 group (16B W, 1B scale, 32B A): 1024 K/iter,
+         * ZERO intra-group XOR shuffles, single 5-shuffle r2d_wave_sum at end of K. */
+        for (int kb = 0; kb < kc; kb += 1024) {
+            uint4 w_nxt[COLS_W];
+            uint32_t s_nxt[COLS_W];
+            const bool has_nxt = (kb + 1024 < kc);
+            if (has_nxt) load_w_grp(kb + 1024, w_nxt, s_nxt);
+
+            const int koff = kb + 32 * lane;
+            if (koff < kc) {
                 for (int i = 0; i < nr; ++i) {
                     if (!ap[i]) continue;
-                    uint2 a8;
-                    __builtin_memcpy(&a8, ap[i] + kb + 8 * lane, 8);
-                    const uint32_t ah0 = mx_e4m3_pair_f16x2(a8.x & 255u, (a8.x >> 8) & 255u);
-                    const uint32_t ah1 = mx_e4m3_pair_f16x2((a8.x >> 16) & 255u, a8.x >> 24);
-                    const uint32_t ah2 = mx_e4m3_pair_f16x2(a8.y & 255u, (a8.y >> 8) & 255u);
-                    const uint32_t ah3 = mx_e4m3_pair_f16x2((a8.y >> 16) & 255u, a8.y >> 24);
+                    uint4 a0, a1;
+                    __builtin_memcpy(&a0, ap[i] + koff, 16);
+                    __builtin_memcpy(&a1, ap[i] + koff + 16, 16);
                     const float ai = (AG == 32)
-                        ? as[(long)ar[i] * m.asr + (kb >> 5) + grp]
-                        : as[(long)ar[i] * m.asr + (kb >> 7) + blk128];
+                        ? as[(long)ar[i] * m.asr + (koff >> 5)]
+                        : as[(long)ar[i] * m.asr + (koff >> 7)];
+                    float sub[COLS_W];
 #pragma unroll
-                    for (int nc = 0; nc < COLS_W; ++nc) {
-                        if (!cok[nc]) continue;
-                        const uint32_t wv = w_cur[nc];
-                        float sub = mx_fdot2(0.f, ah0, mx_e2m1_byte_f16x2(wv & 255u));
-                        sub = mx_fdot2(sub, ah1, mx_e2m1_byte_f16x2((wv >> 8) & 255u));
-                        sub = mx_fdot2(sub, ah2, mx_e2m1_byte_f16x2((wv >> 16) & 255u));
-                        sub = mx_fdot2(sub, ah3, mx_e2m1_byte_f16x2(wv >> 24));
-                        sub += r2d_xor_lane<2>(sub);
-                        sub += r2d_xor_lane<1>(sub);
-                        if (grp_lead) {
-                            const unsigned ew = (grp < 4) ? exps_cur[nc].x : exps_cur[nc].y;
-                            const float sb = mx_e8m0((ew >> (8 * (grp & 3))) & 0xFFu);
-                            total[nc][i] += (sub * ai) * sb;
+                    for (int nc = 0; nc < COLS_W; ++nc) sub[nc] = 0.f;
+                    // Process 4 dwords of a0 then 4 dwords of a1 (2 f16x2 pairs live at a time).
+                    {
+                        const uint32_t ah_x0 = mx_e4m3_pair_f16x2(a0.x & 255u, (a0.x >> 8) & 255u);
+                        const uint32_t ah_x1 = mx_e4m3_pair_f16x2((a0.x >> 16) & 255u, a0.x >> 24);
+                        const uint32_t ah_y0 = mx_e4m3_pair_f16x2(a0.y & 255u, (a0.y >> 8) & 255u);
+                        const uint32_t ah_y1 = mx_e4m3_pair_f16x2((a0.y >> 16) & 255u, a0.y >> 24);
+#pragma unroll
+                        for (int nc = 0; nc < COLS_W; ++nc) {
+                            if (!cok[nc]) continue;
+                            const uint32_t wx = w_cur[nc].x;
+                            sub[nc] = mx_fdot2(sub[nc], ah_x0, mx_e2m1_byte_f16x2(wx & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_x1, mx_e2m1_byte_f16x2((wx >> 8) & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_y0, mx_e2m1_byte_f16x2((wx >> 16) & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_y1, mx_e2m1_byte_f16x2(wx >> 24));
                         }
                     }
-                }
-                if (kb + 256 < kc256) {
+                    {
+                        const uint32_t ah_x0 = mx_e4m3_pair_f16x2(a0.z & 255u, (a0.z >> 8) & 255u);
+                        const uint32_t ah_x1 = mx_e4m3_pair_f16x2((a0.z >> 16) & 255u, a0.z >> 24);
+                        const uint32_t ah_y0 = mx_e4m3_pair_f16x2(a0.w & 255u, (a0.w >> 8) & 255u);
+                        const uint32_t ah_y1 = mx_e4m3_pair_f16x2((a0.w >> 16) & 255u, a0.w >> 24);
+#pragma unroll
+                        for (int nc = 0; nc < COLS_W; ++nc) {
+                            if (!cok[nc]) continue;
+                            const uint32_t wy = w_cur[nc].y;
+                            sub[nc] = mx_fdot2(sub[nc], ah_x0, mx_e2m1_byte_f16x2(wy & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_x1, mx_e2m1_byte_f16x2((wy >> 8) & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_y0, mx_e2m1_byte_f16x2((wy >> 16) & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_y1, mx_e2m1_byte_f16x2(wy >> 24));
+                        }
+                    }
+                    {
+                        const uint32_t ah_x0 = mx_e4m3_pair_f16x2(a1.x & 255u, (a1.x >> 8) & 255u);
+                        const uint32_t ah_x1 = mx_e4m3_pair_f16x2((a1.x >> 16) & 255u, a1.x >> 24);
+                        const uint32_t ah_y0 = mx_e4m3_pair_f16x2(a1.y & 255u, (a1.y >> 8) & 255u);
+                        const uint32_t ah_y1 = mx_e4m3_pair_f16x2((a1.y >> 16) & 255u, a1.y >> 24);
+#pragma unroll
+                        for (int nc = 0; nc < COLS_W; ++nc) {
+                            if (!cok[nc]) continue;
+                            const uint32_t wz = w_cur[nc].z;
+                            sub[nc] = mx_fdot2(sub[nc], ah_x0, mx_e2m1_byte_f16x2(wz & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_x1, mx_e2m1_byte_f16x2((wz >> 8) & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_y0, mx_e2m1_byte_f16x2((wz >> 16) & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_y1, mx_e2m1_byte_f16x2(wz >> 24));
+                        }
+                    }
+                    {
+                        const uint32_t ah_x0 = mx_e4m3_pair_f16x2(a1.z & 255u, (a1.z >> 8) & 255u);
+                        const uint32_t ah_x1 = mx_e4m3_pair_f16x2((a1.z >> 16) & 255u, a1.z >> 24);
+                        const uint32_t ah_y0 = mx_e4m3_pair_f16x2(a1.w & 255u, (a1.w >> 8) & 255u);
+                        const uint32_t ah_y1 = mx_e4m3_pair_f16x2((a1.w >> 16) & 255u, a1.w >> 24);
+#pragma unroll
+                        for (int nc = 0; nc < COLS_W; ++nc) {
+                            if (!cok[nc]) continue;
+                            const uint32_t ww = w_cur[nc].w;
+                            sub[nc] = mx_fdot2(sub[nc], ah_x0, mx_e2m1_byte_f16x2(ww & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_x1, mx_e2m1_byte_f16x2((ww >> 8) & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_y0, mx_e2m1_byte_f16x2((ww >> 16) & 255u));
+                            sub[nc] = mx_fdot2(sub[nc], ah_y1, mx_e2m1_byte_f16x2(ww >> 24));
+                        }
+                    }
 #pragma unroll
                     for (int nc = 0; nc < COLS_W; ++nc) {
-                        exps_cur[nc] = exps_nxt[nc];
-                        w_cur[nc] = w_nxt[nc];
+                        if (cok[nc]) total[nc][i] += (sub[nc] * ai) * mx_e8m0(s_cur[nc]);
                     }
                 }
             }
-        }
-        /* Tail 128 K-elements (when kc % 256 == 128): lanes 0..15 cover all 4 E8M0 groups. */
-        if (kc256 < kc) {
-            const int kb = kc256;
-            unsigned exps_t[COLS_W];
-            uint32_t w_t[COLS_W];
-#pragma unroll
-            for (int nc = 0; nc < COLS_W; ++nc) {
-                exps_t[nc] = 0x7f7f7f7fu;
-                w_t[nc] = 0u;
-                if (cok[nc]) {
-                    __builtin_memcpy(&exps_t[nc], srow[nc] + (kb >> 5), 4);
-                    if (lane < 16) __builtin_memcpy(&w_t[nc], wrow[nc] + (kb >> 1) + 4 * lane, 4);
-                }
-            }
-            for (int i = 0; i < nr; ++i) {
-                if (!ap[i]) continue;
-                uint2 a8 = make_uint2(0u, 0u);
-                if (lane < 16) __builtin_memcpy(&a8, ap[i] + kb + 8 * lane, 8);
-                const uint32_t ah0 = mx_e4m3_pair_f16x2(a8.x & 255u, (a8.x >> 8) & 255u);
-                const uint32_t ah1 = mx_e4m3_pair_f16x2((a8.x >> 16) & 255u, a8.x >> 24);
-                const uint32_t ah2 = mx_e4m3_pair_f16x2(a8.y & 255u, (a8.y >> 8) & 255u);
-                const uint32_t ah3 = mx_e4m3_pair_f16x2((a8.y >> 16) & 255u, a8.y >> 24);
-                const float ai = (AG == 32)
-                    ? ((lane < 16) ? as[(long)ar[i] * m.asr + (kb >> 5) + grp] : 0.f)
-                    : as[(long)ar[i] * m.asr + (kb >> 7)];
+            if (has_nxt) {
 #pragma unroll
                 for (int nc = 0; nc < COLS_W; ++nc) {
-                    if (!cok[nc]) continue;
-                    const uint32_t wv = w_t[nc];
-                    float sub = mx_fdot2(0.f, ah0, mx_e2m1_byte_f16x2(wv & 255u));
-                    sub = mx_fdot2(sub, ah1, mx_e2m1_byte_f16x2((wv >> 8) & 255u));
-                    sub = mx_fdot2(sub, ah2, mx_e2m1_byte_f16x2((wv >> 16) & 255u));
-                    sub = mx_fdot2(sub, ah3, mx_e2m1_byte_f16x2(wv >> 24));
-                    sub += r2d_xor_lane<2>(sub);
-                    sub += r2d_xor_lane<1>(sub);
-                    if (lane < 16 && grp_lead) {
-                        const float sb = mx_e8m0((exps_t[nc] >> (8 * grp)) & 0xFFu);
-                        total[nc][i] += (sub * ai) * sb;
-                    }
+                    w_cur[nc] = w_nxt[nc];
+                    s_cur[nc] = s_nxt[nc];
                 }
             }
         }
@@ -1598,10 +1601,7 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
             if (!cok[nc]) continue;
             const int n = n0 + nc;
             for (int i = 0; i < nr; ++i) {
-                float sum = total[nc][i];
-                sum += r2d_xor_lane<16>(sum);
-                sum += r2d_xor_lane<8>(sum);
-                sum += r2d_xor_lane<4>(sum);
+                const float sum = r2d_wave_sum(total[nc][i]);
                 if (lane == 0)
                     y[(long)(rb + i) * m.yr + n] = (ar[i] >= 0)
                         ? r2d::f32_to_bf16(sum)
