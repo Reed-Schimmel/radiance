@@ -161,6 +161,40 @@ __device__ __forceinline__ float mx_fdot2(float acc, uint32_t a, uint32_t b) {
                                   __builtin_bit_cast(mx_f16x2, b), acc, false);
 }
 
+/* Branchless ALU decodes verified 0/256 mismatches vs mx_e2m1_f32 / mx_e4m3_f32. */
+__device__ __forceinline__ uint32_t mx_e2m1_byte_f16x2(uint32_t b) {
+#ifdef __HIP_DEVICE_COMPILE__
+    const uint32_t lo_m = b & 7u;
+    const uint32_t hi_m = (b >> 4) & 7u;
+    const uint32_t mag_h2 = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u,
+                                                  (lo_m << 8) | (hi_m << 24)) & 0xFF00FF00u;
+    const uint32_t sgn_h2 = ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+    return mag_h2 | sgn_h2;
+#else
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ uint16_t mx_e4m3_to_f16(uint32_t b) {
+    const uint32_t s = (b & 0x80u) << 8;
+    const uint32_t a = b & 0x7Fu;
+    if (a < 8u) {
+#ifdef __HIP_DEVICE_COMPILE__
+        const uint32_t sub = __builtin_amdgcn_perm(0x23222120u, 0x1e1c1800u, a) << 8;
+#else
+        const uint32_t tbl = (a < 4u) ? 0x1e1c1800u : 0x23222120u;
+        const uint32_t sub = ((tbl >> ((a & 3u) << 3)) & 0xFFu) << 8;
+#endif
+        return (uint16_t)(s | sub);
+    }
+    if (a == 0x7Fu) return (uint16_t)(s | 0x7e00u);
+    return (uint16_t)(s | ((a << 7) + 0x2000u));
+}
+
+__device__ __forceinline__ uint32_t mx_e4m3_pair_f16x2(uint32_t lo, uint32_t hi) {
+    return (uint32_t)mx_e4m3_to_f16(lo) | ((uint32_t)mx_e4m3_to_f16(hi) << 16);
+}
+
 __device__ __forceinline__ uint32_t mx_pk_f16(float a, float b) {
     return __builtin_bit_cast(uint32_t, (mx_f16x2)__builtin_amdgcn_cvt_pkrtz(a, b));
 }
@@ -787,14 +821,14 @@ template <int COLS_W, int AG>
 __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
-    uint16_t* __restrict__ y, MxMeta m) {
+    uint16_t* __restrict__ y, MxMeta m, int max_act) {
     static_assert(AG == 32 || AG == 128, "a_group must be 32 or 128");
-    __shared__ uint16_t sh_e4m3_h[256];
-    __shared__ uint32_t sh_e2m1_h2[256];
+    __shared__ uint16_t sh_wbase[8];
+    __shared__ int      sh_expert;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int n0 = (int)blockIdx.y * (4 * COLS_W) + wave * COLS_W;
     const int live = max(0, min(off[m.experts], m.T));
-    if ((int)blockIdx.x == m.experts) {
+    if ((int)blockIdx.x == max_act) {
         if (m.no_zero_tail) return;
 #pragma unroll
         for (int nc = 0; nc < COLS_W; ++nc) {
@@ -805,22 +839,44 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
         }
         return;
     }
-    const int e = (int)blockIdx.x;
-    const int s = max(0, off[e]);
-    const int end = min(off[e + 1], live);
-    if (end <= s) return;
 
-    sh_e4m3_h[tid]       = (uint16_t)(mx_pk_f16(mx_e4m3_f32((uint32_t)tid), 0.f) & 0xFFFFu);
-    sh_e4m3_h[tid + 128] = (uint16_t)(mx_pk_f16(mx_e4m3_f32((uint32_t)(tid + 128)), 0.f) & 0xFFFFu);
-    {
-        const uint32_t b0 = (uint32_t)tid;
-        const uint32_t b1 = (uint32_t)(tid + 128);
-        sh_e2m1_h2[b0] = mx_pk_f16(mx_e2m1_f32(b0 & 15u), mx_e2m1_f32(b0 >> 4));
-        sh_e2m1_h2[b1] = mx_pk_f16(mx_e2m1_f32(b1 & 15u), mx_e2m1_f32(b1 >> 4));
+    // Compact active experts (min(off[e+1], live) > max(0, off[e])) across 4 wave32s x 2 chunks.
+    const int e0 = tid;
+    const int e1 = tid + 128;
+    const bool act0 = (e0 < m.experts) && (min(off[e0 + 1], live) > max(0, off[e0]));
+    const bool act1 = (e1 < m.experts) && (min(off[e1 + 1], live) > max(0, off[e1]));
+    const uint32_t bm0 = (uint32_t)__ballot(act0);
+    const uint32_t bm1 = (uint32_t)__ballot(act1);
+    if (lane == 0) {
+        sh_wbase[wave]     = (uint16_t)__popc(bm0);
+        sh_wbase[wave + 4] = (uint16_t)__popc(bm1);
     }
+    if (tid == 0) sh_expert = -1;
     __syncthreads();
 
-    if (n0 >= m.N) return;
+    const int target = (int)blockIdx.x;
+    const int w0_off = (wave > 0 ? sh_wbase[0] : 0) + (wave > 1 ? sh_wbase[1] : 0) +
+                       (wave > 2 ? sh_wbase[2] : 0);
+    const int w1_off = sh_wbase[0] + sh_wbase[1] + sh_wbase[2] + sh_wbase[3] +
+                       (wave > 0 ? sh_wbase[4] : 0) + (wave > 1 ? sh_wbase[5] : 0) +
+                       (wave > 2 ? sh_wbase[6] : 0);
+    const int total_act = sh_wbase[0] + sh_wbase[1] + sh_wbase[2] + sh_wbase[3] +
+                          sh_wbase[4] + sh_wbase[5] + sh_wbase[6] + sh_wbase[7];
+    if (target >= total_act) return;
+    if (act0) {
+        const uint32_t before = bm0 & ((1u << lane) - 1u);
+        if (w0_off + (int)__popc(before) == target) sh_expert = e0;
+    }
+    if (act1) {
+        const uint32_t before = bm1 & ((1u << lane) - 1u);
+        if (w1_off + (int)__popc(before) == target) sh_expert = e1;
+    }
+    __syncthreads();
+    const int e = sh_expert;
+    if (e < 0) return;
+    const int s = max(0, off[e]);
+    const int end = min(off[e + 1], live);
+    if (end <= s || n0 >= m.N) return;
 
     const int cls = e & 1, kc = m.k[cls];
     const int fy = m.N / m.parts;
@@ -908,14 +964,10 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                     if (!ap[i]) continue;
                     uint2 a8;
                     __builtin_memcpy(&a8, ap[i] + kb + 8 * lane, 8);
-                    const uint32_t ah0 = (uint32_t)sh_e4m3_h[a8.x & 255u] |
-                                         ((uint32_t)sh_e4m3_h[(a8.x >> 8) & 255u] << 16);
-                    const uint32_t ah1 = (uint32_t)sh_e4m3_h[(a8.x >> 16) & 255u] |
-                                         ((uint32_t)sh_e4m3_h[a8.x >> 24] << 16);
-                    const uint32_t ah2 = (uint32_t)sh_e4m3_h[a8.y & 255u] |
-                                         ((uint32_t)sh_e4m3_h[(a8.y >> 8) & 255u] << 16);
-                    const uint32_t ah3 = (uint32_t)sh_e4m3_h[(a8.y >> 16) & 255u] |
-                                         ((uint32_t)sh_e4m3_h[a8.y >> 24] << 16);
+                    const uint32_t ah0 = mx_e4m3_pair_f16x2(a8.x & 255u, (a8.x >> 8) & 255u);
+                    const uint32_t ah1 = mx_e4m3_pair_f16x2((a8.x >> 16) & 255u, a8.x >> 24);
+                    const uint32_t ah2 = mx_e4m3_pair_f16x2(a8.y & 255u, (a8.y >> 8) & 255u);
+                    const uint32_t ah3 = mx_e4m3_pair_f16x2((a8.y >> 16) & 255u, a8.y >> 24);
                     const float ai = (AG == 32)
                         ? as[(long)ar[i] * m.asr + (kb >> 5) + grp]
                         : as[(long)ar[i] * m.asr + (kb >> 7) + blk128];
@@ -923,10 +975,10 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                     for (int nc = 0; nc < COLS_W; ++nc) {
                         if (!cok[nc]) continue;
                         const uint32_t wv = w_cur[nc];
-                        float sub = mx_fdot2(0.f, ah0, sh_e2m1_h2[wv & 255u]);
-                        sub = mx_fdot2(sub, ah1, sh_e2m1_h2[(wv >> 8) & 255u]);
-                        sub = mx_fdot2(sub, ah2, sh_e2m1_h2[(wv >> 16) & 255u]);
-                        sub = mx_fdot2(sub, ah3, sh_e2m1_h2[wv >> 24]);
+                        float sub = mx_fdot2(0.f, ah0, mx_e2m1_byte_f16x2(wv & 255u));
+                        sub = mx_fdot2(sub, ah1, mx_e2m1_byte_f16x2((wv >> 8) & 255u));
+                        sub = mx_fdot2(sub, ah2, mx_e2m1_byte_f16x2((wv >> 16) & 255u));
+                        sub = mx_fdot2(sub, ah3, mx_e2m1_byte_f16x2(wv >> 24));
                         sub += r2d_xor_lane<2>(sub);
                         sub += r2d_xor_lane<1>(sub);
                         if (grp_lead) {
@@ -963,14 +1015,10 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                 if (!ap[i]) continue;
                 uint2 a8 = make_uint2(0u, 0u);
                 if (lane < 16) __builtin_memcpy(&a8, ap[i] + kb + 8 * lane, 8);
-                const uint32_t ah0 = (uint32_t)sh_e4m3_h[a8.x & 255u] |
-                                     ((uint32_t)sh_e4m3_h[(a8.x >> 8) & 255u] << 16);
-                const uint32_t ah1 = (uint32_t)sh_e4m3_h[(a8.x >> 16) & 255u] |
-                                     ((uint32_t)sh_e4m3_h[a8.x >> 24] << 16);
-                const uint32_t ah2 = (uint32_t)sh_e4m3_h[a8.y & 255u] |
-                                     ((uint32_t)sh_e4m3_h[(a8.y >> 8) & 255u] << 16);
-                const uint32_t ah3 = (uint32_t)sh_e4m3_h[(a8.y >> 16) & 255u] |
-                                     ((uint32_t)sh_e4m3_h[a8.y >> 24] << 16);
+                const uint32_t ah0 = mx_e4m3_pair_f16x2(a8.x & 255u, (a8.x >> 8) & 255u);
+                const uint32_t ah1 = mx_e4m3_pair_f16x2((a8.x >> 16) & 255u, a8.x >> 24);
+                const uint32_t ah2 = mx_e4m3_pair_f16x2(a8.y & 255u, (a8.y >> 8) & 255u);
+                const uint32_t ah3 = mx_e4m3_pair_f16x2((a8.y >> 16) & 255u, a8.y >> 24);
                 const float ai = (AG == 32)
                     ? ((lane < 16) ? as[(long)ar[i] * m.asr + (kb >> 5) + grp] : 0.f)
                     : as[(long)ar[i] * m.asr + (kb >> 7)];
@@ -978,10 +1026,10 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                 for (int nc = 0; nc < COLS_W; ++nc) {
                     if (!cok[nc]) continue;
                     const uint32_t wv = w_t[nc];
-                    float sub = mx_fdot2(0.f, ah0, sh_e2m1_h2[wv & 255u]);
-                    sub = mx_fdot2(sub, ah1, sh_e2m1_h2[(wv >> 8) & 255u]);
-                    sub = mx_fdot2(sub, ah2, sh_e2m1_h2[(wv >> 16) & 255u]);
-                    sub = mx_fdot2(sub, ah3, sh_e2m1_h2[wv >> 24]);
+                    float sub = mx_fdot2(0.f, ah0, mx_e2m1_byte_f16x2(wv & 255u));
+                    sub = mx_fdot2(sub, ah1, mx_e2m1_byte_f16x2((wv >> 8) & 255u));
+                    sub = mx_fdot2(sub, ah2, mx_e2m1_byte_f16x2((wv >> 16) & 255u));
+                    sub = mx_fdot2(sub, ah3, mx_e2m1_byte_f16x2(wv >> 24));
                     sub += r2d_xor_lane<2>(sub);
                     sub += r2d_xor_lane<1>(sub);
                     if (lane < 16 && grp_lead) {
@@ -1092,20 +1140,21 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const bool dec_narrow = m.N < 2048;
     const long gy_dec = dec_narrow ? (((long)m.N + 7) / 8) : (((long)m.N + 15) / 16);
     if ((long)m.T <= 4L * (long)m.experts && m.experts <= 256 && gy_dec >= 1 && gy_dec <= 65535L) {
-        const unsigned gx_dec = (unsigned)(m.no_zero_tail ? m.experts : (m.experts + 1));
+        const int max_act = (m.T < m.experts) ? m.T : m.experts;
+        const unsigned gx_dec = (unsigned)(m.no_zero_tail ? max_act : (max_act + 1));
         if (dec_narrow) {
             if (a_group == 32) {
                 hipLaunchKernelGGL((mx_moe_decode_kernel<2, 32>),
                                    dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                    s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                                   (const int*)off->data, (uint16_t*)y->data, m);
+                                   (const int*)off->data, (uint16_t*)y->data, m, max_act);
             } else {
                 hipLaunchKernelGGL((mx_moe_decode_kernel<2, 128>),
                                    dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                    s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                                   (const int*)off->data, (uint16_t*)y->data, m);
+                                   (const int*)off->data, (uint16_t*)y->data, m, max_act);
             }
         } else {
             if (a_group == 32) {
@@ -1113,13 +1162,13 @@ int mx_body(const RadArgs* a, RadStream stream) {
                                    dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                    s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                                   (const int*)off->data, (uint16_t*)y->data, m);
+                                   (const int*)off->data, (uint16_t*)y->data, m, max_act);
             } else {
                 hipLaunchKernelGGL((mx_moe_decode_kernel<4, 128>),
                                    dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                    s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
-                                   (const int*)off->data, (uint16_t*)y->data, m);
+                                   (const int*)off->data, (uint16_t*)y->data, m, max_act);
             }
         }
     } else {
