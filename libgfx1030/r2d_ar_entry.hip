@@ -2846,20 +2846,6 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
     double mf, long rank, long stream, long nblocks, const int* shard_weights,
     long u2_rep);
 
-extern "C" int r2d_ar_twoshot_4rank_coded_coarse_phase12_rows(
-    long peer_scratch0, long peer_scratch1, long peer_scratch2,
-    long peer_flags0, long peer_flags1, long peer_flags2,
-    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
-    long u, long u2, long M, long n, long rank, long stream, long nblocks,
-    const int* shard_weights, long u2_rep,
-    int out_row_off[5], long out_layout[3]);
-
-extern "C" int r2d_coded4_assemble_wres_write_read_i8g_4rank(
-    const R2dArWresI8gArgs* args,
-    long my_scratch, long seq_ctrs, long slot_stride16,
-    const int row_off[5], const long layout[3],
-    int rank, int ports, int group, long stream);
-
 extern "C" void r2d_ar_wres_write_4rank_oneshot(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2,
@@ -3075,99 +3061,17 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
 
     const int u2_rep = r2d_geti_or(a, "u2_rep", 0) != 0 ? 1 : 0;
     const int overlap = r2d_geti_or(a, "overlap", 0) != 0 ? 1 : 0;
-    const int chain_req = r2d_geti_or(a, "chain", 0) != 0 ? 1 : 0;
     const long msg_bytes = (long)M * (long)n * 2;
     const long words16 = msg_bytes / 16;
     const bool use_host_mb = !in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
                              msg_bytes <= in->host_slot_bytes;
     const long slot16 = use_host_mb ? in->host_slot16 : in->slot16;
-
-    R2dArWresI8gArgs A{};
-    A.u = u->data;
-    A.u2 = u2 ? u2->data : nullptr;
-    A.wl = wl->data;
-    A.rl = rl->data;
-    A.s_buf = (uint16_t*)st->data;
-    A.sld = (long)sld;
-    A.wst = wl->rank >= 1 && wl->stride[wl->rank - 1] > 0 ? (long)wl->stride[wl->rank - 1] : 1;
-    A.rst = rl->rank >= 1 && rl->stride[rl->rank - 1] > 0 ? (long)rl->stride[rl->rank - 1] : 1;
-    A.M = (int)M;
-    A.n = (int)n;
-    A.ns = (int)ns;
-    A.nkb = (int)nkb;
-    A.wbf16 = wl->dtype == RAD_BF16 ? 1 : 0;
-    A.rbf16 = rl->dtype == RAD_BF16 ? 1 : 0;
-    A.wf32 = wp[0]->dtype == RAD_F32 ? 1 : 0;
-    A.u2_rep = u2_rep;
-    A.mf = (float)mf;
-    A.eps = (float)eps;
-    A.wadd = (float)wadd;
-    for (int p = 0; p < ports; ++p) {
-        if ((rp[p]->dtype != RAD_F32 && rp[p]->dtype != RAD_BF16) ||
-            qp[p]->dtype != RAD_I8 || sp[p]->dtype != RAD_F32 ||
-            (yp[p] && yp[p]->dtype != RAD_BF16))
-            return RAD_E_DTYPE;
-        if (r2d_numel(rp[p]) < ns || r2d_numel(wp[p]) < n || !r2d_contig(wp[p]))
-            return RAD_E_SHAPE;
-        long long qrows = 0, scrows = 0, yrows = 0;
-        const long long qld = r2d_rows_pitch(qp[p], n, &qrows);
-        const long long scld = r2d_rows_pitch(sp[p], nkb, &scrows);
-        const long long yld = yp[p] ? r2d_rows_pitch(yp[p], n, &yrows) : 0;
-        if (qld < 0 || scld < 0 || yld < 0) return RAD_E_STRIDE;
-        if (qrows < M || scrows < M || (yp[p] && yrows < M)) return RAD_E_SHAPE;
-        if ((qld & 3) || ((uintptr_t)qp[p]->data & 3u)) return RAD_E_STRIDE;
-        A.r[p] = rp[p]->data;
-        A.w[p] = wp[p]->data;
-        A.q[p] = (uint8_t*)qp[p]->data;
-        A.sc[p] = (float*)sp[p]->data;
-        A.y[p] = yp[p] ? (uint16_t*)yp[p]->data : nullptr;
-        A.rst_p[p] = rp[p]->rank >= 1 && rp[p]->stride[rp[p]->rank - 1] > 0
-                         ? (long)rp[p]->stride[rp[p]->rank - 1] : 1;
-        A.qld[p] = (long)qld;
-        A.scld[p] = (long)scld;
-        A.yld[p] = (long)yld;
-        A.pbf16[p] = rp[p]->dtype == RAD_BF16 ? 1 : 0;
-    }
-
     const bool can_fuse = (M <= 64) && (words16 <= slot16) &&
                           ((size_t)ports * (size_t)n * 2u <= 32768u) &&
                           (use_host_mb || ((long)M * (long)n <= 65536L && (long)M * (long)n <= in->max_numel));
 
     if (!can_fuse) {
-        // Large-M / prefill fast path: row-aligned coded4 phase 1+2 + fused assemble/wres/read/i8g.
-        R2dArCfg cfg_pf;
-        r2d_cfg_ar(a, &cfg_pf);
-        const bool can_coded4_fuse =
-            !in->host && in->my_scratch_coarse != 0 &&
-            (M > 64) && ((n % 1024) == 0) && (n <= 4096) &&
-            (msg_bytes >= 262144L) && (msg_bytes <= in->slot_bytes) &&
-            ((size_t)ports * (size_t)n * 2u <= 32768u);
-        if (can_coded4_fuse) {
-            const int* sw = (in->shard_weighted && (long)M * (long)n >= in->weights_min &&
-                             r2d_ar_twoshot_coded_ok((long)M * (long)n, 0, in->world, in->slot16, in->shard_w))
-                                ? in->shard_w : nullptr;
-            int nb_c = cfg_pf.nblocks > 0 ? cfg_pf.nblocks : (overlap ? 8 : 16);
-            if (nb_c > in->max_blocks) nb_c = in->max_blocks;
-            if (nb_c < 1) nb_c = 1;
-            int row_off[5] = {};
-            long layout[3] = {};
-            const int prc = r2d_ar_twoshot_4rank_coded_coarse_phase12_rows(
-                in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
-                in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
-                in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
-                in->slot16, r2d_addr(u), u2 ? r2d_addr(u2) : 0L,
-                (long)M, (long)n, in->rank, (long)(uintptr_t)s, nb_c, sw, u2_rep,
-                row_off, layout);
-            if (prc == 0) {
-                const int arc = r2d_coded4_assemble_wres_write_read_i8g_4rank(
-                    &A, in->my_scratch_coarse, in->my_seq, in->slot16,
-                    row_off, layout, in->rank, ports, (int)grp, (long)(uintptr_t)s);
-                return arc == 0 ? RAD_OK : (arc == -1 ? RAD_E_INVAL : arc == -2 ? RAD_E_SHAPE : RAD_E_DEVICE);
-            }
-            if (prc != -2) return prc == -1 ? RAD_E_INVAL : RAD_E_DEVICE;
-        }
-
-        // Fallback: keep W1's fast coded two-shot write + existing read op.
+        // Large-M / prefill fallback: keep W1's fast coded two-shot write + existing read op.
         RadTensor wt[5] = { *u, u2 ? *u2 : RadTensor{}, *wl, *rl, *st };
         RadParam wp_p[7] = {};
         int nw_p = 0;
@@ -3217,9 +3121,56 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
         }
     }
 
+    R2dArWresI8gArgs A{};
+    A.u = u->data;
+    A.u2 = u2 ? u2->data : nullptr;
+    A.wl = wl->data;
+    A.rl = rl->data;
+    A.s_buf = (uint16_t*)st->data;
+    A.sld = (long)sld;
+    A.wst = wl->rank >= 1 && wl->stride[wl->rank - 1] > 0 ? (long)wl->stride[wl->rank - 1] : 1;
+    A.rst = rl->rank >= 1 && rl->stride[rl->rank - 1] > 0 ? (long)rl->stride[rl->rank - 1] : 1;
+    A.M = (int)M;
+    A.n = (int)n;
+    A.ns = (int)ns;
+    A.nkb = (int)nkb;
+    A.wbf16 = wl->dtype == RAD_BF16 ? 1 : 0;
+    A.rbf16 = rl->dtype == RAD_BF16 ? 1 : 0;
+    A.wf32 = wp[0]->dtype == RAD_F32 ? 1 : 0;
+    A.u2_rep = u2_rep;
+    A.mf = (float)mf;
+    A.eps = (float)eps;
+    A.wadd = (float)wadd;
+    for (int p = 0; p < ports; ++p) {
+        if ((rp[p]->dtype != RAD_F32 && rp[p]->dtype != RAD_BF16) ||
+            qp[p]->dtype != RAD_I8 || sp[p]->dtype != RAD_F32 ||
+            (yp[p] && yp[p]->dtype != RAD_BF16))
+            return RAD_E_DTYPE;
+        if (r2d_numel(rp[p]) < ns || r2d_numel(wp[p]) < n || !r2d_contig(wp[p]))
+            return RAD_E_SHAPE;
+        long long qrows = 0, scrows = 0, yrows = 0;
+        const long long qld = r2d_rows_pitch(qp[p], n, &qrows);
+        const long long scld = r2d_rows_pitch(sp[p], nkb, &scrows);
+        const long long yld = yp[p] ? r2d_rows_pitch(yp[p], n, &yrows) : 0;
+        if (qld < 0 || scld < 0 || yld < 0) return RAD_E_STRIDE;
+        if (qrows < M || scrows < M || (yp[p] && yrows < M)) return RAD_E_SHAPE;
+        if ((qld & 3) || ((uintptr_t)qp[p]->data & 3u)) return RAD_E_STRIDE;
+        A.r[p] = rp[p]->data;
+        A.w[p] = wp[p]->data;
+        A.q[p] = (uint8_t*)qp[p]->data;
+        A.sc[p] = (float*)sp[p]->data;
+        A.y[p] = yp[p] ? (uint16_t*)yp[p]->data : nullptr;
+        A.rst_p[p] = rp[p]->rank >= 1 && rp[p]->stride[rp[p]->rank - 1] > 0
+                         ? (long)rp[p]->stride[rp[p]->rank - 1] : 1;
+        A.qld[p] = (long)qld;
+        A.scld[p] = (long)scld;
+        A.yld[p] = (long)yld;
+        A.pbf16[p] = rp[p]->dtype == RAD_BF16 ? 1 : 0;
+    }
+
     R2dArCfg cfgv;
     r2d_cfg_ar(a, &cfgv);
-    const int chain = (chain_req && M <= 64) ? 1 : 0;
+    const int chain = (r2d_geti_or(a, "chain", 0) != 0 && M <= 64) ? 1 : 0;
     int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
     const int nb_cap = (chain && M <= 32) ? 16 : 32;
     if (nb > nb_cap) nb = nb_cap;
