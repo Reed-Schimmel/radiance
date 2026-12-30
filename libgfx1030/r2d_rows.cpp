@@ -6416,7 +6416,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "a_group 128 or 32 (enforced by shape hook and launcher so callers omitting optional a_group keep matching)",
   "E2M1 and E8M0 weights, E4M3 activations and f32 scales, bf16 output",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMoeMx), NOTUNE,
-  nullptr, nullptr, r2d_rad_moe_mxfp4, nullptr, r2d_rad_layout_moe_mxfp4, nullptr,
+  nullptr, nullptr, r2d_rad_moe_mxfp4, r2d_rad_moe_mxfp4_scratch, r2d_rad_layout_moe_mxfp4, nullptr,
   r2d_shape_moe_mxfp4 },
 
 { "moe_mxfp4_relu2_fp8", "moe_gemm_q_relu2_fp8", "moe",
@@ -6424,7 +6424,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "N multiple 32, K multiple 128, group 128, parts 1, out_group 32, n_expert 2..512, a_order token, dtype mxfp4a8, a_group 128 or 32",
   "E2M1 and E8M0 weights, E4M3 activations and f32 scales; E4M3 codes [T, N] and f32 scales [T, N/32] out (ue8m0 optional)",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY, ROW(cMoeMxRelu2Fp8), NOTUNE,
-  nullptr, nullptr, r2d_rad_moe_mxfp4_relu2_fp8, nullptr, r2d_rad_layout_moe_mxfp4, nullptr,
+  nullptr, nullptr, r2d_rad_moe_mxfp4_relu2_fp8, r2d_rad_moe_mxfp4_scratch, r2d_rad_layout_moe_mxfp4, nullptr,
   r2d_shape_moe_mxfp4_relu2_fp8 },
 
 { "moe_gemm_fp8a8", "moe_gemm_q", "moe",

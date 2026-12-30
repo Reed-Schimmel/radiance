@@ -582,6 +582,7 @@ int     r2d_rad_hc_token_gate_eval(const RadArgs*, RadStream);
 int     r2d_rad_hc_token_gate_pid(const RadArgs*, RadStream);
 int     r2d_rad_hc_token_gate_add(const RadArgs*, RadStream);
 int     r2d_rad_hc_cast_tgate_add(const RadArgs*, RadStream);
+int64_t r2d_rad_moe_mxfp4_scratch(const RadArgs*);
 int r2d_rad_moe_mxfp4(const RadArgs*, RadStream);
 int r2d_rad_moe_mxfp4_relu2_fp8(const RadArgs*, RadStream);
 int r2d_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
