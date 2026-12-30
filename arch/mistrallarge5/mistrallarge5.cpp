@@ -471,6 +471,8 @@ struct Model {
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
     ActQ    act{}, route{};
     rad_buf sp_y = 0, sp_ab = 0, ab_all = 0, sp_ids = 0, sp_ew = 0;
+    rad_buf sp_sdsa_iqq = 0, sp_sdsa_iqs = 0, sp_sdsa_kw = 0;
+    rad_buf sdsa_iqq = 0, sdsa_iqs = 0, sdsa_kw = 0;
     ActQ    sp_act{}, sp_route{}, sp_lat{};
     rad_op  op_rs_fast = 0, op_rs_ov = 0;
     rad_op  op_ag_q8_fast = 0, op_ag_q8_ov = 0;
@@ -910,6 +912,18 @@ static int buffers(RadBuilder* b, Model& m) {
             m.ab_all = decl_b(b, nm.f("ab_all"), RAD_BF16, { T, m.sp_ab_dim }, RAD_BUF_PERSIST);
             if (!m.sp_ab || !m.ab_all) return RAD_E_INVAL;
         }
+        if (s.n_sdsa) {
+            const int64_t ih = s.idx_heads, ikw = Sdsa::kIdxDim + ih;
+            m.sp_sdsa_iqq = decl_b(b, nm.f("sp_sdsa_iqq"), RAD_F8E4M3, { sp_max * ih, Sdsa::kIdxDim }, RAD_BUF_PERSIST);
+            m.sp_sdsa_iqs = decl_b(b, nm.f("sp_sdsa_iqs"), RAD_F32,    { sp_max * ih, 1 }, RAD_BUF_PERSIST);
+            m.sp_sdsa_kw  = decl_b(b, nm.f("sp_sdsa_kw"),  RAD_BF16,   { sp_max, ikw }, RAD_BUF_PERSIST);
+            m.sdsa_iqq    = decl_b(b, nm.f("sdsa_iqq"),    RAD_F8E4M3, { T * ih, Sdsa::kIdxDim }, RAD_BUF_PERSIST);
+            m.sdsa_iqs    = decl_b(b, nm.f("sdsa_iqs"),    RAD_F32,    { T * ih, 1 }, RAD_BUF_PERSIST);
+            m.sdsa_kw     = decl_b(b, nm.f("sdsa_kw"),     RAD_BF16,   { T, ikw }, RAD_BUF_PERSIST);
+            if (!m.sp_sdsa_iqq || !m.sp_sdsa_iqs || !m.sp_sdsa_kw ||
+                !m.sdsa_iqq || !m.sdsa_iqs || !m.sdsa_kw)
+                return RAD_E_INVAL;
+        }
         if (s.n_moe) {
             const int64_t lat = s.moe.latent;
             const int64_t ng_lat = lat / RAD_MX_GROUP;
@@ -1293,6 +1307,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              (s.moe.latent % RAD_MX_GROUP) == 0 &&
              ((8 * (s.moe.latent / RAD_MX_GROUP) * 4) % 16) == 0 &&
              ((8 * s.moe.top_k * 4) % 16) == 0);
+        const bool sp_sdsa_ok =
+            s.n_sdsa == 0 ||
+            (((8 * (Sdsa::kIdxDim + s.idx_heads) * 2) % 16) == 0 &&
+             ((8 * s.idx_heads * 4) % 16) == 0);
         m.sp_wres_ok = env_sp_on && g.world == 4 && g.wire_exact && m.trunk_i8 && !g.w_bf16 &&
                        !m.want_df && !m.calib_out_dir &&
                        (g.n_embd % 64) == 0 && (g.n_embd % m.trunk_g8) == 0 &&
@@ -1302,7 +1320,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                        rad_op_declared(b, "all_gather_pack") &&
                        rad_op_declared(b, "wres_write") &&
                        rad_op_declared(b, "wres_read_had_quant_i8g") &&
-                       sp_moe_ok;
+                       sp_moe_ok && sp_sdsa_ok;
         m.sp_ab_dim = s.n_gdp ? m.gdp_cfg.n_head_all * (1 + m.gdp_cfg.householder) : 0;
     }
     RAD_ARCH_TRY(buffers(b, m));
@@ -1459,6 +1477,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     Sdsa::Wire sw{};
                     sw.in = m.act;
                     sw.out = m.y;
+                    if (m.sp_wres_ok) {
+                        sw.iqq = m.sdsa_iqq;
+                        sw.iqs = m.sdsa_iqs;
+                        sw.kw  = m.sdsa_kw;
+                    }
                     RAD_ARCH_TRY(Sdsa::declare_wire(b, lnm, g, &sw, s.idx_heads));
                     RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, sw, pre, &m.sdsa_caches,
                                                   trunk_sdsa_cfg));
@@ -1615,18 +1638,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                              { m.act.q8, m.act.s8, m.ab_all });
         }
         if (s.n_sdsa) {
+            const int64_t ih = s.idx_heads, ikw = Sdsa::kIdxDim + ih;
             m.op_ag_sdsa = rw(b, RAD_OP_OPT(b, "all_gather_pack",
                                             RAD_PARAMS(RAD_INT("world_size", 4),
                                                        RAD_RANGE("numel", 16, ag_hi),
                                                        RAD_STR("dtype", "bf16"),
-                                                       RAD_INT("n_seg", 3),
+                                                       RAD_INT("n_seg", 5),
                                                        RAD_INT("overlap", 0),
                                                        RAD_INT("n0", E), RAD_STR("d0", "i8"),
                                                        RAD_INT("n1", ng), RAD_STR("d1", "f32"),
-                                                       RAD_INT("n2", E), RAD_STR("d2", "bf16")),
+                                                       RAD_INT("n2", ih * Sdsa::kIdxDim), RAD_STR("d2", "i8"),
+                                                       RAD_INT("n3", ih), RAD_STR("d3", "f32"),
+                                                       RAD_INT("n4", ikw), RAD_STR("d4", "bf16")),
                                             RAD_NOWEIGHTS),
-                              { m.sp_act.q8, m.sp_act.s8, m.sp_act.x },
-                              { m.act.q8, m.act.s8, m.act.x });
+                              { m.sp_act.q8, m.sp_act.s8, m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw },
+                              { m.act.q8, m.act.s8, m.sdsa_iqq, m.sdsa_iqs, m.sdsa_kw });
         }
         if (s.n_moe) {
             const int64_t lat = s.moe.latent;
@@ -1695,6 +1721,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.sp_y, m.sp_act.x, m.sp_act.cq(), m.sp_act.cs(),
             m.sp_route.x, m.sp_route.cq(), m.sp_route.cs(),
             m.sp_ab, m.ab_all, m.sp_lat.x, m.sp_lat.q, m.sp_lat.s, m.sp_ids, m.sp_ew,
+            m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw, m.sdsa_iqq, m.sdsa_iqs, m.sdsa_kw,
         };
         for (rad_buf cb : cbufs)
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
@@ -1845,12 +1872,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             brows(m.sp_ab, sp), brows(m.ab_all, T4));
                 l.gdp.step(c, batch, /*ab_done=*/true);
             } else {
-                const int64_t tot_bf16 = (sp * (E + ng * 4 + E * 2) + 1) / 2;
+                l.sdsa.step_idx_sp(c, m.sp_act, m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw, sp);
+                const int64_t ih = m.s.idx_heads, ikw = Sdsa::kIdxDim + ih;
+                const int64_t tot_bf16 =
+                    (sp * (E + ng * 4 + ih * Sdsa::kIdxDim + ih * 4 + ikw * 2) + 1) / 2;
                 RAD_ISSUE_N(c, m.op_ag_sdsa, tot_bf16,
                             brows(m.sp_act.q8, sp), brows(m.act.q8, T4),
                             brows(m.sp_act.s8, sp), brows(m.act.s8, T4),
-                            brows(m.sp_act.x, sp), brows(m.act.x, T4));
-                l.sdsa.step(c, batch);
+                            brows(m.sp_sdsa_iqq, sp * ih), brows(m.sdsa_iqq, T4 * ih),
+                            brows(m.sp_sdsa_iqs, sp * ih), brows(m.sdsa_iqs, T4 * ih),
+                            brows(m.sp_sdsa_kw, sp), brows(m.sdsa_kw, T4));
+                l.sdsa.step(c, batch, /*idx_done=*/true);
             }
             if (!l.bl.ffn) continue;
             auto issue_sp_ffn_junc = [&](bool ov) {
