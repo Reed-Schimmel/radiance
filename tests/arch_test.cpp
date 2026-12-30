@@ -17030,7 +17030,7 @@ TEST(qwen4exp_serves_trellis_experts_at_two_stored_widths) {
     int igu = 0, idn = 0;
     for (const auto& ig : v[0]->issues) {
         const RecOp* o = b.op_of(ig.op);
-        if (!o || o->op != "moe_gemm_q" || o->w.empty()) continue;
+        if (!o || (o->op != "moe_gemm_q" && o->op != "moe_gemm_q_iqr_gated") || o->w.empty()) continue;
         if (b.weights[(size_t)o->w[0] - 1].name.rfind("blk.1.", 0) != 0) continue;
         (pstr(o, "a_order") == "token" ? igu : idn) += 1;
     }

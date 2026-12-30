@@ -745,6 +745,7 @@ void moe_iqr_m1_kernel(
     const uint32_t rtb = wave / KW, kph = wave % KW;
     const uint32_t sr = blockIdx.y;
     const uint32_t ty = blockIdx.x * RTB + rtb;
+    const uint32_t first = (uint32_t)off[0];
     const uint32_t live = (uint32_t)off[n_expert];
     const uint32_t a_sorted = mode & 1u;
     const uint32_t cshift = (mode >> 1) & 3u;
@@ -753,7 +754,9 @@ void moe_iqr_m1_kernel(
     const uint32_t ft = fy >> 4;
     const uint32_t part = inv_ft ? __umulhi(ty, inv_ft) : 0u;
     const uint32_t tin = ty - part * ft;
-    if (sr >= live) {
+    if (sr < first) {
+        /* Belongs to an earlier split expert band; leave Y[sr] untouched. */
+    } else if (sr >= live) {
         if (!skip_tail && kph == 0u && lane < 16u)
             Y[(size_t)sr * y_ld + part * fy + tin * 16u + lane] = 0u;
     } else {
@@ -2247,9 +2250,13 @@ void moe_iqr_gated_m1_kernel(
     const uint32_t sr  = blockIdx.y;
     const uint32_t g   = tin >> 3;
     const uint32_t n_groups = fc_max >> 7;
+    const uint32_t first = (uint32_t)off[0];
     const uint32_t live = (uint32_t)off[n_expert];
-    if (sr >= live) {
-        if (wave == 0u && (tin & 7u) == 0u) {
+    const bool skip_tail = (mode & 16u) != 0u;
+    if (sr < first) {
+        /* Belongs to an earlier split expert band; leave q_out/s_out untouched. */
+    } else if (sr >= live) {
+        if (!skip_tail && wave == 0u && (tin & 7u) == 0u) {
             *(uint32_t*)(q_out + (size_t)sr * q_ld + g * 128u + lane * 4u) = 0u;
             if (lane == 0u) s_out[(size_t)sr * s_ld + g] = 1.0f;
         }
@@ -2456,7 +2463,8 @@ int moe_iqr_gated_launch(const RadArgs* a, RadStream stream, int ncls) {
     if (!a->scratch || a->scratch_bytes < T * fc_max * (long long)sizeof(uint16_t))
         return R2D_NO(RAD_E_SCRATCH);
     const uint32_t inv_k = top_k == 1 ? 0u : (uint32_t)(((uint64_t)1 << 32) / (uint64_t)top_k + 1u);
-    const uint32_t mode = (a_sorted ? 1u : 0u) | (a_group == 2 * (long long)kBlock ? 8u : 0u);
+    const uint32_t mode = (a_sorted ? 1u : 0u) | (a_group == 2 * (long long)kBlock ? 8u : 0u) |
+                          (r2d_geti_or(a, "no_zero_tail", 0) ? 16u : 0u);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0;
     const bool use_kw4 = (ncls == 2 && K >= 1024 && (K % 512) == 0);
     const dim3 grid((unsigned)(fc_max / 16), (unsigned)T);

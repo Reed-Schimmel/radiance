@@ -457,6 +457,18 @@ int  r2d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flag
                           int hc, float eps, float wadd, float mult, int rank, long stream,
                           int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
                           long tail_ctr, int tail_nbt, int chain);
+// The same at eight ranks (seven peers): exact ascending-rank fold in place into `x`.
+int  r2d_ar_mhc_pcn_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                          long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                          long peer_scratch6, long peer_flags0, long peer_flags1,
+                          long peer_flags2, long peer_flags3, long peer_flags4, long peer_flags5,
+                          long peer_flags6, long my_scratch, long my_flags, long seq_ctrs,
+                          long slot_stride16, long x, long h, long hp, long post, long ptp,
+                          long comb, long cbp, long out, long op, long pre, long pp, long pst,
+                          long xc, long xc_ld, long w, int w_f32, long y, long y_ld, int M, int n,
+                          int hc, float eps, float wadd, float mult, int rank, long stream,
+                          int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
+                          long tail_ctr, int tail_nbt, int chain);
 
 // ---- all-reduce: two-shot, 3, 4 or 8 ranks over P2P ----------------------------------------
 // Reduce-scatter + all-gather on the wide one-shot's buffer trio and peer order
