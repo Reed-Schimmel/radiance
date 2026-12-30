@@ -694,14 +694,16 @@ struct Sdsa {
         qkv.step(ctx, w.in, w.qkv, T);
         if (!store_core(ctx, cb, T, false)) return;
 
-        /* 3. Indexer query (skipped when live_cols <= kTopk: every causal key fits in top-k). */
-        if (!take_all) {
-            RAD_ISSUE_N(ctx, op_qnorm, T, brows(w.in.x, T), RAD_W(w_qn_w), RAD_W(w_qn_b),
-                        brows(w.qin.x, T));
-            qin_quant.step(ctx, T);
-            idx_wq_b.step(ctx, w.qin, w.iq, T);
-            RAD_ISSUE_N(ctx, op_iqq, T * idx_heads, brows(w.iq, T), brows(w.iqq, T * idx_heads),
-                        brows(w.iqs, T * idx_heads));
+        /* 3. Indexer query (skipped when live_cols <= kTopk or on dense prefix [0, dense_rows)). */
+        if (!take_all && dense_rows < T) {
+            const int64_t q_n = T - dense_rows;
+            RAD_ISSUE_N(ctx, op_qnorm, q_n,
+                        dense_rows > 0 ? brow_slice(w.in.x, dense_rows, q_n, g.n_embd) : brows(w.in.x, q_n),
+                        RAD_W(w_qn_w), RAD_W(w_qn_b), brows(w.qin.x, q_n));
+            qin_quant.step(ctx, q_n);
+            idx_wq_b.step(ctx, w.qin, w.iq, q_n);
+            RAD_ISSUE_N(ctx, op_iqq, q_n * idx_heads, brows(w.iq, q_n), brows(w.iqq, q_n * idx_heads),
+                        brows(w.iqs, q_n * idx_heads));
         }
 
         /* 4. Indexer key into its cache (always populated for future longer steps), and gate. */
@@ -826,8 +828,8 @@ struct Sdsa {
                             const RadOperand cu_opd = cu_for(r0);
                             const RadOperand sc = brows(w.scores, rn * live_cols);
                             RAD_ISSUE_N(ctx, op_score, rn,
-                                        brow_slice(w.iqq, r0 * idx_heads, rn * idx_heads, kIdxDim),
-                                        brow_slice(w.iqs, r0 * idx_heads, rn * idx_heads, 1),
+                                        brow_slice(w.iqq, (r0 - dense_rows) * idx_heads, rn * idx_heads, kIdxDim),
+                                        brow_slice(w.iqs, (r0 - dense_rows) * idx_heads, rn * idx_heads, 1),
                                         brow_slice(w.gate, r0, rn, idx_heads), kv_cache(caches.index, layer),
                                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                                         praw(batch->positions + r0, RAD_I32, rn),
@@ -852,8 +854,8 @@ struct Sdsa {
                             const RadOperand cu_opd = cu_for(r0);
                             const RadOperand sc = brows(w.scores, rn * live_cols);
                             RAD_ISSUE_N(ctx, op_score, rn,
-                                        brow_slice(w.iqq, r0 * idx_heads, rn * idx_heads, kIdxDim),
-                                        brow_slice(w.iqs, r0 * idx_heads, rn * idx_heads, 1),
+                                        brow_slice(w.iqq, (r0 - dense_rows) * idx_heads, rn * idx_heads, kIdxDim),
+                                        brow_slice(w.iqs, (r0 - dense_rows) * idx_heads, rn * idx_heads, 1),
                                         brow_slice(w.gate, r0, rn, idx_heads), kv_cache(caches.index, layer),
                                         praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                                         praw(batch->positions + r0, RAD_I32, rn),
@@ -873,8 +875,8 @@ struct Sdsa {
             } else if (sparse_n <= single_lim) {
                 const RadOperand sc = brows(w.scores, sparse_n * live_cols);
                 RAD_ISSUE_N(ctx, op_score, sparse_n,
-                            brow_slice(w.iqq, dense_rows * idx_heads, sparse_n * idx_heads, kIdxDim),
-                            brow_slice(w.iqs, dense_rows * idx_heads, sparse_n * idx_heads, 1),
+                            brows(w.iqq, sparse_n * idx_heads),
+                            brows(w.iqs, sparse_n * idx_heads),
                             brow_slice(w.gate, dense_rows, sparse_n, idx_heads),
                             kv_cache(caches.index, layer),
                             praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
@@ -903,8 +905,8 @@ struct Sdsa {
                         : praw(batch->cu_seqlens, RAD_I32, S + 1);
                     const RadOperand sc = brows(w.scores, rn * live_cols);
                     RAD_ISSUE_N(ctx, op_score, rn,
-                                brow_slice(w.iqq, r0 * idx_heads, rn * idx_heads, kIdxDim),
-                                brow_slice(w.iqs, r0 * idx_heads, rn * idx_heads, 1),
+                                brow_slice(w.iqq, (r0 - dense_rows) * idx_heads, rn * idx_heads, kIdxDim),
+                                brow_slice(w.iqs, (r0 - dense_rows) * idx_heads, rn * idx_heads, 1),
                                 brow_slice(w.gate, r0, rn, idx_heads), kv_cache(caches.index, layer),
                                 praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch),
                                 praw(batch->positions + r0, RAD_I32, rn), cu_opd, sc, RAD_NONE);
