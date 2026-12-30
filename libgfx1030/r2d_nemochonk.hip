@@ -1027,6 +1027,22 @@ __device__ __forceinline__ uint16_t nc_e4m3_to_f16(uint32_t b) {
 __device__ __forceinline__ uint32_t nc_e4m3_pair_f16x2(uint32_t lo, uint32_t hi) {
     return (uint32_t)nc_e4m3_to_f16(lo) | ((uint32_t)nc_e4m3_to_f16(hi) << 16);
 }
+#ifdef __HIP_DEVICE_COMPILE__
+__device__ __forceinline__ uint32_t nc_lut_pair_d16(const uint16_t* lut, uint32_t b0, uint32_t b1) {
+    uint32_t out;
+    const uint32_t a0 = (uint32_t)(uintptr_t)(lut + b0);
+    const uint32_t a1 = (uint32_t)(uintptr_t)(lut + b1);
+    asm volatile("ds_read_u16 %0, %1\n\t"
+                 "ds_read_u16_d16_hi %0, %2"
+                 : "=&v"(out)
+                 : "v"(a0), "v"(a1));
+    return out;
+}
+#else
+__device__ __forceinline__ uint32_t nc_lut_pair_d16(const uint16_t* lut, uint32_t b0, uint32_t b1) {
+    return (uint32_t)lut[b0] | ((uint32_t)lut[b1] << 16);
+}
+#endif
 
 /* 2D register-tiled prefill kernel for NemoChonk DSA (heads=4, n=128, rows>=16):
  * QT=8 query rows x KT=4 keys/lane (512 keys/WG, blockDim=128).
@@ -1179,35 +1195,28 @@ __global__ __launch_bounds__(128) void dsa_token_score_h4_n128_2d_kernel(
             }
             const int qb = iter * 8;
 #pragma unroll
-            for (int s2 = 0; s2 < 2; ++s2) {
-                uint32_t kh[2][KT][2];
+            for (int r = 0; r < 4; ++r) {
+                uint32_t kh[KT][2];
 #pragma unroll
-                for (int r = 0; r < 2; ++r) {
-#pragma unroll
-                    for (int k = 0; k < KT; ++k) {
-                        const uint32_t w = (s2 * 2 + r == 0) ? kv[k].x
-                                         : (s2 * 2 + r == 1) ? kv[k].y
-                                         : (s2 * 2 + r == 2) ? kv[k].z : kv[k].w;
-                        kh[r][k][0] = (uint32_t)sh_lut[w & 0xffu]
-                                    | ((uint32_t)sh_lut[(w >> 8) & 0xffu] << 16);
-                        kh[r][k][1] = (uint32_t)sh_lut[(w >> 16) & 0xffu]
-                                    | ((uint32_t)sh_lut[w >> 24] << 16);
-                    }
+                for (int k = 0; k < KT; ++k) {
+                    const uint32_t w = (r == 0) ? kv[k].x
+                                     : (r == 1) ? kv[k].y
+                                     : (r == 2) ? kv[k].z : kv[k].w;
+                    kh[k][0] = nc_lut_pair_d16(sh_lut, w & 0xffu, (w >> 8) & 0xffu);
+                    kh[k][1] = nc_lut_pair_d16(sh_lut, (w >> 16) & 0xffu, w >> 24);
                 }
-                const int qo = qb + s2 * 4;
+                const int qo = qb + r * 2;
 #pragma unroll
                 for (int qi = 0; qi < QT; ++qi) {
 #pragma unroll
                     for (int h = 0; h < 4; ++h) {
-                        uint4 qv;
-                        std::memcpy(&qv, &sh_q[qi][h][qo], 16);
+                        uint2 qv;
+                        std::memcpy(&qv, &sh_q[qi][h][qo], 8);
 #pragma unroll
                         for (int k = 0; k < KT; ++k) {
                             float a = acc[qi][h][k];
-                            a = nc_fdot2(a, qv.x, kh[0][k][0]);
-                            a = nc_fdot2(a, qv.y, kh[0][k][1]);
-                            a = nc_fdot2(a, qv.z, kh[1][k][0]);
-                            a = nc_fdot2(a, qv.w, kh[1][k][1]);
+                            a = nc_fdot2(a, qv.x, kh[k][0]);
+                            a = nc_fdot2(a, qv.y, kh[k][1]);
                             acc[qi][h][k] = a;
                         }
                     }
