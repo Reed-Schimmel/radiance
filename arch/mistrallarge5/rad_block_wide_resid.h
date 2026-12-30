@@ -297,6 +297,7 @@ struct WideWrite {
                     RAD_W(wl), RAD_W(rl), brows(S, T));
     }
     int declare_sp_write(RadBuilder* b, const Geom& g, rad_buf sp_u, rad_buf u2_buf) {
+        if (u2_buf && !u2_replicated) return RAD_E_INVAL;
         n_embd = g.n_embd;
         const rad_weight ws[] = { wl, rl };
         const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
@@ -516,9 +517,12 @@ struct WideJunction {
         op_sp_read = op_sp_dual = 0;
         if (!r[0]) return RAD_E_INVAL;
         if (wr) RAD_ARCH_TRY(wr->declare_sp_write(b, g, sp_u, wr->u2));
+        auto sp_i8g_ok = [&](const ActQ& a) {
+            return a.q8_fed && a.q8_rot && a.cq() && a.cs() &&
+                   (a.cg() == 128 || a.cg() == 256) && (g.n_embd % a.cg()) == 0;
+        };
         if (r[1]) {
-            if (!sp_a0.cq() || !sp_a0.cs() || !sp_a1.cq() || !sp_a1.cs() ||
-                sp_a0.cg() != sp_a1.cg())
+            if (!sp_i8g_ok(sp_a0) || !sp_i8g_ok(sp_a1) || sp_a0.cg() != sp_a1.cg())
                 return RAD_E_INVAL;
             op_sp_dual = rw(b, RAD_OP_OPT(b, "wres_read_had_quant_i8g_dual",
                                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
@@ -535,7 +539,7 @@ struct WideJunction {
                               sp_a1.cq(), sp_a1.cs(), sp_a1.x });
             return op_sp_dual ? RAD_OK : RAD_E_UNSUPPORTED;
         }
-        if (!sp_a0.cq() || !sp_a0.cs()) return RAD_E_INVAL;
+        if (!sp_i8g_ok(sp_a0)) return RAD_E_INVAL;
         op_sp_read = rw(b, RAD_OP_OPT(b, "wres_read_had_quant_i8g",
                                       RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
                                                  RAD_INT("n", g.n_embd),
@@ -573,8 +577,8 @@ struct WideJunction {
 /* The final read port and the model's norm, into the plain bf16 plane the head gathers from. */
 struct WideReadout {
     rad_weight logit = 0, gain = 0;
-    rad_op     op_read = 0, op_norm = 0;
-    rad_buf    S = 0, rd = 0, out = 0;
+    rad_op     op_read = 0, op_norm = 0, op_norm_to = 0;
+    rad_buf    S = 0, rd = 0, out = 0, out_to = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& g, const WideResid::Config& c,
                 const char* logit_src, const char* gain_src, rad_buf streams, rad_buf scratch,
@@ -602,13 +606,19 @@ struct WideReadout {
         op_norm = rmsnorm_op(b, g.max_tok, g.n_embd, g.eps, gain, rd, out);
         return op_read && op_norm ? RAD_OK : RAD_E_INVAL;
     }
+    int declare_to(RadBuilder* b, const Geom& g, rad_buf dst) {
+        op_norm_to = rmsnorm_op(b, g.max_tok, g.n_embd, g.eps, gain, rd, dst);
+        out_to = dst;
+        return op_norm_to ? RAD_OK : RAD_E_INVAL;
+    }
     void step(RadCtx* c, int64_t T) const {
         RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
         RAD_ISSUE_N(c, op_norm, T, brows(rd, T), RAD_W(gain), brows(out, T));
     }
     void step_to(RadCtx* c, int64_t T, rad_buf dst) const {
         RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
-        RAD_ISSUE_N(c, op_norm, T, brows(rd, T), RAD_W(gain), brows(dst, T));
+        const rad_op nop = (op_norm_to && dst == out_to) ? op_norm_to : op_norm;
+        RAD_ISSUE_N(c, nop, T, brows(rd, T), RAD_W(gain), brows(dst, T));
     }
 };
 

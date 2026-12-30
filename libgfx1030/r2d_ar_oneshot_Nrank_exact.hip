@@ -690,6 +690,7 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
   if (end - start <= nt) {
     const int k = start + tid;
     int4 my_val{};
+    int4 pre0{}, pre1{}, pre2{};
     R2dArWresPre pre;
     int row = 0, i0 = 0;
     if (k < end) {
@@ -703,7 +704,8 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
       }
       row = k / wpr;
       i0 = (k - row * wpr) * 8;
-      r2d_ar_wres_pre_load(s_buf, row, i0, n, ns, sld, pre);
+      if (ns == 3) r2d_ar_wres_pre_load3(s_buf, row, i0, n, sld, pre0, pre1, pre2);
+      else         r2d_ar_wres_pre_load(s_buf, row, i0, n, ns, sld, pre);
     }
     r2d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
     if (k < end) {
@@ -735,7 +737,8 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
       if constexpr (HAS_U2) {
         if (u2_rep) v = r2d_ar_wres_add_word(v, u2_4[k]);
       }
-      r2d_ar_wres_apply(s_buf, row, i0, n, ns, sld, v, s_wc, pre);
+      if (ns == 3) r2d_ar_wres_apply3(s_buf, row, i0, n, sld, v, s_wc, pre0, pre1, pre2);
+      else         r2d_ar_wres_apply(s_buf, row, i0, n, ns, sld, v, s_wc, pre);
     }
     if (CH::on) r2d_chain_done();
     return;
@@ -794,7 +797,19 @@ extern "C" void r2d_ar_wres_write_4rank_oneshot(
     double mf, long rank, long stream_i, long nblocks, long nthreads,
     long drain, long acq, long pub, long u2_rep = 0) {
   constexpr int NPEERS = 3;
-  const int n16 = (int)(M * n / 8);
+  constexpr int WS = 4;
+  if (rank < 0 || rank >= WS)
+    throw std::runtime_error("ar_wres_write_4rank_oneshot: rank out of range");
+  if (M < 1 || n < 8 || (n & 7) != 0)
+    throw std::runtime_error("ar_wres_write_4rank_oneshot: bad M or n (n must be multiple of 8)");
+  if (ns < 1 || ns > R2D_ARWRES_MAX || sld < ns * n || (sld & 7) != 0)
+    throw std::runtime_error("ar_wres_write_4rank_oneshot: bad streams or sld");
+  if ((u & 15) || (u2 && (u2 & 15)) || (s_buf & 15))
+    throw std::runtime_error("ar_wres_write_4rank_oneshot: u, u2, and s_buf must be 16-byte aligned");
+  const long n16_l = (M * n) / 8;
+  if (n16_l <= 0 || n16_l > slot_stride16)
+    throw std::runtime_error("ar_wres_write_4rank_oneshot: message larger than slot stride");
+  const int n16 = (int)n16_l;
   int nb = (int)nblocks;
   if (nb < 1) nb = R2D_AR_NB_DESIGN;
   if (nb > n16) nb = n16;
@@ -805,6 +820,21 @@ extern "C" void r2d_ar_wres_write_4rank_oneshot(
 
   const long ps[NPEERS] = {peer_scratch0, peer_scratch1, peer_scratch2};
   const long pf[NPEERS] = {peer_flags0, peer_flags1, peer_flags2};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps[i] || !pf[i])
+      throw std::runtime_error("ar_wres_write_4rank_oneshot: null peer scratch/flag pointer");
+  }
+  const long slot_bytes = 2L * WS * slot_stride16 * 16;
+  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  r2d_ar_check_extent(my_scratch, slot_bytes, "ar_wres_write_4rank_oneshot", "my_scratch");
+  r2d_ar_check_extent(my_flags, flag_bytes, "ar_wres_write_4rank_oneshot", "my_flags");
+  r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                      "ar_wres_write_4rank_oneshot", "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r2d_ar_check_extent(ps[i], slot_bytes, "ar_wres_write_4rank_oneshot", "peer scratch");
+    r2d_ar_check_extent(pf[i], flag_bytes, "ar_wres_write_4rank_oneshot", "peer flags");
+  }
+
   R2dArWidePeers<int4, NPEERS> peers{};
   for (int i = 0; i < NPEERS; ++i) {
     peers.scratch[i] = (int4*)ps[i];

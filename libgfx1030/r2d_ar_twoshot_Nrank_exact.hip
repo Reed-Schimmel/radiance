@@ -640,8 +640,8 @@ static void wres_write_4rank_coded_coarse_pre_impl(
   constexpr int NPEERS = 3;
   const long n_elem = M * n;
   if (rank < 0 || rank >= WS) throw std::runtime_error("coded_u4 coarse wres: rank out of range");
-  if (n_elem <= 0 || (n_elem % 256) != 0)
-    throw std::runtime_error("coded_u4 coarse wres: n_elem must be multiple of 256");
+  if (n_elem <= 0 || (n_elem % r2d_coded4::kGroup) != 0)
+    throw std::runtime_error("coded_u4 coarse wres: n_elem must be multiple of 64");
   const long n_groups = n_elem / r2d_coded4::kGroup;
   if (n_groups < 1) throw std::runtime_error("coded_u4 coarse wres: empty message");
 
@@ -680,6 +680,17 @@ static void wres_write_4rank_coded_coarse_pre_impl(
     bpeers.scratch[i] = (int4*)ps[i];
     bpeers.flags[i]   = (unsigned int*)pf[i];
     bpeers.rank[i]    = peers.rank[i];
+  }
+
+  const long slot_bytes = 2L * WS * slot_stride_bytes;
+  const long flag_bytes = (long)WS * (long)sizeof(unsigned int);
+  r2d_ar_check_extent(my_scratch, slot_bytes, "coded_u4 coarse wres", "my_scratch");
+  r2d_ar_check_extent(my_flags, flag_bytes, "coded_u4 coarse wres", "my_flags");
+  r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                      "coded_u4 coarse wres", "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r2d_ar_check_extent(ps[i], slot_bytes, "coded_u4 coarse wres", "peer scratch");
+    r2d_ar_check_extent(pf[i], flag_bytes, "coded_u4 coarse wres", "peer flags");
   }
 
   r2d_coded4::Wres4Args wres{};
@@ -810,7 +821,14 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
       u2_rep, off5, meta4, &nb_local);
 
   r2d_coded4::ShardOff sh{};
+  int sg_l = 0;
   for (int s = 0; s < 5; ++s) sh.off[s] = off5[s];
+  for (int s = 0; s < 4; ++s) {
+    const int d = off5[s + 1] - off5[s];
+    if (d > sg_l) sg_l = d;
+  }
+  sh.sh_max = sg_l;
+  sh.sc_max = (sg_l + r2d_coded4::kCg - 1) / r2d_coded4::kCg;
   r2d_coded4::Wres4Args wres{};
   wres.u2_4   = (const int4*)u2;
   wres.s_buf  = (unsigned short*)s_buf;

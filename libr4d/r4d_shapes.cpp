@@ -770,6 +770,7 @@ extern "C" int r4d_shape_gdp_gate_norm_had_quant_i8g(const RadParam* p, int n_p,
     R4D_PICK(l);
 }
 extern "C" int r4d_shape_wres_write(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    if (pi(p, n_p, "u2_rep", 0) != 0) return RAD_E_UNSUPPORTED;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), s = pi(p, n_p, "streams", 3);
     if (M <= 0 || n <= 0 || s <= 0) return RAD_E_UNSUPPORTED;
     const uint32_t D = dt_act(p, n_p, "dtype");

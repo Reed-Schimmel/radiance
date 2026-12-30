@@ -1305,6 +1305,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
     const int4* src = (row_g > 0)
         ? (in4 + (size_t)fast_div_u32(sh.off[owner], row_mul, row_sh) * (size_t)pitch_g * kLpg)
         : (in4 + (size_t)sh.off[owner] * kLpg);
+    const int4* u2_base = u2_4
+        ? ((row_g > 0)
+               ? (u2_4 + (size_t)fast_div_u32(sh.off[owner], row_mul, row_sh) * (size_t)pitch_g * kLpg)
+               : (u2_4 + (size_t)sh.off[owner] * kLpg))
+        : nullptr;
     uint4* dst_pay = (uint4*)pslot;
     uint4* dst_base = (uint4*)(pslot + base_off_bytes);
     unsigned int* dst_spill = (unsigned int*)(pslot + shad_off_bytes);
@@ -1319,8 +1324,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
           const int c_loc = g - r_loc * row_g;
           sidx = ((size_t)r_loc * (size_t)pitch_g + (size_t)(off_g + c_loc)) * kLpg + lig;
         }
-        const int4 v = live ? (u2_4 ? r2d_ar_wres_u_word(src, u2_4 + (size_t)sh.off[owner] * kLpg, (int)sidx)
-                                    : r2d_ar_load_nt_i4(&src[sidx]))
+        const int4 v = live ? (u2_base ? r2d_ar_wres_u_word(src, u2_base, (int)sidx)
+                                       : r2d_ar_load_nt_i4(&src[sidx]))
                             : make_int4(0, 0, 0, 0);
         Coded4Enc e = coded4_enc_dpp(v, live);
         b32 = pack_wave_bases(e.base);

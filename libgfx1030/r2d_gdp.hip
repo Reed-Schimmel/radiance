@@ -5617,8 +5617,9 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   if (!fits_i32(qp) || !fits_i32(kp) || !fits_i32(vp) || !fits_i32(ap) || !fits_i32(bp) ||
       !fits_i32(op))
     return R2D_NO(RAD_E_STRIDE);
-  /* q and k are read in 16-byte (chunk) or 8-byte (update) runs. */
-  if (!aligned(q->data, 16) || !aligned(k->data, 16) || qp % 8 || kp % 8)
+  /* q and k are read in 16-byte (chunk) or 8-byte (update) runs; v is read in 8-byte runs. */
+  if (!aligned(q->data, 16) || !aligned(k->data, 16) || qp % 8 || kp % 8 ||
+      !aligned(v->data, 8) || vp % 4)
     return R2D_NO(RAD_E_STRIDE);
   if (r2d_numel(al) != H || r2d_numel(dt) != H || !r2d_contig(al) || !r2d_contig(dt))
     return R2D_NO(RAD_E_SHAPE);

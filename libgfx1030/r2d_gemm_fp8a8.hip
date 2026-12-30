@@ -3752,6 +3752,7 @@ extern "C" int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream s) {
         return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
     }
 
+    if (ty && y_ld != N) return R2D_NO(RAD_E_STRIDE);
     if (!ty && (!a->scratch || a->scratch_bytes < M * N * 2)) return R2D_NO(RAD_E_NOMEM);
     const long yp = ty ? r2d_addr(ty) : (long)(uintptr_t)a->scratch;
     int rc = i8_nt_m16(r2d_addr(ta), r2d_addr(tas), r2d_addr(tw), r2d_addr(tws), yp,
@@ -3761,7 +3762,7 @@ extern "C" int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream s) {
     xt.data = (void*)(uintptr_t)yp;
     xt.dtype = RAD_BF16; xt.rank = 2;
     xt.shape[0] = M; xt.shape[1] = N;
-    xt.stride[0] = ty ? y_ld : N; xt.stride[1] = 1;
+    xt.stride[0] = N; xt.stride[1] = 1;
     RadParam qp[2] = {};
     qp[0].key = "group"; qp[0].kind = RAD_P_INT; qp[0].ival = 32;
     qp[1].key = "ue8m0"; qp[1].kind = RAD_P_INT; qp[1].ival = ue8m0;
@@ -3845,6 +3846,7 @@ extern "C" int r2d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream s) {
         return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
     }
 
+    if (ty && y_ld != N) return R2D_NO(RAD_E_STRIDE);
     if (!ty && (!a->scratch || a->scratch_bytes < M * N * 2)) return R2D_NO(RAD_E_NOMEM);
     const long yp = ty ? r2d_addr(ty) : (long)(uintptr_t)a->scratch;
     int rc = i8_nt_m16(r2d_addr(ta), r2d_addr(tas), r2d_addr(tw), r2d_addr(tws), yp,
@@ -3854,7 +3856,7 @@ extern "C" int r2d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream s) {
     xt.data = (void*)(uintptr_t)yp;
     xt.dtype = RAD_BF16; xt.rank = 2;
     xt.shape[0] = M; xt.shape[1] = N;
-    xt.stride[0] = ty ? y_ld : N; xt.stride[1] = 1;
+    xt.stride[0] = N; xt.stride[1] = 1;
     RadParam rp[4] = {};
     rp[0].key = "n";     rp[0].kind = RAD_P_INT; rp[0].ival = N;
     rp[1].key = "group"; rp[1].kind = RAD_P_INT; rp[1].ival = 128;

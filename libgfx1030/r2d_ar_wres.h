@@ -83,8 +83,10 @@ __device__ __forceinline__ void r2d_ar_wres_pre_load(
     const unsigned short* __restrict__ s, int row, int i0, int n, int ns, long sld,
     R2dArWresPre& p) {
   const unsigned short* srow = s + (long)row * sld + i0;
-  for (int k = 0; k < ns; ++k)
-    p.h[k] = *reinterpret_cast<const int4*>(srow + (long)k * n);
+#pragma unroll
+  for (int k = 0; k < R2D_ARWRES_MAX; ++k) {
+    if (k < ns) p.h[k] = *reinterpret_cast<const int4*>(srow + (long)k * n);
+  }
 }
 
 // Apply the wide-residual write from pre-loaded register words.
@@ -100,20 +102,23 @@ __device__ __forceinline__ void r2d_ar_wres_apply(
     uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
   }
   unsigned short* srow = s + (long)row * sld + i0;
-  for (int k = 0; k < ns; ++k) {
-    const float g = c.gamma[k], b = c.beta[k];
-    const int4 in = p.h[k];
-    const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
-    uint32_t o[4];
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
-      const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
-      const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
-      o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+  for (int k = 0; k < R2D_ARWRES_MAX; ++k) {
+    if (k < ns) {
+      const float g = c.gamma[k], b = c.beta[k];
+      const int4 in = p.h[k];
+      const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+      uint32_t o[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
+        const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
+        const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
+        o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+      }
+      *reinterpret_cast<int4*>(srow + (long)k * n) =
+          make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
     }
-    *reinterpret_cast<int4*>(srow + (long)k * n) =
-        make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
   }
 }
 
@@ -147,6 +152,47 @@ __device__ __forceinline__ void r2d_ar_wres_word(
   }
 }
 
+
+// Scalar 3-stream pre-load / apply (avoids R2dArWresPre array scratch promotion).
+__device__ __forceinline__ void r2d_ar_wres_pre_load3(
+    const unsigned short* __restrict__ s, int row, int i0, int n, long sld,
+    int4& p0, int4& p1, int4& p2) {
+  const unsigned short* srow = s + (long)row * sld + i0;
+  p0 = *reinterpret_cast<const int4*>(srow);
+  p1 = *reinterpret_cast<const int4*>(srow + (long)n);
+  p2 = *reinterpret_cast<const int4*>(srow + (long)n * 2);
+}
+
+__device__ __forceinline__ void r2d_ar_wres_apply3_one(
+    int4* sp, int4 in, const float uv[8], float g, float b) {
+  const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+  uint32_t o[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
+    const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
+    const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
+    o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+  }
+  *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+}
+
+__device__ __forceinline__ void r2d_ar_wres_apply3(
+    unsigned short* __restrict__ s, int row, int i0, int n, long sld,
+    int4 u_word, const R2dArWresCoeff& c, int4 p0, int4 p1, int4 p2) {
+  const uint32_t wu[4] = { (uint32_t)u_word.x, (uint32_t)u_word.y,
+                           (uint32_t)u_word.z, (uint32_t)u_word.w };
+  float uv[8];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    uv[2 * q] = arw_bf((unsigned short)wu[q]);
+    uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
+  }
+  unsigned short* srow = s + (long)row * sld + i0;
+  r2d_ar_wres_apply3_one(reinterpret_cast<int4*>(srow), p0, uv, c.gamma[0], c.beta[0]);
+  r2d_ar_wres_apply3_one(reinterpret_cast<int4*>(srow + (long)n), p1, uv, c.gamma[1], c.beta[1]);
+  r2d_ar_wres_apply3_one(reinterpret_cast<int4*>(srow + (long)n * 2), p2, uv, c.gamma[2], c.beta[2]);
+}
 
 // Scalar 3-stream coefficients & apply (zero array indexing -> avoids LLVM LDS/scratch promotion).
 __device__ __forceinline__ void r2d_ar_wres_load_coeffs3(

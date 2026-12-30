@@ -3396,8 +3396,8 @@ void mx_moe_prefill_fdot2_v2_kernel(
     static_assert(AG == 32 || AG == 128, "a_group must be 32 or 128");
     constexpr int BN = 64;
 
-    __shared__ uint32_t sh_a[16][BM];
-    __shared__ uint32_t sh_w[16][BN];
+    __shared__ __attribute__((aligned(16))) uint32_t sh_a[16][BM];
+    __shared__ __attribute__((aligned(16))) uint32_t sh_w[16][BN];
     __shared__ float    sh_act[BM];
     __shared__ float    sh_sb[BN];
     __shared__ int      sh_ar[BM];

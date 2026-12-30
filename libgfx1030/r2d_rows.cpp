@@ -1090,8 +1090,14 @@ static const RadConstraint cWres[] = {
     C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cWresWriteReadHadQuantI8g[] = {
-    C_GE("M", 1), C_DIV("n", R2D_FP8_BLOCK), C_GE("streams", 1), C_LE("streams", 8),
-    C_IN("group", "128 256"), C_IN("dtype", "bf16"),
+    C_GE("M", 1), C_DIV("n", R2D_FP8_BLOCK), C_LE("n", 4096),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cWresWriteReadHadQuantI8g256[] = {
+    C_GE("M", 1), C_DIV("n", R2D_I8_GROUP_WIDE), C_LE("n", 4096),
+    C_GE("streams", 1), C_LE("streams", 8),
+    C_EQ("group", R2D_I8_GROUP_WIDE), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cWresHadQuantI8g[] = {
     C_GE("M", 1), C_DIV("n", 128), C_GE("streams", 1), C_LE("streams", 8),
@@ -1821,13 +1827,24 @@ static const RadConstraint cArRmsNorm4Rank[] = {
     C_P2P,
 };
 static const RadConstraint cArRmsNormHadQuantI8g4Rank[] = {
-    C_DIV("n", R2D_FP8_BLOCK), C_IN("group", "128 256"), C_IN("dtype", "bf16"),
+    C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
+    C_EQ("world_size", 4), C_EQ("wire", 0),
+    C_P2P,
+};
+static const RadConstraint cArRmsNormHadQuantI8g4Rank256[] = {
+    C_DIV("n", R2D_I8_GROUP_WIDE), C_EQ("group", R2D_I8_GROUP_WIDE), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };
 static const RadConstraint cArGatherRmsNormHadQuantI8g4Rank[] = {
     C_GE("M", 1), C_LE("M", 64), C_DIV("n", R2D_FP8_BLOCK), C_LE("n", 4096),
-    C_GE("top_k", 1), C_LE("top_k", 32), C_IN("group", "128 256"),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_EQ("group", R2D_FP8_BLOCK),
+    C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0), C_EQ("inv_given", 1),
+    C_P2P,
+};
+static const RadConstraint cArGatherRmsNormHadQuantI8g4Rank256[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("n", R2D_I8_GROUP_WIDE), C_LE("n", 4096),
+    C_GE("top_k", 1), C_LE("top_k", 32), C_EQ("group", R2D_I8_GROUP_WIDE),
     C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_EQ("wire", 0), C_EQ("inv_given", 1),
     C_P2P,
 };
@@ -6330,10 +6347,18 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_rad_wres_write, nullptr, nullptr, nullptr, r2d_shape_wres_write },
 { "wres_write_read_had_quant_i8g_local", "wres_write_read_had_quant_i8g", "quant",
   "local fused wide-residual write + 1/2-port read + RMSNorm + FWHT128 + per-group int8 quant",
-  "n % group == 0, group in {128, 256}, streams 1..8, bf16",
-  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; bit-identical to post-AR wres write+read",
+  "n % 128 == 0, n <= 4096, group 128, streams 1..8, bf16",
+  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; within 1 ULP of post-AR wres write+read",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cWresWriteReadHadQuantI8g), NOTUNE,
+  nullptr, nullptr, r2d_rad_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr,
+  r2d_shape_ar_wres_write_read_had_quant_i8g },
+{ "wres_write_read_had_quant_i8g_local_g256", "wres_write_read_had_quant_i8g", "quant",
+  "local wide-residual write + 1- or 2-port read + RMSNorm + FWHT128 + group-256 int8 quant",
+  "n % 256 == 0, n <= 4096, group 256, streams 1..8, bf16",
+  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; within 1 ULP of post-AR wres write+read",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cWresWriteReadHadQuantI8g256), NOTUNE,
   nullptr, nullptr, r2d_rad_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr,
   r2d_shape_ar_wres_write_read_had_quant_i8g },
 
@@ -7199,15 +7224,33 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cArRmsNormHadQuantI8g4Rank), ROW(tAr), nullptr,
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr,
   nullptr, nullptr, r2d_shape_ar_rmsnorm_had_quant_i8g },
+{ "ar_rmsnorm_had_quant_i8g_4rank_g256", "ar_rmsnorm_had_quant_i8g", "quant",
+  "the four-rank exact all-reduce and the residual add, RMS norm, 128-wide Hadamard and "
+  "per-(row, 256) int8 quantisation in one chained kernel (DFly2.1 TP4 junctions)",
+  "exactly 4 ranks, wire 0 (exact); n a multiple of 256 and group 256; x unpitched",
+  "bf16 in, int8 out with f32 scale per (row, 256) and optional bf16 unrotated norm out",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArRmsNormHadQuantI8g4Rank256), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_rmsnorm_had_quant_i8g_4rank, nullptr,
+  nullptr, nullptr, r2d_shape_ar_rmsnorm_had_quant_i8g },
 
 { "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g", "quant",
   "moe_gather_inv, four-rank exact all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128/256) "
   "int8 quantisation in one chained kernel (NemoChonk / latent MoE TP4 decode)",
-  "exactly 4 ranks, wire 0 (exact), inv_given 1; M<=64, n<=4096 multiple of group (128/256), top_k<=32",
-  "bf16 in, int8 out with f32 scale per (row, group) and optional bf16 norm/x_out; "
-  "bit-identical to moe_gather_inv -> all_reduce(exact, 4rank) -> rmsnorm_had_quant_i8g",
+  "exactly 4 ranks, wire 0 (exact), inv_given 1; M<=64, n<=4096 multiple of 128, top_k<=32",
+  "bf16 in, int8 out with f32 scale per (row, 128) and optional bf16 norm/x_out; "
+  "within 1 ULP of moe_gather_inv -> all_reduce(exact, 4rank) -> rmsnorm_had_quant_i8g",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cArGatherRmsNormHadQuantI8g4Rank), ROW(tAr), nullptr,
+  r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank, nullptr,
+  nullptr, nullptr, r2d_shape_ar_gather_rmsnorm_had_quant_i8g },
+{ "ar_gather_rmsnorm_had_quant_i8g_4rank_g256", "ar_gather_rmsnorm_had_quant_i8g", "quant",
+  "moe_gather_inv, four-rank exact all-reduce, RMS norm, 128-wide Hadamard and per-(row, 256) "
+  "int8 quantisation in one chained kernel (NemoChonk / latent MoE TP4 decode)",
+  "exactly 4 ranks, wire 0 (exact), inv_given 1; M<=64, n<=4096 multiple of 256, top_k<=32",
+  "bf16 in, int8 out with f32 scale per (row, 256) and optional bf16 norm/x_out",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArGatherRmsNormHadQuantI8g4Rank256), ROW(tAr), nullptr,
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank, nullptr,
   nullptr, nullptr, r2d_shape_ar_gather_rmsnorm_had_quant_i8g },
 

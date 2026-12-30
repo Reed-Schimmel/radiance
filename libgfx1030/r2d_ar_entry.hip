@@ -2257,7 +2257,7 @@ extern "C" int r2d_rad_ar_rmsnorm_4rank(const RadArgs* a, RadStream s) {
     const long long xp = r2d_row_pitch(x), yp = r2d_row_pitch(y);
     const long long rp = rs ? r2d_row_pitch(rs) : 0;
     if (xp != K || yp < 0 || rp < 0) return RAD_E_STRIDE;
-    if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return RAD_E_ALIGN;
+    if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16) || (yp & 7) != 0) return RAD_E_ALIGN;
     if (rs && (!r2d_aligned(rs->data, 16) || (rp & 7) != 0)) return RAD_E_ALIGN;
 
     const int wire = (int)r2d_geti_or(a, "wire", 0);

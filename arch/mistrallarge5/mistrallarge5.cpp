@@ -1607,7 +1607,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             }
         }
     }
-    if (m.sp_wres_ok && m.headstart) m.sp_wres_ok = false;
     bool sp_ops_ok = m.sp_wres_ok;
     if (m.sp_wres_ok) {
         const int64_t E = g.n_embd, ng = E / m.trunk_g8;
@@ -1630,7 +1629,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                  RAD_INT("exact", 1),
                                                  RAD_INT("overlap", 1)),
                                       RAD_NOWEIGHTS),
-                        { m.y }, { m.sp_y });
+                        s.n_moe ? std::initializer_list<rad_buf>{ m.y, m.moe_wire.sout }
+                                : std::initializer_list<rad_buf>{ m.y },
+                        { m.sp_y });
         m.op_ag_q8_fast = rw(b, RAD_OP_OPT(b, "all_gather_pack",
                                            RAD_PARAMS(RAD_INT("world_size", 4),
                                                       RAD_RANGE("numel", 16, ag_hi),
@@ -1746,7 +1747,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     !lay.ffn_junc.w->u2_replicated)
                     sp_ops_ok = false;
                 if (lay.bl.ffn == 'E' &&
-                    (!lay.moe.moe.glm_router.op_project || !lay.moe.moe.glm_router.op_select))
+                    (!lay.moe.moe.glm_router.op_project || !lay.moe.moe.glm_router.op_select ||
+                     lay.moe.op_shared_ar || lay.moe.op_add || lay.moe.op_trunk_ar))
                     sp_ops_ok = false;
                 if (!lay.mix_junc.op_sp_read && !lay.mix_junc.op_sp_dual) sp_ops_ok = false;
                 if (lay.bl.ffn && !lay.ffn_junc.op_sp_read) sp_ops_ok = false;
@@ -1774,6 +1776,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * (skeleton.md §3.6: the reference's torch.mm with out_dtype float32). */
     RAD_ARCH_TRY(m.readout.declare(b, nm, g, s.wr, nm.ckpt("wide_residual_readout.read_logit"),
                                    nm.ckpt("norm.weight"), m.S, m.rd, m.final_hidden));
+    if (m.sp_wres_ok && m.readout.declare_to(b, g, m.sp_act.x) != RAD_OK)
+        m.sp_wres_ok = false;
     m.gather = rw(b,
                   RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),

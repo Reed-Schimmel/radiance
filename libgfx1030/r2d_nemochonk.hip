@@ -1055,7 +1055,8 @@ __device__ __forceinline__ uint32_t nc_lut_pair_d16(const uint16_t* lut, uint32_
     asm volatile("ds_read_u16 %0, %1\n\t"
                  "ds_read_u16_d16_hi %0, %2"
                  : "=&v"(out)
-                 : "v"(a0), "v"(a1));
+                 : "v"(a0), "v"(a1)
+                 : "memory");
     return out;
 }
 #else
@@ -1731,9 +1732,9 @@ __global__ __launch_bounds__(128, (QT <= 4) ? 4 : 3) void dsa_token_score_h4_n12
         const int sl  = lane & 3;
         const int lim = min(32, min(m.cols, max_rem) - wbase);
 
-        if (lim > 0) {
 #pragma unroll 1
-            for (int half = 0; half < 2; ++half) {
+        for (int half = 0; half < 2; ++half) {
+            if (lim > 0) {
 #pragma unroll 1
                 for (int it = 0; it < 4; ++it) {
                     const int k_idx = it * 8 + sub;
@@ -1755,41 +1756,39 @@ __global__ __launch_bounds__(128, (QT <= 4) ? 4 : 3) void dsa_token_score_h4_n12
                         }
                     }
                 }
-                lds_barrier();
+            }
+            lds_barrier();
 
-                if (my_pg >= 0) {
-                    const int q_base = half * 32;
+            if (lim > 0 && my_pg >= 0) {
+                const int q_base = half * 32;
 #pragma unroll 1
-                    for (int c = 0; c < 8; ++c) {
-                        const uint32_t w0 = sh_k[wave][lane][c * 2 + 0];
-                        const uint32_t w1 = sh_k[wave][lane][c * 2 + 1];
-                        const uint32_t kh0 = nc_e4m3_pair_f16x2(w0 & 0xffu, (w0 >> 8) & 0xffu);
-                        const uint32_t kh1 = nc_e4m3_pair_f16x2((w0 >> 16) & 0xffu, w0 >> 24);
-                        const uint32_t kh2 = nc_e4m3_pair_f16x2(w1 & 0xffu, (w1 >> 8) & 0xffu);
-                        const uint32_t kh3 = nc_e4m3_pair_f16x2((w1 >> 16) & 0xffu, w1 >> 24);
-                        const int q_off = q_base + c * 4;
+                for (int c = 0; c < 8; ++c) {
+                    const uint32_t w0 = sh_k[wave][lane][c * 2 + 0];
+                    const uint32_t w1 = sh_k[wave][lane][c * 2 + 1];
+                    const uint32_t kh0 = nc_e4m3_pair_f16x2(w0 & 0xffu, (w0 >> 8) & 0xffu);
+                    const uint32_t kh1 = nc_e4m3_pair_f16x2((w0 >> 16) & 0xffu, w0 >> 24);
+                    const uint32_t kh2 = nc_e4m3_pair_f16x2(w1 & 0xffu, (w1 >> 8) & 0xffu);
+                    const uint32_t kh3 = nc_e4m3_pair_f16x2((w1 >> 16) & 0xffu, w1 >> 24);
+                    const int q_off = q_base + c * 4;
 #pragma unroll
-                        for (int qi = 0; qi < QT; ++qi) {
+                    for (int qi = 0; qi < QT; ++qi) {
 #pragma unroll
-                            for (int h = 0; h < 4; ++h) {
-                                float a = acc[qi][h];
-                                const uint32_t q0 = sh_q[qi][h][q_off + 0];
-                                const uint32_t q1 = sh_q[qi][h][q_off + 1];
-                                const uint32_t q2 = sh_q[qi][h][q_off + 2];
-                                const uint32_t q3 = sh_q[qi][h][q_off + 3];
-                                a = nc_fdot2(a, q0, kh0);
-                                a = nc_fdot2(a, q1, kh1);
-                                a = nc_fdot2(a, q2, kh2);
-                                a = nc_fdot2(a, q3, kh3);
-                                acc[qi][h] = a;
-                            }
+                        for (int h = 0; h < 4; ++h) {
+                            float a = acc[qi][h];
+                            const uint32_t q0 = sh_q[qi][h][q_off + 0];
+                            const uint32_t q1 = sh_q[qi][h][q_off + 1];
+                            const uint32_t q2 = sh_q[qi][h][q_off + 2];
+                            const uint32_t q3 = sh_q[qi][h][q_off + 3];
+                            a = nc_fdot2(a, q0, kh0);
+                            a = nc_fdot2(a, q1, kh1);
+                            a = nc_fdot2(a, q2, kh2);
+                            a = nc_fdot2(a, q3, kh3);
+                            acc[qi][h] = a;
                         }
                     }
                 }
-                if (half == 0) lds_barrier();
             }
-        } else {
-            lds_barrier();
+            if (half == 0) lds_barrier();
         }
 
         if (my_tok < m.cols) {

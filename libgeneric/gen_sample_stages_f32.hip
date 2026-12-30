@@ -688,6 +688,9 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
             const uint32_t n_b0     = hist12[b_cut];
             const uint32_t total_ge = hist[257];
             const uint32_t n_gt     = total_ge - n_b0;
+            /* Sync before any fast warp can enter radix_topk_sort -> radix_select and zero
+             * h_lds.phist (which aliases hist12 in the union) while another warp reads hist12. */
+            __syncthreads();
             if (n_b0 <= kBCap && n_gt <= k && k <= pad) {
                 auto collect12 = [&](float f, uint32_t i) {
                     const uint32_t key = fkey(f);
