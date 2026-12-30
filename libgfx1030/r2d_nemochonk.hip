@@ -59,21 +59,41 @@ __device__ __forceinline__ float nc_wave_max(float v) {
 }
 
 __device__ __forceinline__ uint32_t nc_wave_prefix_u32(uint32_t v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    v += __builtin_amdgcn_update_dpp(0u, v, 0x111, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0u, v, 0x112, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0u, v, 0x114, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0u, v, 0x118, 0xf, 0xf, true);
+    const uint32_t hi_add = (uint32_t)__builtin_amdgcn_readlane((int)v, 15);
+    if (lane >= 16) v += hi_add;
+    return v;
+#else
 #pragma unroll
     for (int d = 1; d < 32; d <<= 1) {
         const uint32_t u = __shfl_up(v, d, 32);
         if (lane >= d) v += u;
     }
     return v;
+#endif
 }
 
 __device__ __forceinline__ uint32_t nc_wave_suffix_u32(uint32_t v, int lane) {
+#ifdef __HIP_DEVICE_COMPILE__
+    v += __builtin_amdgcn_update_dpp(0u, v, 0x101, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0u, v, 0x102, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0u, v, 0x104, 0xf, 0xf, true);
+    v += __builtin_amdgcn_update_dpp(0u, v, 0x108, 0xf, 0xf, true);
+    const uint32_t lo_add = (uint32_t)__builtin_amdgcn_readlane((int)v, 16);
+    if (lane < 16) v += lo_add;
+    return v;
+#else
 #pragma unroll
     for (int d = 1; d < 32; d <<= 1) {
         const uint32_t u = __shfl_down(v, d, 32);
         if (lane + d < 32) v += u;
     }
     return v;
+#endif
 }
 
 __device__ __forceinline__ uint32_t nc_bytes4(const uint8_t* p) {
