@@ -1313,6 +1313,71 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_4rank_kernel(
     for (int p = 0; p < NPEERS; ++p)
         ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
     const bool shared_mb = (peers.scratch[0] == my_base);
+    if (!POST && (r1 - r0) == 1 && wpr <= (int)THR && n <= 4096u) {
+        const bool active = ((int)tid < wpr);
+        const int gk = k0 + (int)tid;
+        int4 r_pre = make_int4(0, 0, 0, 0);
+        if (active) {
+            const int4 v = a4[gk];
+            sh_x4[tid] = v;
+            if (shared_mb) {
+                ps[0][gk] = v;
+            } else {
+                const int kOff[NPEERS] = { 1, 3, 2 };
+#pragma unroll
+                for (int i = 0; i < NPEERS; ++i) {
+                    const int dst_rank = (rank + kOff[i]) & 3;
+                    const int p = dst_rank < rank ? dst_rank : dst_rank - 1;
+                    int4* const dst = p == 0 ? ps[0] : (p == 1 ? ps[1] : ps[2]);
+                    r2d_ar_store_nt_i4(&dst[gk], v);
+                }
+            }
+        }
+        r2d_ar_publish<WS>(peers, bk, rank, 2u * sq, drain, pub);
+        if (active && RES)
+            r_pre = *reinterpret_cast<const int4*>(res + (size_t)r0 * r_ld + (size_t)tid * 8u);
+        r2d_ar_await_rank<WS>(peers, my_flags, bk, rank, 2u * sq, acq);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
+        float ss = 0.0f;
+        if (active) {
+            const int4 my_v = sh_x4[tid];
+            const int4 folded = arw4_fold4_base(my_base, parity, slot_stride16, (size_t)gk, my_v, rank);
+            a4[gk] = folded;
+            if constexpr (RES) {
+                const uint32_t fu[4] = { (uint32_t)folded.x, (uint32_t)folded.y,
+                                         (uint32_t)folded.z, (uint32_t)folded.w };
+                const uint32_t ru[4] = { (uint32_t)r_pre.x, (uint32_t)r_pre.y,
+                                         (uint32_t)r_pre.z, (uint32_t)r_pre.w };
+                uint32_t ho[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint16_t h0 = f2bf(bf2f((uint16_t)(ru[q] & 0xffffu)) + bf2f((uint16_t)(fu[q] & 0xffffu)));
+                    const uint16_t h1 = f2bf(bf2f((uint16_t)(ru[q] >> 16)) + bf2f((uint16_t)(fu[q] >> 16)));
+                    ho[q] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                }
+                const int4 h_vec = make_int4((int)ho[0], (int)ho[1], (int)ho[2], (int)ho[3]);
+                *reinterpret_cast<int4*>(res + (size_t)r0 * r_ld + (size_t)tid * 8u) = h_vec;
+                sh_x4[tid] = h_vec;
+            } else {
+                sh_x4[tid] = folded;
+                ss += arw4_bf16x8_ss(folded);
+            }
+        }
+        __syncthreads();
+        if constexpr (RES) {
+            ss = 0.0f;
+            for (uint32_t i = tid; i < n; i += THR) {
+                const float v = bf2f(sh_x[i]);
+                ss += v * v;
+            }
+        }
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds[1]) / (float)n + eps);
+        norm_quant_row<WF32, THR, true, SUB>(sh_x, w, y ? y + (size_t)r0 * y_ld : nullptr,
+                                             q + (size_t)r0 * q_ld, s, (size_t)r0 * s_ld,
+                                             n, nkb, rs, wadd);
+        if constexpr (CH::on) r2d_chain_done();
+        return;
+    }
     if (shared_mb) {
         int4* const dst = ps[0];
         for (int k = k0 + (int)tid; k < k1; k += (int)THR) dst[k] = a4[k];
@@ -1464,7 +1529,7 @@ static int ar_rmsnorm_had_quant_i8g_4rank_launch(
     const int thr = r2d_act_threads(M, n);
     if (thr != 256 && thr != 512 && thr != 1024) return -6;
     const bool wide = (group == 2 * (int)kGroup);
-    const size_t sh_bytes = (!res && !wp && n <= 4096) ? (size_t)n * sizeof(uint16_t) : 0u;
+    const size_t sh_bytes = (!wp && n <= 4096) ? (size_t)n * sizeof(uint16_t) : 0u;
     RadStream rs_st = (RadStream)(uintptr_t)stream;
     int rc = RAD_OK;
     r2d_fused_ar_fence(rs_st, chain);
@@ -1610,10 +1675,11 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_4rank_kernel(
                     r2d_ar_store_nt_i4(&dst[gk], v);
                 }
             }
-            if constexpr (RES)
-                r_pre = *reinterpret_cast<const int4*>(res + (size_t)r0 * r_ld + (size_t)tid * 8u);
         }
-        r2d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * sq, drain, acq, pub);
+        r2d_ar_publish<WS>(peers, bk, rank, 2u * sq, drain, pub);
+        if (active && RES)
+            r_pre = *reinterpret_cast<const int4*>(res + (size_t)r0 * r_ld + (size_t)tid * 8u);
+        r2d_ar_await_rank<WS>(peers, my_flags, bk, rank, 2u * sq, acq);
         r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
 
         float ss = 0.0f;

@@ -484,7 +484,7 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
 #define R2D_AR_WIDE_LAUNCH(T, LN)                                                     \
   do {                                                                                 \
     if (chain) {                                                                       \
-      r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);                                    \
+      r2d_ar_aql_next_fence(st, kR2dArFenceAgent);                                     \
       r2d_ar_oneshot_wide_exact_kernel<T, LN, WS, r4dchain><<<nb, nt, 0, st>>>(        \
           (const int4*)inp, peers, (const int4*)my_scratch, (unsigned int*)my_flags,   \
           (int4*)out, (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank,     \
@@ -605,7 +605,7 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
 
   hipStream_t st = (hipStream_t)stream_i;
   if (r2d_chain_flag()) {
-    r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
+    r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
     r2d_ar_hc_write_wide_kernel<WS, r4dchain><<<nb, nt, 0, st>>>(
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs,
         (const unsigned short*)inj, (unsigned short*)h, n16, (int)n, (int)hc, irow, hrow,
@@ -814,7 +814,7 @@ extern "C" void r2d_ar_wres_write_4rank_oneshot(
 
   hipStream_t st = (hipStream_t)stream_i;
   const bool ch = r2d_chain_flag();
-  if (ch) r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
+  if (ch) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
 #define R2D_ARW4_OS(HU2_, CH_)                                                                     \
   r2d_ar_wres_write_4rank_oneshot_kernel<HU2_, CH_><<<nb, nt, 0, st>>>(                            \
       (const int4*)u, (const int4*)u2, peers, (const int4*)my_scratch,                             \
@@ -931,7 +931,7 @@ static void ar_gather_hc_write_wide_launch(
         (int)hc, irow, hrow, (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub, G,
         (const int*)inv, (long long*)gate, (unsigned int*)gate_ctr);
   } else if (r2d_chain_flag()) {
-    r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
+    r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
     r2d_ar_gather_hc_write_wide_kernel<WS, false, r4dchain><<<nb, nt, 0, st>>>(
         (int4*)y, peers, (const int4*)my_scratch, (unsigned int*)my_flags,
         (unsigned int*)seq_ctrs, (const unsigned short*)inj, (unsigned short*)h, n16, (int)n,
