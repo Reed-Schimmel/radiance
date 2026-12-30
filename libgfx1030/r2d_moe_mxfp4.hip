@@ -109,6 +109,18 @@ __device__ __forceinline__ float mx_e8m0(unsigned e) {
     return __uint_as_float(e == 255u ? 0x7fc00000u : e ? (e << 23) : 0x00400000u);
 }
 
+static __device__ __forceinline__ uint4 mx_ld_nt_u4(const uint8_t* p) {
+    typedef uint32_t mx_u32x4 __attribute__((ext_vector_type(4)));
+    typedef __attribute__((address_space(1))) const mx_u32x4* mx_gu4;
+    if (((uintptr_t)p & 15u) == 0u) {
+        const mx_u32x4 v = __builtin_nontemporal_load((mx_gu4)p);
+        return make_uint4(v[0], v[1], v[2], v[3]);
+    }
+    uint4 out;
+    __builtin_memcpy(&out, p, 16);
+    return out;
+}
+
 /* The bits of a bf16 half as f32: bf16 is an f32's top half, so the widening is a shift. */
 __device__ __forceinline__ float mx_bf(uint32_t bits) {
     return __uint_as_float((bits & 0xFFFFu) << 16);
@@ -4000,15 +4012,14 @@ __global__ __launch_bounds__(128) void mx_moe_decode_k768_kernel(
         return;
     }
 
+    sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
+    sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
     const int e = mx_compact_expert_128(off, m.experts, live, (int)blockIdx.x,
                                         tid, wave, lane, sh_wbase, sh_expert);
     if (e < 0) return;
     const int s = max(0, off[e]);
     const int end = min(off[e + 1], live);
     if (end <= s) return;
-    sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
-    sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
-    __syncthreads();
     if constexpr (!FUSE_RELU2_FP8) {
         if (n0 >= m.N) return;
     }
@@ -4088,8 +4099,8 @@ __global__ __launch_bounds__(128) void mx_moe_decode_k768_kernel(
             const int koff = (sub + 8 * g) * 32;
             uint4 w0v = make_uint4(0u, 0u, 0u, 0u), w1v = make_uint4(0u, 0u, 0u, 0u);
             float s0f = 0.f, s1f = 0.f;
-            if (cok[0]) { __builtin_memcpy(&w0v, wrow[0] + (koff >> 1), 16); s0f = mx_e8m0((uint32_t)srow[0][koff >> 5]); }
-            if (cok[1]) { __builtin_memcpy(&w1v, wrow[1] + (koff >> 1), 16); s1f = mx_e8m0((uint32_t)srow[1][koff >> 5]); }
+            if (cok[0]) { w0v = mx_ld_nt_u4(wrow[0] + (koff >> 1)); s0f = mx_e8m0((uint32_t)srow[0][koff >> 5]); }
+            if (cok[1]) { w1v = mx_ld_nt_u4(wrow[1] + (koff >> 1)); s1f = mx_e8m0((uint32_t)srow[1][koff >> 5]); }
             const int as_col = (AG == 32) ? (koff >> 5) : (koff >> 7);
             if (ap0) {
                 uint4 a0, a1; __builtin_memcpy(&a0, ap0 + koff, 16); __builtin_memcpy(&a1, ap0 + koff + 16, 16);
@@ -4580,15 +4591,14 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
         return;
     }
 
+    sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
+    sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
     const int e = mx_compact_expert_128(off, m.experts, live, (int)blockIdx.x,
                                         tid, wave, lane, sh_wbase, sh_expert);
     if (e < 0) return;
     const int s = max(0, off[e]);
     const int end = min(off[e + 1], live);
     if (end <= s) return;
-    sh_e4m3_h[tid]       = mx_e4m3_to_f16((uint32_t)tid);
-    sh_e4m3_h[tid + 128] = mx_e4m3_to_f16((uint32_t)(tid + 128));
-    __syncthreads();
     if (n0 >= m.N) return;
 
     const int cls = e & 1, kc = m.k[cls];
