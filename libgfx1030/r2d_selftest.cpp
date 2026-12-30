@@ -21124,7 +21124,7 @@ static bool qk_row_takes(const RadKernelInfo* r, const std::vector<RadParam>& ps
             const std::string set = cc.sval ? cc.sval : "";
             bool hit = false;
             for (size_t a = 0; a < set.size();) {
-                size_t b = set.find(' ', a);
+                size_t b = set.find_first_of(" \t,", a);
                 if (b == std::string::npos) b = set.size();
                 if (set.compare(a, b - a, v) == 0 && b > a) hit = true;
                 a = b + 1;
