@@ -132,8 +132,8 @@ gemm_nt_f32_tiled32_bf16_kernel(const uint16_t* __restrict__ x,
                                 float* __restrict__ y,
                                 int M, int N, int K,
                                 long ldx, long ldw, long ldy) {
-    __shared__ __align__(16) uint16_t sx[32][128];
-    __shared__ __align__(16) uint16_t sw[32][128];
+    __shared__ __align__(16) uint16_t sx[2][32][128];
+    __shared__ __align__(16) uint16_t sw[2][32][128];
 
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
@@ -155,37 +155,56 @@ gemm_nt_f32_tiled32_bf16_kernel(const uint16_t* __restrict__ x,
         #pragma unroll
         for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
 
-    int k0 = 0;
-    for (; k0 + 128 <= K; k0 += 128) {
-        if (x_in) *(uint4*)&sx[lr][lc] = *(const uint4*)(xr + k0 + lc);
-        if (w_in) *(uint4*)&sw[lr][lc] = *(const uint4*)(wr + k0 + lc);
+    const int n_full = K / 128;
+    if (n_full > 0) {
+        if (x_in) *(uint4*)&sx[0][lr][lc] = *(const uint4*)(xr + lc);
+        if (w_in) *(uint4*)&sw[0][lr][lc] = *(const uint4*)(wr + lc);
         __syncthreads();
+    }
+    int buf = 0;
+    for (int kt = 0; kt < n_full; ++kt) {
+        const int nxt = buf ^ 1;
+        const bool has_nxt = (kt + 1 < n_full);
+        uint4 rx{}, rw{};
+        if (has_nxt) {
+            const int kn = (kt + 1) * 128 + lc;
+            if (x_in) rx = *(const uint4*)(xr + kn);
+            if (w_in) rw = *(const uint4*)(wr + kn);
+        }
+        #pragma unroll 1
         for (int step = 0; step < 4; ++step) {
             const int koff = step * 32 + lane;
             float xv[8], wv[8];
             #pragma unroll
-            for (int i = 0; i < 8; ++i) xv[i] = bf16_to_f32(sx[wm + i][koff]);
+            for (int i = 0; i < 8; ++i) xv[i] = bf16_to_f32(sx[buf][wm + i][koff]);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) wv[j] = bf16_to_f32(sw[wn + j][koff]);
+            for (int j = 0; j < 8; ++j) wv[j] = bf16_to_f32(sw[buf][wn + j][koff]);
             #pragma unroll
             for (int i = 0; i < 8; ++i)
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
         }
-        __syncthreads();
+        if (has_nxt) {
+            if (x_in) *(uint4*)&sx[nxt][lr][lc] = rx;
+            if (w_in) *(uint4*)&sw[nxt][lr][lc] = rw;
+            __syncthreads();
+            buf = nxt;
+        }
     }
+    const int k0 = n_full * 128;
     if (k0 < K) {
-        if (x_in && k0 + lc < K) *(uint4*)&sx[lr][lc] = *(const uint4*)(xr + k0 + lc);
-        if (w_in && k0 + lc < K) *(uint4*)&sw[lr][lc] = *(const uint4*)(wr + k0 + lc);
+        const int tbuf = buf ^ 1;
+        if (x_in && k0 + lc < K) *(uint4*)&sx[tbuf][lr][lc] = *(const uint4*)(xr + k0 + lc);
+        if (w_in && k0 + lc < K) *(uint4*)&sw[tbuf][lr][lc] = *(const uint4*)(wr + k0 + lc);
         __syncthreads();
         for (int step = 0; step < 4; ++step) {
             const int koff = step * 32 + lane;
             if (k0 + koff < K) {
                 float xv[8], wv[8];
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) xv[i] = bf16_to_f32(sx[wm + i][koff]);
+                for (int i = 0; i < 8; ++i) xv[i] = bf16_to_f32(sx[tbuf][wm + i][koff]);
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) wv[j] = bf16_to_f32(sw[wn + j][koff]);
+                for (int j = 0; j < 8; ++j) wv[j] = bf16_to_f32(sw[tbuf][wn + j][koff]);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i)
                     #pragma unroll
