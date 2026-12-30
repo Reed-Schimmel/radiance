@@ -4220,15 +4220,15 @@ __device__ __forceinline__ float4 gdp_unpack_bf16x4(uint2 p) {
 }
 
 [[maybe_unused]] __device__ __forceinline__ float gdp_sum4_shfl(float v) {
-  v += __shfl_xor(v, 1, 32);
-  v += __shfl_xor(v, 2, 32);
+  v = r2d_dpp_xor_add<0x161>(v);
+  v = r2d_dpp_xor_add<0x162>(v);
   return v;
 }
 
 __device__ __forceinline__ float gdp_sum8_shfl(float v) {
-  v += __shfl_xor(v, 1, 32);
-  v += __shfl_xor(v, 2, 32);
-  v += __shfl_xor(v, 4, 32);
+  v = r2d_dpp_xor_add<0x161>(v);
+  v = r2d_dpp_xor_add<0x162>(v);
+  v = r2d_dpp_xor_add<0x164>(v);
   return v;
 }
 
