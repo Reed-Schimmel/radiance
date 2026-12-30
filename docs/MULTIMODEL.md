@@ -167,6 +167,14 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | `POST /admin/models/:name/unpin` | Remove pin |
 | `POST /admin/models/:name/max-in-flight` | Set live concurrency cap (`{"max_in_flight": N}`) |
 
+`POST /admin/reload` and `SIGHUP` re-read the configured file (`--config`). When that path is a
+Kubernetes ConfigMap volume, kubelet updates the mounted copy asynchronously — measured about
+two minutes after `kubectl apply` on a live cluster — so a reload issued straight after the
+apply reads the previous YAML and the next load runs the old settings. Poll reload until the
+engine logs `model <id>: reconfigured` (a changed model entry is also unloaded on reload) before
+loading the model, or compare the mounted file first. `POST /admin/reload/check` validates a
+candidate YAML body without touching the file or the fleet.
+
 While a model loads, its `/admin/fleet` row and its card in `GET /v1/models` carry `load_progress`, for example `{"phase": "reading", "read_bytes": 21474836480, "total_bytes": 53687091200}`. `phase` is `preparing` (devices, kernels and the plan, before any weight is read), `reading` (its weights, from the container or a checkpoint) or `starting` (its cache and contexts, until it serves). `read_bytes` and `total_bytes` appear once the read is planned and stand still outside `reading`; from a checkpoint they count what is handed to the workers that read it, up to 4 GiB ahead of them. A model that is not loading has no `load_progress`.
 
 ---
