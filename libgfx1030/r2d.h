@@ -894,7 +894,8 @@ int  r2d_quant_act_fp8_group(void);
 // The same quantiser fused into the pass that produced the row. Both write the bf16 output the
 // unfused producer wrote and the E4M3 pair, quantising the bf16-rounded value so the codes match
 // the unfused pair (see r2d_fused_quant_fp8.hip). `y` may be null where nothing reads the bf16.
-// `w_f32` gives the norm gain's width; `mode` is 0 for silu and 1 for sigmoid.
+// `w_f32` gives the norm gain's width; `mode` is 0 for silu, 1 for sigmoid and 2 for gelu_tanh
+// (the [gate|up] forms only: gated_quant_fp8 and its rotated twins).
 // A non-null `res` is the fused_add_rms_norm form: `res += x`, rounded to bf16 and stored, then
 // normalised, bit-identical to the `add` + `rmsnorm` pair. It may alias `y`.
 int  r2d_rmsnorm_quant_fp8(long x, long res, long w, long y, long q, long s, int M, int n,
