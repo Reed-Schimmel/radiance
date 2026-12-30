@@ -1953,6 +1953,16 @@ static const RadConstraint cArLnHadQuantI8[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+/* qk_norm_rope's register-layout neox form, the one r2d_qk_norm_rope.hip serves: rotary_dim/2
+ * whole 32-channel slices, head_dim whole slices up to 1024. A caller that names another mode, or
+ * states no mode or rotary_dim, does not match and keeps libgeneric's row. Up to 1024 rows: above
+ * that libgeneric's workgroup a row is the faster (Gemma 4's shape, V620: 87 vs 86 us at 1024,
+ * 152 vs 161 at 2048, 275 vs 317 at 4096), so prefill keeps it. */
+static const RadConstraint cQkNormRopeNeox[] = {
+    C_LE("M", 1024),
+    C_IN("mode", "neox"), C_GE("rotary_dim", 64), C_DIV("rotary_dim", 64),
+    C_DIV("head_dim", 32), C_LE("head_dim", 1024),
+};
 static const RadConstraint cQkNormRopeGate[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
 };
@@ -7328,6 +7338,19 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_4rank,
   nullptr, nullptr, nullptr, r2d_shape_mhc_post },
 
+{ "qk_norm_rope_neox_bf16", "qk_norm_rope", "attn",
+  "per-head RMS norm of q and k (and v at unit gain with v_norm), then NeoX rotary on q and k, in "
+  "place: libgeneric's qk_norm_rope_bf16 register form with one wave per (row, head)",
+  "mode neox; rotary_dim a multiple of 64 (its half whole 32-channel slices) and <= head_dim; "
+  "head_dim a multiple of 32 up to 1024; up to 1024 rows (prefill heights keep libgeneric's); any "
+  "row pitch; chained at M <= 64",
+  "bf16 qkv, bf16 or f32 gains, i32 or f32 positions, f32 arithmetic, the norm rounded to bf16 "
+  "before the rotation; the same bytes as libgeneric's row",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cQkNormRopeNeox), NOTUNE,
+  nullptr, nullptr, r2d_rad_qk_norm_rope, nullptr, nullptr, nullptr,
+  nullptr },
+
 { "qk_norm_rope_gate", "qk_norm_rope_gate", "attn",
   "the gated-attention QKV preamble in one pass: split [q|gate] per head, QK RMS norm over the "
   "head, partial NeoX RoPE and the gate copy",
@@ -8203,6 +8226,8 @@ extern "C" int rad_kernel_chain(int i) {
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
     static const char* const kChainedR2d[] = {
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        /* Gemma 4's sliding-layer prologue (r2d_qk_norm_rope.hip, one kernel, r4dchain form) */
+        "qk_norm_rope_neox_bf16",
         "had_quant_act_i8g", "moe_gather_bf16",
         /* Hy4.1-flash decode chain (all implement r4dchain wait/done): */
         "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
