@@ -21643,6 +21643,140 @@ static void fused_quant_fp8_numeric(const Plugin& pl) {
 
 /* ---- gelu_mul_quant_i8, against gelu_mul + quant_act_i8 -------------------------------------
  * Gemma 4 31B's per-rank feed-forward width (10752 of 21504 at two ranks), both batch widths. */
+/* The gated quantisers' gelu_tanh arm (Gemma 4's GeGLU), against gelu_mul and the quantiser each
+ * fusion replaces, byte for byte: the E4M3 and int8 codes of gated_quant_fp8, the rotated E4M3 and
+ * int8 forms, and IQ8R's 256-wide group, each at a decode height (M 8, the split-grid path, with
+ * and without the chained form) and a prefill height (M 40, one workgroup a row). K 768 is six
+ * 128-wide groups and three 256-wide ones. The two-buffer gate_quant_fp8 has no gelu arm and must
+ * refuse it, and an activation no arm implements must be refused rather than run as another. */
+static void gated_quant_gelu_numeric(const Plugin& pl) {
+    const RadKernelInfo* gm = find(pl, "gelu_mul_bf16");
+    const RadKernelInfo* gq = find(pl, "gated_quant_fp8");
+    if (!gm || !gq) {
+        ok("gated quantisers' gelu_tanh arm vs gelu_mul + the quantiser", false, "rows absent");
+        return;
+    }
+    const int64_t K = 768, MMAX = 40;
+    std::vector<uint16_t> hgu((size_t)MMAX * 2 * K);
+    for (int64_t r = 0; r < MMAX; ++r)
+        for (int64_t c = 0; c < K; ++c) {
+            /* Gates across GELU's whole shape (deep negative, the knee, large positive) and per-group
+             * magnitudes an order of magnitude apart, as fused_quant_fp8_numeric's. */
+            const float m = std::ldexp(1.0f, (int)(c / 128) - 2);
+            const float g = 0.11f * (float)((r * 29 + c * 13) % 97) - 5.3f;
+            hgu[(size_t)r * 2 * K + c]     = h_to_bf16(c == (r * 37) % K ? g * 3.0f : g);
+            hgu[(size_t)r * 2 * K + K + c] = h_to_bf16(m * (0.011f * (float)((r + c * 7) % 43) - 0.2f));
+        }
+    void* d_gu = dalloc((size_t)MMAX * 2 * K * 2);
+    void* d_y[2] = { dalloc((size_t)MMAX * K * 2), dalloc((size_t)MMAX * K * 2) };
+    void* d_q[2] = { dalloc((size_t)MMAX * K),     dalloc((size_t)MMAX * K) };
+    void* d_s[2] = { dalloc((size_t)MMAX * (K / 128) * 4), dalloc((size_t)MMAX * (K / 128) * 4) };
+    if (!d_gu || !d_y[0] || !d_y[1] || !d_q[0] || !d_q[1] || !d_s[0] || !d_s[1]) {
+        dfree_all();
+        ok("gated gelu alloc", false, "hipMalloc failed");
+        return;
+    }
+    st_memcpy(d_gu, hgu.data(), hgu.size() * 2, hipMemcpyHostToDevice);
+
+    auto same = [&](const std::string& what, int rc, int64_t M, int64_t nkb) {
+        if (rc != RAD_OK) { ok(what.c_str(), false, "rc=" + std::to_string(rc)); return; }
+        std::vector<uint16_t> y0((size_t)M * K), y1((size_t)M * K);
+        std::vector<uint8_t>  q0((size_t)M * K), q1((size_t)M * K);
+        std::vector<float>    s0((size_t)M * nkb), s1((size_t)M * nkb);
+        st_memcpy(y0.data(), d_y[0], y0.size() * 2, hipMemcpyDeviceToHost);
+        st_memcpy(y1.data(), d_y[1], y1.size() * 2, hipMemcpyDeviceToHost);
+        st_memcpy(q0.data(), d_q[0], q0.size(), hipMemcpyDeviceToHost);
+        st_memcpy(q1.data(), d_q[1], q1.size(), hipMemcpyDeviceToHost);
+        st_memcpy(s0.data(), d_s[0], s0.size() * 4, hipMemcpyDeviceToHost);
+        st_memcpy(s1.data(), d_s[1], s1.size() * 4, hipMemcpyDeviceToHost);
+        int ny = 0, nq = 0, ns = 0, nz = 0;
+        for (size_t i = 0; i < y0.size(); ++i) ny += y0[i] != y1[i];
+        for (size_t i = 0; i < q0.size(); ++i) nq += q0[i] != q1[i];
+        for (size_t i = 0; i < s0.size(); ++i) ns += std::memcmp(&s0[i], &s1[i], 4) != 0;
+        for (size_t i = 0; i < q1.size(); ++i) nz += q1[i] != 0;
+        ok(what.c_str(), ny == 0 && nq == 0 && ns == 0 && nz > (int)q1.size() / 2,
+           "bf16 differs " + std::to_string(ny) + ", codes " + std::to_string(nq) +
+           ", scales " + std::to_string(ns) + ", nonzero codes " + std::to_string(nz));
+    };
+    /* Poison both sides so a fused run that skips a column cannot compare equal to stale bytes. */
+    auto poison = [&](int64_t M, int64_t nkb) {
+        for (int i = 0; i < 2; ++i) {
+            (void)hipMemset(d_y[i], 0x5a + i, (size_t)M * K * 2);
+            (void)hipMemset(d_q[i], 0x3c + i, (size_t)M * K);
+            (void)hipMemset(d_s[i], 0x7e + i, (size_t)M * nkb * 4);
+        }
+    };
+
+    struct Form { const char* fused; const char* quant; uint32_t codes; int64_t group; bool rot; };
+    const Form forms[] = {
+        { "gated_quant_fp8",      "quant_act_fp8",      RAD_F8E4M3, 128, false },
+        { "gated_quant_fp8",      "quant_act_i8g",      RAD_I8,     128, false },
+        { "gated_had_quant_fp8",  "had_quant_act_fp8",  RAD_F8E4M3, 128, true  },
+        { "gated_had_quant_i8g",  "had_quant_act_i8g",  RAD_I8,     128, true  },
+        { "gated_had_quant_iq8r", "had_quant_act_iq8r", RAD_I8,     256, true  },
+    };
+    const struct { int64_t M; bool chain; } heights[] = { { 8, false }, { 8, true }, { MMAX, false } };
+    for (const Form& f : forms) {
+        const RadKernelInfo* fr = find(pl, f.fused);
+        const RadKernelInfo* qr = find(pl, f.quant);
+        if (!fr || !qr) continue;
+        const int64_t nkb = K / f.group;
+        for (const auto& h : heights) {
+            if (h.chain && !f.rot) continue;   /* only the rotated forms have a chained form */
+            const int64_t M = h.M;
+            poison(M, nkb);
+            int rc = launch_row(gm, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_y[0], RAD_BF16, { M, K }) },
+                                { PI("M", M), PI("n", K), PS("dtype", "bf16") });
+            if (rc == RAD_OK)
+                rc = launch_row(qr, { T(d_y[0], RAD_BF16, { M, K }), T(d_q[0], f.codes, { M, K }),
+                                      T(d_s[0], RAD_F32, { M, nkb }) },
+                                { PI("M", M), PI("n", K), PI("group", f.group), PS("dtype", "bf16") });
+            if (rc == RAD_OK) {
+                std::vector<RadParam> ps = { PI("M", M), PI("n", K), PI("group", f.group),
+                                             PS("dtype", "bf16"), PS("act", "gelu_tanh") };
+                if (h.chain) ps.push_back(PI("chain", 1));
+                rc = launch_row(fr, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], f.codes, { M, K }),
+                                      T(d_s[1], RAD_F32, { M, nkb }), T(d_y[1], RAD_BF16, { M, K }) },
+                                ps);
+            }
+            same(fmt("%s act gelu_tanh (%s codes, group %lld) at M %lld%s is byte-identical to "
+                     "gelu_mul + %s", f.fused, f.codes == RAD_I8 ? "int8" : "E4M3",
+                     (long long)f.group, (long long)M, h.chain ? ", chained" : "", f.quant),
+                 rc, M, nkb);
+        }
+    }
+
+    /* Refusals: no gelu arm in the two-buffer form, and no arm at all for an unknown name. */
+    const int64_t M = 8;
+    if (const RadKernelInfo* tq = find(pl, "gate_quant_fp8")) {
+        const int rc = launch_row(tq, { T(d_gu, RAD_BF16, { M, K }), T(d_gu, RAD_BF16, { M, K }),
+                                        T(d_q[1], RAD_F8E4M3, { M, K }),
+                                        T(d_s[1], RAD_F32, { M, K / 128 }) },
+                                  { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16"),
+                                    PS("act", "gelu_tanh") });
+        ok("gate_quant_fp8 refuses act gelu_tanh (no arm) as unsupported",
+           rc == RAD_E_UNSUPPORTED, "rc=" + std::to_string(rc));
+    }
+    {
+        const int rc = launch_row(gq, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_F8E4M3, { M, K }),
+                                        T(d_s[1], RAD_F32, { M, K / 128 }) },
+                                  { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16"),
+                                    PS("act", "relu") });
+        ok("gated_quant_fp8 refuses an unknown act as unsupported", rc == RAD_E_UNSUPPORTED,
+           "rc=" + std::to_string(rc));
+    }
+    {
+        /* libr2d's integer `mode` names only silu (0) and sigmoid (1); 2 is not gelu_tanh. */
+        const int rc = launch_row(gq, { T(d_gu, RAD_BF16, { M, 2 * K }), T(d_q[1], RAD_F8E4M3, { M, K }),
+                                        T(d_s[1], RAD_F32, { M, K / 128 }) },
+                                  { PI("M", M), PI("n", K), PI("group", 128), PS("dtype", "bf16"),
+                                    PI("mode", 2) });
+        ok("gated_quant_fp8 refuses integer mode 2 as unsupported", rc == RAD_E_UNSUPPORTED,
+           "rc=" + std::to_string(rc));
+    }
+    dfree_all();
+}
+
 static void gelu_mul_quant_i8_numeric(const Plugin& pl, bool grp = false) {
     const char* const fzn = grp ? "gelu_mul_quant_i8g" : "gelu_mul_quant_i8";
     const char* const qzn = grp ? "quant_act_i8g" : "quant_act_i8";
@@ -48651,6 +48785,11 @@ static void device_phase(const Plugin& pl) {
     if (sel("qk_norm_rope_neox_bf16") || sel("qk_norm_rope")) {
         if (!g_case) std::printf("\nqk_norm_rope_neox_bf16, against libgeneric's qk_norm_rope_bf16\n");
         qk_norm_rope_neox_numeric(pl);
+    }
+    if (sel("gated_quant_fp8") || sel("gated_had_quant_fp8") || sel("gated_had_quant_i8g") ||
+        sel("gated_had_quant_iq8r") || sel("gate_quant_fp8")) {
+        if (!g_case) std::printf("\nthe gated quantisers' gelu_tanh arm, against gelu_mul + the quantiser\n");
+        gated_quant_gelu_numeric(pl);
     }
     if (sel("gelu_mul_quant_i8")) {
         if (!g_case) std::printf("\ngelu_mul_quant_i8, against the pair it replaces\n");

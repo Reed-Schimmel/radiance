@@ -65,6 +65,48 @@ build/bin/rad-convert "$CHECKPOINT" --reuse qwen4-35b-a3b-iq8r.rad \
 
 A pre-built container is published at [StillDeadcode/qwen4-35b-a3b-iq8r-rtn](https://huggingface.co/StillDeadcode/qwen4-35b-a3b-iq8r-rtn).
 
+### Serving IQ8R on 3× V620 (TP3): adaptive draft depth
+
+Measured on 3× Radeon PRO V620 (`gfx1030`, 32 GiB each, `p2p: "off"`) with the bundled-DFlash2
+IQ8R container (`qwen4-35b-a3b-iq8r-df2-1215.rad`), `tp: 3`, `tp-wire: exact`,
+`kv-cache-dtype: i8`, `max-num-seqs: 2`, `max-num-batched-tokens: 2048`,
+`num-speculative-tokens: auto`, `checkpoint-slots: 32`, `checkpoint-interval: 4096`,
+`ngram-placement: ram`. Regular suite, concurrency 1, 8K and 32K tiers, 3 reps, two interleaved
+same-pod rounds with the loaded flags verified from the engine log.
+
+- **Recommendation:** set `draft-depth: adaptive` for this container on TP3. The block drafter's
+  default operating point is depth 7; adaptive cuts the chain at 1..7 drafts a step when the
+  head's top-probability product falls below 0.85 (`draft depth adaptive: 1..7 draft(s) a step
+  ...` at startup).
+- **Measured (decode tok/s, mean of the two rounds):**
+
+| candidate | 8K | 32K | Δ vs default | acceptance | ITL ms (8K/32K) | TTFT s (8K/32K) |
+|---|---:|---:|---:|---:|---:|---:|
+| default (`num-speculative-tokens: auto`) | 111.1 | 109.6 | — | 0.14 | 9.00 / 9.13 | 1.41 / 5.46 |
+| `draft-depth: adaptive` | 145.9 | 142.2 | +31% / +30% | 0.51 | 6.86 / 7.04 | 1.38 / 5.46 |
+| `draft-depth: adaptive` + `draft-depth-load: on` | 142.2 | 140.3 | +28% / +28% | 0.49 | 7.03 / 7.13 | 1.40 / 5.49 |
+| `draft-window: adaptive` | 136.1 | 132.5 | +22% / +21% | 0.35 | 7.35 / 7.55 | 1.42 / 5.51 |
+
+  Prefill is unchanged within noise (≈6.0–6.1K tok/s at both tiers); TTFT is prefill-dominated.
+- **What did not help or is refused:**
+  - `draft-depth-load: on` (load-aware drafting, aimed at ≥5 concurrent sequences) adds nothing
+    at `max-num-seqs: 2`.
+  - `draft-window: adaptive` gains less, and the engine warns it is nondeterministic even at
+    temperature 0 (varying verify width across steps); prefer `draft-depth: adaptive`.
+  - `checkpoint-draft-window: true`, `draft-verify: block` / `traversal`, `draft-coupling: on`,
+    and `checkpoint-interval: 2048` + `checkpoint-slots: 48` are neutral within the run-to-run
+    spread.
+  - `num-speculative-tokens: 2` or `4` is refused at load: DFlash2's convolution masks the block
+    position with `block_size - 1`, so the query block has to be a power of two (2 draft tokens
+    -> 3, 4 draft tokens -> 5, trained at 8); the model stays `unsupported` until a valid config
+    is reloaded.
+- **Verify:** the startup log prints `draft depth adaptive: 1..7 draft(s) a step ...`; a 3-rep
+  one-stream 8K/32K bench should read ≈145/142 tok/s decode against ≈111/110 for the default.
+  For the measurement protocol and its reload trap, see [`docs/TUNING.md`](TUNING.md).
+
+The `num-speculative-tokens: 2` recommendation in "Calibrated community builds" below is for the
+IQ4R-V4 MTP container on one R9700, not for this DFlash2 container.
+
 ## Self-calibrated IQ5R & IQ6R with a BF16 PLE table
 
 [IQ5R](../data/recipes/qwen4-35b-a3b-iq5r-df2.recipe) and [IQ6R](../data/recipes/qwen4-35b-a3b-iq6r-df2.recipe)

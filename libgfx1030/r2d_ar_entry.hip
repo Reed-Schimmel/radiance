@@ -679,7 +679,7 @@ static int ar_hc_wide_init(const RadParam* p, int n_p, int rank, int world, int 
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 3 && world != 4) return RAD_E_SHAPE;   /* compiled for three and four */
+    if (world != 3 && world != 4 && world != 8) return RAD_E_SHAPE;   /* compiled for three and four */
     if (pgeti_hi(p, n_p, "wire", 0) != 0) return RAD_E_UNSUPPORTED;
 
     return ar_mn_acquire(p, n_p, rank, world, host, out);
@@ -705,7 +705,7 @@ static int ar_mhc_wide_init(const RadParam* p, int n_p, int rank, int world, int
 
     const long long ws_param = pgeti_hi(p, n_p, "world_size", world);
     if (ws_param != world) return RAD_E_SHAPE;
-    if (world != 3 && world != 4) return RAD_E_SHAPE;
+    if (world != 3 && world != 4 && world != 8) return RAD_E_SHAPE;
     const long long wire = pgeti_hi(p, n_p, "wire", 0);
     if (wire != 0 && wire != 6) return RAD_E_UNSUPPORTED;
     if (wire == 6) {
@@ -2889,7 +2889,7 @@ static int mhc_tail_nbt(const RadArgs* a, const R2dArCfg& cfgv, const ArInst* in
 extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
-    if (in->world != 3 && in->world != 4) return RAD_E_SHAPE;
+    if (in->world != 3 && in->world != 4 && in->world != 8) return RAD_E_SHAPE;
     if (in->dtype != 0) return RAD_E_DTYPE;
     if (!a || a->n_t < 9 || !a->t) return RAD_E_INVAL;
 
@@ -2941,7 +2941,7 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
     /* Three ranks have no gate arm: the engine releases by barrier at a width the
      * gate row serves only at four, so the gate word stays 0 at three ranks and the
      * host build keeps its own 0. */
-    const long gate = link_gate(a), early = (in->host || in->world == 3) ? 0L : gate;
+    const long gate = link_gate(a), early = (in->host || in->world == 3 || in->world == 8) ? 0L : gate;
     const int chain = r2d_geti_or(a, "chain", 0) != 0 && r2d_chain_rows_ok(rows) ? 1 : 0;
 
     if (wire == 6) {
@@ -2997,7 +2997,23 @@ extern "C" int r2d_rad_ar_mhc_post_collapse_rmsnorm(const RadArgs* a, RadStream 
         (float)r2d_getf(a, "wadd", 0.0), (float)r2d_getf(a, "mult", 1.0),                          \
         (int)in->rank, (long)(uintptr_t)s, nblocks, cfgv.drain, cfgv.acq, cfgv.pub, early_x,       \
         early_x ? in->gate_ctr : 0L, tail_ctr, tail_nbt, chain
-    const int e = in->world == 3
+    const int e = in->world == 8
+        ? r2d_ar_mhc_pcn_8rank(use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
+                               use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
+                               use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2],
+                               use_host_mb ? in->peer_scratch_host[3] : in->peer_scratch[3],
+                               use_host_mb ? in->peer_scratch_host[4] : in->peer_scratch[4],
+                               use_host_mb ? in->peer_scratch_host[5] : in->peer_scratch[5],
+                               use_host_mb ? in->peer_scratch_host[6] : in->peer_scratch[6],
+                               use_host_mb ? in->peer_flags_host[0] : in->peer_flags[0],
+                               use_host_mb ? in->peer_flags_host[1] : in->peer_flags[1],
+                               use_host_mb ? in->peer_flags_host[2] : in->peer_flags[2],
+                               use_host_mb ? in->peer_flags_host[3] : in->peer_flags[3],
+                               use_host_mb ? in->peer_flags_host[4] : in->peer_flags[4],
+                               use_host_mb ? in->peer_flags_host[5] : in->peer_flags[5],
+                               use_host_mb ? in->peer_flags_host[6] : in->peer_flags[6],
+                               R2D_AMP_REST)
+        : in->world == 3
         ? r2d_ar_mhc_pcn_3rank(use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0],
                                use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1],
                                use_host_mb ? in->peer_flags_host[0] : in->peer_flags[0],

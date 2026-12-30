@@ -694,6 +694,18 @@ extern "C" int r2d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long
     const long pf[2] = { peer_flags0, peer_flags1 };
     return ar_mhc_pcn_launch<3>(ps, pf, R2D_AMP_REST_PASS);
 }
+
+extern "C" int r2d_ar_mhc_pcn_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                                    long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                                    long peer_scratch6, long peer_flags0, long peer_flags1,
+                                    long peer_flags2, long peer_flags3, long peer_flags4,
+                                    long peer_flags5, long peer_flags6, R2D_AMP_REST_DECL) {
+    const long ps[7] = { peer_scratch0, peer_scratch1, peer_scratch2, peer_scratch3,
+                         peer_scratch4, peer_scratch5, peer_scratch6 };
+    const long pf[7] = { peer_flags0, peer_flags1, peer_flags2, peer_flags3,
+                         peer_flags4, peer_flags5, peer_flags6 };
+    return ar_mhc_pcn_launch<8>(ps, pf, R2D_AMP_REST_PASS);
+}
 #undef R2D_AMP_REST_PASS
 #undef R2D_AMP_REST_DECL
 

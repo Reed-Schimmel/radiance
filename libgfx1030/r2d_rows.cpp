@@ -2480,6 +2480,12 @@ static const RadConstraint cArMhcPcn3[] = {
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
     C_EQ("wire", 0),
 };
+/* Eight ranks: the exact wire only. */
+static const RadConstraint cArMhcPcn8[] = {
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 8), C_P2P,
+    C_EQ("wire", 0),
+};
 static const RadConstraint cArMhcPcn4Ti8[] = {
     C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 4), C_P2P,
@@ -6870,7 +6876,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "gated_quant_fp8", "gated_quant_fp8", "quant",
   "an elementwise gated product and the fp8 activation quantiser in one pass; `act` silu is "
-  "down_proj's input and sigmoid is a gated o_proj's",
+  "down_proj's input, sigmoid is a gated o_proj's, and gelu_tanh is a GeGLU down_proj's (Gemma)",
   "n a multiple of 4; the gated operand is [M][2n], gate then up; no reduction across the row, so "
   "no barrier; group 128; strides in elements",
   "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes "
@@ -7293,6 +7299,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "bf16 all-reduce in fp32 ascending rank order, exact mhc_post + mhc_collapse + rmsnorm",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cArMhcPcn3), ROW(tArQ84), nullptr,
+  r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_collapse_rmsnorm,
+  nullptr, nullptr, nullptr,
+  r2d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r2d_fuse_ar_mhc_post_collapse_rmsnorm },
+
+{ "ar_mhc_post_collapse_rmsnorm_8rank", "ar_mhc_post_collapse_rmsnorm", "norm",
+  "eight-rank P2P all-reduce of x fused with mhc_post -> mhc_collapse -> rmsnorm",
+  "exactly 8 ranks, all peer-accessible; exact wire; M 1..96, n divisible by 16 "
+  "(up to 16384), hc 2..8; cudagraph-safe",
+  "bf16 all-reduce in fp32 ascending rank order, exact mhc_post + mhc_collapse + rmsnorm",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArMhcPcn8), ROW(tArQ84), nullptr,
   r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_collapse_rmsnorm,
   nullptr, nullptr, nullptr,
   r2d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r2d_fuse_ar_mhc_post_collapse_rmsnorm },

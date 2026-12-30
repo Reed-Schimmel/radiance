@@ -2033,7 +2033,9 @@ extern "C" int r2d_shape_mhc_post(const RadParam* p, int n_p, int operand, RadOp
 extern "C" int r2d_shape_ar_mhc_post_collapse_rmsnorm(const RadParam* p, int n_p, int operand,
                                                       RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M", 1), n = pi(p, n_p, "n"), ws = pi(p, n_p, "world_size", 4);
-    if ((ws != 3 && ws != 4) || M <= 0 || M > 32 || n <= 0 || n > 16384 || (n % 16) != 0)
+    const int64_t wire = pi(p, n_p, "wire", 0);
+    if ((ws != 3 && ws != 4 && ws != 8) || M <= 0 || M > 96 || n <= 0 || n > 16384 ||
+        (n % 16) != 0 || (wire == 6 && M > 32))
         return RAD_E_UNSUPPORTED;
     return r2d_shape_mhc_post_collapse_rmsnorm(p, n_p, operand, out);
 }

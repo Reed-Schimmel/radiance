@@ -7,6 +7,8 @@
 #include "rad_internal.h"
 #include "rad_plugin.h"
 #include "../core/runtime/cputail_state.h"
+#include "rad_core.h"
+#include "../kernelcommon/rad_gpu_iqr.h"
 
 #include <algorithm>
 #include <chrono>
@@ -905,7 +907,8 @@ TEST(a_layer_the_tail_cannot_serve_names_the_limit_and_the_values) {
 TEST(the_merge_takes_every_width_the_post_accepts) {
     const rad_weight parts[4] = { 1, 2, 3, 4 };
     for (int f : { RAD_CPU_TAIL_FMT_INT8_GATED, RAD_CPU_TAIL_FMT_TRELLIS_GATED,
-                   RAD_CPU_TAIL_FMT_MXFP4_RELU2 }) {
+                   RAD_CPU_TAIL_FMT_MXFP4_RELU2, RAD_CPU_TAIL_FMT_TRELLIS_BOTH,
+                   RAD_CPU_TAIL_FMT_TRELLIS_RELU2 }) {
         const CtFormat* cf = ct_find_format(f);
         REQUIRE(cf != nullptr);
         int widest = 0;
@@ -958,6 +961,119 @@ TEST(a_weight_in_two_tables_binds_to_the_table_that_is_made) {
     CHECK(ct_pick_made(none, 0) == -1);
     const bool one[1] = { true };
     CHECK(ct_pick_made(one, 1) == 0);
+}
+
+
+TEST(trellis_both_and_relu2_bind_and_avx2_parity) {
+    using namespace rad_gpu_iqr;
+    auto pack_form = [](uint32_t bits, uint32_t L, uint32_t scale, uint32_t lrun) -> uint32_t {
+        Form f{};
+        f.kind = kTrellisMad;
+        f.bits = bits;
+        f.L = L;
+        f.lrb = 0;
+        f.scale = scale;
+        f.lrun = lrun;
+        f.rot = 0;
+        return word(f);
+    };
+
+    for (int fmt_id : { RAD_CPU_TAIL_FMT_TRELLIS_BOTH, RAD_CPU_TAIL_FMT_TRELLIS_RELU2 }) {
+        const CtFormat* cf = ct_find_format(fmt_id);
+        REQUIRE(cf != nullptr);
+        const CtKernel* k_sc = ct_find_kernel(fmt_id, kCtLvScalar);
+        const CtKernel* k_vx = ct_find_kernel(fmt_id, 3);
+        REQUIRE(k_sc != nullptr);
+        REQUIRE(k_vx != nullptr);
+
+        const int64_t fc = 128, embd = 128;
+        const int64_t gu_n = cf->gu_mult == 1 ? fc : 2 * fc;
+        const uint32_t w_gu = pack_form(3, 15, kRowF32, 6);
+        const uint32_t w_dn = pack_form(2, 15, kBf16, 6);
+        const uint32_t w_bad = pack_form(4, 15, kRowF32, 6);
+
+        auto mk_wi = [](uint32_t base, uint32_t word, int64_t bytes) {
+            WeightInfo wi{};
+            wi.stored_dtype = base | word;
+            wi.stored_bytes = bytes;
+            return wi;
+        };
+
+        CtFmtParams fp{};
+        std::string why;
+        CHECK(cf->bind_part(mk_wi(RAD_GPU_DT_IQR_W, w_gu, weight_bytes(form(w_gu), gu_n, embd)),
+                            0, fc, embd, &fp, &why) == 0);
+        CHECK(fp.gu_word == w_gu);
+        /* Scale part with mismatched form word must be rejected. */
+        CHECK(cf->bind_part(mk_wi(RAD_GPU_DT_IQR_S, w_bad, scale_bytes(form(w_bad), gu_n, embd)),
+                            1, fc, embd, &fp, &why) != 0);
+        CHECK(cf->bind_part(mk_wi(RAD_GPU_DT_IQR_S, w_gu, scale_bytes(form(w_gu), gu_n, embd)),
+                            1, fc, embd, &fp, &why) == 0);
+        CHECK(cf->bind_part(mk_wi(RAD_GPU_DT_IQR_W, w_dn, weight_bytes(form(w_dn), embd, fc)),
+                            2, fc, embd, &fp, &why) == 0);
+        CHECK(fp.dn_word == w_dn);
+        CHECK(cf->bind_part(mk_wi(RAD_GPU_DT_IQR_S, w_bad, scale_bytes(form(w_bad), embd, fc)),
+                            3, fc, embd, &fp, &why) != 0);
+        CHECK(cf->bind_part(mk_wi(RAD_GPU_DT_IQR_S, w_dn, scale_bytes(form(w_dn), embd, fc)),
+                            3, fc, embd, &fp, &why) == 0);
+
+        /* Synthetic deterministic weights + activations: verify AVX2 matches scalar on both gu (3-bit kRowF32) and dn (2-bit kBf16). */
+        auto make_codes = [](uint32_t word, int64_t N, int64_t K, uint32_t seed) {
+            const Form f = form(word);
+            std::vector<uint8_t> buf((size_t)weight_bytes(f, N, K), 0);
+            uint32_t st = seed;
+            for (int64_t i = 0; i < codes_bytes(f, N, K); ++i) {
+                st = st * 1664525u + 1013904223u;
+                buf[(size_t)i] = (uint8_t)(st >> 24);
+            }
+            const uint32_t ab[2] = { 0x9E3779u, 0x12345678u };
+            std::memcpy(buf.data() + aux_off(f, N, K), ab, sizeof ab);
+            return buf;
+        };
+        auto gu_w = make_codes(w_gu, gu_n, embd, 11u);
+        std::vector<uint8_t> gu_s((size_t)scale_bytes(form(w_gu), gu_n, embd), 0);
+        float* rs = (float*)gu_s.data();
+        for (int64_t i = 0; i < gu_n; ++i) rs[i] = 0.01f * (float)((i % 7) + 1);
+        float* cf_arr = (float*)(gu_s.data() + cf_off(form(w_gu), gu_n, embd));
+        cf_arr[0] = 0.5f;
+
+        auto dn_w = make_codes(w_dn, embd, fc, 29u);
+        std::vector<uint8_t> dn_s((size_t)scale_bytes(form(w_dn), embd, fc), 0);
+        uint16_t* sb = (uint16_t*)dn_s.data();
+        for (int64_t i = 0; i < embd * (fc / 128); ++i)
+            sb[i] = rad_f32_to_bf16(0.02f * (float)((i % 5) + 1));
+
+        std::vector<int8_t> aq_buf(2 * 128);
+        for (size_t i = 0; i < aq_buf.size(); ++i) aq_buf[i] = (int8_t)((int)(i * 13 % 251) - 125);
+        float asc_buf[2] = { 0.25f, 0.75f };
+        const int8_t* aq_ptrs[2] = { aq_buf.data(), aq_buf.data() + 128 };
+        const float* asc_ptrs[2] = { &asc_buf[0], &asc_buf[1] };
+        CtRows rows{};
+        rows.nr = 2; rows.ash = 0;
+        rows.aq = aq_ptrs;
+        rows.asc = asc_ptrs;
+
+        CtJob jb{};
+        jb.gu = (uint64_t)(uintptr_t)gu_w.data();
+        jb.gus = (uint64_t)(uintptr_t)gu_s.data();
+        jb.dn = (uint64_t)(uintptr_t)dn_w.data();
+        jb.dns = (uint64_t)(uintptr_t)dn_s.data();
+
+        std::vector<float> out_sc(2 * kCtChunkMax, 0.f), out_vx(2 * kCtChunkMax, 0.f);
+        k_sc->gu(jb, 0, 128, gu_n, embd, rows, fp, out_sc.data());
+        k_vx->gu(jb, 0, 128, gu_n, embd, rows, fp, out_vx.data());
+        for (int r = 0; r < 2; ++r)
+            for (int n = 0; n < 128; ++n)
+                CHECK(std::fabs(out_sc[(size_t)r * kCtChunkMax + n] - out_vx[(size_t)r * kCtChunkMax + n]) < 1e-4f);
+
+        std::fill(out_sc.begin(), out_sc.end(), 0.f);
+        std::fill(out_vx.begin(), out_vx.end(), 0.f);
+        k_sc->dn(jb, 0, 128, embd, fc, rows, fp, out_sc.data());
+        k_vx->dn(jb, 0, 128, embd, fc, rows, fp, out_vx.data());
+        for (int r = 0; r < 2; ++r)
+            for (int n = 0; n < 128; ++n)
+                CHECK(std::fabs(out_sc[(size_t)r * kCtChunkMax + n] - out_vx[(size_t)r * kCtChunkMax + n]) < 1e-4f);
+    }
 }
 
 RAD_TEST_MAIN()

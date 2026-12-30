@@ -663,20 +663,8 @@ void ct_stop_workers(CtState& x) {
     x.thr.clear();
 }
 
-/* The int8 and trellis forms' epilogue: silu(gate) * up, rounded as the card stores it, the 128
- * rotation, and one int8 quantiser a 128 (what the card's own rotated quantiser makes). */
-static void ct_epi_silu_i8(CtState& x, int64_t ti, int64_t fc) {
-    const int64_t wmax = x.wmax;
-    const float* g = x.gbuf.data() + (size_t)ti * x.g_str;
-    /* fc is a multiple of 128 within kCtMaxFf (ct_post_refusal 9, 10 and 14; the formats that use this
-     * epilogue set no max_ff): v is set on [0, fc) before the rotation reads it a 128 at a time, and q
-     * on [0, fc) before the kernel's prep. */
-    RAD_NOINIT float v[kCtMaxFf];
-    for (int64_t i = 0; i < fc; ++i) {
-        const float gt = g[i], up = g[wmax + i];
-        v[i] = bfr(gt / (1.0f + std::exp(-gt)) * up);
-    }
-    RAD_NOINIT int8_t q[kCtMaxFf];
+void ct_rot_quant_i8(CtState& x, int64_t ti, int64_t fc, float* v) {
+    RAD_NOINIT int8_t q[kCtWideFf];
     for (int64_t b0 = 0; b0 < fc; b0 += 128) {
         fwht128(v + b0);
         float amax = 0.f;
@@ -692,6 +680,20 @@ static void ct_epi_silu_i8(CtState& x, int64_t ti, int64_t fc) {
     }
     x.kern->prep(q, (int)fc, x.q_q.data() + (size_t)ti * x.q_str,
                  x.q_bias.data() + (size_t)ti * x.q_bias_str);
+}
+
+/* The int8 and trellis forms' epilogue: silu(gate) * up, rounded as the card stores it, the 128
+ * rotation, and one int8 quantiser a 128 (what the card's own rotated quantiser makes). */
+static void ct_epi_silu_i8(CtState& x, int64_t ti, int64_t fc) {
+    const int64_t wmax = x.wmax;
+    const float* g = x.gbuf.data() + (size_t)ti * x.g_str;
+    /* fc is a multiple of 128 within kCtWideFf: v is set on [0, fc) before ct_rot_quant_i8 reads it. */
+    RAD_NOINIT float v[kCtWideFf];
+    for (int64_t i = 0; i < fc; ++i) {
+        const float gt = g[i], up = g[wmax + i];
+        v[i] = bfr(gt / (1.0f + std::exp(-gt)) * up);
+    }
+    ct_rot_quant_i8(x, ti, fc, v);
 }
 
 /* Sets the layer's strides and epilogue from its format (thread 0, before `go`). A format that leaves
@@ -1019,8 +1021,10 @@ void ct_choose_cpus(CtState& x, int device) {
     if (sched_getaffinity(0, sizeof as, &as) == 0)
         for (int c = 0; c < CPU_SETSIZE; ++c)
             if (CPU_ISSET(c, &as)) t.allowed.push_back(c);
+    const bool all_nodes = env_int("RADIANCE_CPU_TAIL_ALL_NODES", 0) != 0;
     char bus[64] = {0};
-    if (rad_ct_pci_bus_id(device, bus, (int)sizeof bus) == 0) t.node = ct_pci_numa_node(bus);
+    if (!all_nodes && rad_ct_pci_bus_id(device, bus, (int)sizeof bus) == 0)
+        t.node = ct_pci_numa_node(bus);
     if (t.node >= 0) {
         std::ifstream f("/sys/devices/system/node/node" + std::to_string(t.node) + "/cpulist");
         std::string s;
@@ -1055,13 +1059,43 @@ void ct_choose_cpus(CtState& x, int device) {
         RAD_WARN("rank %d: cpu tail: only %d of %d workers have a CPU of their own (%zu allowed CPUs, "
                  "%d slot(s) before this rank); the rest run wherever the process may",
                  x.rank, pinned, x.nthr, t.allowed.size(), slot);
-    RAD_INFO("rank %d: cpu tail: workers on CPUs %s (%s)", x.rank, list.empty() ? "none" : list.c_str(),
-             how.c_str());
+    RAD_INFO("rank %d: cpu tail: workers on CPUs %s (%s%s)", x.rank,
+             list.empty() ? "none" : list.c_str(), how.c_str(),
+             all_nodes ? ", RADIANCE_CPU_TAIL_ALL_NODES=1" : "");
+}
+
+/* Optional rank allowlist: RADIANCE_CPU_TAIL_RANKS=1 or 0,1 restricts the CPU tail to named ranks
+ * so heterogeneous PCIe rigs (e.g. one x8 card beside three x16 cards) can dedicate all CPU cores
+ * to the bottlenecked rank(s). Empty/unset enables all ranks. */
+bool ct_rank_enabled(int rank) {
+    const char* v = std::getenv("RADIANCE_CPU_TAIL_RANKS");
+    if (!v || !*v) return true;
+    const char* p = v;
+    bool any = false, matched = false;
+    while (*p) {
+        while (*p && (*p == ',' || *p == ' ' || *p == '\t')) ++p;
+        if (!*p) break;
+        char* end = nullptr;
+        const long r = std::strtol(p, &end, 10);
+        if (end == p) {
+            RAD_WARN("rank %d: cpu tail: ignoring malformed RADIANCE_CPU_TAIL_RANKS=\"%s\"; enabling all ranks",
+                     rank, v);
+            return true;
+        }
+        any = true;
+        if (r == rank) matched = true;
+        p = end;
+    }
+    return any ? matched : true;
 }
 }  // namespace
 
 void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     if (ct_ || device_is_host()) return;
+    if (!ct_rank_enabled(rank_)) {
+        RAD_INFO("rank %d: cpu tail skipped (not in RADIANCE_CPU_TAIL_RANKS)", rank_);
+        return;
+    }
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
     /* The post/merge kernels are HIP-only. */
     (void)lo; (void)hi; (void)n;
