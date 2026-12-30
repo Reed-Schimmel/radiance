@@ -1189,6 +1189,19 @@ __device__ __forceinline__ int4 arw4_fold4_exact(int4 v0, int4 v1, int4 v2, int4
     return make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
 }
 
+__device__ __forceinline__ int4 arw4_fold4_base(const int4* __restrict__ my_base,
+                                                int parity, int slot_stride16, size_t gk,
+                                                int4 my_v, int rank) {
+    const size_t s0 = (size_t)parity * 4u * (size_t)slot_stride16 + gk;
+    const size_t st = (size_t)slot_stride16;
+    switch (rank) {
+        case 0: return arw4_fold4_exact(my_v, my_base[s0 + st], my_base[s0 + 2u * st], my_base[s0 + 3u * st]);
+        case 1: return arw4_fold4_exact(my_base[s0], my_v, my_base[s0 + 2u * st], my_base[s0 + 3u * st]);
+        case 2: return arw4_fold4_exact(my_base[s0], my_base[s0 + st], my_v, my_base[s0 + 3u * st]);
+        default: return arw4_fold4_exact(my_base[s0], my_base[s0 + st], my_base[s0 + 2u * st], my_v);
+    }
+}
+
 __device__ __forceinline__ float arw4_bf16x8_ss(int4 w) {
     const uint32_t u[4] = { (uint32_t)w.x, (uint32_t)w.y, (uint32_t)w.z, (uint32_t)w.w };
     float ss = 0.0f;
@@ -1549,7 +1562,6 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
     const int nwords = rb * wpr;
     const int k0 = r0 * wpr;
     if (rb == 1 && wpr <= (int)THR) {
-        int4 my_lv{};
         const bool active = ((int)tid < wpr);
         if (active) {
             float a0[4] = {}, a1[4] = {};
@@ -1566,10 +1578,11 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
                     a1[q] += wj * bf16w_hi(yu[q]);
                 }
             }
-            my_lv = make_int4((int)bf16x2_rne_nan(a0[0], a1[0]),
-                              (int)bf16x2_rne_nan(a0[1], a1[1]),
-                              (int)bf16x2_rne_nan(a0[2], a1[2]),
-                              (int)bf16x2_rne_nan(a0[3], a1[3]));
+            const int4 my_lv = make_int4((int)bf16x2_rne_nan(a0[0], a1[0]),
+                                         (int)bf16x2_rne_nan(a0[1], a1[1]),
+                                         (int)bf16x2_rne_nan(a0[2], a1[2]),
+                                         (int)bf16x2_rne_nan(a0[3], a1[3]));
+            sh_x4[tid] = my_lv;
             const int gk = k0 + (int)tid;
             if (shared_mb) {
                 pa.scratch[0][my_off + (size_t)gk] = my_lv;
@@ -1598,12 +1611,9 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
 
         float ss = 0.0f;
         if (active) {
+            const int4 my_lv = sh_x4[tid];
             const int gk = k0 + (int)tid;
-            const int4 v0 = (0 == rank) ? my_lv : my_base[((size_t)parity * WS + 0) * (size_t)slot_stride16 + (size_t)gk];
-            const int4 v1 = (1 == rank) ? my_lv : my_base[((size_t)parity * WS + 1) * (size_t)slot_stride16 + (size_t)gk];
-            const int4 v2 = (2 == rank) ? my_lv : my_base[((size_t)parity * WS + 2) * (size_t)slot_stride16 + (size_t)gk];
-            const int4 v3 = (3 == rank) ? my_lv : my_base[((size_t)parity * WS + 3) * (size_t)slot_stride16 + (size_t)gk];
-            const int4 folded = arw4_fold4_exact(v0, v1, v2, v3);
+            const int4 folded = arw4_fold4_base(my_base, parity, slot_stride16, (size_t)gk, my_lv, rank);
             ss += arw4_bf16x8_ss(folded);
             sh_x4[tid] = folded;
             if (x_out4) x_out4[(size_t)r0 * x_wpr + tid] = folded;
@@ -1673,11 +1683,7 @@ __global__ __launch_bounds__(THR) void ar_gather_rmsnorm_had_quant_i8g_4rank_ker
         for (int q_w = (int)tid; q_w < wpr; q_w += (int)THR) {
             const int gk = rk0 + q_w;
             const int4 my_v = sh_loc4[(size_t)lr * wpr + q_w];
-            const int4 v0 = (0 == rank) ? my_v : my_base[((size_t)parity * WS + 0) * (size_t)slot_stride16 + (size_t)gk];
-            const int4 v1 = (1 == rank) ? my_v : my_base[((size_t)parity * WS + 1) * (size_t)slot_stride16 + (size_t)gk];
-            const int4 v2 = (2 == rank) ? my_v : my_base[((size_t)parity * WS + 2) * (size_t)slot_stride16 + (size_t)gk];
-            const int4 v3 = (3 == rank) ? my_v : my_base[((size_t)parity * WS + 3) * (size_t)slot_stride16 + (size_t)gk];
-            const int4 folded = arw4_fold4_exact(v0, v1, v2, v3);
+            const int4 folded = arw4_fold4_base(my_base, parity, slot_stride16, (size_t)gk, my_v, rank);
             ss += arw4_bf16x8_ss(folded);
             sh_x4[q_w] = folded;
             if (x_out4) x_out4[(size_t)row * x_wpr + q_w] = folded;
@@ -1817,11 +1823,12 @@ extern "C" int r2d_ar_gather_rmsnorm_had_quant_i8g_4rank(
 
 __device__ __forceinline__ int4 arw4_fold4(const int4* const* src4, int4 my_uw, size_t k,
                                            int rank) {
-    const int4 v0 = (0 == rank) ? my_uw : src4[0][k];
-    const int4 v1 = (1 == rank) ? my_uw : src4[1][k];
-    const int4 v2 = (2 == rank) ? my_uw : src4[2][k];
-    const int4 v3 = (3 == rank) ? my_uw : src4[3][k];
-    return arw4_fold4_exact(v0, v1, v2, v3);
+    switch (rank) {
+        case 0: return arw4_fold4_exact(my_uw, src4[1][k], src4[2][k], src4[3][k]);
+        case 1: return arw4_fold4_exact(src4[0][k], my_uw, src4[2][k], src4[3][k]);
+        case 2: return arw4_fold4_exact(src4[0][k], src4[1][k], my_uw, src4[3][k]);
+        default: return arw4_fold4_exact(src4[0][k], src4[1][k], src4[2][k], my_uw);
+    }
 }
 
 template <bool WF32, int PORTS, uint32_t THR, uint32_t SUB, class CH>
@@ -1889,15 +1896,15 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
         const bool active = ((int)tid < wpr);
         uint16_t* const srow = A.s_buf + (long)r0 * A.sld;
         const int i0 = (int)tid * 8;
-        int4 my_uw = make_int4(0, 0, 0, 0);
         int4 u2_w  = make_int4(0, 0, 0, 0);
         int4 pre0  = make_int4(0, 0, 0, 0);
         int4 pre1  = make_int4(0, 0, 0, 0);
         int4 pre2  = make_int4(0, 0, 0, 0);
         if (active) {
-            my_uw = pre_u2 ? r2d_ar_wres_u_word(u4, pre_u2, gk) : u4[gk];
+            const int4 uw_loc = pre_u2 ? r2d_ar_wres_u_word(u4, pre_u2, gk) : u4[gk];
+            reinterpret_cast<int4*>(sh_h0)[tid] = uw_loc;
             if (shared_mb) {
-                ps[0][gk] = my_uw;
+                ps[0][gk] = uw_loc;
             } else {
                 const int kOff[NPEERS] = { 1, 3, 2 };
 #pragma unroll
@@ -1905,7 +1912,7 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
                     const int dst_rank = (rank + kOff[i]) & 3;
                     const int p = dst_rank < rank ? dst_rank : dst_rank - 1;
                     int4* const dst = p == 0 ? ps[0] : (p == 1 ? ps[1] : ps[2]);
-                    r2d_ar_store_nt_i4(&dst[gk], my_uw);
+                    r2d_ar_store_nt_i4(&dst[gk], uw_loc);
                 }
             }
             if (add_u2_post) u2_w = u2_4[gk];
@@ -1929,6 +1936,7 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
         for (int p = 0; p < PORTS; ++p) ss[p] = 0.0f;
 
         if (active) {
+            const int4 my_uw = reinterpret_cast<const int4*>(sh_h0)[tid];
             int4 u_word = arw4_fold4(src4, my_uw, (size_t)gk, rank);
             if (add_u2_post) u_word = r2d_ar_wres_add_word(u_word, u2_w);
             const uint32_t wu[4] = { (uint32_t)u_word.x, (uint32_t)u_word.y,
