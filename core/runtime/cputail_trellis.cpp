@@ -23,6 +23,7 @@
 #include "../../kernelcommon/rad_gpu_iqr.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
@@ -47,12 +48,14 @@ struct Trellis {
     int      B = 0, L = 0, lrun = 0;
     int64_t  N = 0, K = 0, nkb = 0, ub = 0, tpr = 0;   /* tiles a run */
     uint32_t A = 0, Bc = 0;
-    const uint8_t* codes = nullptr;
-    const float*   rs = nullptr;                     /* the rows' f32 scales */
-    const float*   cf = nullptr;                     /* the blocks' f32 factors */
+    bool     is_bf16 = false;
+    const uint8_t*  codes = nullptr;
+    const float*    rs = nullptr;                    /* kRowF32: the rows' f32 scales */
+    const float*    cf = nullptr;                    /* kRowF32: the blocks' f32 factors */
+    const uint16_t* s_bf16 = nullptr;                /* kBf16: tiled [rt][kb][16] bf16 scales */
 };
 
-Trellis trellis_view(const CtJob& jb, int64_t N, int64_t K, uint32_t word) {
+Trellis trellis_view(uint64_t codes_ptr, uint64_t scales_ptr, int64_t N, int64_t K, uint32_t word) {
     Trellis t;
     const Form f = form(word);
     t.B = (int)f.bits;
@@ -61,14 +64,19 @@ Trellis trellis_view(const CtJob& jb, int64_t N, int64_t K, uint32_t word) {
     t.N = N; t.K = K; t.nkb = K / 128;
     t.ub = unit_bytes(f);
     t.tpr = ((int64_t)1 << f.lrun) / 16;
-    t.codes = (const uint8_t*)(uintptr_t)jb.gu;
+    t.is_bf16 = (f.scale == kBf16);
+    t.codes = (const uint8_t*)(uintptr_t)codes_ptr;
     uint32_t ab[2];
     std::memcpy(ab, t.codes + aux_off(f, N, K), sizeof ab);
     t.A = ab[0] & 0xFFFFFFu;                         /* the product reads each factor's low 24 bits */
     t.Bc = ab[1];
-    const uint8_t* S = (const uint8_t*)(uintptr_t)jb.gus;
-    t.rs = (const float*)S;
-    t.cf = (const float*)(S + cf_off(f, N, K));
+    const uint8_t* S = (const uint8_t*)(uintptr_t)scales_ptr;
+    if (t.is_bf16) {
+        t.s_bf16 = (const uint16_t*)S;
+    } else {
+        t.rs = (const float*)S;
+        t.cf = (const float*)(S + cf_off(f, N, K));
+    }
     return t;
 }
 
@@ -102,9 +110,7 @@ uint32_t state_ref(const Trellis& t, int64_t rt, int64_t kb, int col, int r) {
     return v;
 }
 
-void gu_scalar(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
-               const CtFmtParams& fp, float* out) {
-    const Trellis t = trellis_view(jb, N, K, fp.gu_word);
+void trellis_scalar_run(const Trellis& t, int64_t n0, int64_t n1, const CtRows& a, float* out) {
     for (int64_t n = n0; n < n1; ++n) {
         const int64_t rt = n / 16;
         const int r = (int)(n % 16);
@@ -115,11 +121,23 @@ void gu_scalar(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, co
                 for (int c = 0; c < 128; ++c)
                     dot += mad_value(state_ref(t, rt, kb, c, r), t.A, t.Bc) *
                            (int32_t)a.aq[ar][kb * 128 + c];
-                acc += (float)dot * (a.asc[ar][kb >> a.ash] * t.cf[kb]);
+                const float ws = t.is_bf16 ? rad_bf16_to_f32(t.s_bf16[(rt * t.nkb + kb) * 16 + r])
+                                           : t.cf[kb];
+                acc += (float)dot * (a.asc[ar][kb >> a.ash] * ws);
             }
-            out[(size_t)ar * kCtChunkMax + (size_t)(n - n0)] = acc * t.rs[n];
+            out[(size_t)ar * kCtChunkMax + (size_t)(n - n0)] = t.is_bf16 ? acc : acc * t.rs[n];
         }
     }
+}
+
+void gu_scalar(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
+               const CtFmtParams& fp, float* out) {
+    trellis_scalar_run(trellis_view(jb.gu, jb.gus, N, K, fp.gu_word), n0, n1, a, out);
+}
+
+void dn_trellis_scalar(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
+                       const CtFmtParams& fp, float* out) {
+    trellis_scalar_run(trellis_view(jb.dn, jb.dns, N, K, fp.dn_word), n0, n1, a, out);
 }
 
 /* ---- scalar reference, down ----------------------------------------------------------------- */
@@ -262,14 +280,31 @@ CT_AVX2 void gu_tiles(const Trellis& t, int64_t n0, int64_t n1, const CtRows& a,
                     acc1[r] = _mm256_add_epi32(acc1[r], _mm256_madd_epi16(m1, av));
                 }
             }
-            for (int r = 0; r < NR; ++r) {
-                const __m256i corr = _mm256_set1_epi32(126 * sum[r]);
-                const __m256 f = _mm256_set1_ps(a.asc[r0 + r][kb >> a.ash] * t.cf[kb]);
-                float* d = &res[ti][r][0];
-                _mm256_storeu_ps(d, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc0[r], corr)), f,
-                                                    _mm256_loadu_ps(d)));
-                _mm256_storeu_ps(d + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc1[r], corr)), f,
-                                                        _mm256_loadu_ps(d + 8)));
+            if (t.is_bf16) {
+                const uint16_t* sb = t.s_bf16 + (rt * t.nkb + kb) * 16;
+                const __m256 ws0 = _mm256_castsi256_ps(
+                    _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)sb)), 16));
+                const __m256 ws1 = _mm256_castsi256_ps(
+                    _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(sb + 8))), 16));
+                for (int r = 0; r < NR; ++r) {
+                    const __m256i corr = _mm256_set1_epi32(126 * sum[r]);
+                    const __m256 asc_v = _mm256_set1_ps(a.asc[r0 + r][kb >> a.ash]);
+                    float* d = &res[ti][r][0];
+                    _mm256_storeu_ps(d, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc0[r], corr)),
+                                                        _mm256_mul_ps(asc_v, ws0), _mm256_loadu_ps(d)));
+                    _mm256_storeu_ps(d + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc1[r], corr)),
+                                                            _mm256_mul_ps(asc_v, ws1), _mm256_loadu_ps(d + 8)));
+                }
+            } else {
+                for (int r = 0; r < NR; ++r) {
+                    const __m256i corr = _mm256_set1_epi32(126 * sum[r]);
+                    const __m256 f = _mm256_set1_ps(a.asc[r0 + r][kb >> a.ash] * t.cf[kb]);
+                    float* d = &res[ti][r][0];
+                    _mm256_storeu_ps(d, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc0[r], corr)), f,
+                                                        _mm256_loadu_ps(d)));
+                    _mm256_storeu_ps(d + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(acc1[r], corr)), f,
+                                                            _mm256_loadu_ps(d + 8)));
+                }
             }
         }
     }
@@ -278,7 +313,8 @@ CT_AVX2 void gu_tiles(const Trellis& t, int64_t n0, int64_t n1, const CtRows& a,
             for (int i = 0; i < 16; ++i) {
                 const int64_t n = (t0 + ti) * 16 + i;
                 if (n >= n0 && n < n1)
-                    out[(size_t)(r0 + r) * kCtChunkMax + (size_t)(n - n0)] = res[ti][r][i] * t.rs[n];
+                    out[(size_t)(r0 + r) * kCtChunkMax + (size_t)(n - n0)] =
+                        t.is_bf16 ? res[ti][r][i] : res[ti][r][i] * t.rs[n];
             }
 }
 
@@ -294,16 +330,25 @@ CT_AVX2 void gu_avx2_b(const Trellis& t, int64_t n0, int64_t n1, const CtRows& a
     }
 }
 
-void gu_avx2(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
-             const CtFmtParams& fp, float* out) {
-    const Trellis t = trellis_view(jb, N, K, fp.gu_word);
+void trellis_avx2_run(const Trellis& t, int64_t n0, int64_t n1, const CtRows& a, float* out) {
     switch (t.B) {
+    case 2: gu_avx2_b<2>(t, n0, n1, a, out); break;
     case 3: gu_avx2_b<3>(t, n0, n1, a, out); break;
     case 4: gu_avx2_b<4>(t, n0, n1, a, out); break;
     case 5: gu_avx2_b<5>(t, n0, n1, a, out); break;
     case 6: gu_avx2_b<6>(t, n0, n1, a, out); break;
     default: break;                         /* bind refused every other width */
     }
+}
+
+void gu_avx2(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
+             const CtFmtParams& fp, float* out) {
+    trellis_avx2_run(trellis_view(jb.gu, jb.gus, N, K, fp.gu_word), n0, n1, a, out);
+}
+
+void dn_trellis_avx2(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
+                     const CtFmtParams& fp, float* out) {
+    trellis_avx2_run(trellis_view(jb.dn, jb.dns, N, K, fp.dn_word), n0, n1, a, out);
 }
 
 /* Down, AVX2. Per 8 bytes (16 weights): the nibbles of the two dwords put in natural order, one
@@ -367,9 +412,39 @@ void dn_avx2(const CtJob& jb, int64_t n0, int64_t n1, int64_t, int64_t K, const 
 /* The activations of both projections are copied as they are; the weights' forms need no bias. */
 void trellis_prep(const int8_t* q, int n, int8_t* dst, int32_t*) { std::memcpy(dst, q, (size_t)n); }
 
+/* Ungated relu^2 clamped at 16 (bf16-rounded, matching r4d_nemochonk_elem_bf16.hip and
+ * cputail_mxfp4.cpp), followed by 128-wide WHT rotation and symmetric int8 quantisation. */
+inline float trellis_bf16r(float x) { return rad_bf16_to_f32(rad_f32_to_bf16(x)); }
+
+void trellis_relu2_epi(CtState& x, int64_t ti, int64_t fc) {
+    constexpr float kLimit = 16.0f;
+    constexpr float kNegK = -2.8853900817779268147f / kLimit;   /* -2 log2(e) / limit */
+    constexpr float kSmallThr = 0.004f * kLimit;
+    const float* g = x.gbuf.data() + (size_t)ti * x.g_str;
+    RAD_NOINIT float v[kCtWideFf];
+    for (int64_t i = 0; i < fc; ++i) {
+        const float yp = (g[i] <= 0.0f) ? 0.0f : g[i];          /* NaN passes through */
+        const float r = trellis_bf16r(yp);
+        float t;
+        if (r < kSmallThr) {
+            t = r;
+        } else {
+            const float e = std::exp2(r * kNegK);
+            t = std::fma(-kLimit, e, kLimit) / (1.0f + e);
+        }
+        t = trellis_bf16r(t);
+        v[i] = trellis_bf16r(t * t);
+    }
+    ct_rot_quant_i8(x, ti, fc, v);
+}
+
 const CtKernel kTrellisKernels[] = {
     { RAD_CPU_TAIL_FMT_TRELLIS_GATED, 3, "trellis AVX2", trellis_prep, gu_avx2, dn_avx2 },
     { RAD_CPU_TAIL_FMT_TRELLIS_GATED, kCtLvScalar, "trellis scalar", trellis_prep, gu_scalar, dn_scalar },
+    { RAD_CPU_TAIL_FMT_TRELLIS_BOTH,  3, "trellis-both AVX2", trellis_prep, gu_avx2, dn_trellis_avx2 },
+    { RAD_CPU_TAIL_FMT_TRELLIS_BOTH,  kCtLvScalar, "trellis-both scalar", trellis_prep, gu_scalar, dn_trellis_scalar },
+    { RAD_CPU_TAIL_FMT_TRELLIS_RELU2, 3, "trellis-relu2 AVX2", trellis_prep, gu_avx2, dn_trellis_avx2 },
+    { RAD_CPU_TAIL_FMT_TRELLIS_RELU2, kCtLvScalar, "trellis-relu2 scalar", trellis_prep, gu_scalar, dn_trellis_scalar },
 };
 
 /* ---- binding ---------------------------------------------------------------------------------- */
@@ -379,43 +454,49 @@ bool ends_with(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+int trellis_bind_iqr(const WeightInfo& wi, bool is_scale, int64_t N, int64_t K, uint32_t* word_slot,
+                     const char* proj_name, std::string* why) {
+    const int64_t got = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+    const uint32_t dt = wi.stored_dtype;
+    const bool is_w = is_weight_dtype(dt), is_s = is_scale_dtype(dt);
+    if (is_scale ? !is_s : !is_w) {
+        *why = fmt("stored as %s (layout '%s'), the CPU reads an IQR %s plane",
+                   rad_dtype_name(wi.stored_dtype), wi.layout_tag.c_str(),
+                   is_scale ? "trellis scales" : "trellis codes");
+        return wi.layout_tag.empty() ? 3 : 2;
+    }
+    const uint32_t word = dt & kWordMask;
+    const Form f = form(word);
+    const bool scale_ok = (f.scale == kRowF32 || f.scale == kBf16);
+    if (f.kind != kTrellisMad || !scale_ok || f.lrb != 0 || f.bits < 2 || f.bits > 6 ||
+        f.L <= f.bits || f.L > 16 || f.lrun < 4 || f.lrun > 20 || f.rot != 0 ||
+        (is_scale && word != *word_slot)) {
+        *why = fmt("IQR form 0x%x (kind %u, %u bits, state %u, run 2^%u, scale %u) is not one the "
+                   "CPU reads (a computed trellis, 2-6 bit codes, f32/bf16 scales%s)", (unsigned)word,
+                   f.kind, f.bits, f.L, f.lrun, f.scale,
+                   is_scale ? ", the codes' form" : "");
+        return 3;
+    }
+    if (N % ((int64_t)1 << f.lrun) != 0) {
+        *why = fmt("%lld %s rows are not whole runs of %lld rows", (long long)N, proj_name,
+                   (long long)((int64_t)1 << f.lrun));
+        return 4;
+    }
+    const int64_t want = is_scale ? scale_bytes(f, N, K) : weight_bytes(f, N, K);
+    if (got != want) {
+        *why = fmt("%lld bytes, the CPU reads %lld", (long long)got, (long long)want);
+        return 4;
+    }
+    if (!is_scale) *word_slot = word;
+    return 0;
+}
+
 int trellis_bind_part(const WeightInfo& wi, int part, int64_t fc, int64_t embd, CtFmtParams* fp,
                       std::string* why) {
-    const int64_t got = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-    if (part == 0 || part == 1) {
-        const int64_t N = 2 * fc, K = embd;
-        const uint32_t dt = wi.stored_dtype;
-        const bool is_w = is_weight_dtype(dt), is_s = is_scale_dtype(dt);
-        if (part == 0 ? !is_w : !is_s) {
-            *why = fmt("stored as %s (layout '%s'), the CPU reads an IQR %s plane",
-                       rad_dtype_name(wi.stored_dtype), wi.layout_tag.c_str(),
-                       part == 0 ? "trellis codes" : "trellis scales");
-            return wi.layout_tag.empty() ? 3 : 2;
-        }
-        const uint32_t word = dt & kWordMask;
-        const Form f = form(word);
-        if (f.kind != kTrellisMad || f.scale != kRowF32 || f.lrb != 0 || f.bits < 3 || f.bits > 6 ||
-            f.L <= f.bits || f.L > 16 || f.lrun < 4 || f.lrun > 10 || f.rot != 0 ||
-            (part == 1 && word != fp->gu_word)) {
-            *why = fmt("IQR form 0x%x (kind %u, %u bits, state %u, run 2^%u, scale %u) is not one the "
-                       "CPU reads (a computed trellis, 3-6 bit codes, f32 row scales%s)", (unsigned)word,
-                       f.kind, f.bits, f.L, f.lrun, f.scale,
-                       part == 1 ? ", the codes' form" : "");
-            return 3;
-        }
-        if (N % ((int64_t)1 << f.lrun) != 0) {
-            *why = fmt("%lld gate_up rows are not whole runs of %d rows", (long long)N, 1 << f.lrun);
-            return 4;
-        }
-        const int64_t want = part == 0 ? weight_bytes(f, N, K) : scale_bytes(f, N, K);
-        if (got != want) {
-            *why = fmt("%lld bytes, the CPU reads %lld", (long long)got, (long long)want);
-            return 4;
-        }
-        if (part == 0) fp->gu_word = word;
-        return 0;
-    }
+    if (part == 0 || part == 1)
+        return trellis_bind_iqr(wi, part == 1, 2 * fc, embd, &fp->gu_word, "gate_up", why);
     /* down: the codebook's codes and E4M3 scales as libr4d's layout hook made them */
+    const int64_t got = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
     const bool codes = part == 2;
     const char* tag = codes ? "moew4nh64.w" : "moew4nh64.s";
     if (!ends_with(wi.layout_tag, tag)) {
@@ -435,9 +516,33 @@ int trellis_bind_part(const WeightInfo& wi, int part, int64_t fc, int64_t embd, 
     return 0;
 }
 
+int trellis_both_bind_part(const WeightInfo& wi, int part, int64_t fc, int64_t embd, CtFmtParams* fp,
+                           std::string* why) {
+    if (part == 0 || part == 1)
+        return trellis_bind_iqr(wi, part == 1, 2 * fc, embd, &fp->gu_word, "gate_up", why);
+    return trellis_bind_iqr(wi, part == 3, embd, fc, &fp->dn_word, "down", why);
+}
+
+int trellis_relu2_bind_part(const WeightInfo& wi, int part, int64_t fc, int64_t embd, CtFmtParams* fp,
+                            std::string* why) {
+    if (part == 0 || part == 1)
+        return trellis_bind_iqr(wi, part == 1, fc, embd, &fp->gu_word, "gate_up", why);
+    return trellis_bind_iqr(wi, part == 3, embd, fc, &fp->dn_word, "down", why);
+}
+
 const CtFormat kTrellisFormat = {
     RAD_CPU_TAIL_FMT_TRELLIS_GATED, "IQR-V4 trellis gate_up + w4nl64 down", false, 0, 0, 128, 64,
     trellis_bind_part
+};
+
+const CtFormat kTrellisBothFormat = {
+    RAD_CPU_TAIL_FMT_TRELLIS_BOTH, "IQR-V4 trellis both, gated silu", false, 2048, 0, 128, 128,
+    trellis_both_bind_part
+};
+
+const CtFormat kTrellisRelu2Format = {
+    RAD_CPU_TAIL_FMT_TRELLIS_RELU2, "IQR-V4 trellis both, ungated relu^2", false, 2048, 0, 128, 128,
+    trellis_relu2_bind_part, 0, 0, 1, 0, trellis_relu2_epi
 };
 
 }  // namespace
@@ -448,7 +553,10 @@ const CtKernel* ct_trellis_kernels(int* n) {
 }
 
 const CtFormat* ct_trellis_format(int format) {
-    return format == RAD_CPU_TAIL_FMT_TRELLIS_GATED ? &kTrellisFormat : nullptr;
+    if (format == RAD_CPU_TAIL_FMT_TRELLIS_GATED) return &kTrellisFormat;
+    if (format == RAD_CPU_TAIL_FMT_TRELLIS_BOTH)  return &kTrellisBothFormat;
+    if (format == RAD_CPU_TAIL_FMT_TRELLIS_RELU2) return &kTrellisRelu2Format;
+    return nullptr;
 }
 
 }  // namespace rad

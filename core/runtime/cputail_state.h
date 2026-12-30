@@ -275,6 +275,9 @@ const CtKernel* ct_trellis_kernels(int* n);
 const CtFormat* ct_trellis_format(int format);   /* null unless `format` is its */
 const CtKernel* ct_mxfp4_kernels(int* n);        /* cputail_mxfp4_ct.cpp */
 const CtFormat* ct_mxfp4_format(int format);     /* null unless `format` is its */
+/* Rotates each 128-wide block of `v[0..fc)` (in place), symmetrically quantises to int8 into
+ * `x.q_q` / `x.q_sc` for tail row `ti`, and runs `x.kern->prep`. */
+void ct_rot_quant_i8(CtState& x, int64_t ti, int64_t fc, float* v);
 
 /* One worker of the pool (cputail.cpp): `id` 0 waits for the mailbox and lays out the layer, all
  * of them compute it; returns once `stop` is set. Ctx::ct_post starts them; tests drive the pool

@@ -1928,20 +1928,28 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                                           : kMoeFmts[f].served;
     };
     /* Formats served by the CPU tail: int8 rotated (fmt 10/10), IQR-V4 trellis gate_up (fmt 11)
-     * over w4nl64 codebook down (fmt 5), and MXFP4 (fmt 8/8). One format a layer: every cohort
-     * must be the same pair. */
+     * over w4nl64 codebook down (fmt 5), IQR-V4 trellis both projections (fmt 11/11, gated silu or
+     * ungated relu^2), and MXFP4 (fmt 8/8). One format a layer: every cohort must be the same pair. */
     ct_fmt = -1;
     bool ct_mixed = false;
-    int ct_trellis_cdt = -1;
+    int ct_trellis_gu_cdt = -1, ct_trellis_dn_cdt = -1;
     for (const Cohort& co : cohorts) {
         const int f = (co.s[0].f == 10 && co.s[1].f == 10) ? RAD_CPU_TAIL_FMT_INT8_GATED
                     : (co.s[0].f == 11 && co.s[1].f == 5)  ? RAD_CPU_TAIL_FMT_TRELLIS_GATED
+                    : (co.s[0].f == 11 && co.s[1].f == 11)
+                        ? (c.ungated ? RAD_CPU_TAIL_FMT_TRELLIS_RELU2 : RAD_CPU_TAIL_FMT_TRELLIS_BOTH)
                     : (co.s[0].f == 8 && co.s[1].f == 8)   ? RAD_CPU_TAIL_FMT_MXFP4_RELU2 : -2;
         if (ct_fmt != -1 && ct_fmt != f) ct_mixed = true;
-        if (f == RAD_CPU_TAIL_FMT_TRELLIS_GATED) {
-            const int cdt = (int)co.s[0].ef.cdt;
-            if (ct_trellis_cdt != -1 && ct_trellis_cdt != cdt) ct_mixed = true;
-            ct_trellis_cdt = cdt;
+        if (f == RAD_CPU_TAIL_FMT_TRELLIS_GATED || f == RAD_CPU_TAIL_FMT_TRELLIS_BOTH ||
+            f == RAD_CPU_TAIL_FMT_TRELLIS_RELU2) {
+            const int gu_cdt = (int)co.s[0].ef.cdt;
+            if (ct_trellis_gu_cdt != -1 && ct_trellis_gu_cdt != gu_cdt) ct_mixed = true;
+            ct_trellis_gu_cdt = gu_cdt;
+            if (f != RAD_CPU_TAIL_FMT_TRELLIS_GATED) {
+                const int dn_cdt = (int)co.s[1].ef.cdt;
+                if (ct_trellis_dn_cdt != -1 && ct_trellis_dn_cdt != dn_cdt) ct_mixed = true;
+                ct_trellis_dn_cdt = dn_cdt;
+            }
         }
         ct_fmt = ct_fmt == -1 ? f : ct_fmt == f ? f : -2;
     }
@@ -3215,17 +3223,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         chk(!cohorts.empty(), "the layer has no expert cohort%.0lld%.0lld");
         chk(!ct_mixed, "the layer's expert cohorts have different formats, the tail serves one a layer%.0lld%.0lld");
         chk(!ct_var_width, "the layer's expert cohorts have pruned variable widths, which stay on the card%.0lld%.0lld");
-        chk(ct_fmt >= 0, "the experts' formats (gate_up %lld, down %lld) are not a pair the tail serves (int8 10/10, trellis 11/5, MXFP4 8/8)",
+        const bool tr_relu2 = ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_RELU2;
+        const bool tr_any = ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED ||
+                            ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_BOTH || tr_relu2;
+        chk(ct_fmt >= 0, "the experts' formats (gate_up %lld, down %lld) are not a pair the tail serves (int8 10/10, trellis 11/5 or 11/11, MXFP4 8/8)",
             cohorts.empty() ? -1 : (long long)cohorts[0].s[0].f, cohorts.empty() ? -1 : (long long)cohorts[0].s[1].f);
         chk(a8 || mx, "the routed arm's activations are not int8 codes (a8 %lld)%.0lld", (long long)a8);
         chk(ncls == 2, "the layer has %lld parity classes, the tail serves two%.0lld", (long long)ncls);
         chk(prot.empty(), "the layer has %lld protected (bf16) experts%.0lld", (long long)prot.size());
         chk(!act_bf16(), "the experts read bf16 activations%.0lld%.0lld");
-        chk(!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED, "the gate_up is a trellis form of another pair%.0lld%.0lld");
+        chk(!gu_trellis || tr_any, "the gate_up is a trellis form of another pair%.0lld%.0lld");
         chk(!ct_whole, "this rank holds %lld of the layer's %lld experts whole, and the tail needs every routed slot on the rank (experts split by width)", (long long)c.n_expert, (long long)c.n_expert_all);
         chk(n_reg > 0, "the layer has %lld quantised experts%.0lld", (long long)n_reg);
         chk(!op_gu_bias && !op_dn_bias, "the experts have biases (gate_up %lld, down %lld)", (long long)(op_gu_bias != 0), (long long)(op_dn_bias != 0));
-        chk(mx || ct_plain, "");
+        chk(mx || tr_relu2 || ct_plain, "");
         if (why_no == n_chk && !why[0])
             std::snprintf(why, sizeof why, "the experts' product is '%s' with limit %g, and the CPU computes the plain silu(gate) * up only", gact, act_limit);
         chk(ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0, "class widths %lld and %lld are not multiples of the scale group", (long long)ct_wq[0], (long long)ct_wq[1]);
@@ -3252,10 +3263,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
         }
     }
+    const bool ct_tr_any = ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED ||
+                           ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_BOTH ||
+                           ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_RELU2;
     ct_ok = ct_ok && !c.calib && !c.calib_exp_hook.fn && !ct_whole && !ct_var_width && ncls == 2 &&
             prot.empty() && !act_bf16() &&
-            (!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED) && n_reg > 0 &&
-            !op_gu_bias && !op_dn_bias && (ct_plain || ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2) &&
+            (!gu_trellis || ct_tr_any) && n_reg > 0 &&
+            !op_gu_bias && !op_dn_bias &&
+            (ct_plain || ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2 ||
+             ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_RELU2) &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
     /* What the CPU's MXFP4 chain assumes of the layer (cputail_mxfp4.h): one cohort, ungated relu^2
      * with limit 16 and the bf16-rounded clamp, no rotation, a per-32 E4M3 activation under E8M0
@@ -3265,6 +3281,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 w.eff.ue8m0 && gin_g == 32 && act_limit == 16.0 && c.relu2_round &&
                 !std::strcmp(gact, "relu2") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 &&
                 c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 && g.n_embd % 32 == 0;
+    if (ct_ok && ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_RELU2)
+        ct_ok = gu == 1 && c.ungated && a8 && rot && act_limit == 16.0 && c.relu2_round &&
+                !std::strcmp(gact, "relu2") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 &&
+                c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0;
     if (ct_ok) {
         ct_parts.assign((size_t)(n_reg * 4), 0);
         for (int64_t s = 0; s < n_reg; ++s) {
