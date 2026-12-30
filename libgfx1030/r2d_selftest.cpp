@@ -21101,6 +21101,215 @@ void attn_cases(const Plugin& pl) {
 
 }  /* namespace vsa */
 
+/* ------------------------------------------------------------------ qk_norm_rope, neox
+ * qk_norm_rope_neox_bf16 (r2d_qk_norm_rope.hip) does to each head what libgeneric's
+ * qk_norm_rope_bf16 register form does, with the work spread over (row, head) instead of a
+ * workgroup a row, so every byte of the [q | k | v] rows must match libgeneric's. Gemma 4's
+ * sliding layers first (head_dim 256, 16 + 8 heads, v_norm, bf16 gains), at the heights a decode
+ * and a verify step issue, chained and plain; then the forms the row also admits (another rotary
+ * width, f32 gains and positions, wadd, a position scale, a row pitch, other head_dims). Last, the
+ * row's constraints: what it takes at declare, and that the forms libgeneric serves in its other
+ * kernels (gptj, sections, rotary_dim 0 or a half not in whole slices) do not match it, so they
+ * never resolve here and refuse at issue. */
+static bool qk_row_takes(const RadKernelInfo* r, const std::vector<RadParam>& ps) {
+    for (int c = 0; c < r->n_constraints; ++c) {
+        const RadConstraint& cc = r->constraints[c];
+        const RadParam* p = nullptr;
+        for (const RadParam& q : ps)
+            if (!std::strcmp(q.key, cc.key)) { p = &q; break; }
+        if (!p) return false;   /* a constraint on a key the geometry lacks does not hold */
+        if (cc.op == RAD_C_IN) {
+            const std::string v = p->kind == RAD_P_STR ? std::string(p->sval)
+                                                       : std::to_string(p->ival);
+            const std::string set = cc.sval ? cc.sval : "";
+            bool hit = false;
+            for (size_t a = 0; a < set.size();) {
+                size_t b = set.find_first_of(" \t,", a);
+                if (b == std::string::npos) b = set.size();
+                if (set.compare(a, b - a, v) == 0 && b > a) hit = true;
+                a = b + 1;
+            }
+            if (!hit) return false;
+            continue;
+        }
+        if (p->kind != RAD_P_INT) return false;
+        const long long v = p->ival;
+        if (cc.op == RAD_C_EQ && v != cc.ival) return false;
+        if (cc.op == RAD_C_LE && v > cc.ival) return false;
+        if (cc.op == RAD_C_GE && v < cc.ival) return false;
+        if (cc.op == RAD_C_DIV && (cc.ival == 0 || v % cc.ival)) return false;
+        if (cc.op != RAD_C_EQ && cc.op != RAD_C_LE && cc.op != RAD_C_GE && cc.op != RAD_C_DIV)
+            return false;
+    }
+    return true;
+}
+
+static int st_kernel_chain(const Plugin& pl, const char* name);
+
+static void qk_norm_rope_neox_numeric(const Plugin& pl) {
+    using namespace au;   /* rnd, up_*, launch: the shared helpers */
+    const RadKernelInfo* rn = nullptr;
+    for (int k = 0; k < pl.kernel_count(); ++k)
+        if (!std::strcmp(pl.kernel_at(k)->name, "qk_norm_rope_neox_bf16")) rn = pl.kernel_at(k);
+    const RadKernelInfo* rg = find(pl, "qk_norm_rope_bf16");   /* libgeneric's, beside this .so */
+    if (!rn) { ok("qk_norm_rope_neox_bf16: the row", false, "row absent"); return; }
+    if (!rg) { ok("qk_norm_rope_neox_bf16 vs libgeneric", false, "libgeneric's qk_norm_rope_bf16 absent"); return; }
+
+    struct Case {
+        int64_t M, hd, nh, nkv, rot; int vn; bool gf32, pf32; double theta, wadd, scale;
+        int64_t pad; bool chain; const char* what;
+        int gains = 2;      /* 2 q and k, 1 q only, 0 none (unit gains without wadd) */
+        int prank = 1;      /* positions [M]; 2 is [1, M], 3 is [M, 1] */
+    };
+    const Case cases[] = {
+        { 1,   256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, true,  "Gemma 4 sliding, M 1, chained" },
+        { 7,   256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, true,  "Gemma 4 sliding, M 7, chained" },
+        { 7,   256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, false, "Gemma 4 sliding, M 7, plain" },
+        { 8,   256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, true,  "Gemma 4 sliding, M 8, chained" },
+        { 40,  256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, true,  "Gemma 4 sliding, M 40, chained" },
+        { 64,  256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, true,  "Gemma 4 sliding, M 64, chained" },
+        { 65,  256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, true,  "Gemma 4 sliding, M 65 with chain=1" },
+        { 300, 256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, false, "Gemma 4 sliding, M 300 (prefill)" },
+        { 9,   256, 16, 8, 128, 1, false, false, 1e4, 0.0, 1.0, 0, false, "rotary over half the head" },
+        { 9,   256, 16, 8, 256, 0, false, false, 1e4, 0.0, 1.0, 0, false, "no v norm" },
+        { 9,   256, 16, 8, 256, 1, true,  false, 1e4, 0.0, 1.0, 0, false, "f32 gains" },
+        { 9,   256, 16, 8, 256, 1, false, true,  1e4, 0.0, 1.0, 0, false, "f32 positions" },
+        { 9,   256, 16, 8, 256, 1, false, false, 1e6, 1.0, 1.0, 0, false, "wadd 1, theta 1e6" },
+        { 9,   256, 16, 8, 256, 1, false, false, 1e4, 0.0, 4.0, 0, false, "position scale 4" },
+        { 9,   256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 64, true, "row pitch 64 past the heads" },
+        { 9,   128, 32, 8, 128, 0, false, false, 1e6, 0.0, 1.0, 0, false, "head_dim 128" },
+        { 5,   512, 16, 2, 512, 1, false, false, 1e6, 0.0, 1.0, 0, true,  "head_dim 512" },
+        { 3,  1024,  4, 2, 1024, 0, false, false, 1e4, 0.0, 1.0, 0, false, "head_dim 1024" },
+        { 9,    64,  8, 2,  64, 0, false, false, 1e4, 0.0, 1.0, 0, false, "head_dim 64" },
+        { 1024, 256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, false, "Gemma 4 sliding, M 1024 (the row's last height)" },
+        { 9,   256, 16, 8, 256, 1, false, false, 1e4, 1.0, 1.0, 0, false, "no gains, wadd 1 (unit gain, wadd not added)", 0 },
+        { 9,   256, 16, 8, 256, 1, false, false, 1e4, 1.0, 1.0, 0, true,  "q gain only, wadd 1", 1 },
+        { 7,   256, 16, 8, 256, 1, false, false, 1e4, 0.0, 1.0, 0, true,  "positions [1, M]", 2, 2 },
+        { 7,   256, 16, 8, 256, 1, false, true,  1e4, 0.0, 1.0, 0, false, "f32 positions [M, 1]", 2, 3 },
+    };
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    auto nxt = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    for (const Case& c : cases) {
+        const int64_t width = (c.nh + 2 * c.nkv) * c.hd, ld = width + c.pad;
+        const size_t n = (size_t)(c.M * ld);
+        std::vector<uint16_t> x(n);
+        for (size_t i = 0; i < n; ++i) x[i] = h_to_bf16(2.0f * rnd());
+        std::vector<float> gq((size_t)c.hd), gk((size_t)c.hd);
+        for (int64_t i = 0; i < c.hd; ++i) { gq[(size_t)i] = 1.0f + 0.3f * rnd(); gk[(size_t)i] = 1.0f + 0.3f * rnd(); }
+        std::vector<int32_t> pi((size_t)c.M);
+        std::vector<float> pf((size_t)c.M);
+        for (int64_t m = 0; m < c.M; ++m) {
+            pi[(size_t)m] = (int32_t)(m < 3 ? m : nxt() % 200000);
+            pf[(size_t)m] = (float)pi[(size_t)m] + 0.375f;
+        }
+        void* da = dalloc(n * 2), *db = dalloc(n * 2);
+        void* dp = c.pf32 ? up_f32(pf) : up_i32(pi);
+        void* dqw = nullptr, *dkw = nullptr;
+        if (c.gf32) { dqw = up_f32(gq); dkw = up_f32(gk); }
+        else { dqw = up_bf16(gq); dkw = up_bf16(gk); }
+        const std::string nm = std::string("qk_norm_rope_neox_bf16 vs libgeneric: ") + c.what;
+        if (!da || !db || !dp || !dqw || !dkw) { ok(nm.c_str(), false, "alloc"); dfree_all(); continue; }
+        if (c.gains < 2) dkw = nullptr;
+        if (c.gains < 1) dqw = nullptr;
+        st_memcpy(da, x.data(), n * 2, hipMemcpyHostToDevice);
+        st_memcpy(db, x.data(), n * 2, hipMemcpyHostToDevice);
+        auto run = [&](const RadKernelInfo* r, void* buf, bool chain) {
+            RadTensor tq = T(buf, RAD_BF16, { c.M, width });
+            tq.stride[0] = ld;
+            std::vector<RadParam> ps = { PI("M", c.M), PI("head_dim", c.hd), PI("n_head", c.nh),
+                                         PI("n_head_kv", c.nkv), PF("theta", c.theta),
+                                         PF("eps", 1e-6), PS("mode", "neox"),
+                                         PI("rotary_dim", c.rot), PF("wadd", c.wadd),
+                                         PI("v_norm", c.vn), PF("scale", c.scale) };
+            if (chain) ps.push_back(PI("chain", 1));
+            const uint32_t gdt = c.gf32 ? RAD_F32 : RAD_BF16;
+            const std::vector<int64_t> pshape = c.prank == 2 ? std::vector<int64_t>{ 1, c.M }
+                                              : c.prank == 3 ? std::vector<int64_t>{ c.M, 1 }
+                                                             : std::vector<int64_t>{ c.M };
+            return launch(r, { tq, T(dp, c.pf32 ? RAD_F32 : RAD_I32, pshape),
+                               T(dqw, gdt, { c.hd }), T(dkw, gdt, { c.hd }) }, ps);
+        };
+        const int rg_rc = run(rg, da, false), rn_rc = run(rn, db, c.chain);
+        if (rg_rc != RAD_OK || rn_rc != RAD_OK) {
+            ok(nm.c_str(), false, fmt("rc libgeneric %d, this row %d", rg_rc, rn_rc));
+            dfree_all();
+            continue;
+        }
+        const std::vector<uint16_t> ya = dget<uint16_t>(da, n), yb = dget<uint16_t>(db, n);
+        int64_t bad = 0, moved = 0;
+        for (size_t i = 0; i < n; ++i) { bad += ya[i] != yb[i]; moved += ya[i] != x[i]; }
+        ok(nm.c_str(), bad == 0 && moved > (int64_t)(n / 2),
+           fmt("%lld of %lld bf16 differ, %lld changed by the op", (long long)bad, (long long)n,
+               (long long)moved));
+        dfree_all();
+    }
+
+    /* Positions [M, 1] taken down a column of a wider buffer (row stride 2). The kernel reads the
+     * positions one after another, so the row refuses this view instead of turning by the wrong ones. */
+    {
+        const int64_t M = 7, hd = 256, width = (16 + 2 * 8) * hd;
+        const size_t n = (size_t)(M * width);
+        std::vector<uint16_t> x(n);
+        for (size_t i = 0; i < n; ++i) x[i] = h_to_bf16(2.0f * rnd());
+        std::vector<int32_t> pi((size_t)(2 * M));
+        for (size_t i = 0; i < pi.size(); ++i) pi[i] = (int32_t)(i * 37 % 1000);
+        void* dq = dalloc(n * 2);
+        void* dp = up_i32(pi);
+        const char* nm = "qk_norm_rope_neox_bf16 refuses positions [M, 1] with row stride 2";
+        if (!dq || !dp) {
+            ok(nm, false, "alloc");
+        } else {
+            st_memcpy(dq, x.data(), n * 2, hipMemcpyHostToDevice);
+            RadTensor tp = T(dp, RAD_I32, { M, 1 });
+            tp.stride[0] = 2;
+            const std::vector<RadParam> ps = { PI("M", M), PI("head_dim", hd), PI("n_head", 16),
+                                               PI("n_head_kv", 8), PF("theta", 1e4), PF("eps", 1e-6),
+                                               PS("mode", "neox"), PI("rotary_dim", hd),
+                                               PF("wadd", 0.0), PI("v_norm", 1), PF("scale", 1.0) };
+            const int rc = launch(rn, { T(dq, RAD_BF16, { M, width }), tp,
+                                        T(nullptr, RAD_BF16, { hd }), T(nullptr, RAD_BF16, { hd }) }, ps);
+            const std::vector<uint16_t> y = dget<uint16_t>(dq, n);
+            ok(nm, rc == RAD_E_STRIDE && y == x, fmt("rc %d, buffer %s", rc, y == x ? "untouched" : "written"));
+        }
+        dfree_all();
+    }
+
+    /* Declare: Gemma 4's parameters match; the forms libgeneric's other kernels serve do not. */
+    auto params = [](const char* mode, long long hd, long long rot, bool with_mode, bool with_rot,
+                     long long M = 1024) {
+        std::vector<RadParam> ps = { PI("M", M), PI("head_dim", hd), PI("n_head", 16), PI("n_head_kv", 8),
+                                     PF("theta", 1e4), PF("eps", 1e-6), PF("wadd", 0.0),
+                                     PI("v_norm", 1) };
+        if (with_mode) ps.push_back(PS("mode", mode));
+        if (with_rot) ps.push_back(PI("rotary_dim", rot));
+        return ps;
+    };
+    ok("qk_norm_rope_neox_bf16 takes Gemma 4's sliding-layer declare",
+       qk_row_takes(rn, params("neox", 256, 256, true, true)));
+    /* The chained form above runs only where the engine asks for it: the row is on the chain list. */
+    ok("qk_norm_rope_neox_bf16 is a chained row (rad_kernel_chain 2)",
+       st_kernel_chain(pl, "qk_norm_rope_neox_bf16") == 2,
+       "got " + std::to_string(st_kernel_chain(pl, "qk_norm_rope_neox_bf16")));
+    struct Refuse { const char* mode; long long hd, rot; bool wm, wr; const char* what; long long M = 1024; };
+    const Refuse refuse[] = {
+        { "gptj",   256, 256, true,  true,  "mode gptj" },
+        { "blocks", 256, 256, true,  true,  "mode blocks" },
+        { "axial",  256, 256, true,  true,  "mode axial" },
+        { "imrope", 256, 256, true,  true,  "mode imrope" },
+        { "neox",   256, 256, false, true,  "no mode stated" },
+        { "neox",   256, 256, true,  false, "no rotary_dim stated" },
+        { "neox",   256,   0, true,  true,  "rotary_dim 0 (the norm alone)" },
+        { "neox",   256,  96, true,  true,  "rotary_dim 96 (half not in whole slices)" },
+        { "neox",    72,  64, true,  true,  "head_dim 72" },
+        { "neox",   256, 256, true,  true,  "M 1025 (prefill heights, where libgeneric's is faster)", 1025 },
+    };
+    for (const Refuse& f : refuse) {
+        const std::vector<RadParam> ps = params(f.mode, f.hd, f.rot, f.wm, f.wr, f.M);
+        ok(fmt("qk_norm_rope_neox_bf16 does not match %s (libgeneric's row does)", f.what).c_str(),
+           !qk_row_takes(rn, ps) && qk_row_takes(rg, ps));
+    }
+}
+
 static void fused_quant_fp8_numeric(const Plugin& pl) {
     const RadKernelInfo* nrm = find(pl, "rmsnorm_bf16");
     const RadKernelInfo* smu = find(pl, "silu_mul_bf16");
@@ -48572,6 +48781,10 @@ static void device_phase(const Plugin& pl) {
         sel("rmsnorm_had_quant_i8g") || sel("gated_had_quant_i8g")) {
         if (!g_case) std::printf("\nthe fp8 fusions, against the pair each one replaces\n");
         fused_quant_fp8_numeric(pl);
+    }
+    if (sel("qk_norm_rope_neox_bf16") || sel("qk_norm_rope")) {
+        if (!g_case) std::printf("\nqk_norm_rope_neox_bf16, against libgeneric's qk_norm_rope_bf16\n");
+        qk_norm_rope_neox_numeric(pl);
     }
     if (sel("gated_quant_fp8") || sel("gated_had_quant_fp8") || sel("gated_had_quant_i8g") ||
         sel("gated_had_quant_iq8r") || sel("gate_quant_fp8")) {

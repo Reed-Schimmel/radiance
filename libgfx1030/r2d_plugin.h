@@ -759,6 +759,7 @@ int r2d_rad_ar_rmsnorm_quant_i8g(const RadArgs*, RadStream);
 int r2d_rad_ar_rmsnorm_quant_i8_4rank(const RadArgs*, RadStream);
 int r2d_rad_rmsnorm_quant_i8      (const RadArgs*, RadStream);
 int r2d_rad_rmsnorm_quant_i8g(const RadArgs*, RadStream);
+int r2d_rad_qk_norm_rope         (const RadArgs*, RadStream);
 int r2d_rad_qk_norm_rope_gate     (const RadArgs*, RadStream);
 int r2d_rad_qk_norm_rope_gate_kv_store(const RadArgs*, RadStream);
 int r2d_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs*, RadStream);

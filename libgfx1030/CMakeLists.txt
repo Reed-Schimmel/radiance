@@ -177,6 +177,7 @@ set(R2D_UNITS
   "r2d_ngram_ids|"
   "r2d_p2p_copy2d|"
   "r2d_prefetch|"
+  "r2d_qk_norm_rope|"
   "r2d_qk_norm_rope_gate|"
   "r2d_qsa_score_bf16|"
   "r2d_qsa_select_bf16|"
