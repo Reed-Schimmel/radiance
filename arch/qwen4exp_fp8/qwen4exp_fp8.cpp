@@ -1334,9 +1334,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * its level's, so a level holds one pass of its own rows. */
     if (m.pass_step || m.full_moe_pipe) m.moecfg.rows = g.max_tok;
     /* The split router's fused op is bounded by the real pass's rows a rank, not a sizing
-     * declare's smaller max_tok; the probe takes the real declare's answer above. */
+     * declare's smaller max_tok; the probe takes the real declare's answer above (the sizing
+     * flow declares the real model first, so it is already computed by the time the probe
+     * copies it). */
     if (!ctx->shape_probe)
-        m.moecfg.route_sp_fused = m.moecfg.rows / g.world <= kMoeRouterSpRows ? 1 : 0;
+        m.moecfg.route_sp_fused = moe_route_sp_keep(m.moecfg.rows / g.world, -1) ? 1 : 0;
     const int64_t ER       = m.moecfg.rows * m.moecfg.top_k;
     /* The pipelined step's all-reduces run on the second lane, in place over `x`, so it is the one
      * buffer that lane touches; it is live over the whole program anyway. */

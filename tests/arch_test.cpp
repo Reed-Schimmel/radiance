@@ -4376,9 +4376,15 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
 /* --prefill-span-pass step makes the routed pass the whole step, so at 8192 tokens its split
  * router's fused `router_gemm_topk` op is past that kernel's 2048-row-a-rank bound and the real
  * declare drops it. A sizing declare runs at a smaller max_tok and must take the real declare's
- * decision, or the arena levels refuse the whole graph. 6144 at three ranks sits on the 2048-row
- * boundary (rpart 2048) and keeps it; 4096 at three ranks keeps it, at one rank (rpart 4096)
- * drops it. */
+ * decision, or the arena levels refuse the whole graph (the check this mirrors: the real builder's
+ * sizing refuse, "sizing declare: op N is 'router_gemm_topk', and the real declare had
+ * 'all_reduce' there" -- arch_test runs against tests/arch_fakes.h's builder by design, so the
+ * production refuse site itself is not driven here). Case split: world 1 never declares the op
+ * at all (the block needs op_topk_part, which needs world > 1), so its cases pin the flag only;
+ * world 4 at 8192 and 6144/3 and 4096/3 sit at or under the 2048-row bound (8192/4 = 2048,
+ * 6144/3 = 2048, 4096/3 = 1365) and keep it before and after the fix, so they pin inheritance
+ * across the levels; world 2/3 at 8192 is what discriminates: the real graph drops the op and
+ * an un-carried probe would have kept it at levels 256/1024/2048. */
 TEST(flashnext_span_pass_step_sizing_declare_matches_at_8192) {
     RadModelMeta meta = qwen4exp_meta();
     struct Case { int64_t tok, mixed; int world; bool fused; };
