@@ -1110,7 +1110,8 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                                    Ml5Mtp::kPre,
                                    m.have_probed_mtp_moe ? &m.probed_mtp_moe : nullptr));
     RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.needs_reduce(),
-                                    m.mtp_moe.combined_out() ? 0 : mw.sout));
+                                    m.mtp_moe.combined_out() ? 0 : mw.sout,
+                                    m.mtp_moe.u2_replicated()));
     m.have_mtp = true;
     return RAD_OK;
 }
