@@ -1972,7 +1972,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
  * Preserves 100% bit-exact ordering & ascending-index tie-breaking against dsa_token_select_body.
  */
 constexpr int kSelSplitMaxM      = 32;
-constexpr int kSelSplitMaxSplits = 64;
+constexpr int kSelSplitMaxSplits = 32;
 constexpr int kSelSplitTargetWgs = 144;  /* 72 CUs * 2 WGs/CU on gfx1030 */
 constexpr int kSelSplitBins      = 4096; /* 12-bit top radix: k >> 20 */
 constexpr int kSelSplitMaxTopk   = 4096;
@@ -2176,11 +2176,24 @@ __device__ __forceinline__ void dsa_sel_split_p2_body(
     if (rs.mode == kSelModeEmpty) return;
 
     const size_t row_off = (size_t)m * (size_t)S * (size_t)kSelSplitBins;
-    for (int i = t; i < kSelSplitBins; i += kSelThreads) {
-        uint32_t acc = 0u;
-        for (int s = 0; s < S; ++s)
-            acc += part_hist[row_off + (size_t)s * (size_t)kSelSplitBins + (size_t)i];
-        sh_suf[i] = acc;
+    const bool h_v4 = (((uintptr_t)(part_hist + row_off) & 15u) == 0u);
+    if (h_v4) {
+        const int n4 = kSelSplitBins >> 2;
+        for (int i4 = t; i4 < n4; i4 += kSelThreads) {
+            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+            for (int s = 0; s < S; ++s) {
+                const uint4 v = *(const uint4*)(part_hist + row_off + (size_t)s * (size_t)kSelSplitBins + (size_t)(i4 << 2));
+                a0 += v.x; a1 += v.y; a2 += v.z; a3 += v.w;
+            }
+            *(uint4*)(sh_suf + (i4 << 2)) = make_uint4(a0, a1, a2, a3);
+        }
+    } else {
+        for (int i = t; i < kSelSplitBins; i += kSelThreads) {
+            uint32_t acc = 0u;
+            for (int s = 0; s < S; ++s)
+                acc += part_hist[row_off + (size_t)s * (size_t)kSelSplitBins + (size_t)i];
+            sh_suf[i] = acc;
+        }
     }
     __syncthreads();
 
@@ -2245,12 +2258,23 @@ __device__ __forceinline__ void dsa_sel_split_p2_body(
     const int mode = sh_mode;
     if (mode == kSelModeAll || mode == kSelModeFast) {
         const int b_min = sh_b_min;
+        const int b_aligned = (b_min + 3) & ~3;
         for (int s0 = 0; s0 < S; s0 += kSelWaves) {
             const int s = s0 + wave;
             uint32_t c = 0u;
             if (s < S) {
                 const uint32_t* h = part_hist + row_off + (size_t)s * (size_t)kSelSplitBins;
-                for (int b = b_min + lane; b < kSelSplitBins; b += 32) c += h[b];
+                if (h_v4 && b_aligned < kSelSplitBins) {
+                    if (b_min + lane < b_aligned) c += h[b_min + lane];
+                    const int i4_lo = b_aligned >> 2;
+                    const int i4_hi = kSelSplitBins >> 2;
+                    for (int i4 = i4_lo + lane; i4 < i4_hi; i4 += 32) {
+                        const uint4 v = *(const uint4*)(h + (i4 << 2));
+                        c += (v.x + v.y) + (v.z + v.w);
+                    }
+                } else {
+                    for (int b = b_min + lane; b < kSelSplitBins; b += 32) c += h[b];
+                }
             }
             c = nc_wave_prefix_u32(c, lane);
             if (s < S && lane == 31) sh_part_cnt[s] = c;
@@ -2300,6 +2324,7 @@ __device__ __forceinline__ void dsa_sel_split_p3_body(
     int nb, int bs, int S, int cand_stride,
     long s_ld, long bt_rs, long bt_cs) {
     __shared__ uint32_t wsum[kSelWaves];
+    __shared__ uint32_t wsum2[2][kSelWaves];
     __shared__ uint32_t sh_out;
 
     const int s    = (int)blockIdx.x;
@@ -2329,6 +2354,61 @@ __device__ __forceinline__ void dsa_sel_split_p3_body(
     const float*   sc    = scores + (size_t)m * (size_t)s_ld;
     const int32_t* tb    = bt + (size_t)rs.seq * (size_t)bt_rs;
     uint64_t* cand_row   = cand + (size_t)m * (size_t)cand_stride;
+    const bool vec4_ok   = (bs == 16 && bt_cs == 1 && (((uintptr_t)sc & 15u) == 0u) &&
+                            ((tok_lo & 3) == 0));
+
+    if (vec4_ok) {
+        uint32_t cur_base = my_off;
+        int buf = 0;
+        for (int c0 = tok_lo; c0 < tok_hi && cur_base < my_end; c0 += 1024) {
+            const int tok0 = c0 + t * 4;
+            int32_t pg = -1;
+            if (tok0 < tok_hi) pg = tb[(long)(tok0 >> 4)];
+            uint32_t kk[4] = {0u, 0u, 0u, 0u};
+            bool keep[4] = {false, false, false, false};
+            if (pg >= 0) {
+                if (tok0 + 4 <= tok_hi) {
+                    const float4 v = *(const float4*)(sc + (size_t)tok0);
+                    kk[0] = dsa_keyof(v.x, 0);
+                    kk[1] = dsa_keyof(v.y, 0);
+                    kk[2] = dsa_keyof(v.z, 0);
+                    kk[3] = dsa_keyof(v.w, 0);
+                } else {
+                    for (int j = 0; j < 4; ++j)
+                        if (tok0 + j < tok_hi) kk[j] = dsa_keyof(sc[(size_t)(tok0 + j)], 0);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    keep[j] = (tok0 + j < tok_hi) && (kk[j] != 0u) &&
+                              (all_valid || ((kk[j] >> 20) >= (uint32_t)b_min));
+            }
+            const uint32_t cnt4 = (uint32_t)keep[0] + (uint32_t)keep[1]
+                                + (uint32_t)keep[2] + (uint32_t)keep[3];
+            const uint32_t inc = nc_wave_prefix_u32(cnt4, lane);
+            if (lane == 31) wsum2[buf][wave] = inc;
+            __syncthreads();
+            uint32_t before_w = 0u, tot_c = 0u;
+#pragma unroll
+            for (int w = 0; w < kSelWaves; ++w) {
+                const uint32_t wc = wsum2[buf][w];
+                if (w < wave) before_w += wc;
+                tot_c += wc;
+            }
+            uint32_t dst = cur_base + before_w + (inc - cnt4);
+            const int32_t base_sl = pg * 16 + (tok0 & 15);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (keep[j]) {
+                    if (dst < my_end)
+                        cand_row[dst] = ((uint64_t)(uint32_t)(base_sl + j) << 32) | (uint64_t)kk[j];
+                    ++dst;
+                }
+            }
+            cur_base += tot_c;
+            buf ^= 1;
+        }
+        return;
+    }
 
     if (t == 0) sh_out = my_off;
     __syncthreads();
@@ -2393,6 +2473,7 @@ __device__ __forceinline__ void dsa_sel_split_p4_body(
     __shared__ uint32_t hist[kSelBins];
     __shared__ uint32_t suf[kSelBins];
     __shared__ uint32_t wsum[kSelWaves];
+    __shared__ uint32_t wsum2[2][kSelWaves];
     __shared__ uint32_t sh_T, sh_need, sh_out;
 
     const int m    = (int)blockIdx.x;
@@ -2456,10 +2537,8 @@ __device__ __forceinline__ void dsa_sel_split_p4_body(
         const uint32_t T    = fixed;
         const uint32_t need = want;
 
-        if (t == 0) sh_out = 0u;
-        __syncthreads();
-
-        uint32_t taken_eq = 0u;
+        uint32_t cur_h = 0u, cur_e = 0u;
+        int buf = 0;
         for (int b0 = 0; b0 < n_cand; b0 += kSelThreads) {
             const int b = b0 + t;
             uint32_t k = 0u;
@@ -2475,33 +2554,30 @@ __device__ __forceinline__ void dsa_sel_split_p4_body(
             const unsigned long long mh = __ballot(hi), me = __ballot(eq);
             const uint32_t rh = (uint32_t)__popcll(mh & ((1ull << lane) - 1ull));
             const uint32_t re = (uint32_t)__popcll(me & ((1ull << lane) - 1ull));
-            if (lane == 0) wsum[wave] = (uint32_t)__popcll(mh);
+            if (lane == 0)
+                wsum2[buf][wave] = ((uint32_t)__popcll(mh) << 16) | (uint32_t)__popcll(me);
             __syncthreads();
-            uint32_t before_h = 0u, tot_h = 0u;
-            sel_counts_before(wsum, lane, wave, &before_h, &tot_h);
-            const uint32_t base_h = sh_out + before_h;
-            __syncthreads();
-            if (lane == 0) wsum[wave] = (uint32_t)__popcll(me);
-            __syncthreads();
-            uint32_t before_e = 0u, tot_e = 0u;
-            sel_counts_before(wsum, lane, wave, &before_e, &tot_e);
-            const uint32_t base_e = taken_eq + before_e;
-
+            uint32_t before_h = 0u, tot_h = 0u, before_e = 0u, tot_e = 0u;
+#pragma unroll
+            for (int w = 0; w < kSelWaves; ++w) {
+                const uint32_t pk = wsum2[buf][w];
+                const uint32_t wh = pk >> 16;
+                const uint32_t we = pk & 0xFFFFu;
+                if (w < wave) { before_h += wh; before_e += we; }
+                tot_h += wh;
+                tot_e += we;
+            }
             if (hi) {
-                const uint32_t sl_idx = base_h + rh;
+                const uint32_t sl_idx = cur_h + before_h + rh;
                 if (sl_idx < (uint32_t)topk) ou[sl_idx] = sl;
             }
             if (eq) {
-                const uint32_t rnk = base_e + re;
-                if (rnk < need) {
-                    const uint32_t sl_idx = (uint32_t)topk - need + rnk;
-                    ou[sl_idx] = sl;
-                }
+                const uint32_t rnk = cur_e + before_e + re;
+                if (rnk < need) ou[(uint32_t)topk - need + rnk] = sl;
             }
-            __syncthreads();
-            if (t == 0) sh_out += tot_h;
-            taken_eq += tot_e;
-            __syncthreads();
+            cur_h += tot_h;
+            cur_e += tot_e;
+            buf ^= 1;
         }
         if (t == 0) sh_out = (uint32_t)topk;
         __syncthreads();
