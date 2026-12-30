@@ -431,7 +431,8 @@ __global__ __launch_bounds__(TH) void argmax_kernel(
 template <bool DESC>
 __device__ uint32_t radix_select(const float* __restrict__ row, uint32_t n, uint32_t gate,
                                  uint32_t rank, uint32_t* hist, uint32_t* scan, uint32_t* wt,
-                                 uint32_t* remaining_out, uint32_t* tie_out) {
+                                 uint32_t (*phist)[256], uint32_t* remaining_out,
+                                 uint32_t* tie_out) {
     const uint32_t t = threadIdx.x;
     const int      lane = (int)(t & (kWave - 1)), wave = (int)(t / kWave);
     const bool     v4 = ((uintptr_t)row & 15u) == 0 && (n & 3u) == 0;
@@ -440,7 +441,6 @@ __device__ uint32_t radix_select(const float* __restrict__ row, uint32_t n, uint
      * histogram makes every element's atomic queue on a few hot bins (the keys are
      * concentrated), which is most of this kernel's time over a vocabulary row. The
      * counts are integers, so the reduced histogram is the same one. */
-    __shared__ uint32_t phist[8][256];
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (uint32_t b = t; b < 8 * 256; b += kTopkThreads) ((uint32_t*)phist)[b] = 0;
         __syncthreads();
@@ -519,12 +519,13 @@ __device__ __forceinline__ void bitonic_sort_desc(unsigned long long* cand, uint
 
 __device__ __forceinline__ uint32_t radix_topk_sort(
     const float* __restrict__ row, uint32_t n_vocab, uint32_t k, uint32_t cap,
-    unsigned long long* cand, uint32_t* hist, uint32_t* scan, uint32_t* wt, uint32_t* fill) {
+    unsigned long long* cand, uint32_t* hist, uint32_t* scan, uint32_t* wt,
+    uint32_t (*phist)[256], uint32_t* fill) {
     uint32_t n_eq = 0, dummy = 0, n_tie = 0;
-    const uint32_t T = radix_select<true>(row, n_vocab, 0, k, hist, scan, wt, &n_eq, &n_tie);
+    const uint32_t T = radix_select<true>(row, n_vocab, 0, k, hist, scan, wt, phist, &n_eq, &n_tie);
     const uint32_t idx_cut = (n_tie == n_eq)
                                  ? 0xffffffffu
-                                 : radix_select<false>(row, n_vocab, T, n_eq, hist, scan, wt,
+                                 : radix_select<false>(row, n_vocab, T, n_eq, hist, scan, wt, phist,
                                                        &dummy, &n_tie);
     if (threadIdx.x == 0) *fill = 0;
     __syncthreads();
@@ -561,10 +562,19 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
     uint32_t n_vocab, uint32_t n_cand, uint32_t lg_ld, uint32_t ci_ld, uint32_t cv_ld,
     uint32_t pr_ld, int32_t vocab_off, uint32_t pad) {
     if constexpr (CH::on) gen_chain_wait();
+    constexpr uint32_t kHist12 = 4096u;
+    constexpr uint32_t kBCap   = 512u;
     extern __shared__ unsigned long long shared_cand[];
     __shared__ uint32_t hist[258];
+    __shared__ union {
+        uint32_t hist12[kHist12];
+        uint32_t phist[8][256];
+    } h_lds;
+    uint32_t* hist12 = h_lds.hist12;
+    __shared__ unsigned long long b_cand[kBCap];
+    __shared__ uint32_t wt32[kTopkWaves];
     __shared__ uint32_t scan[256], wt[256 / kWave];
-    __shared__ uint32_t fill;
+    __shared__ uint32_t fill, fill_b;
     __shared__ unsigned long long lds[kTopkWaves];
 
     const uint32_t m = blockIdx.x;
@@ -623,7 +633,111 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
         __syncthreads();
         got = 1;
     } else {
-        got = radix_topk_sort(row, n_vocab, k, kMaxCand, shared_cand, hist, scan, wt, &fill);
+        bool fast_done = false;
+        if (n_vocab >= 4096u && k <= kMaxCand) {
+            const uint32_t t    = threadIdx.x;
+            const int      lane = (int)(t & (kWave - 1));
+            const uint32_t wave = t / kWave;
+            const bool     v4   = ((uintptr_t)row & 15u) == 0 && (n_vocab & 3u) == 0;
+            for (uint32_t b = t; b < kHist12; b += kTopkThreads) hist12[b] = 0u;
+            __syncthreads();
+            if (v4) {
+                scan_row4((const float4*)row, n_vocab >> 2, [&](const float4 f, uint32_t) {
+                    atomicAdd(&hist12[fkey(f.x) >> 20], 1u);
+                    atomicAdd(&hist12[fkey(f.y) >> 20], 1u);
+                    atomicAdd(&hist12[fkey(f.z) >> 20], 1u);
+                    atomicAdd(&hist12[fkey(f.w) >> 20], 1u);
+                });
+            } else {
+                for (uint32_t i = t; i < n_vocab; i += kTopkThreads)
+                    atomicAdd(&hist12[fkey(row[i]) >> 20], 1u);
+            }
+            if (t == 0) {
+                hist[256] = 0u;
+                hist[257] = n_vocab;
+                fill = 0u;
+                fill_b = 0u;
+            }
+            __syncthreads();
+
+            /* 4 bins/thread across 1024 threads -> exact descending suffix scan over 4096 bins. */
+            const uint32_t b0 = t << 2;
+            const uint32_t c0 = hist12[b0 + 0u];
+            const uint32_t c1 = hist12[b0 + 1u];
+            const uint32_t c2 = hist12[b0 + 2u];
+            const uint32_t c3 = hist12[b0 + 3u];
+            const uint32_t loc = c0 + c1 + c2 + c3;
+            const uint32_t wsum = gen_wave_suffix_u32(loc, lane);
+            if (lane == 0) wt32[wave] = wsum;
+            __syncthreads();
+
+            uint32_t wadd = 0u;
+            for (uint32_t w = wave + 1u; w < kTopkWaves; ++w) wadd += wt32[w];
+            const uint32_t s_after = (wsum - loc) + wadd;
+            const uint32_t s3 = s_after + c3;
+            const uint32_t s2 = s3 + c2;
+            const uint32_t s1 = s2 + c1;
+            const uint32_t s0 = s1 + c0;
+            if (s3 >= k && s_after < k) { hist[256] = b0 + 3u; hist[257] = s3; }
+            else if (s2 >= k && s3 < k) { hist[256] = b0 + 2u; hist[257] = s2; }
+            else if (s1 >= k && s2 < k) { hist[256] = b0 + 1u; hist[257] = s1; }
+            else if (s0 >= k && s1 < k) { hist[256] = b0 + 0u; hist[257] = s0; }
+            __syncthreads();
+
+            const uint32_t b_cut    = hist[256];
+            const uint32_t n_b0     = hist12[b_cut];
+            const uint32_t total_ge = hist[257];
+            const uint32_t n_gt     = total_ge - n_b0;
+            if (n_b0 <= kBCap && n_gt <= k && k <= pad) {
+                auto collect12 = [&](float f, uint32_t i) {
+                    const uint32_t key = fkey(f);
+                    const uint32_t bin = key >> 20;
+                    if (bin > b_cut) {
+                        const uint32_t slot = atomicAdd(&fill, 1u);
+                        if (slot < k)
+                            shared_cand[slot] = ((unsigned long long)key << 32) | (unsigned long long)(~i);
+                    } else if (bin == b_cut) {
+                        const uint32_t slot = atomicAdd(&fill_b, 1u);
+                        if (slot < kBCap)
+                            b_cand[slot] = ((unsigned long long)key << 32) | (unsigned long long)(~i);
+                    }
+                };
+                if (v4) {
+                    scan_row4((const float4*)row, n_vocab >> 2, [&](const float4 f, uint32_t j) {
+                        collect12(f.x, 4u * j + 0u);
+                        collect12(f.y, 4u * j + 1u);
+                        collect12(f.z, 4u * j + 2u);
+                        collect12(f.w, 4u * j + 3u);
+                    });
+                } else {
+                    for (uint32_t i = t; i < n_vocab; i += kTopkThreads) collect12(row[i], i);
+                }
+                __syncthreads();
+
+                const uint32_t want = k - n_gt;
+                if (want > 0u) {
+                    uint32_t bsn = 1u;
+                    while (bsn < n_b0) bsn <<= 1;
+                    for (uint32_t i = n_b0 + t; i < bsn; i += kTopkThreads) b_cand[i] = 0ull;
+                    __syncthreads();
+                    bitonic_sort_desc(b_cand, bsn);
+                    for (uint32_t i = t; i < want; i += kTopkThreads)
+                        shared_cand[n_gt + i] = b_cand[i];
+                    __syncthreads();
+                }
+
+                uint32_t sn = 1u;
+                while (sn < k) sn <<= 1;
+                for (uint32_t i = k + t; i < sn; i += kTopkThreads) shared_cand[i] = 0ull;
+                __syncthreads();
+                bitonic_sort_desc(shared_cand, sn);
+                got = k;
+                fast_done = true;
+            }
+        }
+        if (!fast_done)
+            got = radix_topk_sort(row, n_vocab, k, kMaxCand, shared_cand, hist, scan, wt,
+                                  h_lds.phist, &fill);
     }
     (void)pad;
 
@@ -652,6 +766,7 @@ __global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
     __shared__ unsigned long long cand[kMaxLogprobs];
     __shared__ uint32_t hist[258];
     __shared__ uint32_t scan[256], wt[256 / kWave];
+    __shared__ uint32_t phist[8][256];
     __shared__ uint32_t fill;
     __shared__ float red[kTopkWaves];
 
@@ -662,7 +777,7 @@ __global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
     const uint32_t kk = k < n_vocab ? k : n_vocab;
 
     const uint32_t got_raw = radix_topk_sort(row, n_vocab, kk, kMaxLogprobs, cand, hist, scan, wt,
-                                             &fill);
+                                             phist, &fill);
     const uint32_t got = got_raw < kk ? got_raw : kk;
 
     const float mx = got ? row[~(uint32_t)(cand[0] & 0xffffffffull)] : -INFINITY;
