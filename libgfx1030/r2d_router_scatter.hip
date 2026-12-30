@@ -186,13 +186,17 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         for (int e = (int)tid; e < (int)g.n_local; e += (int)(NW * kWave)) sm.sl.cnt[e] = 0;
         if constexpr (PAR_M1) {
-            const int e = r2d_routersigmoid::router_sigmoid_row_par8<OWN>(
-                              sm.cand, lg, bias, ids, weights, lp, bp, ip, wp, 0, (int)g.n_expert,
-                              (int)g.top_k, g.norm, g.factor, (int)wave, (int)lane, g.logit_bias) -
-                          g.base;
-            if (wave == 0u && lane < g.top_k)
-                sm.sl.e[(int)lane] =
-                    e >= 0 && e < (int)g.n_local ? sort_place(e, g.n_local, prot) : -1;
+            for (int r = 0; r < (int)g.M; ++r) {
+                const int e = r2d_routersigmoid::router_sigmoid_row_par8<OWN>(
+                                  sm.cand, lg, bias, ids, weights, lp, bp, ip, wp, r,
+                                  (int)g.n_expert, (int)g.top_k, g.norm, g.factor, (int)wave,
+                                  (int)lane, g.logit_bias) -
+                              g.base;
+                if (wave == 0u && lane < g.top_k)
+                    sm.sl.e[r * (int)g.top_k + (int)lane] =
+                        e >= 0 && e < (int)g.n_local ? sort_place(e, g.n_local, prot) : -1;
+                if (r + 1 < (int)g.M) lds_barrier();
+            }
         } else {
             for (int r = (int)wave; r < (int)g.M; r += (int)NW) {
                 const int e = r2d_routersigmoid::router_sigmoid_row<OWN>(
@@ -218,7 +222,7 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
     static_assert(BM == 1 || BM == 4 || BM == 8, "supported GEMV row tiles");
     constexpr uint32_t kNW = 8u;
     constexpr uint32_t kSmallT = 256u; /* M <= 8, top_k <= 32 -> T <= 256: <= 9.3 KiB LDS (4 WG/CU) */
-    constexpr bool kParM1 = (BM == 1);
+    constexpr bool kParM1 = (BM == 1 || BM == 4 || BM == 8);
     __shared__ RsgSmem<kNW, kSmallT, kParM1> sm;
     const uint32_t tid = threadIdx.x, lane = tid & 31u;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));

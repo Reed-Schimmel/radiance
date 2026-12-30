@@ -1788,6 +1788,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.mtp_dual_lane) {
             const rad_buf mtp_cbufs[] = {
                 m.mtp.x0, m.mtp.r1, m.mtp.tmp, m.mtp.out,
+                m.mtp.hidden, m.mtp.concat.q8, m.mtp.concat.s8, m.mtp.embedding,
                 m.mtp_sdsa_wire.qkv, m.mtp_sdsa_wire.qin.x, m.mtp_sdsa_wire.qin.cq(), m.mtp_sdsa_wire.qin.cs(),
                 m.mtp_sdsa_wire.iq, m.mtp_sdsa_wire.iqq, m.mtp_sdsa_wire.iqs, m.mtp_sdsa_wire.kw,
                 m.mtp_sdsa_wire.gate, m.mtp_sdsa_wire.scores, m.mtp_sdsa_wire.slots, m.mtp_sdsa_wire.length,
@@ -1843,7 +1844,14 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         rad_step_fail(c, "mistrallarge5: image rows need a declared vision tower and row data");
         return;
     }
-    m.mtp.step_inputs(c, batch);
+    const bool headstart = m.mtp.headstart;
+    const bool can_mtp_ov =
+        m.mtp_dual_lane && !m.mtp.w.calib && !headstart && batch->n_tok <= 32;
+    const bool do_inp_ov =
+        can_mtp_ov && m.mtp.op_hn_q && m.mtp.op_en_ar_q && !m.mtp.images.op &&
+        (batch->n_draft_out > 0 || batch->draft_pass > 1);
+    if (do_inp_ov) m.mtp.step_inputs_ov(c, batch, /*skip_attn_nq=*/true);
+    else           m.mtp.step_inputs(c, batch);
     /* A history pass with no proposal row fills the draft caches and ends there (calibration
      * runs every row through the layer for its tap instead). */
     if (!m.mtp.w.calib && batch->draft_pass < 0 && batch->n_draft_out <= 0) {
@@ -1851,13 +1859,10 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         return;
     }
     const int64_t L = Ml5Mtp::head_rows(batch, m.mtp.w.calib);
-    const bool headstart = m.mtp.headstart;
     if (headstart) {
         m.mtp.step_route(c, batch);
         m.mtp_moe.step_route_rows(c, L);
     }
-    const bool can_mtp_ov =
-        m.mtp_dual_lane && !m.mtp.w.calib && !headstart && batch->n_tok <= 32;
     if (can_mtp_ov) {
         const bool tail1 = batch->draft_pass < 0 && batch->n_draft_out == 1 &&
                            batch->n_seq == 1 && batch->n_tok > 1;
@@ -1865,6 +1870,7 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         const bool use_pruned = tail1 || pruned;
         rad_lane_join(c, 0, 1);
         rad_lane(c, 1);
+        if (do_inp_ov)   m.mtp.step_attn_nq(c, batch->n_tok);
         if (tail1)       m.mtp_sdsa.step_history_tail1(c, batch);
         else if (pruned) m.mtp_sdsa.step_history_pruned(c, batch);
         else             m.mtp_sdsa.step(c, batch);

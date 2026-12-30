@@ -626,6 +626,34 @@ struct Ml5Mtp {
         }
         attn_nq.step(c, T, an, x0, w.act);
     }
+    void step_attn_nq(RadCtx* c, int64_t T) const { attn_nq.step(c, T, an, x0, w.act); }
+    /* Dual-lane input overlap: op_hn_q (lane 1) runs beside op_embed + op_en_ar_q (lane 0).
+     * Requires op_hn_q && op_en_ar_q && !images.op. Caller handles attn_nq when skip_attn_nq. */
+    void step_inputs_ov(RadCtx* c, const RadBatch* batch, bool skip_attn_nq) const {
+        const int64_t T = batch->n_tok;
+        const int64_t s_cols = E / concat.cg();
+        if (batch->draft_pass < 0 && batch->n_out > 0)
+            RAD_ISSUE_N(c, op_prev, batch->n_out, RAD_B(w.final_hidden),
+                        praw(batch->out_ids, RAD_I32, batch->n_out), brows(hidden, batch->n_out));
+        rad_lane_join(c, 0, 1);
+        rad_lane(c, 1);
+        RAD_ISSUE_N(c, op_hn_q, T, brows(hidden, T), RAD_NONE, RAD_W(hn),
+                    bcol(concat.q8, E, E, T), bcol(concat.s8, s_cols, s_cols, T), RAD_NONE);
+        rad_lane(c, 0);
+        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w.token),
+                    brows(embedding, T));
+        RAD_ISSUE_N(c, op_en_ar_q, T, brows(embedding, T), RAD_NONE, RAD_W(en),
+                    bcol(concat.q8, 0, E, T), bcol(concat.s8, 0, s_cols, T), RAD_NONE);
+        rad_lane_join(c, 1, 0);
+        if (op_eh_ag) {
+            const int64_t eh_n = E / g.world;
+            eh.step(c, concat, eh_part, T);
+            RAD_ISSUE_N(c, op_eh_ag, T * eh_n, brows(eh_part, T), brows(x0, T));
+        } else {
+            eh.step(c, concat, x0, T);
+        }
+        if (!skip_attn_nq) attn_nq.step(c, T, an, x0, w.act);
+    }
     /* declare_route's part of a pass that runs the head (one that has proposal rows). */
     void step_route(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok, L = head_rows(batch);

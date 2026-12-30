@@ -143,13 +143,17 @@ __device__ __forceinline__ void quant_groups(const float (&v)[SUB][4], float* __
 // The launchers require n % 128 == 0, so no rotated group contains padding.
 // SUB 2 (with HI8) is IQ8R's group: a wave takes both 128-column blocks of a 256-wide group and
 // `nkb` counts groups.
-template <bool WF32, uint32_t THR, bool HI8 = false, uint32_t SUB = 1>
+template <bool WF32, uint32_t THR, bool HI8 = false, uint32_t SUB = 1,
+          uint32_t WAVE_OFF = 0u, uint32_t NW_EFF = THR / kWave>
 __device__ __forceinline__ void norm_quant_row(
     const uint16_t* __restrict__ nr, const void* __restrict__ w, uint16_t* __restrict__ yr,
     uint8_t* __restrict__ qr, float* __restrict__ s, size_t s_row, uint32_t n, uint32_t nkb,
     float rs, float wadd) {
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
-    for (uint32_t kb = wave; kb < nkb; kb += THR / kWave) {
+    const bool w_vec = (((uintptr_t)w & (WF32 ? 15u : 7u)) == 0u);
+    const bool n_vec = (((uintptr_t)nr & 7u) == 0u);
+    const bool y_vec = (!yr || ((uintptr_t)yr & 7u) == 0u);
+    for (uint32_t kb = wave - WAVE_OFF; kb < nkb; kb += NW_EFF) {
         float v[SUB][4];
         uint32_t c0[SUB];
 #pragma unroll
@@ -162,18 +166,42 @@ __device__ __forceinline__ void norm_quant_row(
             if (c0[b] < n) {
                 float g[4];
                 uint16_t x[4];
+                if (w_vec && n_vec) {
+                    if constexpr (WF32) {
+                        const float4 gf = *reinterpret_cast<const float4*>((const float*)w + c0[b]);
+                        g[0] = gf.x; g[1] = gf.y; g[2] = gf.z; g[3] = gf.w;
+                    } else {
+                        const uint2 gw = *reinterpret_cast<const uint2*>((const uint16_t*)w + c0[b]);
+                        g[0] = bf2f((uint16_t)gw.x);       g[1] = bf2f((uint16_t)(gw.x >> 16));
+                        g[2] = bf2f((uint16_t)gw.y);       g[3] = bf2f((uint16_t)(gw.y >> 16));
+                    }
+                    const uint2 xw = *reinterpret_cast<const uint2*>(nr + c0[b]);
+                    x[0] = (uint16_t)xw.x;       x[1] = (uint16_t)(xw.x >> 16);
+                    x[2] = (uint16_t)xw.y;       x[3] = (uint16_t)(xw.y >> 16);
+                } else {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    g[j] = WF32 ? ((const float*)w)[c0[b] + j]
-                                : bf2f(((const uint16_t*)w)[c0[b] + j]);
-                    x[j] = nr[c0[b] + j];
+                    for (int j = 0; j < 4; ++j) {
+                        g[j] = WF32 ? ((const float*)w)[c0[b] + j]
+                                    : bf2f(((const uint16_t*)w)[c0[b] + j]);
+                        x[j] = nr[c0[b] + j];
+                    }
                 }
+                uint16_t h[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     // The bf16 round trip is deliberate: the unfused quantiser reads these bytes.
-                    const uint16_t h = f2bf(bf2f(x[j]) * rs * (g[j] + wadd));
-                    if (yr) yr[c0[b] + j] = h;
-                    v[b][j] = bf2f(h);
+                    h[j] = f2bf(bf2f(x[j]) * rs * (g[j] + wadd));
+                    v[b][j] = bf2f(h[j]);
+                }
+                if (yr) {
+                    if (y_vec) {
+                        *reinterpret_cast<uint2*>(yr + c0[b]) =
+                            make_uint2((uint32_t)h[0] | ((uint32_t)h[1] << 16),
+                                       (uint32_t)h[2] | ((uint32_t)h[3] << 16));
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) yr[c0[b] + j] = h[j];
+                    }
                 }
             }
             if constexpr (HI8) r2d_fwht_wave<(int)kGroup>(v[b], (int)lane);
@@ -2259,17 +2287,45 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
             }
         }
 
-        const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
-        norm_quant_row<WF32, THR, true, SUB>(
-            sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)r0 * A.yld[0] : nullptr,
-            A.q[0] + (size_t)r0 * A.qld[0], A.sc[0], (size_t)r0 * A.scld[0],
-            (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
-        if constexpr (PORTS == 2) {
-            const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+        if constexpr (PORTS == 2 && THR == 512) {
+            const float s0_w = r2d_wave_sum(ss[0]);
+            const float s1_w = r2d_wave_sum(ss[1]);
+            const uint32_t lane_r = tid & (kWave - 1u), wave_r = tid / kWave;
+            if (lane_r == 0u) { lds[0][wave_r] = s0_w; lds[1][wave_r] = s1_w; }
+            __syncthreads();
+            float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+            for (uint32_t w_k = 0; w_k < THR / kWave; ++w_k) {
+                b0 += lds[0][w_k];
+                b1 += lds[1][w_k];
+            }
+            const float rs0 = rsqrtf(b0 / (float)n + A.eps);
+            const float rs1 = rsqrtf(b1 / (float)n + A.eps);
+            constexpr uint32_t kHalfNW = (THR / kWave) / 2u;
+            if (wave_r < kHalfNW) {
+                norm_quant_row<WF32, THR, true, SUB, 0u, kHalfNW>(
+                    sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)r0 * A.yld[0] : nullptr,
+                    A.q[0] + (size_t)r0 * A.qld[0], A.sc[0], (size_t)r0 * A.scld[0],
+                    (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+            } else {
+                norm_quant_row<WF32, THR, true, SUB, kHalfNW, kHalfNW>(
+                    sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)r0 * A.yld[1] : nullptr,
+                    A.q[1] + (size_t)r0 * A.qld[1], A.sc[1], (size_t)r0 * A.scld[1],
+                    (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+            }
+        } else {
+            const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
             norm_quant_row<WF32, THR, true, SUB>(
-                sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)r0 * A.yld[1] : nullptr,
-                A.q[1] + (size_t)r0 * A.qld[1], A.sc[1], (size_t)r0 * A.scld[1],
-                (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+                sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)r0 * A.yld[0] : nullptr,
+                A.q[0] + (size_t)r0 * A.qld[0], A.sc[0], (size_t)r0 * A.scld[0],
+                (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+            if constexpr (PORTS == 2) {
+                const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+                norm_quant_row<WF32, THR, true, SUB>(
+                    sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)r0 * A.yld[1] : nullptr,
+                    A.q[1] + (size_t)r0 * A.qld[1], A.sc[1], (size_t)r0 * A.scld[1],
+                    (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+            }
         }
         if constexpr (CH::on) r2d_chain_done();
         return;
@@ -2370,17 +2426,45 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
             }
         }
 
-        const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
-        norm_quant_row<WF32, THR, true, SUB>(
-            sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
-            A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
-            (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
-        if constexpr (PORTS == 2) {
-            const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+        if constexpr (PORTS == 2 && THR == 512) {
+            const float s0_w = r2d_wave_sum(ss[0]);
+            const float s1_w = r2d_wave_sum(ss[1]);
+            const uint32_t lane_r = tid & (kWave - 1u), wave_r = tid / kWave;
+            if (lane_r == 0u) { lds[0][wave_r] = s0_w; lds[1][wave_r] = s1_w; }
+            __syncthreads();
+            float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+            for (uint32_t w_k = 0; w_k < THR / kWave; ++w_k) {
+                b0 += lds[0][w_k];
+                b1 += lds[1][w_k];
+            }
+            const float rs0 = rsqrtf(b0 / (float)n + A.eps);
+            const float rs1 = rsqrtf(b1 / (float)n + A.eps);
+            constexpr uint32_t kHalfNW = (THR / kWave) / 2u;
+            if (wave_r < kHalfNW) {
+                norm_quant_row<WF32, THR, true, SUB, 0u, kHalfNW>(
+                    sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
+                    A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
+                    (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+            } else {
+                norm_quant_row<WF32, THR, true, SUB, kHalfNW, kHalfNW>(
+                    sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
+                    A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
+                    (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+            }
+        } else {
+            const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
             norm_quant_row<WF32, THR, true, SUB>(
-                sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
-                A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
-                (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+                sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
+                A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
+                (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+            if constexpr (PORTS == 2) {
+                const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+                norm_quant_row<WF32, THR, true, SUB>(
+                    sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
+                    A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
+                    (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+            }
         }
         if (row + 1 < r1) __syncthreads();
     }
@@ -2648,17 +2732,45 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_wres_read_kernel(
             }
         }
 
-        const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
-        norm_quant_row<WF32, THR, true, SUB>(
-            sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
-            A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
-            (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
-        if constexpr (PORTS == 2) {
-            const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+        if constexpr (PORTS == 2 && THR == 512) {
+            const float s0_w = r2d_wave_sum(ss[0]);
+            const float s1_w = r2d_wave_sum(ss[1]);
+            const uint32_t lane_r = tid & (kWave - 1u), wave_r = tid / kWave;
+            if (lane_r == 0u) { lds[0][wave_r] = s0_w; lds[1][wave_r] = s1_w; }
+            __syncthreads();
+            float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+            for (uint32_t w_k = 0; w_k < THR / kWave; ++w_k) {
+                b0 += lds[0][w_k];
+                b1 += lds[1][w_k];
+            }
+            const float rs0 = rsqrtf(b0 / (float)n + A.eps);
+            const float rs1 = rsqrtf(b1 / (float)n + A.eps);
+            constexpr uint32_t kHalfNW = (THR / kWave) / 2u;
+            if (wave_r < kHalfNW) {
+                norm_quant_row<WF32, THR, true, SUB, 0u, kHalfNW>(
+                    sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
+                    A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
+                    (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+            } else {
+                norm_quant_row<WF32, THR, true, SUB, kHalfNW, kHalfNW>(
+                    sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
+                    A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
+                    (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+            }
+        } else {
+            const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
             norm_quant_row<WF32, THR, true, SUB>(
-                sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
-                A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
-                (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+                sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
+                A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
+                (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+            if constexpr (PORTS == 2) {
+                const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+                norm_quant_row<WF32, THR, true, SUB>(
+                    sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
+                    A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
+                    (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+            }
         }
         if (row + nb < A.M) __syncthreads();
     }
