@@ -1579,6 +1579,32 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
         return dsa_keyof(sc ? sc[tok] : 0.0f, slot_at(tok));
     };
 
+    if (!scores && rem_end <= topk && win == 0) {
+        if (t == 0) sh_out = 0;
+        __syncthreads();
+        for (int b0 = 0; b0 < rem_end; b0 += kSelThreads) {
+            const int b = b0 + t;
+            int32_t sl = -1;
+            if (b < rem_end) sl = slot_at(b);
+            const bool valid = (b < rem_end) && (sl >= 0);
+            const unsigned long long mv = __ballot(valid);
+            const uint32_t rv = (uint32_t)__popcll(mv & ((1ull << lane) - 1ull));
+            if (lane == 0) wsum[wave] = (uint32_t)__popcll(mv);
+            __syncthreads();
+            uint32_t before_v = 0, tot_v = 0;
+            sel_counts_before(wsum, lane, wave, &before_v, &tot_v);
+            const uint32_t base_v = sh_out + before_v;
+            if (valid) ou[base_v + rv] = sl;
+            __syncthreads();
+            if (t == 0) sh_out += tot_v;
+            __syncthreads();
+        }
+        const uint32_t total_out = sh_out;
+        for (int i = t + (int)total_out; i < topk; i += kSelThreads) ou[i] = -1;
+        if (t == 0) length[(long)m * len_s] = (int32_t)total_out;
+        return;
+    }
+
     const bool cached = (cap > 0 && rem_end <= cap);
     if (cached) {
         for (int b0 = 0; b0 < rem_end; b0 += kSelThreads) {
