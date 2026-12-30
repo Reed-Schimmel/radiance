@@ -2610,7 +2610,7 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
     auto C = (__hip_bfloat16*)c;
     hipStream_t st = (hipStream_t)stream;
     const int g128 = (N / 128) * ((M + 127) / 128);
-    if (M >= 128 && g128 >= 32 && !(g128 > 72 && g128 <= 80 && K <= 1536)) {
+    if (M >= 128 && g128 >= 32 && !(g128 < 56 && M >= 256) && !(g128 > 72 && g128 <= 80 && K <= 1536)) {
         const dim3 grid128((unsigned)(N / 128), (unsigned)((M + 127) / 128));
         if (sb == 128 && K == 128) {
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_k128_kernel<false>), grid128, dim3(256), 0, st,
