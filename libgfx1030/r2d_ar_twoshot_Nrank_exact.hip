@@ -628,14 +628,14 @@ void r2d_ar_twoshot_4rank_exact_coarse(long peer_scratch0, long peer_scratch1, l
 #undef R2D_TS4_EXACT_C_LAUNCH
 }
 
-extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre(
+static void wres_write_4rank_coded_coarse_pre_impl(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2,
     long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
     long u, long u2, long wl, long rl, long s_buf,
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
     double mf, long rank, long stream, long nblocks, const int* shard_weights,
-    long u2_rep, int* out_off5, long* out_meta4, int* out_nb_local) {
+    long u2_rep, int* out_off5, long* out_meta4, int* out_nb_local, bool fused_read) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const long n_elem = M * n;
@@ -719,14 +719,19 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre(
   chk_launch("barrier1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceBothSys);
-  if (wres.ns == 3) {
+  if (fused_read) {
+    r2d_coded4::coded4_coarse_reduce2_kernel<false, false, true><<<nb, 512, 0, st>>>(
+        (const int4*)u, peers, (char*)my_scratch, (int4*)u,
+        (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
+        (int)rank, pre_u2, wres);
+  } else if (wres.ns == 3) {
     r2d_coded4::coded4_coarse_reduce2_kernel<true, true><<<nb, 512, 0, st>>>(
-        (const int4*)u, peers, (const char*)my_scratch, (int4*)u,
+        (const int4*)u, peers, (char*)my_scratch, (int4*)u,
         (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
         (int)rank, pre_u2, wres);
   } else {
     r2d_coded4::coded4_coarse_reduce2_kernel<true, false><<<nb, 512, 0, st>>>(
-        (const int4*)u, peers, (const char*)my_scratch, (int4*)u,
+        (const int4*)u, peers, (char*)my_scratch, (int4*)u,
         (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
         (int)rank, pre_u2, wres);
   }
@@ -739,7 +744,7 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre(
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
 
-  const int max_local = (nb <= 8) ? 16 : 72;
+  const int max_local = (nb <= 8) ? 16 : (fused_read ? 144 : 72);
   int nb_local = (sh.sc_max < max_local) ? sh.sc_max : max_local;
   if (nb_local < 1) nb_local = 1;
   for (int s = 0; s <= WS; ++s) out_off5[s] = sh.off[s];
@@ -748,6 +753,40 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre(
   out_meta4[2] = shad_off;
   out_meta4[3] = b_off;
   *out_nb_local = nb_local;
+}
+
+extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, const int* shard_weights,
+    long u2_rep, int* out_off5, long* out_meta4, int* out_nb_local) {
+  wres_write_4rank_coded_coarse_pre_impl(
+      peer_scratch0, peer_scratch1, peer_scratch2,
+      peer_flags0, peer_flags1, peer_flags2,
+      my_scratch, my_flags, seq_ctrs, slot_stride16,
+      u, u2, wl, rl, s_buf, M, n, ns, sld, wbf16, wst, rbf16, rst,
+      mf, rank, stream, nblocks, shard_weights, u2_rep,
+      out_off5, out_meta4, out_nb_local, false);
+}
+
+extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre_self(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, const int* shard_weights,
+    long u2_rep, int* out_off5, long* out_meta4, int* out_nb_local) {
+  wres_write_4rank_coded_coarse_pre_impl(
+      peer_scratch0, peer_scratch1, peer_scratch2,
+      peer_flags0, peer_flags1, peer_flags2,
+      my_scratch, my_flags, seq_ctrs, slot_stride16,
+      u, u2, wl, rl, s_buf, M, n, ns, sld, wbf16, wst, rbf16, rst,
+      mf, rank, stream, nblocks, shard_weights, u2_rep,
+      out_off5, out_meta4, out_nb_local, true);
 }
 
 extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
@@ -955,7 +994,7 @@ void r2d_ar_twoshot_4rank_exact_coded_coarse(long peer_scratch0, long peer_scrat
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceBothSys);
   r2d_coded4::coded4_coarse_reduce2_kernel<<<nb, 512, 0, st>>>(
-      (const int4*)inp, peers, (const char*)my_scratch, (int4*)out,
+      (const int4*)inp, peers, (char*)my_scratch, (int4*)out,
       (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
       (int)rank);
   chk_launch("reduce2");

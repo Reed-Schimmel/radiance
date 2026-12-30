@@ -1345,10 +1345,10 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
 
 struct EmptyWresCoeff {};
 
-template <bool WRES = false, bool NS3 = false>
+template <bool WRES = false, bool NS3 = false, bool WRITE_SELF_B = false>
 __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers,
-    const char* __restrict__ my_base, int4* __restrict__ out4,
+    char* __restrict__ my_base, int4* __restrict__ out4,
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
     long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank,
     const int4* __restrict__ u2_4 = nullptr, Wres4Args wres = {}) {
@@ -1391,6 +1391,9 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
 #pragma unroll
   for (int p = 0; p < NPEERS; ++p)
     pslot[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes + b_off_bytes;
+  char* my_bslot = nullptr;
+  if constexpr (WRITE_SELF_B)
+    my_bslot = my_base + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes + b_off_bytes;
 
   const uint4*        peer_pay[WS];
   const uint4*        peer_base[WS];
@@ -1417,6 +1420,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
         const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
         r2d_ar_store_nt_u4(&((uint4*)pslot[p])[cbase + u * kWave], q);
       }
+      if constexpr (WRITE_SELF_B)
+        r2d_ar_store_nt_u4(&((uint4*)my_bslot)[cbase + u * kWave], q);
     };
 
     auto do_t = [&](int t, const unsigned int w0[NPEERS], const unsigned int w1[NPEERS],
@@ -1464,7 +1469,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
             } else {
               r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
             }
-        } else {
+        } else if constexpr (!WRITE_SELF_B) {
           my_out[(size_t)g * kLpg + lig] = o;
         }
       }
@@ -1480,6 +1485,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
           const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
           r2d_ar_store_nt_u1(&((unsigned int*)(pslot[p] + shad_off_bytes))[sh_idx], (unsigned)o.w);
         }
+        if constexpr (WRITE_SELF_B)
+          r2d_ar_store_nt_u1(&((unsigned int*)(my_bslot + shad_off_bytes))[sh_idx], (unsigned)o.w);
       }
       return e;
     };
@@ -1514,6 +1521,8 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
         const int p = (dst_rank < rank) ? dst_rank : (dst_rank - 1);
         r2d_ar_store_nt_u4(&((uint4*)(pslot[p] + base_off_bytes))[c], bu);
       }
+      if constexpr (WRITE_SELF_B)
+        r2d_ar_store_nt_u4(&((uint4*)(my_bslot + base_off_bytes))[c], bu);
     }
   }
 }
