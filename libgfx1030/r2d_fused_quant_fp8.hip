@@ -1486,6 +1486,260 @@ extern "C" int r2d_ar_rmsnorm_post_had_quant_i8g_4rank(
 }
 
 // ----------------------------------------------------------------------------
+// 4-rank exact all-reduce + optional residual add + RMSNorm (BF16 out, SCR=0).
+// Byte-identical to all_reduce(exact, 4rank) -> add_rmsnorm (or rmsnorm if res==nullptr).
+template <bool WF32, bool RES, uint32_t THR, class CH>
+__global__ __launch_bounds__(THR) void ar_rmsnorm_4rank_kernel(
+    uint16_t* __restrict__ x, uint16_t* __restrict__ res,
+    const void* __restrict__ w, uint16_t* __restrict__ y,
+    ArHq4Peers pa, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    int M, uint32_t n, float eps, float wadd,
+    uint32_t r_ld, uint32_t y_ld,
+    int slot_stride16, int rank, int drain, int acq, int pub,
+    long long* __restrict__ gate, unsigned int* __restrict__ gate_ctr) {
+    constexpr int WS = 4, NPEERS = 3;
+    if constexpr (CH::on) r2d_chain_wait();
+    R2dArWidePeers<int4, NPEERS> peers;
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
+        peers.scratch[p] = pa.scratch[p];
+        peers.flags[p] = pa.flags[p];
+        peers.rank[p] = pa.rank[p];
+    }
+    extern __shared__ uint16_t sh_x[];
+    __shared__ float lds[THR / kWave];
+    __shared__ unsigned int s_seq, s_slot;
+    const int bk = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+    const int r0 = (int)(((long)bk * M) / nb), r1 = (int)(((long)(bk + 1) * M) / nb);
+    const int wpr = (int)(n >> 3);
+    const int k0 = r0 * wpr, k1 = r1 * wpr;
+    int4* const a4 = (int4*)x;
+    int4* const sh_x4 = reinterpret_cast<int4*>(sh_x);
+    const bool use_lds = (n <= 4096u);
+
+    const long long gate_word = r2d_ar_link_word(gate, tid);
+    r2d_ar_seq_take(seq_ctrs, R2D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+    const unsigned int sq = s_seq;
+    const int parity = (int)s_slot;
+    int4* ps[NPEERS];
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p)
+        ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+    const bool shared_mb = (peers.scratch[0] == my_base);
+
+    // Single-row fast path: stage my_v in LDS across the P2P handshake to skip re-reading x/scratch.
+    if (use_lds && (r1 - r0) == 1 && wpr <= (int)THR) {
+        const bool active = ((int)tid < wpr);
+        const int gk = k0 + (int)tid;
+        int4 r_pre = make_int4(0, 0, 0, 0);
+        if (active) {
+            const int4 v = a4[gk];
+            sh_x4[tid] = v;
+            if (shared_mb) {
+                ps[0][gk] = v;
+            } else {
+                const int kOff[NPEERS] = { 1, 3, 2 };
+#pragma unroll
+                for (int i = 0; i < NPEERS; ++i) {
+                    const int dst_rank = (rank + kOff[i]) & 3;
+                    const int p = dst_rank < rank ? dst_rank : dst_rank - 1;
+                    int4* const dst = p == 0 ? ps[0] : (p == 1 ? ps[1] : ps[2]);
+                    r2d_ar_store_nt_i4(&dst[gk], v);
+                }
+            }
+            if constexpr (RES)
+                r_pre = *reinterpret_cast<const int4*>(res + (size_t)r0 * r_ld + (size_t)tid * 8u);
+        }
+        r2d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * sq, drain, acq, pub);
+        r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
+
+        float ss = 0.0f;
+        int4 h_vec = make_int4(0, 0, 0, 0);
+        if (active) {
+            const int4 my_v = sh_x4[tid];
+            const int4 folded = arw4_fold4_base(my_base, parity, slot_stride16, (size_t)gk, my_v, rank);
+            a4[gk] = folded;
+            if constexpr (RES) {
+                const uint32_t fu[4] = { (uint32_t)folded.x, (uint32_t)folded.y,
+                                         (uint32_t)folded.z, (uint32_t)folded.w };
+                const uint32_t ru[4] = { (uint32_t)r_pre.x, (uint32_t)r_pre.y,
+                                         (uint32_t)r_pre.z, (uint32_t)r_pre.w };
+                uint32_t ho[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float s0 = bf2f((uint16_t)(ru[q] & 0xffffu)) + bf2f((uint16_t)(fu[q] & 0xffffu));
+                    const float s1 = bf2f((uint16_t)(ru[q] >> 16)) + bf2f((uint16_t)(fu[q] >> 16));
+                    const uint16_t h0 = f2bf(s0), h1 = f2bf(s1);
+                    ho[q] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                    const float v0 = bf2f(h0), v1 = bf2f(h1);
+                    ss += v0 * v0 + v1 * v1;
+                }
+                h_vec = make_int4((int)ho[0], (int)ho[1], (int)ho[2], (int)ho[3]);
+                *reinterpret_cast<int4*>(res + (size_t)r0 * r_ld + (size_t)tid * 8u) = h_vec;
+            } else {
+                h_vec = folded;
+                ss += arw4_bf16x8_ss(folded);
+            }
+        }
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+        if (active) {
+            const uint32_t hu[4] = { (uint32_t)h_vec.x, (uint32_t)h_vec.y,
+                                     (uint32_t)h_vec.z, (uint32_t)h_vec.w };
+            uint32_t yo[4];
+            const size_t i0 = (size_t)tid * 8u;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float g0 = (WF32 ? ((const float*)w)[i0 + 2 * q]
+                                       : bf2f(((const uint16_t*)w)[i0 + 2 * q])) + wadd;
+                const float g1 = (WF32 ? ((const float*)w)[i0 + 2 * q + 1]
+                                       : bf2f(((const uint16_t*)w)[i0 + 2 * q + 1])) + wadd;
+                const uint16_t y0 = f2bf(bf2f((uint16_t)(hu[q] & 0xffffu)) * rs * g0);
+                const uint16_t y1 = f2bf(bf2f((uint16_t)(hu[q] >> 16)) * rs * g1);
+                yo[q] = (uint32_t)y0 | ((uint32_t)y1 << 16);
+            }
+            *reinterpret_cast<uint4*>(y + (size_t)r0 * y_ld + i0) =
+                make_uint4(yo[0], yo[1], yo[2], yo[3]);
+        }
+        if constexpr (CH::on) r2d_chain_done();
+        return;
+    }
+
+    if (shared_mb) {
+        int4* const dst = ps[0];
+        for (int k = k0 + (int)tid; k < k1; k += (int)THR) dst[k] = a4[k];
+    } else {
+        const int kOff[NPEERS] = { 1, 3, 2 };
+        int4* dsts[NPEERS];
+#pragma unroll
+        for (int i = 0; i < NPEERS; ++i) {
+            const int dst_rank = (rank + kOff[i]) & 3;
+            const int p = dst_rank < rank ? dst_rank : dst_rank - 1;
+            dsts[i] = p == 0 ? ps[0] : (p == 1 ? ps[1] : ps[2]);
+        }
+        for (int k = k0 + (int)tid; k < k1; k += (int)THR) {
+            const int4 v = a4[k];
+#pragma unroll
+            for (int i = 0; i < NPEERS; ++i) r2d_ar_store_nt_i4(&dsts[i][k], v);
+        }
+    }
+    r2d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * sq, drain, acq, pub);
+    r2d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, tid);
+
+    for (int row = r0; row < r1; ++row) {
+        const int rk0 = row * wpr;
+        float ss = 0.0f;
+        for (int q_w = (int)tid; q_w < wpr; q_w += (int)THR) {
+            const int4 my_v = a4[rk0 + q_w];
+            const int4 folded = arw4_fold4_base(my_base, parity, slot_stride16,
+                                                (size_t)(rk0 + q_w), my_v, rank);
+            a4[rk0 + q_w] = folded;
+            if constexpr (RES) {
+                int4* rp = reinterpret_cast<int4*>(res + (size_t)row * r_ld + (size_t)q_w * 8u);
+                const int4 rv = *rp;
+                const uint32_t fu[4] = { (uint32_t)folded.x, (uint32_t)folded.y,
+                                         (uint32_t)folded.z, (uint32_t)folded.w };
+                const uint32_t ru[4] = { (uint32_t)rv.x, (uint32_t)rv.y,
+                                         (uint32_t)rv.z, (uint32_t)rv.w };
+                uint32_t ho[4];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint16_t h0 = f2bf(bf2f((uint16_t)(ru[q] & 0xffffu)) + bf2f((uint16_t)(fu[q] & 0xffffu)));
+                    const uint16_t h1 = f2bf(bf2f((uint16_t)(ru[q] >> 16)) + bf2f((uint16_t)(fu[q] >> 16)));
+                    ho[q] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                    const float v0 = bf2f(h0), v1 = bf2f(h1);
+                    ss += v0 * v0 + v1 * v1;
+                }
+                *rp = make_int4((int)ho[0], (int)ho[1], (int)ho[2], (int)ho[3]);
+            } else {
+                ss += arw4_bf16x8_ss(folded);
+            }
+        }
+        __syncthreads();
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+        const uint16_t* nr = RES ? (res + (size_t)row * r_ld) : (x + (size_t)row * n);
+        uint16_t* yr = y + (size_t)row * y_ld;
+        for (uint32_t i = tid; i < n; i += THR) {
+            const float g = (WF32 ? ((const float*)w)[i] : bf2f(((const uint16_t*)w)[i])) + wadd;
+            yr[i] = f2bf(bf2f(nr[i]) * rs * g);
+        }
+        if (row + 1 < r1) __syncthreads();
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+extern "C" int r2d_ar_rmsnorm_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y,
+    int M, int n, float eps, float wadd, int w_f32,
+    int r_ld, int y_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    int chain, long gate, long gate_ctr) {
+    constexpr int WS = 4, NPEERS = 3;
+    if (!x || !w || !y || !my_scratch || !my_flags || !seq_ctrs) return -1;
+    if (!peer_scratch0 || !peer_scratch1 || !peer_scratch2 ||
+        !peer_flags0 || !peer_flags1 || !peer_flags2) return -1;
+    if (gate && !gate_ctr) return -1;
+    if (rank < 0 || rank >= WS) return -1;
+    if (M <= 0 || n <= 0 || (n & 7) != 0) return -2;
+    if ((long)M * n / 8 > slot_stride16) return -7;
+    if (!r_ld) r_ld = n;
+    if (!y_ld) y_ld = n;
+
+    ArHq4Peers pa{};
+    const long ps[NPEERS] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+    const long pf[NPEERS] = { peer_flags0, peer_flags1, peer_flags2 };
+    for (int i = 0; i < NPEERS; ++i) {
+        pa.scratch[i] = (int4*)ps[i];
+        pa.flags[i] = (unsigned int*)pf[i];
+        pa.rank[i] = i < rank ? i : i + 1;
+    }
+    int nb = nblocks < 1 ? 1 : nblocks;
+    if (nb > M) nb = M;
+    if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+    const int thr = r2d_act_threads(M, n);
+    if (thr != 256 && thr != 512 && thr != 1024) return -6;
+    const size_t sh_bytes = (n <= 4096) ? (size_t)n * sizeof(uint16_t) : 0u;
+    RadStream rs_st = (RadStream)(uintptr_t)stream;
+    int rc = RAD_OK;
+
+#define R2D_ARRN4_E(WF, RS, T)                                                                     \
+    do {                                                                                           \
+        rc = chain ? R2D_EMIT(rs_st, (ar_rmsnorm_4rank_kernel<WF, RS, T, r4dchain>),               \
+                              dim3((uint32_t)nb), dim3(T), sh_bytes,                               \
+                              (uint16_t*)x, (uint16_t*)res, (const void*)w, (uint16_t*)y,          \
+                              pa, (const int4*)my_scratch, (unsigned int*)my_flags,                \
+                              (unsigned int*)seq_ctrs, M, (uint32_t)n, eps, wadd,                  \
+                              (uint32_t)r_ld, (uint32_t)y_ld, (int)slot_stride16, rank,            \
+                              drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr)          \
+                   : R2D_EMIT(rs_st, (ar_rmsnorm_4rank_kernel<WF, RS, T, R2dUnchained>),           \
+                              dim3((uint32_t)nb), dim3(T), sh_bytes,                               \
+                              (uint16_t*)x, (uint16_t*)res, (const void*)w, (uint16_t*)y,          \
+                              pa, (const int4*)my_scratch, (unsigned int*)my_flags,                \
+                              (unsigned int*)seq_ctrs, M, (uint32_t)n, eps, wadd,                  \
+                              (uint32_t)r_ld, (uint32_t)y_ld, (int)slot_stride16, rank,            \
+                              drain, acq, pub, (long long*)gate, (unsigned int*)gate_ctr);         \
+    } while (0)
+#define R2D_ARRN4_T(WF, RS)                                                                        \
+    do { if (thr == 1024)     R2D_ARRN4_E(WF, RS, 1024);                                           \
+         else if (thr == 512) R2D_ARRN4_E(WF, RS, 512);                                            \
+         else                 R2D_ARRN4_E(WF, RS, 256); } while (0)
+    if (w_f32) {
+        if (res) R2D_ARRN4_T(true,  true);
+        else     R2D_ARRN4_T(true,  false);
+    } else {
+        if (res) R2D_ARRN4_T(false, true);
+        else     R2D_ARRN4_T(false, false);
+    }
+#undef R2D_ARRN4_T
+#undef R2D_ARRN4_E
+    return (rc == RAD_OK && hipGetLastError() == hipSuccess) ? 0 : -4;
+}
+
+// ----------------------------------------------------------------------------
 // 4-rank exact all-reduce fused with moe_gather_inv prologue + RMSNorm + FWHT-128 + per-group int8.
 // Stages this rank's gathered rows in dynamic LDS (`sh_loc`) so we neither write `w.lat.x` nor
 // re-read our own rank from the scratch mailbox, then folds in ascending rank order (0, 1, 2, 3)

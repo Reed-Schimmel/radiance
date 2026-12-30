@@ -634,6 +634,7 @@ int  r2d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
+int  r2d_rad_ar_rmsnorm_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write(const RadArgs*, RadStream);

@@ -2219,6 +2219,112 @@ extern "C" int r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs* a, Rad
     return rad_ar_rmsnorm_had_quant_i8g_4rank_impl(a, s, true);
 }
 
+extern "C" int r2d_ar_rmsnorm_4rank(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long x, long res, long w, long y,
+    int M, int n, float eps, float wadd, int w_f32,
+    int r_ld, int y_ld,
+    int rank, long stream, int nblocks, int drain, int acq, int pub,
+    int chain, long gate, long gate_ctr);
+
+extern "C" int r2d_rad_add_rmsnorm(const RadArgs* a, RadStream s);
+extern "C" int r2d_rad_rmsnorm(const RadArgs* a, RadStream s);
+
+extern "C" int r2d_rad_ar_rmsnorm_4rank(const RadArgs* a, RadStream s) {
+    const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
+    if (!in) return RAD_E_STATE;
+    if (in->world != 4) return RAD_E_SHAPE;
+    if (in->dtype != 0) return RAD_E_DTYPE;
+
+    const RadTensor* x  = r2d_opt(a, 0);
+    const RadTensor* rs = r2d_opt(a, 1);
+    const RadTensor* w  = r2d_opt(a, 2);
+    const RadTensor* y  = r2d_opt(a, 3);
+    if (!x || !w || !y) return RAD_E_INVAL;
+    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (rs && rs->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (!r2d_contig(w)) return RAD_E_STRIDE;
+    if (x->rank != 2 || y->rank != 2 || (rs && rs->rank != 2)) return RAD_E_SHAPE;
+    const long long M = x->shape[0], K = x->shape[1];
+    if (M < 1 || K < 1 || (K & 7) != 0) return RAD_E_SHAPE;
+    if (M * K > in->max_numel) return RAD_E_SHAPE;
+    if (r2d_numel(w) != K || y->shape[0] != M || y->shape[1] != K) return RAD_E_SHAPE;
+    if (rs && (rs->shape[0] != M || rs->shape[1] != K)) return RAD_E_SHAPE;
+
+    const long long xp = r2d_row_pitch(x), yp = r2d_row_pitch(y);
+    const long long rp = rs ? r2d_row_pitch(rs) : 0;
+    if (xp != K || yp < 0 || rp < 0) return RAD_E_STRIDE;
+    if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return RAD_E_ALIGN;
+    if (rs && (!r2d_aligned(rs->data, 16) || (rp & 7) != 0)) return RAD_E_ALIGN;
+
+    const int wire = (int)r2d_geti_or(a, "wire", 0);
+    if (wire != 0) return RAD_E_UNSUPPORTED;
+
+    const float eps = (float)r2d_getf(a, "eps", 1e-6);
+    const float wadd = (float)r2d_getf(a, "wadd", 0.0);
+    const long gate = link_gate(a), early = in->host ? 0L : gate;
+    const bool use_host_mb = !in->host && in->shared_host_mb && in->my_scratch_host != 0 &&
+                             M * K * 2 <= in->host_slot_bytes;
+    const long early_x = use_host_mb ? 0L : early;
+    const long slot16 = use_host_mb ? in->host_slot16 : in->slot16;
+
+    if (M > 64 || (long)M * K / 8 > slot16) {
+        RadParam ap[1] = {};
+        ap[0].key = "world_size"; ap[0].kind = RAD_P_INT; ap[0].ival = 4;
+        RadTensor at[2] = { *x, *x };
+        RadArgs aa{};
+        aa.instance = a->instance; aa.t = at; aa.n_t = 2; aa.p = ap; aa.n_p = 1;
+        int rc = r2d_rad_ar_oneshot_4rank_exact(&aa, s);
+        if (rc != RAD_OK && rc != RAD_LINK_ENDED) return rc;
+        RadParam np[3] = {};
+        np[0].key = "n";    np[0].kind = RAD_P_INT; np[0].ival = K;
+        np[1].key = "eps";  np[1].kind = RAD_P_F64; np[1].dval = eps;
+        np[2].key = "wadd"; np[2].kind = RAD_P_F64; np[2].dval = wadd;
+        if (rs) {
+            RadTensor nt[4] = { *rs, *x, *w, *y };
+            RadArgs na{};
+            na.t = nt; na.n_t = 4; na.p = np; na.n_p = 3;
+            return r2d_rad_add_rmsnorm(&na, s);
+        }
+        RadTensor nt[3] = { *x, *w, *y };
+        RadArgs na{};
+        na.t = nt; na.n_t = 3; na.p = np; na.n_p = 3;
+        return r2d_rad_rmsnorm(&na, s);
+    }
+
+    R2dArCfg cfgv;
+    r2d_cfg_ar(a, &cfgv);
+    int nb = cfgv.nblocks > 0 ? cfgv.nblocks : (int)M;
+    if (nb > (int)M) nb = (int)M;
+    if (nb > R2D_AR_WIDE_MAX_BLOCKS) nb = R2D_AR_WIDE_MAX_BLOCKS;
+    if (nb > in->max_blocks) nb = in->max_blocks;
+    if (nb < 1) nb = 1;
+    const int chain = r2d_geti_or(a, "chain", 0) != 0 && r2d_chain_rows_ok(M) ? 1 : 0;
+
+    const long ps0 = use_host_mb ? in->peer_scratch_host[0] : in->peer_scratch[0];
+    const long ps1 = use_host_mb ? in->peer_scratch_host[1] : in->peer_scratch[1];
+    const long ps2 = use_host_mb ? in->peer_scratch_host[2] : in->peer_scratch[2];
+    const long pf0 = use_host_mb ? in->peer_flags_host[0]   : in->peer_flags[0];
+    const long pf1 = use_host_mb ? in->peer_flags_host[1]   : in->peer_flags[1];
+    const long pf2 = use_host_mb ? in->peer_flags_host[2]   : in->peer_flags[2];
+    const long msc = use_host_mb ? in->my_scratch_host      : in->my_scratch;
+    const long mfl = use_host_mb ? in->my_flags_host        : in->my_flags;
+    const long msq = use_host_mb ? in->my_seq_host          : in->my_seq;
+    const int acq = use_host_mb ? 2 : cfgv.acq;
+
+    const int e = r2d_ar_rmsnorm_4rank(
+        ps0, ps1, ps2, pf0, pf1, pf2, msc, mfl, msq, slot16,
+        r2d_addr(x), r2d_addr(rs), r2d_addr(w), r2d_addr(y),
+        (int)M, (int)K, eps, wadd, w->dtype == RAD_F32, (int)rp, (int)yp,
+        (int)in->rank, (long)(uintptr_t)s, nb, cfgv.drain, acq, cfgv.pub,
+        chain, early_x, early_x ? in->gate_ctr : 0L);
+    if (e != 0) return RAD_E_SHAPE;
+    return early_x ? RAD_LINK_ENDED : RAD_OK;
+}
+
 extern "C" int r2d_ar_gather_rmsnorm_had_quant_i8g_4rank(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2,

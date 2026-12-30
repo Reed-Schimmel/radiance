@@ -1094,7 +1094,8 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
      * exact wire with ar_rmsnorm available, leave the TP-sharded routed + shared reduction to
      * Ml5Mtp::step_head so combine + ar_rmsnorm replaces add + all_reduce + add_rmsnorm; when
      * fc2 is not column-sharded, NemoChonkMoe keeps its own shared reduction and combine. */
-    const bool can_ar_head = g.world == 2 && g.wire_exact && (g.n_embd & 7) == 0 &&
+    const bool can_ar_head = (g.world == 2 || (g.world == 4 && m.mtp.op_en_ar_q != 0)) &&
+                             g.wire_exact && (g.n_embd & 7) == 0 &&
                              rad_op_declared(b, "ar_rmsnorm") != 0;
     NemoChonkMoe::Config mc = m.mtp_moe_cfg;
     mc.combine = true;
