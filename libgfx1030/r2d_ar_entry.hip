@@ -3175,7 +3175,7 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
                     long meta4[4] = {};
                     int nb_local = 1;
                     R2D_TRY("ar_wres_write_read_4rank (coded coarse pre)",
-                        r2d_ar_wres_write_4rank_coded_coarse_pre_self(
+                        r2d_ar_wres_write_4rank_coded_coarse_pre(
                             in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
                             in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
                             in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,

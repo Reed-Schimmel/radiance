@@ -2225,68 +2225,15 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_wres_read_kernel(
 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc[p][j] = 0.0f;
 
-            // Wave 27A: reduce2<false,false,true> writes rank's own coded4 slot into Region B,
-            // so all 4 owners decode uniformly with zero branch divergence and single s_buf RMW.
-            const int g_off = (owner == 0) ? off0 : (owner == 1) ? off1 : (owner == 2) ? off2 : off3;
-            const int g = g_abs - g_off;
-            const int c = g >> 4;
-            const int t = (g >> 2) & 3;
-            const int gw = g & 3;
-            const int lane_coded = (gw << 3) | lig;
-            const char* baseB = my_base + ((size_t)parity * 4 + (size_t)owner) * (size_t)slot_stride_bytes + b_off_bytes;
-            const uint4* src_pay = (const uint4*)baseB;
-            const uint4* src_base = (const uint4*)(baseB + base_off_bytes);
-            const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
-            const long cbase = (long)c * (kNu4C * kWaveC) + lane_coded;
-            const uint4 bu = r2d_ar_load_nt_u4(&src_base[c]);
-            const unsigned bw = (t == 0) ? bu.x : (t == 1) ? bu.y : (t == 2) ? bu.z : bu.w;
-            const unsigned base = (bw >> (gw * 8)) & 0xFFu;
-            unsigned w0, w1, w2;
-            if (t == 0) {
-                const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase]);
-                w0 = q0.x; w1 = q0.y; w2 = q0.z;
-            } else if (t == 1) {
-                const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase]);
-                const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + kWaveC]);
-                w0 = q0.w; w1 = q1.x; w2 = q1.y;
-            } else if (t == 2) {
-                const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + kWaveC]);
-                const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWaveC]);
-                w0 = q1.z; w1 = q1.w; w2 = q2.x;
-            } else {
-                const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWaveC]);
-                w0 = q2.y; w1 = q2.z; w2 = q2.w;
-            }
-            const int4 v = (base == 0xFFu)
-                ? make_int4((int)w0, (int)w1, (int)w2,
-                            (int)r2d_ar_load_nt_u1(&src_spill[((size_t)c * 4 + t) * kWaveC + lane_coded]))
-                : w26_coded4_dec_fast(w0, w1, w2, base);
-            const int4 wv = u2_4 ? r2d_ar_wres_add_word(v, u2_4[u_idx]) : v;
-            const uint32_t wu[4] = { (uint32_t)wv.x, (uint32_t)wv.y, (uint32_t)wv.z, (uint32_t)wv.w };
-            float uv[8];
-#pragma unroll
-            for (int qi = 0; qi < 4; ++qi) {
-                uv[2 * qi]     = arw_bf((unsigned short)wu[qi]);
-                uv[2 * qi + 1] = arw_bf((unsigned short)(wu[qi] >> 16));
-            }
-
-            auto update_stream = [&](int k, float gk, float bk_c) {
-                int4* sp = reinterpret_cast<int4*>(srow + (long)k * n + i0);
-                const int4 in = *sp;
-                const uint32_t wd[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
-                uint32_t od[4];
+            auto accum_word = [&](int k, int4 wd_in) {
+                const uint32_t wd[4] = { (uint32_t)wd_in.x, (uint32_t)wd_in.y,
+                                         (uint32_t)wd_in.z, (uint32_t)wd_in.w };
                 float sn[8];
 #pragma unroll
                 for (int qi = 0; qi < 4; ++qi) {
-                    const float k_lo = arw_rnd(arw_bf((unsigned short)wd[qi]) * gk);
-                    const float k_hi = arw_rnd(arw_bf((unsigned short)(wd[qi] >> 16)) * gk);
-                    const unsigned short h_lo = arw_rne(k_lo + uv[2 * qi] * bk_c);
-                    const unsigned short h_hi = arw_rne(k_hi + uv[2 * qi + 1] * bk_c);
-                    od[qi] = (uint32_t)h_lo | ((uint32_t)h_hi << 16);
-                    sn[2 * qi]     = arw_bf(h_lo);
-                    sn[2 * qi + 1] = arw_bf(h_hi);
+                    sn[2 * qi]     = arw_bf((unsigned short)wd[qi]);
+                    sn[2 * qi + 1] = arw_bf((unsigned short)(wd[qi] >> 16));
                 }
-                *sp = make_int4((int)od[0], (int)od[1], (int)od[2], (int)od[3]);
 #pragma unroll
                 for (int p = 0; p < PORTS; ++p) {
                     const float fk = s_rf[p][k];
@@ -2294,12 +2241,91 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_wres_read_kernel(
                     for (int j = 0; j < 8; ++j) acc[p][j] = acc[p][j] + fk * sn[j];
                 }
             };
-            if constexpr (NS3) {
-                update_stream(0, c3.g0, c3.b0);
-                update_stream(1, c3.g1, c3.b1);
-                update_stream(2, c3.g2, c3.b2);
+
+            if (owner != rank) {
+                const int g_off = (owner == 0) ? off0 : (owner == 1) ? off1 : (owner == 2) ? off2 : off3;
+                const int g = g_abs - g_off;
+                const int c = g >> 4;
+                const int t = (g >> 2) & 3;
+                const int gw = g & 3;
+                const int lane_coded = (gw << 3) | lig;
+                const char* baseB = my_base + ((size_t)parity * 4 + (size_t)owner) * (size_t)slot_stride_bytes + b_off_bytes;
+                const uint4* src_pay = (const uint4*)baseB;
+                const uint4* src_base = (const uint4*)(baseB + base_off_bytes);
+                const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
+                const long cbase = (long)c * (kNu4C * kWaveC) + lane_coded;
+                const uint4 bu = r2d_ar_load_nt_u4(&src_base[c]);
+                const unsigned bw = (t == 0) ? bu.x : (t == 1) ? bu.y : (t == 2) ? bu.z : bu.w;
+                const unsigned base = (bw >> (gw * 8)) & 0xFFu;
+                unsigned w0, w1, w2;
+                if (t == 0) {
+                    const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase]);
+                    w0 = q0.x; w1 = q0.y; w2 = q0.z;
+                } else if (t == 1) {
+                    const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase]);
+                    const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + kWaveC]);
+                    w0 = q0.w; w1 = q1.x; w2 = q1.y;
+                } else if (t == 2) {
+                    const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + kWaveC]);
+                    const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWaveC]);
+                    w0 = q1.z; w1 = q1.w; w2 = q2.x;
+                } else {
+                    const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWaveC]);
+                    w0 = q2.y; w1 = q2.z; w2 = q2.w;
+                }
+                const int4 v = (base == 0xFFu)
+                    ? make_int4((int)w0, (int)w1, (int)w2,
+                                (int)r2d_ar_load_nt_u1(&src_spill[((size_t)c * 4 + t) * kWaveC + lane_coded]))
+                    : w26_coded4_dec_fast(w0, w1, w2, base);
+                const int4 wv = u2_4 ? r2d_ar_wres_add_word(v, u2_4[u_idx]) : v;
+                const uint32_t wu[4] = { (uint32_t)wv.x, (uint32_t)wv.y, (uint32_t)wv.z, (uint32_t)wv.w };
+                float uv[8];
+#pragma unroll
+                for (int qi = 0; qi < 4; ++qi) {
+                    uv[2 * qi]     = arw_bf((unsigned short)wu[qi]);
+                    uv[2 * qi + 1] = arw_bf((unsigned short)(wu[qi] >> 16));
+                }
+
+                auto update_stream = [&](int k, float gk, float bk_c) {
+                    int4* sp = reinterpret_cast<int4*>(srow + (long)k * n + i0);
+                    const int4 in = *sp;
+                    const uint32_t wd[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+                    uint32_t od[4];
+                    float sn[8];
+#pragma unroll
+                    for (int qi = 0; qi < 4; ++qi) {
+                        const float k_lo = arw_rnd(arw_bf((unsigned short)wd[qi]) * gk);
+                        const float k_hi = arw_rnd(arw_bf((unsigned short)(wd[qi] >> 16)) * gk);
+                        const unsigned short h_lo = arw_rne(k_lo + uv[2 * qi] * bk_c);
+                        const unsigned short h_hi = arw_rne(k_hi + uv[2 * qi + 1] * bk_c);
+                        od[qi] = (uint32_t)h_lo | ((uint32_t)h_hi << 16);
+                        sn[2 * qi]     = arw_bf(h_lo);
+                        sn[2 * qi + 1] = arw_bf(h_hi);
+                    }
+                    *sp = make_int4((int)od[0], (int)od[1], (int)od[2], (int)od[3]);
+#pragma unroll
+                    for (int p = 0; p < PORTS; ++p) {
+                        const float fk = s_rf[p][k];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[p][j] = acc[p][j] + fk * sn[j];
+                    }
+                };
+                if constexpr (NS3) {
+                    update_stream(0, c3.g0, c3.b0);
+                    update_stream(1, c3.g1, c3.b1);
+                    update_stream(2, c3.g2, c3.b2);
+                } else {
+                    for (int k = 0; k < ns; ++k) update_stream(k, s_gamma[k], s_beta[k]);
+                }
             } else {
-                for (int k = 0; k < ns; ++k) update_stream(k, s_gamma[k], s_beta[k]);
+                if constexpr (NS3) {
+                    accum_word(0, *reinterpret_cast<const int4*>(srow + i0));
+                    accum_word(1, *reinterpret_cast<const int4*>(srow + (long)n + i0));
+                    accum_word(2, *reinterpret_cast<const int4*>(srow + (long)2 * n + i0));
+                } else {
+                    for (int k = 0; k < ns; ++k)
+                        accum_word(k, *reinterpret_cast<const int4*>(srow + (long)k * n + i0));
+                }
             }
 
 #pragma unroll
