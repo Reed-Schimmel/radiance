@@ -1394,18 +1394,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         last_sc_mix == 'M' ? s.n_gdp >= 2 : (last_sc_mix == '*' ? s.n_sdsa >= 2 : false);
     m.headstart = g.world == 1 && m.uniq_eff_w_count == 1 && s.n_moe >= 2 &&
                   last_mix_ok && !m.calib_out_dir;
+    if ((m.headstart || lane1_win) && s.n_gdp > 0) {
+        m.gdp_wire.h = m.act;
+        m.gdp_wire.out = m.y;
+        const bool gdp_o_i8 = m.gdp_o_i8 && (m.gdp_cfg.v_dim() % m.gdp_o_g8 == 0);
+        RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, gdp_o_i8, m.gdp_o_g8));
+    }
+    if ((m.headstart || lane1_win) && s.n_sdsa > 0) {
+        m.sdsa_wire.in = m.act;
+        m.sdsa_wire.out = m.y;
+        RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads));
+    }
     if (m.headstart) {
-        if (s.n_gdp) {
-            m.gdp_wire.h = m.act;
-            m.gdp_wire.out = m.y;
-            const bool gdp_o_i8 = m.gdp_o_i8 && (m.gdp_cfg.v_dim() % m.gdp_o_g8 == 0);
-            RAD_ARCH_TRY(GdpQ::buffers(b, nm, g, m.gdp_cfg, &m.gdp_wire, gdp_o_i8, m.gdp_o_g8));
-        }
-        if (s.n_sdsa) {
-            m.sdsa_wire.in = m.act;
-            m.sdsa_wire.out = m.y;
-            RAD_ARCH_TRY(Sdsa::declare_wire(b, nm, g, &m.sdsa_wire, s.idx_heads));
-        }
         int64_t hs_eff_w = NemoChonkMoe::local_expert_ff(g, m.moe_shape, m.moe_cfg);
         NemoChonkFfnShape hs_shape = m.moe_shape;
         NemoChonkMoe::Config hs_cfg = m.moe_cfg;
@@ -1457,9 +1457,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (bl.mixer == 'M') {
                 lay.gdp.own_reduce = !fuse_ar_wres;
                 lay.gdp.ab_all = m.sp_wres_ok;
-                if (m.headstart) {
+                if (m.gdp_wire.in != 0) {
+                    GdpQ::Wire gw = m.gdp_wire;
+                    if (m.sp_wres_ok && m.ab_all) gw.ab = m.ab_all;
                     RAD_ARCH_TRY(lay.gdp.declare(b, nm, g, m.gdp_cfg, i, m.gdp_state, m.gdp_conv,
-                                                 m.gdp_wire, GdpQ::Src::from(nm, pre)));
+                                                 gw, GdpQ::Src::from(nm, pre)));
                 } else {
                     Names lnm(nm.f("blk.%d", i));
                     GdpQ::Wire gw{};
@@ -1472,8 +1474,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                  gw, GdpQ::Src::from(nm, pre)));
                 }
             } else {
-                if (m.headstart) {
-                    RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches,
+                if (m.sdsa_wire.qkv != 0) {
+                    Sdsa::Wire sw = m.sdsa_wire;
+                    if (m.sp_wres_ok && m.sdsa_iqq) {
+                        sw.iqq = m.sdsa_iqq;
+                        sw.iqs = m.sdsa_iqs;
+                        sw.kw  = m.sdsa_kw;
+                    }
+                    RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, sw, pre, &m.sdsa_caches,
                                                   trunk_sdsa_cfg));
                 } else {
                     Names lnm(nm.f("blk.%d", i));
@@ -1725,6 +1733,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.sp_route.x, m.sp_route.cq(), m.sp_route.cs(),
             m.sp_ab, m.ab_all, m.sp_lat.x, m.sp_lat.q, m.sp_lat.s, m.sp_ids, m.sp_ew,
             m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw, m.sdsa_iqq, m.sdsa_iqs, m.sdsa_kw,
+            m.gdp_wire.in, m.gdp_wire.ab, m.gdp_wire.qkv, m.gdp_wire.core,
+            m.gdp_wire.o.x, m.gdp_wire.o.cq(), m.gdp_wire.o.cs(),
+            m.sdsa_wire.qkv, m.sdsa_wire.qin.x, m.sdsa_wire.qin.cq(), m.sdsa_wire.qin.cs(),
+            m.sdsa_wire.iq, m.sdsa_wire.iqq, m.sdsa_wire.iqs, m.sdsa_wire.kw,
+            m.sdsa_wire.gate, m.sdsa_wire.scores, m.sdsa_wire.slots, m.sdsa_wire.length,
+            m.sdsa_wire.slots_part, m.sdsa_wire.length_part, m.sdsa_wire.cu_step, m.sdsa_wire.cu_part,
+            m.sdsa_wire.attn.x, m.sdsa_wire.attn.cq(), m.sdsa_wire.attn.cs(),
         };
         for (rad_buf cb : cbufs)
             if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
@@ -1952,6 +1967,30 @@ static void step(RadCtx* c, const RadBatch* batch) {
          * runs the mixer (declare(): the mixer is declared inside the MoE's, in this order). */
         const bool headstart = m.headstart && l.bl.ffn == 'E';
         if (headstart) l.moe.step_route(c, batch);
+        /* Overlap mixer (GDP or SDSA) + ffn_junc (lane 1) with routed MoE compute (lane 0) at
+         * decode heights (T <= 32). Their inputs/outputs are disjoint (m.act/m.S vs m.route) and
+         * m.gdp_wire/m.sdsa_wire are shared and marked rad_buf_concurrent. */
+        const bool can_mix_ov =
+            !headstart && l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw &&
+            l.moe.can_overlap() && T <= 32;
+        if (can_mix_ov) {
+            rad_lane_join(c, 0, 1);
+            rad_lane(c, 1);
+            if (l.bl.mixer == 'M') l.gdp.step(c, batch);
+            else                   l.sdsa.step(c, batch);
+            l.ffn_junc.step(c, T);
+            rad_lane(c, 0);
+            l.moe.step_routed_compute(c, batch, T);
+            rad_lane_join(c, 1, 0);
+            rad_lane_join(c, 0, 1);
+            rad_lane(c, 1);
+            l.moe.step_routed_ar_norm(c, T);
+            rad_lane(c, 0);
+            l.moe.step_shared(c, T);
+            rad_lane_join(c, 1, 0);
+            l.moe.step_routed_finish(c, T);
+            continue;
+        }
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
         if (!l.bl.ffn) continue;
