@@ -1281,6 +1281,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.cvec_has_pid = g_model[rad_build_slot(ctx)].cvec_has_pid;
         m.pass_step    = g_model[rad_build_slot(ctx)].pass_step;
         m.full_moe_pipe = g_model[rad_build_slot(ctx)].full_moe_pipe;
+        m.moecfg.route_sp_fused = g_model[rad_build_slot(ctx)].moecfg.route_sp_fused;
     } else {
         m.span_on = ctx->max_mixed_tok > 0 && ctx->max_mixed_tok < g.max_tok &&
                     g.max_tok > m.piece_rows;
@@ -1332,6 +1333,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * GUIDE 4.5). The planes below at `rows * top_k` grow with it. A sizing declare's max_tok is
      * its level's, so a level holds one pass of its own rows. */
     if (m.pass_step || m.full_moe_pipe) m.moecfg.rows = g.max_tok;
+    /* The split router's fused op is bounded by the real pass's rows a rank, not a sizing
+     * declare's smaller max_tok; the probe takes the real declare's answer above. */
+    if (!ctx->shape_probe)
+        m.moecfg.route_sp_fused = m.moecfg.rows / g.world <= kMoeRouterSpRows ? 1 : 0;
     const int64_t ER       = m.moecfg.rows * m.moecfg.top_k;
     /* The pipelined step's all-reduces run on the second lane, in place over `x`, so it is the one
      * buffer that lane touches; it is live over the whole program anyway. */
