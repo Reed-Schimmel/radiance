@@ -2248,6 +2248,13 @@ __device__ __forceinline__ int LT(int i, int j) {
   const int b = i >> 4;
   return 16 * (b + 1) * (8 * b + (i & 15)) + j;
 }
+__device__ __forceinline__ float4 gdp_prep_unpack_bf16x4(uint2 p) {
+  return make_float4(__uint_as_float(p.x << 16),
+                     __uint_as_float(p.x & 0xFFFF0000u),
+                     __uint_as_float(p.y << 16),
+                     __uint_as_float(p.y & 0xFFFF0000u));
+}
+
 struct alignas(16) PrepSmem {
   union {
     struct {
@@ -2256,24 +2263,25 @@ struct alignas(16) PrepSmem {
     } in;
     struct {
       float t[GLT];                    // T = (I + A)^-1, lower block triangle (LT)
-      float a[GLT];                    // A, the same (the diagonal blocks' upper halves stale)
-      float y[32][40];                 // 32-merge / 64-merge intermediate (padded +8 for 0 bank conflicts)
+      union {
+        struct {
+          float a[GLT];                // A, the same (the diagonal blocks' upper halves stale)
+          float y[32][40];             // 32-merge / 64-merge intermediate (padded +8 for 0 bank conflicts)
+        } m;
+        float pm[GQR][68];             // scaled Pm [GQR x 64] (padded +4 for 0 bank conflicts)
+      } w;
     } out;
-    struct {
-      unsigned short th[GCL][GWTP16], tl[GCL][GWTP16];   // T^T as a bf16 pair, [j][k]
-      unsigned short ph[GQR][GWTP16], pl[GQR][GWTP16];   // Pm as a bf16 pair, [q][k]
-    } pr;
   } u;
   float gh[GCL], gl[GCL], eg[GCL], wsc[GCL], r[GCL], beta[GCL];
   float rq[GQR];
   int qstep[GQR], qtok[GQR];
 };
+static_assert(sizeof(PrepSmem) <= 28672, "PrepSmem exceeds 28 KiB");
 
 template <int HN>
-__global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc) {
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc) {
   __shared__ PrepSmem sm;
   constexpr int kPt0K = (HN == 2) ? 2 : (HN == 3) ? 3 : 4;
-  constexpr int kMaxPmTi = (HN == 4) ? 14 : 18;
   constexpr double kLog2E = 1.442695040888963407359924681001892137;
   const char* const sbase = (const char*)&sm;
   const int h = blockIdx.y, xb = blockIdx.x;
@@ -2494,11 +2502,52 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
   }
   lds_barrier();
 
-  // ---- the Gram tiles: ten lower tiles of k.k (ti 0..9), then 4..8 of q.k (ti 10..kMaxPmTi-1).
-  // Put the two extra Pm tiles (ti 16..17) on waves 2..3 so waves 0..1 carry no Pm tiles into the
-  // diagonal T solve and waves 2..7 scale all Pm tiles in parallel with it.
-  // q.k tiles swap A=kr, B=qr so each lane holds 8 contiguous k-columns of one query row qi,
-  // allowing bank-conflict-free split8_v8f_u2 stores into sm.u.pr.ph/pl.
+  // ---- Native F32 Gram products: 136 lower 4x4 tiles of K@K^T (tid 0..135) and
+  // ((kMaxQ+3)/4)*16 4x4 tiles of Q@K^T (tid 136..255, plus tid 0..7 extra for HN==2).
+  // Zero ds_bpermute, zero warp reduction, 4:1 FMA:LDS ratio.
+  constexpr int kKKTiles = 136;
+  constexpr int kMaxQ = (GCL + HN - 1) / HN;
+  constexpr int kQTileRows = (kMaxQ + 3) / 4;
+  constexpr int kPmTiles = kQTileRows * 16;
+  auto gram_4x4 = [](const unsigned short (*rowA)[GKP16], int a0,
+                     const unsigned short (*rowB)[GKP16], int b0,
+                     float acc[4][4]) __attribute__((always_inline)) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+      for (int c = 0; c < 4; ++c) acc[r][c] = 0.f;
+#pragma unroll 1
+    for (int k = 0; k < GKD; k += 4) {
+      uint2 pb[4];
+#pragma unroll
+      for (int c = 0; c < 4; ++c) pb[c] = *(const uint2*)&rowB[b0 + c][k];
+      uint2 pa[4];
+#pragma unroll
+      for (int r = 0; r < 4; ++r) pa[r] = *(const uint2*)&rowA[a0 + r][k];
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const float4 fa = gdp_prep_unpack_bf16x4(pa[r]);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const float4 fb = gdp_prep_unpack_bf16x4(pb[c]);
+          acc[r][c] = __builtin_fmaf(fa.x, fb.x, acc[r][c]);
+          acc[r][c] = __builtin_fmaf(fa.y, fb.y, acc[r][c]);
+          acc[r][c] = __builtin_fmaf(fa.z, fb.z, acc[r][c]);
+          acc[r][c] = __builtin_fmaf(fa.w, fb.w, acc[r][c]);
+        }
+      }
+    }
+  };
+  auto decode_kk_tile = [](int ti, int& ib, int& jb) __attribute__((always_inline)) {
+    // Lower triangle 0 <= jb <= ib < 16 (136 tiles)
+    int rem = ti;
+    ib = 0;
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      if (rem >= r + 1) { rem -= (r + 1); ib = r + 1; }
+    }
+    jb = rem;
+  };
   if (w == 7) {
     const float lh = sm.gh[GCL - 1], ll = sm.gl[GCL - 1];
 #pragma unroll
@@ -2507,54 +2556,45 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       sm.wsc[i] = ex2((lh - sm.gh[i]) + (ll - sm.gl[i])) * sm.r[i];
     }
   }
-  v8f gt[3];
-#pragma unroll
-  for (int z = 0; z < 3; ++z) {
-    const int ti = z < 2 ? (w + 8 * z) : ((w == 2 || w == 3) ? (14 + w) : 99);
-    gt[z] = (v8f){};
-    if (ti >= kMaxPmTi) continue;
-    unsigned oA, oB;
-    if (ti < 10) {
-      const int amt = ti < 1 ? 0 : ti < 3 ? 1 : ti < 6 ? 2 : 3;
-      const int ant = ti - (amt * (amt + 1)) / 2;
-      oA = lds_row_off(sbase, &sm.u.in.kr[0][0], GKP16, amt * 16, lane);
-      oB = lds_row_off(sbase, &sm.u.in.kr[0][0], GKP16, ant * 16, lane);
-    } else {
-      const int mq = (ti - 10) >> 2, ant = (ti - 10) & 3;
-      oA = lds_row_off(sbase, &sm.u.in.kr[0][0], GKP16, ant * 16, lane);
-      oB = lds_row_off(sbase, &sm.u.in.qr[0][0], GKP16, mq * 16, lane);
+  float gt_kk[4][4];
+  float pm_reg[4][4];
+  float pm_extra[4][4];
+  int kk_ib = 0, kk_jb = 0;
+  int pm_qb = -1, pm_jb = 0;
+  int pm2_qb = -1, pm2_jb = 0;
+  if (tid < kKKTiles) {
+    decode_kk_tile(tid, kk_ib, kk_jb);
+    gram_4x4(sm.u.in.kr, kk_ib * 4, sm.u.in.kr, kk_jb * 4, gt_kk);
+    if constexpr (HN == 2) {
+      if (tid < 8) {
+        const int pti = 120 + tid;
+        pm2_qb = pti >> 4;
+        pm2_jb = pti & 15;
+        gram_4x4(sm.u.in.qr, pm2_qb * 4, sm.u.in.kr, pm2_jb * 4, pm_extra);
+      }
     }
-    LDSOPAQUE(oA); LDSOPAQUE(oB);
-    sched_barrier();
-#pragma unroll
-    for (int ks = 0; ks < GKD / 16; ++ks) {
-      const unsigned ko = (unsigned)(ks * 32);
-      gt[z] = mma_raw(fragO(sbase, oA + ko), fragO(sbase, oB + ko), gt[z]);
+  } else {
+    const int pti = tid - kKKTiles;
+    if (pti < kPmTiles) {
+      pm_qb = pti >> 4;
+      pm_jb = pti & 15;
+      gram_4x4(sm.u.in.qr, pm_qb * 4, sm.u.in.kr, pm_jb * 4, pm_reg);
     }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
-      __builtin_amdgcn_sched_group_barrier(0x008, 2, 0);
-    }
-    sched_barrier();
-    gt[z] = r2d_to_gfx12(gt[z]);
   }
   lds_barrier();                                              // the raw rows are dead
 
   // ---- A into LDS; Pm scaling and sc.fac/sc.eq stores overlap the 16x16 diagonal T solve below.
+  if (tid < kKKTiles) {
 #pragma unroll
-  for (int z = 0; z < 2; ++z) {
-    const int ti = w + 8 * z;
-    if (ti >= 10) continue;
-    const int amt = ti < 1 ? 0 : ti < 3 ? 1 : ti < 6 ? 2 : 3;
-    const int ant = ti - (amt * (amt + 1)) / 2;
-    const int j = ant * 16 + lo;
-    const float ghj = sm.gh[j], glj = sm.gl[j], rj = sm.r[j];
+    for (int r = 0; r < 4; ++r) {
+      const int i = kk_ib * 4 + r;
+      const float bi = sm.beta[i], ri = sm.r[i], ghi = sm.gh[i], gli = sm.gl[i];
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-      const int i = amt * 16 + 8 * hi + r;
-      if (i > j)
-        sm.u.out.a[LT(i, j)] = sm.beta[i] * (sm.r[i] * rj * gt[z][r]) * ex2((sm.gh[i] - ghj) + (sm.gl[i] - glj));
+      for (int c = 0; c < 4; ++c) {
+        const int j = kk_jb * 4 + c;
+        if (i > j)
+          sm.u.out.w.m.a[LT(i, j)] = bi * (ri * sm.r[j] * gt_kk[r][c]) * ex2((ghi - sm.gh[j]) + (gli - sm.gl[j]));
+      }
     }
   }
   lds_barrier();
@@ -2572,7 +2612,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
 #pragma unroll
       for (int q4 = 0; q4 * 4 < rr; ++q4) {
-        const float4 a = *(const float4*)&sm.u.out.a[LT(16 * bb + rr, 16 * bb + 4 * q4)];
+        const float4 a = *(const float4*)&sm.u.out.w.m.a[LT(16 * bb + rr, 16 * bb + 4 * q4)];
         if (4 * q4 + 0 < rr) p0 = __builtin_fmaf(a.x, Rb[4 * q4 + 0], p0);
         if (4 * q4 + 1 < rr) p1 = __builtin_fmaf(a.y, Rb[4 * q4 + 1], p1);
         if (4 * q4 + 2 < rr) p2 = __builtin_fmaf(a.z, Rb[4 * q4 + 2], p2);
@@ -2583,27 +2623,23 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
     for (int r = 0; r < 16; ++r) sm.u.out.t[LT(16 * bb + r, 16 * bb + cl)] = Rb[r];
   } else {
-    auto scale_pm = [&](int ti, v8f& gv) __attribute__((always_inline)) {
-      const int mq = (ti - 10) >> 2, ant = (ti - 10) & 3;
-      const int qi = mq * 16 + lo;
-      const int sq = sm.qstep[qi];
-      const float rqi = sm.rq[qi];
-      const float ghq = sq >= 0 ? sm.gh[sq] : 0.f;
-      const float glq = sq >= 0 ? sm.gl[sq] : 0.f;
-      const int k0 = ant * 16 + 8 * hi;
+    if (pm_qb >= 0) {
 #pragma unroll
-      for (int r = 0; r < 8; ++r) {
-        const int k = k0 + r;
-        float pv2 = 0.f;
-        if (sq >= 0 && k <= sq)
-          pv2 = rqi * sm.r[k] * gv[r] * ex2((ghq - sm.gh[k]) + (glq - sm.gl[k]));
-        gv[r] = pv2;
+      for (int r = 0; r < 4; ++r) {
+        const int qi = pm_qb * 4 + r;
+        const int sq = (qi < kMaxQ) ? sm.qstep[qi] : -1;
+        const float rqi = (qi < kMaxQ) ? sm.rq[qi] : 0.f;
+        const float ghq = (sq >= 0) ? sm.gh[sq] : 0.f;
+        const float glq = (sq >= 0) ? sm.gl[sq] : 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int k = pm_jb * 4 + c;
+          float pv2 = 0.f;
+          if (sq >= 0 && k <= sq)
+            pv2 = rqi * sm.r[k] * pm_reg[r][c] * ex2((ghq - sm.gh[k]) + (glq - sm.gl[k]));
+          pm_reg[r][c] = pv2;
+        }
       }
-    };
-    const int ti1 = w + 8;
-    if (ti1 < kMaxPmTi) scale_pm(ti1, gt[1]);
-    if constexpr (HN < 4) {
-      if (w == 2 || w == 3) scale_pm(14 + w, gt[2]);
     }
     if (tid >= 128 && tid < 128 + GCL) {
       const int fi = tid - 128;
@@ -2626,7 +2662,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       const float t2 = sm.u.out.t[LT(kk + 2, 16 * bj + c)], t3 = sm.u.out.t[LT(kk + 3, 16 * bj + c)];
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
-        const float4 av = *(const float4*)&sm.u.out.a[LT(16 * bi + r0 + rr, kk)];
+        const float4 av = *(const float4*)&sm.u.out.w.m.a[LT(16 * bi + r0 + rr, kk)];
         y[rr] = __builtin_fmaf(av.x, t0, y[rr]);
         y[rr] = __builtin_fmaf(av.y, t1, y[rr]);
         y[rr] = __builtin_fmaf(av.z, t2, y[rr]);
@@ -2634,13 +2670,13 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       }
     }
 #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) sm.u.out.y[blk * 16 + r0 + rr][c] = y[rr];
+    for (int rr = 0; rr < 2; ++rr) sm.u.out.w.m.y[blk * 16 + r0 + rr][c] = y[rr];
     lds_barrier();
     float o[2] = { 0.f, 0.f };
 #pragma unroll
     for (int m = 0; m < 16; m += 4) {
-      const float y0 = sm.u.out.y[blk * 16 + m][c],     y1 = sm.u.out.y[blk * 16 + m + 1][c];
-      const float y2 = sm.u.out.y[blk * 16 + m + 2][c], y3 = sm.u.out.y[blk * 16 + m + 3][c];
+      const float y0 = sm.u.out.w.m.y[blk * 16 + m][c],     y1 = sm.u.out.w.m.y[blk * 16 + m + 1][c];
+      const float y2 = sm.u.out.w.m.y[blk * 16 + m + 2][c], y3 = sm.u.out.w.m.y[blk * 16 + m + 3][c];
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
         const float4 dv = *(const float4*)&sm.u.out.t[LT(16 * bi + r0 + rr, 16 * bi + m)];
@@ -2664,7 +2700,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       const float t2 = sm.u.out.t[LT(k + 2, c)], t3 = sm.u.out.t[LT(k + 3, c)];
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
-        const float4 av = *(const float4*)&sm.u.out.a[LT(32 + r0 + rr, k)];
+        const float4 av = *(const float4*)&sm.u.out.w.m.a[LT(32 + r0 + rr, k)];
         y0[rr] = __builtin_fmaf(av.x, t0, y0[rr]);
         y0[rr] = __builtin_fmaf(av.y, t1, y0[rr]);
         y0[rr] = __builtin_fmaf(av.z, t2, y0[rr]);
@@ -2679,7 +2715,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       const float t12 = sm.u.out.t[LT(k + 2, 16 + c)], t13 = sm.u.out.t[LT(k + 3, 16 + c)];
 #pragma unroll
       for (int rr = 0; rr < 2; ++rr) {
-        const float4 av = *(const float4*)&sm.u.out.a[LT(32 + r0 + rr, k)];
+        const float4 av = *(const float4*)&sm.u.out.w.m.a[LT(32 + r0 + rr, k)];
         y0[rr] = __builtin_fmaf(av.x, t00, y0[rr]);
         y0[rr] = __builtin_fmaf(av.y, t01, y0[rr]);
         y0[rr] = __builtin_fmaf(av.z, t02, y0[rr]);
@@ -2692,18 +2728,18 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
     }
 #pragma unroll
     for (int rr = 0; rr < 2; ++rr) {
-      sm.u.out.y[r0 + rr][c] = y0[rr];
-      sm.u.out.y[r0 + rr][16 + c] = y1[rr];
+      sm.u.out.w.m.y[r0 + rr][c] = y0[rr];
+      sm.u.out.w.m.y[r0 + rr][16 + c] = y1[rr];
     }
     lds_barrier();
     const int r2 = (w << 1) | hi, r3 = 16 + r2;
     float o20 = 0.f, o21 = 0.f, o30 = 0.f, o31 = 0.f;
 #pragma unroll
     for (int m = 0; m < 16; m += 4) {
-      const float y00 = sm.u.out.y[m][c],      y01 = sm.u.out.y[m + 1][c];
-      const float y02 = sm.u.out.y[m + 2][c],  y03 = sm.u.out.y[m + 3][c];
-      const float y10 = sm.u.out.y[m][16 + c], y11 = sm.u.out.y[m + 1][16 + c];
-      const float y12 = sm.u.out.y[m + 2][16 + c], y13 = sm.u.out.y[m + 3][16 + c];
+      const float y00 = sm.u.out.w.m.y[m][c],      y01 = sm.u.out.w.m.y[m + 1][c];
+      const float y02 = sm.u.out.w.m.y[m + 2][c],  y03 = sm.u.out.w.m.y[m + 3][c];
+      const float y10 = sm.u.out.w.m.y[m][16 + c], y11 = sm.u.out.w.m.y[m + 1][16 + c];
+      const float y12 = sm.u.out.w.m.y[m + 2][16 + c], y13 = sm.u.out.w.m.y[m + 3][16 + c];
       const float4 d2 = *(const float4*)&sm.u.out.t[LT(32 + r2, 32 + m)];
       o20 = __builtin_fmaf(d2.x, y00, o20); o20 = __builtin_fmaf(d2.y, y01, o20);
       o20 = __builtin_fmaf(d2.z, y02, o20); o20 = __builtin_fmaf(d2.w, y03, o20);
@@ -2717,10 +2753,10 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
     }
 #pragma unroll
     for (int m = 16; m < 32; m += 4) {
-      const float y00 = sm.u.out.y[m][c],      y01 = sm.u.out.y[m + 1][c];
-      const float y02 = sm.u.out.y[m + 2][c],  y03 = sm.u.out.y[m + 3][c];
-      const float y10 = sm.u.out.y[m][16 + c], y11 = sm.u.out.y[m + 1][16 + c];
-      const float y12 = sm.u.out.y[m + 2][16 + c], y13 = sm.u.out.y[m + 3][16 + c];
+      const float y00 = sm.u.out.w.m.y[m][c],      y01 = sm.u.out.w.m.y[m + 1][c];
+      const float y02 = sm.u.out.w.m.y[m + 2][c],  y03 = sm.u.out.w.m.y[m + 3][c];
+      const float y10 = sm.u.out.w.m.y[m][16 + c], y11 = sm.u.out.w.m.y[m + 1][16 + c];
+      const float y12 = sm.u.out.w.m.y[m + 2][16 + c], y13 = sm.u.out.w.m.y[m + 3][16 + c];
       const float4 d3 = *(const float4*)&sm.u.out.t[LT(32 + r3, 32 + m)];
       o30 = __builtin_fmaf(d3.x, y00, o30); o30 = __builtin_fmaf(d3.y, y01, o30);
       o30 = __builtin_fmaf(d3.z, y02, o30); o30 = __builtin_fmaf(d3.w, y03, o30);
@@ -2733,142 +2769,149 @@ __global__ __launch_bounds__(256) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
     sm.u.out.t[LT(32 + r3, 16 + c)] = -o31;
     lds_barrier();
   }
-  // ---- out. Pack Tw's lower block triangle densely into sc.tw (10 KB contiguous per block:
-  // B0 [0..511], B1 [512..1535], B2a [1536..2047], B2b [2048..3071], B3 [3072..5119] in shorts),
-  // stage T^T (32-bit packed via DPP) and Pm (64-bit bank-conflict-free), then Pt = Pm T on WMMA.
+  if constexpr (HN == 2) {
+    if (pm2_qb >= 0) {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int qi = pm2_qb * 4 + r;
+        const int sq = (qi < kMaxQ) ? sm.qstep[qi] : -1;
+        const float rqi = (qi < kMaxQ) ? sm.rq[qi] : 0.f;
+        const float ghq = (sq >= 0) ? sm.gh[sq] : 0.f;
+        const float glq = (sq >= 0) ? sm.gl[sq] : 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const int k = pm2_jb * 4 + c;
+          float pv2 = 0.f;
+          if (sq >= 0 && k <= sq)
+            pv2 = rqi * sm.r[k] * pm_extra[r][c] * ex2((ghq - sm.gh[k]) + (glq - sm.gl[k]));
+          pm_extra[r][c] = pv2;
+        }
+      }
+    }
+  }
+  // Stage scaled Pm [kMaxQ x 64] into sm.u.out.w.pm (aliased over dead A/y; T stays intact).
+  if (pm_qb >= 0) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const int qi = pm_qb * 4 + r;
+      if (qi < kMaxQ)
+        *(float4*)&sm.u.out.w.pm[qi][pm_jb * 4] =
+            make_float4(pm_reg[r][0], pm_reg[r][1], pm_reg[r][2], pm_reg[r][3]);
+    }
+  }
+  if constexpr (HN == 2) {
+    if (pm2_qb >= 0) {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int qi = pm2_qb * 4 + r;
+        if (qi < kMaxQ)
+          *(float4*)&sm.u.out.w.pm[qi][pm2_jb * 4] =
+              make_float4(pm_extra[r][0], pm_extra[r][1], pm_extra[r][2], pm_extra[r][3]);
+      }
+    }
+  }
+  // ---- out. Pack Tw's lower block triangle densely into sc.tw (streaming 8 floats at a time).
   {
     unsigned short* twb = sc.tw + srow * 128;
     const int i = tid >> 2, j0 = (tid & 3) * 16;
     const int blk = i >> 4, r = i & 15;
     const int nw = 16 * (blk + 1);
-    const bool inl = j0 < nw;                                 // inside the stored triangle
-    float tv[16];
-    if (inl) {
-#pragma unroll
-      for (int c = 0; c < 16; c += 4) {
-        const float4 x = *(const float4*)&sm.u.out.t[LT(i, j0 + c)];
-        tv[c] = x.x; tv[c + 1] = x.y; tv[c + 2] = x.z; tv[c + 3] = x.w;
+    if (j0 < nw && i < Lc) {
+      const float ws = sm.wsc[i];
+      unsigned short *dh, *dl;
+      if (blk == 0) {
+        dh = twb + r * 32;
+        dl = dh + 16;
+      } else if (blk == 1) {
+        dh = twb + 512 + r * 64 + j0;
+        dl = dh + 32;
+      } else if (blk == 2) {
+        dh = j0 < 32 ? (twb + 1536 + r * 32 + j0) : (twb + 2048 + r * 64);
+        dl = twb + 2048 + r * 64 + 16 + j0;
+      } else {
+        dh = twb + 3072 + r * 128 + j0;
+        dl = dh + 64;
       }
-      if (i < Lc) {
-        const float ws = sm.wsc[i];
-        unsigned short *dh, *dl;
-        if (blk == 0) {
-          dh = twb + r * 32;
-          dl = dh + 16;
-        } else if (blk == 1) {
-          dh = twb + 512 + r * 64 + j0;
-          dl = dh + 32;
-        } else if (blk == 2) {
-          dh = j0 < 32 ? (twb + 1536 + r * 32 + j0) : (twb + 2048 + r * 64);
-          dl = twb + 2048 + r * 64 + 16 + j0;
-        } else {
-          dh = twb + 3072 + r * 128 + j0;
-          dl = dh + 64;
-        }
+#pragma unroll
+      for (int h2 = 0; h2 < 2; ++h2) {
+        const int jj = j0 + h2 * 8;
+        const float4 t0 = *(const float4*)&sm.u.out.t[LT(i, jj)];
+        const float4 t1 = *(const float4*)&sm.u.out.t[LT(i, jj + 4)];
+        const float4 b0v = *(const float4*)&sm.beta[jj];
+        const float4 b1v = *(const float4*)&sm.beta[jj + 4];
         float v0[8];
-#pragma unroll
-        for (int c = 0; c < 8; ++c) v0[c] = ws * tv[c] * sm.beta[j0 + c];
-        split8(v0, dh, dl);
-#pragma unroll
-        for (int c = 0; c < 8; ++c) v0[c] = ws * tv[8 + c] * sm.beta[j0 + 8 + c];
-        split8(v0, dh + 8, dl + 8);
+        v0[0] = ws * t0.x * b0v.x; v0[1] = ws * t0.y * b0v.y;
+        v0[2] = ws * t0.z * b0v.z; v0[3] = ws * t0.w * b0v.w;
+        v0[4] = ws * t1.x * b1v.x; v0[5] = ws * t1.y * b1v.y;
+        v0[6] = ws * t1.z * b1v.z; v0[7] = ws * t1.w * b1v.w;
+        split8(v0, dh + h2 * 8, dl + h2 * 8);
       }
-    }
-    lds_barrier();                                            // T (f32) and A are dead
-    // Partner lane^4 shares j0 and blk (hence identical inl) and holds i^1; pair (2m, 2m+1) into
-    // 32-bit aligned LDS stores to halve LDS store traffic and eliminate 16-bit RMW conflicts.
-    if (inl) {
-#pragma unroll
-      for (int c = 0; c < 16; ++c) {
-        const uint32_t hv = bf16_hi_rne(tv[c]);
-        const uint32_t lv = bf16_hi_rne(tv[c] - bf16w_hi(hv));
-        const uint32_t hv1 = r2d_xor_lane_u32<4>(hv);
-        const uint32_t lv1 = r2d_xor_lane_u32<4>(lv);
-        if ((i & 1) == 0) {
-          *(uint32_t*)&sm.u.pr.th[j0 + c][i] = bf16_pack_hi(hv, hv1);
-          *(uint32_t*)&sm.u.pr.tl[j0 + c][i] = bf16_pack_hi(lv, lv1);
-        }
-      }
-    }
-  }
-  if (w >= 2) {
-    auto stage_pm = [&](int ti, v8f gv) __attribute__((always_inline)) {
-      const int mq = (ti - 10) >> 2, ant = (ti - 10) & 3;
-      const int qi = mq * 16 + lo, k0 = ant * 16 + 8 * hi;
-      split8_v8f_u2(gv, &sm.u.pr.ph[qi][k0], &sm.u.pr.pl[qi][k0]);
-    };
-    const int ti1 = w + 8;
-    if (ti1 < kMaxPmTi) stage_pm(ti1, gt[1]);
-    if constexpr (HN < 4) {
-      if (w == 2 || w == 3) stage_pm(14 + w, gt[2]);
     }
   }
   lds_barrier();
-  // ---- Pt = Pm T diag(beta), swapped as mma(T^T, Pm) so each lane holds 8 contiguous j-columns
-  // of one query row qi and stores directly with 16-byte global_store_b128. Reversing nt on mq=0
-  // balances SIMD workloads (w%4) to <= 12 WMMAs/SIMD.
+  // ---- Pt = Pm @ T @ diag(beta) in native F32 (1 thread per (qi, j0..j0+7), zero bperm).
   {
-    const int mq = w >> 2;
-    const int nt = mq == 0 ? (3 - (w & 3)) : (w & 3);
-    const bool active_tile = (mq == 0) ? (nt < kPt0K) : (HN < 4);
-    if (active_tile) {
-      int max_qs = -1;
-#pragma unroll
-      for (int q = 0; q < 16; ++q) {
-        const int qs = sm.qstep[mq * 16 + q];
-        if (qs > max_qs) max_qs = qs;
-      }
-      if (max_qs >= 0) {
-        const int max_ks = max_qs >> 4;
-        v8f a0 = {}, a1 = {}, a2 = {};
-        if (nt <= max_ks) {
-          unsigned oAh = lds_row_off(sbase, &sm.u.pr.th[0][0], GWTP16, nt * 16, lane);
-          unsigned oAl = lds_row_off(sbase, &sm.u.pr.tl[0][0], GWTP16, nt * 16, lane);
-          unsigned oBh = lds_row_off(sbase, &sm.u.pr.ph[0][0], GWTP16, mq * 16, lane);
-          unsigned oBl = lds_row_off(sbase, &sm.u.pr.pl[0][0], GWTP16, mq * 16, lane);
-          const unsigned k0b = (unsigned)(nt * 32);
-          const int nks = max_ks - nt + 1;
-          if (nks == 4)
-            gdp_mma_pair_k<4>(sbase, oAh + k0b, oAl + k0b, oBh + k0b, oBl + k0b, a0, a1, a2);
-          else if (nks == 3)
-            gdp_mma_pair_k<3>(sbase, oAh + k0b, oAl + k0b, oBh + k0b, oBl + k0b, a0, a1, a2);
-          else if (nks == 2)
-            gdp_mma_pair_k<2>(sbase, oAh + k0b, oAl + k0b, oBh + k0b, oBl + k0b, a0, a1, a2);
-          else
-            gdp_mma_pair_k<1>(sbase, oAh + k0b, oAl + k0b, oBh + k0b, oBl + k0b, a0, a1, a2);
+    const int qi = tid >> 3;
+    const int j0 = (tid & 7) * 8;
+    const bool active_pt = (qi < kMaxQ) &&
+        ((qi >= 16) ? (HN < 4) : (j0 < kPt0K * 16));
+    if (active_pt) {
+      const int sq = sm.qstep[qi];
+      if (sq >= 0) {
+        float v[8] = {};
+        if (j0 <= sq) {
+          const int b_start = j0 >> 4;
+          const int b_end = sq >> 4;
+#pragma unroll 1
+          for (int b = b_start; b <= b_end; ++b) {
+            const int k_lo = (b == b_start) ? j0 : (b << 4);
+            const int k_hi = (b == b_end) ? sq : ((b << 4) + 15);
+            const int stride = 16 * (b + 1);
+            const float* tp = &sm.u.out.t[LT(k_lo, j0)];
+            const float* pp = &sm.u.out.w.pm[qi][k_lo];
+#pragma unroll 2
+            for (int k = k_lo; k <= k_hi; ++k, tp += stride, ++pp) {
+              const float pmk = *pp;
+              const float4 t0 = *(const float4*)tp;
+              const float4 t1 = *(const float4*)(tp + 4);
+              v[0] = __builtin_fmaf(pmk, t0.x, v[0]);
+              v[1] = __builtin_fmaf(pmk, t0.y, v[1]);
+              v[2] = __builtin_fmaf(pmk, t0.z, v[2]);
+              v[3] = __builtin_fmaf(pmk, t0.w, v[3]);
+              v[4] = __builtin_fmaf(pmk, t1.x, v[4]);
+              v[5] = __builtin_fmaf(pmk, t1.y, v[5]);
+              v[6] = __builtin_fmaf(pmk, t1.z, v[6]);
+              v[7] = __builtin_fmaf(pmk, t1.w, v[7]);
+            }
+          }
         }
-        const v8f acc = a0 + (a1 + a2);
-        const int qi = mq * 16 + lo;
-        if (sm.qstep[qi] >= 0) {
-          const int j0 = nt * 16 + 8 * hi;
-          const float4 bt0 = *(const float4*)&sm.beta[j0];
-          const float4 bt1 = *(const float4*)&sm.beta[j0 + 4];
-          v8f v;
-          v[0] = acc[0] * bt0.x; v[1] = acc[1] * bt0.y; v[2] = acc[2] * bt0.z; v[3] = acc[3] * bt0.w;
-          v[4] = acc[4] * bt1.x; v[5] = acc[5] * bt1.y; v[6] = acc[6] * bt1.z; v[7] = acc[7] * bt1.w;
-          unsigned short* ptb = sc.pt + ((long)h * sc.T + b0 + c0_div) * 128;
-          unsigned short *dh, *dl;
-          if (mq == 0) {
-            if constexpr (HN == 2) {
-              dh = ptb + lo * 64 + j0;
-              dl = dh + 32;
-            } else if constexpr (HN == 3) {
-              dh = ptb + lo * 96 + j0;
-              dl = dh + 48;
-            } else {
-              dh = ptb + lo * 128 + j0;
-              dl = dh + 64;
-            }
+        const float4 bt0 = *(const float4*)&sm.beta[j0];
+        const float4 bt1 = *(const float4*)&sm.beta[j0 + 4];
+        v[0] *= bt0.x; v[1] *= bt0.y; v[2] *= bt0.z; v[3] *= bt0.w;
+        v[4] *= bt1.x; v[5] *= bt1.y; v[6] *= bt1.z; v[7] *= bt1.w;
+        unsigned short* ptb = sc.pt + ((long)h * sc.T + b0 + c0_div) * 128;
+        unsigned short *dh, *dl;
+        if (qi < 16) {
+          if constexpr (HN == 2) {
+            dh = ptb + qi * 64 + j0;
+            dl = dh + 32;
+          } else if constexpr (HN == 3) {
+            dh = ptb + qi * 96 + j0;
+            dl = dh + 48;
           } else {
-            if constexpr (HN == 2) {
-              dh = ptb + 1024 + lo * 128 + j0;
-            } else {
-              dh = ptb + 1536 + lo * 128 + j0;
-            }
+            dh = ptb + qi * 128 + j0;
             dl = dh + 64;
           }
-          split8_v8f(v, dh, dl);
+        } else {
+          const int ql = qi - 16;
+          if constexpr (HN == 2) {
+            dh = ptb + 1024 + ql * 128 + j0;
+          } else {
+            dh = ptb + 1536 + ql * 128 + j0;
+          }
+          dl = dh + 64;
         }
+        split8(v, dh, dl);
       }
     }
   }
