@@ -110,10 +110,11 @@ struct Ml5Mtp {
      * (with rotated int8 quantisation on an IQ8R trunk, or plain bf16 ar_rmsnorm on a bf16 trunk)
      * at two ranks on the exact wire. */
     static bool can_fuse_sdsa_ar(RadBuilder* b, const Geom& g, const ActQ& act) {
-        if (g.world != 2 || !g.wire_exact || (g.n_embd & 7) != 0) return false;
+        if ((g.world != 2 && g.world != 4) || !g.wire_exact || (g.n_embd & 7) != 0) return false;
         if (act.q8_fed && act.q8_rot && act.cq() && act.cs() && (g.n_embd % act.cg()) == 0)
-            return rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
-        if (!act.cq() && !act.cs())
+            return (g.world == 2 || g.max_seqs <= 64) &&
+                   rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
+        if (g.world == 2 && !act.cq() && !act.cs())
             return rad_op_declared(b, "ar_rmsnorm") != 0;
         return false;
     }
@@ -217,17 +218,22 @@ struct Ml5Mtp {
             return op_embed_ar != 0;
         };
         if (fuse_in_q8) {
-            if (g.world == 2 && rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0) {
-                op_en_ar_q = rw(b, RAD_OP(b, "ar_rmsnorm_had_quant_i8g",
-                                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                                     RAD_F64("eps", g.eps),
-                                                     RAD_INT("group", concat.cg()),
-                                                     RAD_INT("world_size", g.world),
-                                                     RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
-                                          RAD_WEIGHTS(en)),
-                                { embedding }, { concat.q8, concat.s8, embedding });
-                if (!op_en_ar_q) return RAD_E_INVAL;
-            } else {
+            if ((g.world == 2 || g.world == 4) && g.wire_exact &&
+                rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0) {
+                const rad_op en_ar_try = RAD_OP_OPT(
+                    b, "ar_rmsnorm_had_quant_i8g",
+                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                               RAD_F64("eps", g.eps),
+                               RAD_INT("group", concat.cg()),
+                               RAD_INT("world_size", g.world),
+                               RAD_INT("wire", 0),
+                               RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
+                    RAD_WEIGHTS(en));
+                if (en_ar_try)
+                    op_en_ar_q = rw(b, en_ar_try,
+                                    { embedding }, { concat.q8, concat.s8, embedding });
+            }
+            if (!op_en_ar_q) {
                 if (g.world > 1 && !decl_embed_ar()) return RAD_E_INVAL;
                 op_en_q = rw(b, RAD_OP(b, "rmsnorm_had_quant_i8g",
                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -339,6 +345,7 @@ struct Ml5Mtp {
                                                     RAD_F64("eps", g.eps),
                                                     RAD_INT("group", w.act.cg()),
                                                     RAD_INT("world_size", g.world),
+                                                    RAD_INT("wire", 0),
                                                     RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
                                          RAD_WEIGHTS(fn)),
                                { w.branch, tmp, x0, r1 },

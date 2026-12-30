@@ -1813,7 +1813,7 @@ static const RadConstraint cArRmsNormHadQuantI8g[] = {
     C_P2P,
 };
 static const RadConstraint cArRmsNormHadQuantI8g4Rank[] = {
-    C_DIV("n", R2D_FP8_BLOCK), C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "bf16"),
+    C_DIV("n", R2D_FP8_BLOCK), C_IN("group", "128 256"), C_IN("dtype", "bf16"),
     C_EQ("world_size", 4), C_EQ("wire", 0),
     C_P2P,
 };

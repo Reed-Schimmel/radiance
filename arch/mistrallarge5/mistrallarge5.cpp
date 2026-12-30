@@ -1076,7 +1076,8 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         hc = &m.mtp_caches;
     }
     const bool fuse_sdsa_ar =
-        !m.mtp_calib && w.shortcut_moe && Ml5Mtp::can_fuse_sdsa_ar(b, g, w.act);
+        !m.mtp_calib && w.shortcut_moe && Ml5Mtp::can_fuse_sdsa_ar(b, g, w.act) &&
+        (g.world == 2 || m.mtp.op_en_ar_q != 0);
     m.mtp_sdsa_cfg.reduce_out = !fuse_sdsa_ar;
     m.mtp_sdsa_cfg.prune_history = !m.mtp_calib && w.shortcut_moe && g.max_seqs > 1;
     if (g.world == 1 && w.shortcut_moe && !m.mtp_calib && !m.own_mtp_moe_wire && m.s.n_moe > 0)
