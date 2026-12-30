@@ -3412,7 +3412,6 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_quant_fp8_kernel(
         uint16_t* __restrict__ Yb,
         int M, int K, int N, int a_ld, int sa_ld, int q_ld, int s_ld, int y_ld,
         int SK, int ue8m0) {
-    if constexpr (CH::on) r2d_chain_wait();
     (void)M; (void)N;
     R2D_DYN_LDS(float, red);   /* [2][SK][16][MR] */
     const int lane = threadIdx.x & (WAVE - 1);
@@ -3451,6 +3450,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_quant_fp8_kernel(
         if constexpr (MR <= 4) load_slot(r[d], d < ng ? d : ng - 1);
         else if (d < ng) load_slot(r[d], d);
     }
+    if constexpr (CH::on) r2d_chain_wait();
 
     float acc[MR];
 #pragma unroll
@@ -3534,7 +3534,6 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
         unsigned int* __restrict__ done_ctr,
         int M, int K, int N, int a_ld, int sa_ld, int y_ld, int q_ld, int s_ld,
         int SK, float limit, float inv_lim, int round_mid) {
-    if constexpr (CH::on) r2d_chain_wait();
     (void)M; (void)N;
     R2D_DYN_LDS(float, red);   /* [SK][16][MR] */
     const int lane = threadIdx.x & (WAVE - 1);
@@ -3573,6 +3572,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
         if constexpr (MR <= 4) load_slot(r[d], d < ng ? d : ng - 1);
         else if (d < ng) load_slot(r[d], d);
     }
+    if constexpr (CH::on) r2d_chain_wait();
 
     float acc[MR];
 #pragma unroll
