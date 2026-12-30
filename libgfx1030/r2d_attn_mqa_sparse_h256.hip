@@ -1443,25 +1443,6 @@ __device__ __forceinline__ uint16_t mqa_e4m3_to_f16(uint32_t b) {
     return (uint16_t)(s | ((a == 0x7Fu) ? 0x7e00u : m));
 }
 
-__device__ __forceinline__ uint32_t mqa_e4m3_pair_f16x2(uint32_t lo, uint32_t hi) {
-    return (uint32_t)mqa_e4m3_to_f16(lo) | ((uint32_t)mqa_e4m3_to_f16(hi) << 16);
-}
-
-[[maybe_unused]] __device__ __forceinline__ void mqa_e4m3x8_to_f32(u32x2_t w, float out[8]) {
-    const uint32_t h0 = mqa_e4m3_pair_f16x2(w[0] & 255u, (w[0] >> 8) & 255u);
-    const uint32_t h1 = mqa_e4m3_pair_f16x2((w[0] >> 16) & 255u, w[0] >> 24);
-    const uint32_t h2 = mqa_e4m3_pair_f16x2(w[1] & 255u, (w[1] >> 8) & 255u);
-    const uint32_t h3 = mqa_e4m3_pair_f16x2((w[1] >> 16) & 255u, w[1] >> 24);
-    const mqa_f16x2 p0 = __builtin_bit_cast(mqa_f16x2, h0);
-    const mqa_f16x2 p1 = __builtin_bit_cast(mqa_f16x2, h1);
-    const mqa_f16x2 p2 = __builtin_bit_cast(mqa_f16x2, h2);
-    const mqa_f16x2 p3 = __builtin_bit_cast(mqa_f16x2, h3);
-    out[0] = (float)p0[0]; out[1] = (float)p0[1];
-    out[2] = (float)p1[0]; out[3] = (float)p1[1];
-    out[4] = (float)p2[0]; out[5] = (float)p2[1];
-    out[6] = (float)p3[0]; out[7] = (float)p3[1];
-}
-
 __device__ __forceinline__ float mqa_bf16_round_f32(float x) {
     const uint32_t u = __builtin_bit_cast(uint32_t, x);
     const uint32_t r = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xFFFF0000u;
@@ -2131,7 +2112,9 @@ void mqa_sparse_h256_bf16_h4_kernel(Meta M) {
 #pragma unroll
                         for (int h = 0; h < 4; ++h) {
                             if (h < heads) {
-                                const float wb = w_hb[h][b];
+                                /* Round numerator weight to bf16 to match mqa_sparse_h256_bf16_body
+                                 * and fp8_h4 (denominator lp remains unrounded f32). */
+                                const float wb = mqa_bf16_round_f32(w_hb[h][b]);
 #pragma unroll
                                 for (int d = 0; d < 8; ++d)
                                     o_h[h][d] = __builtin_fmaf(wb, vf[d], o_h[h][d]);

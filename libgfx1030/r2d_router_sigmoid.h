@@ -78,6 +78,7 @@ __device__ __forceinline__ unsigned long long router_wave_max(unsigned long long
  * sort. Holds only 32-bit rank keys (`key_hi[OWN]`, halving VGPRs vs 64-bit keys): iterating
  * i = 0..OWN-1 with strict `>` preserves the lower-expert tie-break, and zeroing the winning
  * slot eliminates 64-bit comparisons inside the inner loop. Bit-identical to the 64-bit scan. */
+/* Fast sigmoid for ranking (~1-2 ULP via v_exp_f32 + v_rcp_f32; output weights below use exact expf). */
 __device__ __forceinline__ float router_fast_sigmoid(float x) {
     /* Hardware v_exp_f32 + v_rcp_f32 (~1-2 ULP in f32; +inf/-inf saturate cleanly to 0/1). */
     return __builtin_amdgcn_rcpf(1.0f + exp2f(-x * 1.44269504088896340736f));

@@ -1,5 +1,5 @@
-#include <type_traits>
 #pragma once
+#include <type_traits>
 // r2d_ar_twoshot_4rank_coded_u4.h: zero-spill, zero-LDS-barrier 4-rank two-shot all-reduce
 // using the 100% bit-exact lossless 12.125-bit BF16 exponent-delta codec packed in
 // 4-iteration coalesced uint4 bursts (1,024 BF16 elems = 3 x uint4 + 1 x uint4 bases per wave).
@@ -156,6 +156,22 @@ struct Wres4Args {
 };
 static_assert(sizeof(Wres4Args) == 88, "Wres4Args layout padding");
 
+template <bool NS3 = false, class Coeff>
+__device__ __forceinline__ void coded4_wres_store_word(
+    const Wres4Args& wres, const Coeff& wcoef, uint32_t u, int4 val) {
+  const uint32_t n8 = (uint32_t)wres.n8;
+  uint32_t row = __umulhi(u, wres.inv_n8);
+  if (row * n8 > u) --row;
+  while ((row + 1u) * n8 <= u) ++row;
+  const int col = (int)((u - row * n8) << 3);
+  const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[u]) : val;
+  if constexpr (NS3) {
+    r2d_ar_wres_word3(wres.s_buf, (int)row, col, wres.n, wres.sld, wv, wcoef);
+  } else {
+    r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+  }
+}
+
 template <bool PIECED, bool HOST_BCAST = false, class CH = R2dUnchained, bool WRES = false>
 __global__ void twoshot_4rank_coded_u4_kernel(
     const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers, char* __restrict__ my_base,
@@ -206,14 +222,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
   }
   auto wres_store = [&](size_t idx, int4 val) {
     if constexpr (WRES) {
-      const uint32_t u = (uint32_t)idx;
-      const uint32_t n8 = (uint32_t)wres.n8;
-      uint32_t row = __umulhi(u, wres.inv_n8);
-      if (row * n8 > u) --row;
-      while ((row + 1u) * n8 <= u) ++row;
-      const int col = (int)((u - row * n8) << 3);
-      const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+      coded4_wres_store_word<false>(wres, wcoef, (uint32_t)idx, val);
     }
   };
 
@@ -606,14 +615,7 @@ __global__ void twoshot_4rank_q6_kernel(
   }
   auto wres_store = [&](size_t idx, int4 val) {
     if constexpr (WRES) {
-      const uint32_t u = (uint32_t)idx;
-      const uint32_t n8 = (uint32_t)wres.n8;
-      uint32_t row = __umulhi(u, wres.inv_n8);
-      if (row * n8 > u) --row;
-      while ((row + 1u) * n8 <= u) ++row;
-      const int col = (int)((u - row * n8) << 3);
-      const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+      coded4_wres_store_word<false>(wres, wcoef, (uint32_t)idx, val);
     }
   };
 
@@ -916,14 +918,7 @@ __global__ void twoshot_4rank_q4_kernel(
   }
   auto wres_store = [&](size_t idx, int4 val) {
     if constexpr (WRES) {
-      const uint32_t u = (uint32_t)idx;
-      const uint32_t n8 = (uint32_t)wres.n8;
-      uint32_t row = __umulhi(u, wres.inv_n8);
-      if (row * n8 > u) --row;
-      while ((row + 1u) * n8 <= u) ++row;
-      const int col = (int)((u - row * n8) << 3);
-      const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(val, wres.u2_4[idx]) : val;
-      r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+      coded4_wres_store_word<false>(wres, wcoef, (uint32_t)idx, val);
     }
   };
 
@@ -1463,17 +1458,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
       if (live) {
         if constexpr (WRES) {
           const uint32_t u = (uint32_t)((size_t)(sh.off[rank] + g) * kLpg + lig);
-          const uint32_t n8 = (uint32_t)wres.n8;
-          uint32_t row = __umulhi(u, wres.inv_n8);
-          if (row * n8 > u) --row;
-          while ((row + 1u) * n8 <= u) ++row;
-          const int col = (int)((u - row * n8) << 3);
-          const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(o, wres.u2_4[u]) : o;
-          if constexpr (NS3) {
-              r2d_ar_wres_word3(wres.s_buf, (int)row, col, wres.n, wres.sld, wv, wcoef);
-            } else {
-              r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
-            }
+          coded4_wres_store_word<NS3>(wres, wcoef, u, o);
         } else if constexpr (!WRITE_SELF_B) {
           my_out[(size_t)g * kLpg + lig] = o;
         }
@@ -1591,17 +1576,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
           }
           if constexpr (WRES) {
             const uint32_t u = (uint32_t)((size_t)(sh.off[owner] + g) * kLpg + lig);
-            const uint32_t n8 = (uint32_t)wres.n8;
-            uint32_t row = __umulhi(u, wres.inv_n8);
-            if (row * n8 > u) --row;
-            while ((row + 1u) * n8 <= u) ++row;
-            const int col = (int)((u - row * n8) << 3);
-            const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(v, wres.u2_4[u]) : v;
-            if constexpr (NS3) {
-              r2d_ar_wres_word3(wres.s_buf, (int)row, col, wres.n, wres.sld, wv, wcoef);
-            } else {
-              r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
-            }
+            coded4_wres_store_word<NS3>(wres, wcoef, u, v);
           } else {
             dst[(size_t)g * kLpg + lig] = v;
           }

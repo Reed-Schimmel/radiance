@@ -126,8 +126,9 @@ __global__ __launch_bounds__(NW * kWave) void
  *   Fused BF16 router GEMM (F32 logits) + sigmoid correction-bias top-k +
  *   stable counting sort in ONE launch.
  *   - Skinny decode (M <= 8, K >= 256, K % 256 == 0): 8-wave/WG coalesced BF16 GEMV
- *     (2 expert rows/wave = 16 experts/WG, pre-chain_wait_vec static weight prefetch,
- *     exact BF16->FP32 FMA, DPP wave reduction, zero ds_bpermute / flat_load).
+ *     (1 expert row/wave = 8 experts/WG, grid.y=1 with BM in {1,4,8} covering M=1..8 in one pass,
+ *     pre-chain_wait_vec static weight prefetch, exact BF16->FP32 FMA, DPP wave reduction,
+ *     zero ds_bpermute / flat_load).
  *   - Medium-M / unaligned-K (M = 9..64 or K % 256 != 0): 16-wave/WG coalesced BF16 GEMM
  *     (1 expert col/wave, 8-row passes reusing W, exact BF16->FP32 FMA, V <= 64, PRIV = 0).
  *   - Last-arriving WG (instance-owned atomic counter) runs r2d_routersigmoid::router_sigmoid_row
@@ -186,6 +187,7 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         for (int e = (int)tid; e < (int)g.n_local; e += (int)(NW * kWave)) sm.sl.cnt[e] = 0;
         if constexpr (PAR_M1) {
+            /* Launched with BM == 1 only when M == 1; loop stays generic for BM. */
             for (int r = 0; r < (int)g.M; ++r) {
                 const int e = r2d_routersigmoid::router_sigmoid_row_par8<OWN>(
                                   sm.cand, lg, bias, ids, weights, lp, bp, ip, wp, r,
@@ -239,8 +241,8 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
     const uint8_t* pw = (const uint8_t*)(W + (size_t)(row < (uint32_t)N ? row : 0u) * (size_t)K);
 
     /* Prefetch initial static router weights before r2d_chain_wait_vec() so DRAM/MALL weight
-     * fetches overlap with the preceding op's tail. Cached loads beat NT by +12% on M=1 and let
-     * grid.y=2 (BM=4 on M=5..8) reuse the 3 MiB router weights from L2/MALL (2.71x faster at M=8). */
+     * fetches overlap with the preceding op's tail. Cached loads beat NT by +12% on M=1 and keep
+     * the 3 MiB router weights warm in L2/MALL across the single-pass BM in {1,4,8} grid.y=1 tile. */
     r2d_u32x4 wpf0 = { 0u, 0u, 0u, 0u }, wpf1 = { 0u, 0u, 0u, 0u };
     if (row < (uint32_t)N && iters > 0) {
         wpf0 = rsg_ld128(pw, lane_off);

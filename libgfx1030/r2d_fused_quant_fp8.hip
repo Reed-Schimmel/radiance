@@ -2650,7 +2650,7 @@ extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
 }
 
 // Local (post-all-reduce) fused wide-residual write + 1/2-port read + RMSNorm + FWHT-128 +
-// per-(row, group) int8 quantisation in ONE kernel (0-ULP bit-identical to
+// per-(row, group) int8 quantisation in ONE kernel (word-strided RMS reduction; within 1 ULP of
 // ar_wres_write_read_had_quant_i8g_4rank after u2 has already been reduced across ranks).
 template <bool WF32, int PORTS, uint32_t THR, uint32_t SUB, class CH>
 __global__ __launch_bounds__(THR) void wres_write_read_had_quant_i8g_kernel(R2dArWresI8gArgs A) {

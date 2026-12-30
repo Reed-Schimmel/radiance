@@ -65,6 +65,8 @@ __device__ __forceinline__ v8bf fragT(const unsigned short* src, int pitch,
     }
     return u.f;
 }
+/* Converts bf16 pairs to _Float16 for r2d_wmma_f16 (narrows exponent range to |x| <= 65504,
+ * subnormal below ~6.1e-5; callers stay within f16 normal range for throughput). */
 __device__ __forceinline__ v8hf gdp_v8bf_to_v8hf(v8bf a) {
     uint32_t u[4], h[4];
     __builtin_memcpy(u, &a, 16);
