@@ -6352,7 +6352,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cWresWriteReadHadQuantI8g), NOTUNE,
   nullptr, nullptr, r2d_rad_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr,
-  r2d_shape_ar_wres_write_read_had_quant_i8g },
+  r2d_shape_wres_write_read_had_quant_i8g },
 { "wres_write_read_had_quant_i8g_local_g256", "wres_write_read_had_quant_i8g", "quant",
   "local wide-residual write + 1- or 2-port read + RMSNorm + FWHT128 + group-256 int8 quant",
   "n % 256 == 0, n <= 4096, group 256, streams 1..8, bf16",
@@ -6360,7 +6360,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cWresWriteReadHadQuantI8g256), NOTUNE,
   nullptr, nullptr, r2d_rad_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr,
-  r2d_shape_ar_wres_write_read_had_quant_i8g },
+  r2d_shape_wres_write_read_had_quant_i8g },
 
 { "router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
   "sigmoid correction-bias routing", "single group, experts <=512, top_k<=32",
@@ -7235,7 +7235,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, r2d_shape_ar_rmsnorm_had_quant_i8g },
 
 { "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g", "quant",
-  "moe_gather_inv, four-rank exact all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128/256) "
+  "moe_gather_inv, four-rank exact all-reduce, RMS norm, 128-wide Hadamard and per-(row, 128) "
   "int8 quantisation in one chained kernel (NemoChonk / latent MoE TP4 decode)",
   "exactly 4 ranks, wire 0 (exact), inv_given 1; M<=64, n<=4096 multiple of 128, top_k<=32",
   "bf16 in, int8 out with f32 scale per (row, 128) and optional bf16 norm/x_out; "
@@ -8361,14 +8361,14 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_4rank", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "wres_write_read_had_quant_i8g_local", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled", "gdp_update_k128_bf16", "mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse_h256_bf16", "kv_store_fp8ds", "dsa_index_store_fp8", "dsa_token_select_f32", "wres_read_had_quant_i8g", "wres_read_bf16", "ar_wres_write_4rank", "rmsnorm_had_quant_i8g"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_4rank", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_i8g_4rank_g256", "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g_4rank_g256", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "wres_write_read_had_quant_i8g_local", "wres_write_read_had_quant_i8g_local_g256", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled", "gdp_update_k128_bf16", "mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse_h256_bf16", "kv_store_fp8ds", "dsa_index_store_fp8", "dsa_token_select_f32", "wres_read_had_quant_i8g", "wres_read_bf16", "ar_wres_write_4rank", "rmsnorm_had_quant_i8g"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
         "ar_hc_write_3rank_host", "ar_gather_hc_write_3rank_host",
-        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_host", "ar_rmsnorm_post_had_quant_i8g_4rank_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_g256_host", "ar_rmsnorm_post_had_quant_i8g_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;

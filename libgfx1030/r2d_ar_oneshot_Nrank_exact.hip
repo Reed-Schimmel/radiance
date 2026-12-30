@@ -470,7 +470,8 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   // Checked against the allocations: scratch backs 2*WS slots of the stride, flags one word per
   // (block, source rank), seq a handshake and a parity word per block of capacity (r2d_ar_seq.h).
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
-  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  const bool shared_mb = (peer_flags[0] == my_flags);
+  const long flag_bytes = (long)nb * WS * (shared_mb ? 16L : 1L) * (long)sizeof(unsigned int);
   r2d_ar_check_extent(my_scratch, slot_bytes, "all_reduce", "my_scratch");
   r2d_ar_check_extent(my_flags, flag_bytes, "all_reduce", "my_flags");
   r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -593,7 +594,8 @@ static void ar_hc_write_wide_launch(const long* peer_scratch, const long* peer_f
   }
 
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
-  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  const bool shared_mb = (peer_flags[0] == my_flags);
+  const long flag_bytes = (long)nb * WS * (shared_mb ? 16L : 1L) * (long)sizeof(unsigned int);
   r2d_ar_check_extent(my_scratch, slot_bytes, "ar_hc_write", "my_scratch");
   r2d_ar_check_extent(my_flags, flag_bytes, "ar_hc_write", "my_flags");
   r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -825,7 +827,8 @@ extern "C" void r2d_ar_wres_write_4rank_oneshot(
       throw std::runtime_error("ar_wres_write_4rank_oneshot: null peer scratch/flag pointer");
   }
   const long slot_bytes = 2L * WS * slot_stride16 * 16;
-  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  const bool shared_mb = (pf[0] == my_flags);
+  const long flag_bytes = (long)nb * WS * (shared_mb ? 16L : 1L) * (long)sizeof(unsigned int);
   r2d_ar_check_extent(my_scratch, slot_bytes, "ar_wres_write_4rank_oneshot", "my_scratch");
   r2d_ar_check_extent(my_flags, flag_bytes, "ar_wres_write_4rank_oneshot", "my_flags");
   r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
@@ -927,7 +930,8 @@ static void ar_gather_hc_write_wide_launch(
   }
 
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
-  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  const bool shared_mb = (peer_flags[0] == my_flags);
+  const long flag_bytes = (long)nb * WS * (shared_mb ? 16L : 1L) * (long)sizeof(unsigned int);
   r2d_ar_check_extent(my_scratch, slot_bytes, "ar_gather_hc_write", "my_scratch");
   r2d_ar_check_extent(my_flags, flag_bytes, "ar_gather_hc_write", "my_flags");
   r2d_ar_check_extent(seq_ctrs, 2L * R2D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),

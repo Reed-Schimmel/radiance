@@ -814,7 +814,7 @@ extern "C" int r4d_shape_ar_gather_rmsnorm_had_quant_i8g(const RadParam* p, int 
     const RadOpdDesc l[] = {
         opd(D, M * k, n),
         opd((uint32_t)RAD_F32, M, k),
-        opd((uint32_t)RAD_I32, M * k),
+        opd_idx(M * k, 0, M * k, -1, RAD_OPD_F_IDX_UNIQUE),
         opd((uint32_t)RAD_F32, n),
         opd((uint32_t)RAD_I8, M, n),
         opd((uint32_t)RAD_F32, M, ng),
