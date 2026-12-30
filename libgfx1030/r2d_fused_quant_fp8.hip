@@ -2368,6 +2368,118 @@ extern "C" int r2d_ar_wres_assemble_read_i8g_4rank(
     return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 
+// ===================================== coded4_coarse_assemble_rmsnorm_i8g (Wave 27B)
+template <bool WF32, uint32_t THR, uint32_t SUB>
+__global__ __launch_bounds__(THR) void coded4_coarse_assemble_rmsnorm_i8g_kernel(
+    const char* __restrict__ my_base, const unsigned int* __restrict__ seq_ctrs,
+    int off0, int off1, int off2, int off3,
+    long slot_stride_bytes, long base_off_bytes, long shad_off_bytes, long b_off_bytes,
+    int4* __restrict__ x4, const void* __restrict__ w,
+    uint8_t* __restrict__ q, float* __restrict__ sc, uint16_t* __restrict__ y,
+    int M, int n, int nkb, float eps, float wadd,
+    size_t y_ld, size_t q_ld, size_t s_ld, int rank) {
+    constexpr int kWaveC = 32;
+    constexpr int kNu4C  = 3;
+    extern __shared__ uint16_t sh_x[];
+    __shared__ float lds[THR / kWave];
+    int4* const sh_x4 = reinterpret_cast<int4*>(sh_x);
+    const int bk = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+    const int wpr = n >> 3;
+    const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
+                                               __HIP_MEMORY_SCOPE_AGENT) & 1u);
+    const int lig = (int)(tid & 7u);
+    const bool active = ((int)tid < wpr);
+
+    for (int row = bk; row < M; row += nb) {
+        float ss = 0.0f;
+        if (active) {
+            const uint32_t u_idx = (uint32_t)((size_t)row * (size_t)wpr + (size_t)tid);
+            const int g_abs = (int)(u_idx >> 3);
+            const int owner = (g_abs < off1) ? 0 : (g_abs < off2) ? 1 : (g_abs < off3) ? 2 : 3;
+            const int g_off = (owner == 0) ? off0 : (owner == 1) ? off1 : (owner == 2) ? off2 : off3;
+            const int g = g_abs - g_off;
+            const int c = g >> 4;
+            const int t = (g >> 2) & 3;
+            const int gw = g & 3;
+            const int lane_coded = (gw << 3) | lig;
+            const char* baseB = my_base + ((size_t)parity * 4 + (size_t)owner) * (size_t)slot_stride_bytes + b_off_bytes;
+            const uint4* src_pay = (const uint4*)baseB;
+            const uint4* src_base = (const uint4*)(baseB + base_off_bytes);
+            const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
+            const long cbase = (long)c * (kNu4C * kWaveC) + lane_coded;
+            const uint4 bu = r2d_ar_load_nt_u4(&src_base[c]);
+            const unsigned bw = (t == 0) ? bu.x : (t == 1) ? bu.y : (t == 2) ? bu.z : bu.w;
+            const unsigned base = (bw >> (gw * 8)) & 0xFFu;
+            unsigned w0, w1, w2;
+            if (t == 0) {
+                const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase]);
+                w0 = q0.x; w1 = q0.y; w2 = q0.z;
+            } else if (t == 1) {
+                const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase]);
+                const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + kWaveC]);
+                w0 = q0.w; w1 = q1.x; w2 = q1.y;
+            } else if (t == 2) {
+                const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + kWaveC]);
+                const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWaveC]);
+                w0 = q1.z; w1 = q1.w; w2 = q2.x;
+            } else {
+                const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWaveC]);
+                w0 = q2.y; w1 = q2.z; w2 = q2.w;
+            }
+            const int4 v = (base == 0xFFu)
+                ? make_int4((int)w0, (int)w1, (int)w2,
+                            (int)r2d_ar_load_nt_u1(&src_spill[((size_t)c * 4 + t) * kWaveC + lane_coded]))
+                : w26_coded4_dec_fast(w0, w1, w2, base);
+            if (x4) x4[u_idx] = v;
+            sh_x4[tid] = v;
+            ss = arw4_bf16x8_ss(v);
+        }
+        __syncthreads();
+        const float rs = rsqrtf(block_sum<THR / kWave>(ss, lds) / (float)n + eps);
+        norm_quant_row<WF32, THR, true, SUB>(
+            sh_x, w, y ? y + (size_t)row * y_ld : nullptr,
+            q + (size_t)row * q_ld, sc, (size_t)row * s_ld,
+            (uint32_t)n, (uint32_t)nkb, rs, wadd);
+        if (row + nb < M) __syncthreads();
+    }
+}
+
+extern "C" int r2d_ar_rmsnorm_assemble_i8g_4rank(
+    const char* my_scratch, const unsigned int* seq_ctrs,
+    const int* off5, const long* meta4,
+    long x_out, long w, long q, long sc, long y,
+    int M, int n, int nkb, float eps, float wadd, int w_f32,
+    long yp, long qp, long sp,
+    int rank, int nb_local, int group, long stream) {
+    if (!my_scratch || !seq_ctrs || !off5 || !meta4 || !w || !q || !sc) return -1;
+    if (group != (int)kGroup && group != 2 * (int)kGroup) return -2;
+    if ((n & 63) != 0 || (n >> 3) > 512) return -2;
+    const size_t sh_bytes = (size_t)n * sizeof(uint16_t);
+    if (sh_bytes > 32768u) return -2;
+    const int thr = (n > 2048) ? 512 : 256;
+    const bool wide = (group == 2 * (int)kGroup);
+    const bool wf32 = (w_f32 != 0);
+    int nb = nb_local < 1 ? 1 : (nb_local > M ? M : nb_local);
+    hipStream_t st = (hipStream_t)(uintptr_t)stream;
+
+#define R2D_C4RN_L(WF, T, S)                                                                       \
+    hipLaunchKernelGGL((coded4_coarse_assemble_rmsnorm_i8g_kernel<WF, T, S>),                      \
+                       dim3((uint32_t)nb), dim3(T), sh_bytes, st,                                  \
+                       my_scratch, seq_ctrs, off5[0], off5[1], off5[2], off5[3],                   \
+                       meta4[0], meta4[1], meta4[2], meta4[3],                                     \
+                       (int4*)x_out, (const void*)w, (uint8_t*)q, (float*)sc, (uint16_t*)y,        \
+                       M, n, nkb, eps, wadd, (size_t)yp, (size_t)qp, (size_t)sp, rank)
+#define R2D_C4RN_S(WF, T) do { if (wide) R2D_C4RN_L(WF, T, 2u); else R2D_C4RN_L(WF, T, 1u); } while (0)
+#define R2D_C4RN_T(WF)    do { if (thr == 512) R2D_C4RN_S(WF, 512); else R2D_C4RN_S(WF, 256); } while (0)
+    if (wf32) R2D_C4RN_T(true);
+    else      R2D_C4RN_T(false);
+#undef R2D_C4RN_T
+#undef R2D_C4RN_S
+#undef R2D_C4RN_L
+    return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 // ============================================================== the plugin ABI entry points
 //
 // The shared operand reader is r2d_fp8_args.h; see libr2d/r2d_args.h.

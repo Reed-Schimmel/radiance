@@ -2108,6 +2108,40 @@ static int rad_ar_rmsnorm_had_quant_i8g_4rank_impl(const RadArgs* a, RadStream s
 
     // Large-M / prefill fallback: coded 4-rank two-shot all-reduce + rmsnorm_had_quant_i8g.
     if (!post && !rs && (M > 64 || (long)M * K / 8 > slot16)) {
+        // Wave 27B: fuse rmsnorm_had_quant_i8g directly into coded4_coarse_assemble.
+        const bool can_coded_fuse =
+            !in->host && in->my_scratch_coarse != 0 &&
+            (long)M * K >= 65536L && (long)M * K <= in->max_numel &&
+            r2d_geti_or(a, "chain", 0) == 0 &&
+            (K & 63) == 0 && (K >> 3) <= 512 && (size_t)K * 2u <= 32768u;
+        if (can_coded_fuse) {
+            const int* sw = (in->shard_weighted && (long)M * K >= in->weights_min &&
+                             r2d_ar_twoshot_coded_coarse_ok((long)M * K, 0, in->slot16, in->shard_w))
+                                ? in->shard_w : nullptr;
+            if (r2d_ar_twoshot_coded_coarse_ok((long)M * K, 0, in->slot16, sw)) {
+                R2dArCfg cfgv;
+                r2d_cfg_ar(a, &cfgv);
+                const int nb_c = cfgv.nblocks > 0 ? cfgv.nblocks : (overlap == 1 ? 8 : 16);
+                int off5[5] = {};
+                long meta4[4] = {};
+                int nb_local = 1;
+                R2D_TRY("ar_rmsnorm_had_quant_i8g_4rank (coded coarse pre)",
+                    r2d_ar_twoshot_4rank_coded_coarse_pre(
+                        in->peer_scratch_coarse[0], in->peer_scratch_coarse[1],
+                        in->peer_scratch_coarse[2], in->peer_flags[0], in->peer_flags[1],
+                        in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
+                        in->slot16, r2d_addr(x), (long)M * K, in->rank,
+                        (long)(uintptr_t)s, nb_c, sw, off5, meta4, &nb_local));
+                const int rc = r2d_ar_rmsnorm_assemble_i8g_4rank(
+                    (const char*)in->my_scratch_coarse, (const unsigned int*)in->my_seq,
+                    off5, meta4, r2d_addr(x), r2d_addr(w), r2d_addr(q), r2d_addr(sc),
+                    ob ? r2d_addr(ob) : 0L, (int)M, (int)K, (int)nkb, eps, wadd,
+                    w->dtype == RAD_F32 ? 1 : 0, (long)yp, (long)qp, (long)sp,
+                    in->rank, nb_local, (int)grp, (long)(uintptr_t)s);
+                if (rc != 0) return rc == -1 ? RAD_E_INVAL : rc == -2 ? RAD_E_SHAPE : RAD_E_DEVICE;
+                return RAD_OK;
+            }
+        }
         RadParam ap[3] = {};
         int nap = 0;
         ap[nap].key = "world_size"; ap[nap].kind = RAD_P_INT; ap[nap++].ival = 4;

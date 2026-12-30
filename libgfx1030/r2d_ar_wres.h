@@ -255,3 +255,21 @@ extern "C" int r2d_ar_wres_assemble_read_i8g_4rank(
     const char* my_scratch, const unsigned int* seq_ctrs,
     const int* off5, const long* meta4,
     int rank, int nb_local, int ports, int group, long stream);
+
+extern "C" int r2d_ar_twoshot_coded_coarse_ok(
+    long n_elem, long dtype, long slot_stride16, const int* shard_weights);
+
+extern "C" void r2d_ar_twoshot_4rank_coded_coarse_pre(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long inp, long n_elem, long rank, long stream, long nblocks,
+    const int* shard_weights, int* out_off5, long* out_meta4, int* out_nb_local);
+
+extern "C" int r2d_ar_rmsnorm_assemble_i8g_4rank(
+    const char* my_scratch, const unsigned int* seq_ctrs,
+    const int* off5, const long* meta4,
+    long x_out, long w, long q, long sc, long y,
+    int M, int n, int nkb, float eps, float wadd, int w_f32,
+    long yp, long qp, long sp,
+    int rank, int nb_local, int group, long stream);
