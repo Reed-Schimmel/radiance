@@ -2142,6 +2142,258 @@ extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
     return (rc == RAD_OK && hipGetLastError() == hipSuccess) ? 0 : -4;
 }
 
+// ===================================== coded4_coarse_assemble_wres_read_i8g (Wave 26A)
+__device__ __forceinline__ int4 w26_coded4_dec_fast(unsigned w0, unsigned w1, unsigned w2,
+                                                    unsigned base) {
+    unsigned c[8];
+    c[0] = w0 & 0xfffu; c[1] = (w0 >> 12) & 0xfffu; c[2] = (w0 >> 24) | ((w1 & 0xfu) << 8);
+    c[3] = (w1 >> 4) & 0xfffu; c[4] = (w1 >> 16) & 0xfffu; c[5] = (w1 >> 28) | ((w2 & 0xffu) << 4);
+    c[6] = (w2 >> 8) & 0xfffu; c[7] = w2 >> 20;
+    const unsigned bm1 = base - 1u;
+    unsigned u[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const unsigned ci = c[i], off = ci & 15u;
+        u[i] = ((ci & 0x800u) << 4) | ((off ? bm1 + off : 0u) << 7) | ((ci >> 4) & 0x7fu);
+    }
+    return make_int4((int)(u[0] | (u[1] << 16)), (int)(u[2] | (u[3] << 16)),
+                     (int)(u[4] | (u[5] << 16)), (int)(u[6] | (u[7] << 16)));
+}
+
+template <bool WF32, int PORTS, uint32_t SUB, bool NS3>
+__global__ __launch_bounds__(512) void coded4_coarse_assemble_wres_read_kernel(
+    R2dArWresI8gArgs A, const char* __restrict__ my_base,
+    const unsigned int* __restrict__ seq_ctrs,
+    int off0, int off1, int off2, int off3,
+    long slot_stride_bytes, long base_off_bytes, long shad_off_bytes, long b_off_bytes,
+    int rank) {
+    constexpr uint32_t THR = 512u;
+    constexpr int kWaveC = 32;
+    constexpr int kNu4C  = 3;
+    extern __shared__ uint16_t sh_dyn[];
+    __shared__ float lds[PORTS][THR / kWave];
+    __shared__ float s_rf[PORTS][R2D_ARWRES_MAX];
+    __shared__ float s_beta[R2D_ARWRES_MAX];
+    __shared__ float s_gamma[R2D_ARWRES_MAX];
+    const int bk = (int)blockIdx.x, nb = (int)gridDim.x;
+    const uint32_t tid = threadIdx.x;
+    const int n = A.n, ns = A.ns;
+    const int wpr = n >> 3;
+    const int parity = (int)(__hip_atomic_load(&seq_ctrs[R2D_AR_WIDE_MAX_BLOCKS], __ATOMIC_RELAXED,
+                                               __HIP_MEMORY_SCOPE_AGENT) & 1u);
+
+    R2dArWresCoeff3 c3{};
+    if constexpr (NS3) {
+        r2d_ar_wres_load_coeffs3(A.wl, A.rl, A.wbf16, A.wst, A.rbf16, A.rst, A.mf, c3);
+    }
+    if (tid == 0u) {
+        if constexpr (!NS3) {
+            for (int k = 0; k < ns; ++k) {
+                s_beta[k] = arw_rnd(2.0f * arw_sigm(arw_coef_at(A.wl, A.wbf16, A.wst, k)));
+                s_gamma[k] = arw_rnd(1.0f - A.mf * arw_sigm(-arw_coef_at(A.rl, A.rbf16, A.rst, k)));
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < PORTS; ++p) {
+            for (int k = 0; k < ns; ++k)
+                s_rf[p][k] = arw_rnd(arw_sigm(arw_coef_at(A.r[p], A.pbf16[p], A.rst_p[p], k)));
+        }
+    }
+    __syncthreads();
+
+    uint16_t* const sh_h0 = sh_dyn;
+    uint16_t* const sh_h1 = (PORTS == 2) ? (sh_dyn + n) : nullptr;
+    const int4* const u2_4 = (A.u2_rep && A.u2) ? (const int4*)A.u2 : nullptr;
+    const int lig = (int)(tid & 7u);
+    const int i0 = (int)tid * 8;
+    const bool active = ((int)tid < wpr);
+
+    for (int row = bk; row < A.M; row += nb) {
+        uint16_t* const srow = A.s_buf + (long)row * A.sld;
+        float ss[PORTS];
+#pragma unroll
+        for (int p = 0; p < PORTS; ++p) ss[p] = 0.0f;
+
+        if (active) {
+            const uint32_t u_idx = (uint32_t)((size_t)row * (size_t)wpr + (size_t)tid);
+            const int g_abs = (int)(u_idx >> 3);
+            const int owner = (g_abs < off1) ? 0 : (g_abs < off2) ? 1 : (g_abs < off3) ? 2 : 3;
+
+            float acc[PORTS][8];
+#pragma unroll
+            for (int p = 0; p < PORTS; ++p)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[p][j] = 0.0f;
+
+            auto accum_word = [&](int k, int4 wd_in) {
+                const uint32_t wd[4] = { (uint32_t)wd_in.x, (uint32_t)wd_in.y,
+                                         (uint32_t)wd_in.z, (uint32_t)wd_in.w };
+                float sn[8];
+#pragma unroll
+                for (int qi = 0; qi < 4; ++qi) {
+                    sn[2 * qi]     = arw_bf((unsigned short)wd[qi]);
+                    sn[2 * qi + 1] = arw_bf((unsigned short)(wd[qi] >> 16));
+                }
+#pragma unroll
+                for (int p = 0; p < PORTS; ++p) {
+                    const float fk = s_rf[p][k];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[p][j] = acc[p][j] + fk * sn[j];
+                }
+            };
+
+            if (owner != rank) {
+                const int g_off = (owner == 0) ? off0 : (owner == 1) ? off1 : (owner == 2) ? off2 : off3;
+                const int g = g_abs - g_off;
+                const int c = g >> 4;
+                const int t = (g >> 2) & 3;
+                const int gw = g & 3;
+                const int lane_coded = (gw << 3) | lig;
+                const char* baseB = my_base + ((size_t)parity * 4 + (size_t)owner) * (size_t)slot_stride_bytes + b_off_bytes;
+                const uint4* src_pay = (const uint4*)baseB;
+                const uint4* src_base = (const uint4*)(baseB + base_off_bytes);
+                const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
+                const long cbase = (long)c * (kNu4C * kWaveC) + lane_coded;
+                const uint4 bu = r2d_ar_load_nt_u4(&src_base[c]);
+                const unsigned bw = (t == 0) ? bu.x : (t == 1) ? bu.y : (t == 2) ? bu.z : bu.w;
+                const unsigned base = (bw >> (gw * 8)) & 0xFFu;
+                unsigned w0, w1, w2;
+                if (t == 0) {
+                    const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase]);
+                    w0 = q0.x; w1 = q0.y; w2 = q0.z;
+                } else if (t == 1) {
+                    const uint4 q0 = r2d_ar_load_nt_u4(&src_pay[cbase]);
+                    const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + kWaveC]);
+                    w0 = q0.w; w1 = q1.x; w2 = q1.y;
+                } else if (t == 2) {
+                    const uint4 q1 = r2d_ar_load_nt_u4(&src_pay[cbase + kWaveC]);
+                    const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWaveC]);
+                    w0 = q1.z; w1 = q1.w; w2 = q2.x;
+                } else {
+                    const uint4 q2 = r2d_ar_load_nt_u4(&src_pay[cbase + 2 * kWaveC]);
+                    w0 = q2.y; w1 = q2.z; w2 = q2.w;
+                }
+                const int4 v = (base == 0xFFu)
+                    ? make_int4((int)w0, (int)w1, (int)w2,
+                                (int)r2d_ar_load_nt_u1(&src_spill[((size_t)c * 4 + t) * kWaveC + lane_coded]))
+                    : w26_coded4_dec_fast(w0, w1, w2, base);
+                const int4 wv = u2_4 ? r2d_ar_wres_add_word(v, u2_4[u_idx]) : v;
+                const uint32_t wu[4] = { (uint32_t)wv.x, (uint32_t)wv.y, (uint32_t)wv.z, (uint32_t)wv.w };
+                float uv[8];
+#pragma unroll
+                for (int qi = 0; qi < 4; ++qi) {
+                    uv[2 * qi]     = arw_bf((unsigned short)wu[qi]);
+                    uv[2 * qi + 1] = arw_bf((unsigned short)(wu[qi] >> 16));
+                }
+
+                auto update_stream = [&](int k, float gk, float bk_c) {
+                    int4* sp = reinterpret_cast<int4*>(srow + (long)k * n + i0);
+                    const int4 in = *sp;
+                    const uint32_t wd[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+                    uint32_t od[4];
+                    float sn[8];
+#pragma unroll
+                    for (int qi = 0; qi < 4; ++qi) {
+                        const float k_lo = arw_rnd(arw_bf((unsigned short)wd[qi]) * gk);
+                        const float k_hi = arw_rnd(arw_bf((unsigned short)(wd[qi] >> 16)) * gk);
+                        const unsigned short h_lo = arw_rne(k_lo + uv[2 * qi] * bk_c);
+                        const unsigned short h_hi = arw_rne(k_hi + uv[2 * qi + 1] * bk_c);
+                        od[qi] = (uint32_t)h_lo | ((uint32_t)h_hi << 16);
+                        sn[2 * qi]     = arw_bf(h_lo);
+                        sn[2 * qi + 1] = arw_bf(h_hi);
+                    }
+                    *sp = make_int4((int)od[0], (int)od[1], (int)od[2], (int)od[3]);
+#pragma unroll
+                    for (int p = 0; p < PORTS; ++p) {
+                        const float fk = s_rf[p][k];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[p][j] = acc[p][j] + fk * sn[j];
+                    }
+                };
+                if constexpr (NS3) {
+                    update_stream(0, c3.g0, c3.b0);
+                    update_stream(1, c3.g1, c3.b1);
+                    update_stream(2, c3.g2, c3.b2);
+                } else {
+                    for (int k = 0; k < ns; ++k) update_stream(k, s_gamma[k], s_beta[k]);
+                }
+            } else {
+                if constexpr (NS3) {
+                    accum_word(0, *reinterpret_cast<const int4*>(srow + i0));
+                    accum_word(1, *reinterpret_cast<const int4*>(srow + (long)n + i0));
+                    accum_word(2, *reinterpret_cast<const int4*>(srow + (long)2 * n + i0));
+                } else {
+                    for (int k = 0; k < ns; ++k)
+                        accum_word(k, *reinterpret_cast<const int4*>(srow + (long)k * n + i0));
+                }
+            }
+
+#pragma unroll
+            for (int p = 0; p < PORTS; ++p) {
+                uint16_t* const dst_h = (p == 0 ? sh_h0 : sh_h1) + i0;
+                uint32_t pk[4];
+#pragma unroll
+                for (int qi = 0; qi < 4; ++qi) {
+                    const uint16_t h0 = arw_rne(acc[p][2 * qi]);
+                    const uint16_t h1 = arw_rne(acc[p][2 * qi + 1]);
+                    const float v0 = bf2f(h0), v1 = bf2f(h1);
+                    ss[p] += v0 * v0 + v1 * v1;
+                    pk[qi] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+                }
+                *reinterpret_cast<uint4*>(dst_h) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+            }
+        }
+
+        const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
+        norm_quant_row<WF32, THR, true, SUB>(
+            sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
+            A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
+            (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+        if constexpr (PORTS == 2) {
+            const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+            norm_quant_row<WF32, THR, true, SUB>(
+                sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
+                A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
+                (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+        }
+        if (row + nb < A.M) __syncthreads();
+    }
+}
+
+extern "C" int r2d_ar_wres_assemble_read_i8g_4rank(
+    const R2dArWresI8gArgs* args,
+    const char* my_scratch, const unsigned int* seq_ctrs,
+    const int* off5, const long* meta4,
+    int rank, int nb_local, int ports, int group, long stream) {
+    if (!args || !my_scratch || !seq_ctrs || !off5 || !meta4) return -1;
+    if ((ports != 1 && ports != 2) || (group != (int)kGroup && group != 2 * (int)kGroup)) return -2;
+    if ((args->n & 63) != 0 || (args->n >> 3) > 512) return -2;
+    const size_t sh_bytes = (size_t)ports * (size_t)args->n * sizeof(uint16_t);
+    if (sh_bytes > 32768u) return -2;
+    int nb = nb_local < 1 ? 1 : (nb_local > args->M ? args->M : nb_local);
+    const bool wide = (group == 2 * (int)kGroup);
+    const bool wf32 = args->wf32 != 0;
+    const bool ns3 = (args->ns == 3);
+    hipStream_t st = (hipStream_t)(uintptr_t)stream;
+
+#define R2D_C4WR_L(WF, P, S, N3)                                                                   \
+    hipLaunchKernelGGL((coded4_coarse_assemble_wres_read_kernel<WF, P, S, N3>),                    \
+                       dim3((uint32_t)nb), dim3(512u), sh_bytes, st,                               \
+                       *args, my_scratch, seq_ctrs,                                                \
+                       off5[0], off5[1], off5[2], off5[3],                                         \
+                       meta4[0], meta4[1], meta4[2], meta4[3], rank)
+#define R2D_C4WR_N(WF, P, S) do { if (ns3) R2D_C4WR_L(WF, P, S, true); else R2D_C4WR_L(WF, P, S, false); } while (0)
+#define R2D_C4WR_S(WF, P)    do { if (wide) R2D_C4WR_N(WF, P, 2u); else R2D_C4WR_N(WF, P, 1u); } while (0)
+#define R2D_C4WR_P(WF)       do { if (ports == 2) R2D_C4WR_S(WF, 2); else R2D_C4WR_S(WF, 1); } while (0)
+    if (wf32) R2D_C4WR_P(true);
+    else      R2D_C4WR_P(false);
+#undef R2D_C4WR_P
+#undef R2D_C4WR_S
+#undef R2D_C4WR_N
+#undef R2D_C4WR_L
+    return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 // ============================================================== the plugin ABI entry points
 //
 // The shared operand reader is r2d_fp8_args.h; see libr2d/r2d_args.h.

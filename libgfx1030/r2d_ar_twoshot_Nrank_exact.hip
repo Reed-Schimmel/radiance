@@ -628,14 +628,14 @@ void r2d_ar_twoshot_4rank_exact_coarse(long peer_scratch0, long peer_scratch1, l
 #undef R2D_TS4_EXACT_C_LAUNCH
 }
 
-extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
+extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2,
     long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
     long u, long u2, long wl, long rl, long s_buf,
     long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
     double mf, long rank, long stream, long nblocks, const int* shard_weights,
-    long u2_rep = 0) {
+    long u2_rep, int* out_off5, long* out_meta4, int* out_nb_local) {
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
   const long n_elem = M * n;
@@ -738,19 +738,71 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
   chk_launch("barrier2");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
+
   const int max_local = (nb <= 8) ? 16 : 72;
   int nb_local = (sh.sc_max < max_local) ? sh.sc_max : max_local;
   if (nb_local < 1) nb_local = 1;
+  for (int s = 0; s <= WS; ++s) out_off5[s] = sh.off[s];
+  out_meta4[0] = slot_stride_bytes;
+  out_meta4[1] = base_off;
+  out_meta4[2] = shad_off;
+  out_meta4[3] = b_off;
+  *out_nb_local = nb_local;
+}
+
+extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, const int* shard_weights,
+    long u2_rep = 0) {
+  int off5[5] = {};
+  long meta4[4] = {};
+  int nb_local = 1;
+  r2d_ar_wres_write_4rank_coded_coarse_pre(
+      peer_scratch0, peer_scratch1, peer_scratch2,
+      peer_flags0, peer_flags1, peer_flags2,
+      my_scratch, my_flags, seq_ctrs, slot_stride16,
+      u, u2, wl, rl, s_buf,
+      M, n, ns, sld, wbf16, wst, rbf16, rst,
+      mf, rank, stream, nblocks, shard_weights,
+      u2_rep, off5, meta4, &nb_local);
+
+  r2d_coded4::ShardOff sh{};
+  for (int s = 0; s < 5; ++s) sh.off[s] = off5[s];
+  r2d_coded4::Wres4Args wres{};
+  wres.u2_4   = (const int4*)u2;
+  wres.s_buf  = (unsigned short*)s_buf;
+  wres.wl     = (const void*)wl;
+  wres.rl     = (const void*)rl;
+  wres.sld    = sld;
+  wres.wst    = wst;
+  wres.rst    = rst;
+  wres.n      = (int)n;
+  wres.n8     = (int)(n >> 3);
+  wres.inv_n8 = (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(n >> 3));
+  wres.ns     = (int)ns;
+  wres.wbf16  = (int)wbf16;
+  wres.rbf16  = (int)rbf16;
+  wres.mf     = (float)mf;
+  wres.u2_rep = (int)u2_rep;
+
+  hipStream_t st = (hipStream_t)stream;
   if (wres.ns == 3) {
     r2d_coded4::coded4_coarse_assemble_kernel<true, true><<<nb_local, 512, 0, st>>>(
         (const char*)my_scratch, (int4*)u, (const unsigned int*)seq_ctrs, sh,
-        slot_stride_bytes, base_off, shad_off, b_off, (int)rank, wres);
+        meta4[0], meta4[1], meta4[2], meta4[3], (int)rank, wres);
   } else {
     r2d_coded4::coded4_coarse_assemble_kernel<true, false><<<nb_local, 512, 0, st>>>(
         (const char*)my_scratch, (int4*)u, (const unsigned int*)seq_ctrs, sh,
-        slot_stride_bytes, base_off, shad_off, b_off, (int)rank, wres);
+        meta4[0], meta4[1], meta4[2], meta4[3], (int)rank, wres);
   }
-  chk_launch("assemble");
+  hipError_t e = hipGetLastError();
+  if (e != hipSuccess)
+    throw std::runtime_error(std::string("coded_u4 coarse wres: assemble: ") +
+                             hipGetErrorString(e));
 }
 
 extern "C" void r2d_ar_wres_write_4rank_coded(

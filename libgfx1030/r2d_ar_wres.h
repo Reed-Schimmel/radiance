@@ -231,3 +231,18 @@ extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
     long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
     int rank, int nblocks, int drain, int acq, int pub,
     int ports, int group, int chain, long stream);
+
+extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, const int* shard_weights,
+    long u2_rep, int* out_off5, long* out_meta4, int* out_nb_local);
+
+extern "C" int r2d_ar_wres_assemble_read_i8g_4rank(
+    const R2dArWresI8gArgs* args,
+    const char* my_scratch, const unsigned int* seq_ctrs,
+    const int* off5, const long* meta4,
+    int rank, int nb_local, int ports, int group, long stream);
