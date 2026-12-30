@@ -492,9 +492,9 @@ struct alignas(16) AnchorSmem {
   static constexpr int kRows = 64;
   static constexpr int kWaves = THR / 32;
   static constexpr int kMaxN = (HN > 0) ? HN : GMAXN;
-  static constexpr int kChunk = 6;
+  static constexpr int kChunk = (HN == 3) ? 8 : 6;
   static constexpr int kRepChunk = 5;
-  static constexpr int kAbBatch = 6;
+  static constexpr int kAbBatch = (HN == 3) ? 8 : 6;
   static constexpr int kMaxAbTok = 48;
 
   int s_flag;
@@ -1434,7 +1434,9 @@ __device__ __forceinline__ void r2d_gdp_anchor_v64_body(GdpArgs g) {
 }
 
 template <bool FUSE_CONV, bool FUSE_AB, bool FUSE_GATE, int THR, int HN, class CH>
-__global__ __launch_bounds__(THR) void r2d_gdp_anchor_v64_kernel(GdpArgs g) {
+__global__ __launch_bounds__(THR)
+__attribute__((amdgpu_waves_per_eu((THR == 256 && HN == 3) ? 8 : 4, 12)))
+void r2d_gdp_anchor_v64_kernel(GdpArgs g) {
   if (CH::on) r2d_chain_wait();
   r2d_gdp_anchor_v64_body<FUSE_CONV, FUSE_AB, FUSE_GATE, THR, HN>(g);
   if (CH::on) r2d_chain_done();
