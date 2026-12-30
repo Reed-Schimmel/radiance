@@ -1166,10 +1166,14 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
 static int i8v_sk(int K, int N, int sb) {
     const int tiles = N / 16, nu = K / sb;
     if (nu <= 3 && tiles >= 144) return 1;
+    /* Medium cold matrices (2..3.5 MiB, tiles>=192, e.g. 3072x1024 / 3072x768): SK=2 (384 waves,
+     * 96 WGs) avoids over-splitting overhead and beats SK=3/4 by 2-8% at M=4..8. */
+    if (tiles >= 192 && (long long)N * K < 4500000LL && (nu % 2) == 0 && nu >= 6) return 2;
     /* Large cold weight matrices (>= 4.5 MiB) stream faster with fewer splits (old 192/256),
-     * except wide N (tiles >= 256, nu >= 12, e.g. 4608x3072) where SK=2 fills all 72 CUs. */
+     * except wide N (tiles >= 256, nu >= 12, e.g. 4608x3072) where SK=2 fills all 72 CUs,
+     * and 1536x3072 (tiles=96, nu=24) where SK=4 (384 waves) beats SK=3 (288 waves) by ~5%. */
     const int want = ((long long)N * K >= 4500000LL)
-        ? ((tiles >= 256 && nu >= 12) ? I8V_WAVES : (nu >= 12 ? 256 : 192))
+        ? ((tiles >= 256 && nu >= 12) ? I8V_WAVES : (nu >= 12 ? 384 : 192))
         : I8V_WAVES;
     int best = 1;
     if (tiles >= want) return 1;
@@ -3622,15 +3626,18 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
                 red[((size_t)ks * 16 + c) * MR + m] = acc[m];
         }
         __syncthreads();
-        if (ks == 0) {
-            for (int s2 = 1; s2 < SK; ++s2) {
-#pragma unroll
-                for (int m = 0; m < MR; ++m)
-                    acc[m] += red[((size_t)s2 * 16 + c) * MR + m];
+        if (p == 0 && ks < MR) {
+            const int col = ts * 16 + c;
+            for (int m = ks; m < MR; m += SK) {
+                float sum = red[(size_t)c * MR + m];
+                for (int s2 = 1; s2 < SK; ++s2)
+                    sum += red[((size_t)s2 * 16 + c) * MR + m];
+                const float xf = i8g_bf2f(i8g_f2bf(sum));
+                y_buf[(size_t)m * y_ld + col] = i8g_f2bf(i8g_relu2c(xf, limit, inv_lim, round_mid));
             }
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
         }
-    }
-    if (ks == 0 && p == 0) {
+    } else if (ks == 0 && p == 0) {
         const int col = ts * 16 + c;
 #pragma unroll
         for (int m = 0; m < MR; ++m) {
