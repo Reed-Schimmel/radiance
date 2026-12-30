@@ -1394,9 +1394,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 write_src(nm, i, "attention_connection"), m.y, 0, m.S, fuse_ar_wres));
             pending = &lay.mix_write;
             if (!bl.ffn) return RAD_OK;
+            ActQ ffn_act = m.act;
+            if (m.trunk_i8 && !m.calib_out_dir && !m.g.w_bf16 &&
+                (rad_op_declared(b, "ar_wres_write_read_had_quant_i8g") ||
+                 rad_op_declared(b, "wres_read_had_quant_i8g"))) {
+                ffn_act.x = 0;
+            }
             RAD_ARCH_TRY(lay.ffn_read.declare_weights(
                 b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
-                read_src(nm, j, "ffn_connection", "ffn_norm"), m.S, m.rd, m.act));
+                read_src(nm, j, "ffn_connection", "ffn_norm"), m.S, m.rd, ffn_act));
             RAD_ARCH_TRY(lay.ffn_junc.declare(b, g, s.wr, pending, &lay.ffn_read, nullptr,
                                               bl.ffn == 'E' && lane1_win && fuse_ar_wres));
             pending = nullptr;

@@ -101,7 +101,10 @@ struct WideRead {
         rd = scratch;
         out_act = out;
         op_read = op_fused = 0;
-        if (!WideResid::config_ok(c) || !name || !src.logit || !src.gain || !S || !rd || !out.x)
+        const bool i8_only = out.q8_fed && out.q8_rot && out.cq() && out.cs() &&
+                             (out.cg() == 128 || out.cg() == 256) && (g.n_embd % out.cg()) == 0;
+        if (!WideResid::config_ok(c) || !name || !src.logit || !src.gain || !S || !rd ||
+            (!out.x && !i8_only))
             return RAD_E_INVAL;
         const char* ln = nm.f("%s.logit", name);
         const char* gn = nm.f("%s_norm.weight", name);
