@@ -1300,6 +1300,273 @@ __global__ __launch_bounds__(128) void dsa_token_score_h4_n128_2d_kernel(
     }
 }
 
+/* Templated zero-sh_k, zero-inner-barrier 2D sh_lut kernel for decode/verify (rows < 16).
+ * KT=2 (256 keys/WG) doubles WG count at 16K-131K ctx and lowers VGPR pressure vs 1lpk. */
+template <int QT, int KT>
+__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_dec2d_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    constexpr int kBlockKeys = 128 * KT;
+
+    __shared__ uint32_t sh_q[QT][4][64];
+    __shared__ float    sh_cf[QT][4];
+    __shared__ uint16_t sh_lut[256];
+    __shared__ int      sh_seq[QT], sh_rem[QT], sh_all_same, sh_max_rem;
+
+    const int tid  = (int)threadIdx.x;
+    const int o_r0 = (int)blockIdx.x * QT;
+    const int nq   = min(QT, m.rows - o_r0);
+    const int tb   = (int)blockIdx.y * kBlockKeys;
+
+    if (tid < QT) {
+        int s = -1, rem = 0;
+        if (tid < nq) {
+            const int r = m.row0 + o_r0 + tid;
+            for (int i = 0; i < m.seqs; ++i) {
+                if (r >= cu[(long)i * m.cur] && r < cu[(long)(i + 1) * m.cur]) {
+                    s = i;
+                    break;
+                }
+            }
+            const int p = (s >= 0) ? pos[(long)r * m.pos_s] : -1;
+            rem = (s >= 0 && p >= 0) ? max(0, p - m.window + 1) : 0;
+        }
+        sh_seq[tid] = s;
+        sh_rem[tid] = rem;
+    }
+    lds_barrier();
+
+    if (tid == 0) {
+        int s0 = sh_seq[0];
+        bool same = (s0 >= 0);
+        int mrem = 0;
+        for (int qi = 0; qi < nq; ++qi) {
+            if (sh_rem[qi] > mrem) mrem = sh_rem[qi];
+            if (sh_seq[qi] != s0) same = false;
+        }
+        sh_all_same = same ? 1 : 0;
+        sh_max_rem  = mrem;
+    }
+    lds_barrier();
+
+    const int max_rem = sh_max_rem;
+    if (tb >= max_rem) {
+        for (int qi = 0; qi < nq; ++qi) {
+            for (int t = tid; t < kBlockKeys; t += 128) {
+                const int tok = tb + t;
+                if (tok < m.cols) out[(long)(o_r0 + qi) * m.op + tok] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    const int bs = m.bs;
+    const bool bs_pow2  = (bs & (bs - 1)) == 0;
+    const int  bs_shift = bs_pow2 ? __builtin_ctz((unsigned)bs) : 0;
+    const int  bs_mask  = bs - 1;
+    const bool fast_b16 = (bs == 16 && m.btc == 1);
+
+    if (sh_all_same) {
+        sh_lut[tid]       = nc_e4m3_to_f16((uint32_t)tid);
+        sh_lut[tid + 128] = nc_e4m3_to_f16((uint32_t)(tid + 128));
+
+        for (int idx = tid; idx < QT * 4 * 32; idx += 128) {
+            const int c  = idx & 31;
+            const int h  = (idx >> 5) & 3;
+            const int qi = idx >> 7;
+            uint32_t x = 0u, y = 0u;
+            if (qi < nq) {
+                const int r = m.row0 + o_r0 + qi;
+                const uint32_t qw = nc_bytes4(q + (long)r * m.qr + (long)h * m.qh + c * 4);
+                x = nc_e4m3_pair_f16x2(qw & 0xffu, (qw >> 8) & 0xffu);
+                y = nc_e4m3_pair_f16x2((qw >> 16) & 0xffu, qw >> 24);
+            }
+            sh_q[qi][h][c * 2 + 0] = x;
+            sh_q[qi][h][c * 2 + 1] = y;
+        }
+        if (tid < QT * 4) {
+            const int qi = tid >> 2;
+            const int h  = tid & 3;
+            if (qi < nq) {
+                const int r = m.row0 + o_r0 + qi;
+                sh_cf[qi][h] = qs[(long)r * m.qsr + (long)h * m.qsc] *
+                               gate[(long)r * m.gr + (long)h * m.gc];
+            } else {
+                sh_cf[qi][h] = 0.0f;
+            }
+        }
+        lds_barrier();
+
+        const int32_t* bt_row = bt + (long)sh_seq[0] * m.btr;
+        const uint8_t* kp_ptr[KT];
+        float ksc[KT];
+        int my_tok[KT];
+#pragma unroll
+        for (int k = 0; k < KT; ++k) {
+            const int tok = tb + k * 128 + tid;
+            my_tok[k] = tok;
+            int p = -1;
+            if (tok < m.cols && tok < max_rem) {
+                if (fast_b16) {
+                    p = bt_row[(long)(tok >> 4)];
+                } else {
+                    const int blk = bs_pow2 ? (tok >> bs_shift) : (tok / bs);
+                    p = bt_row[(long)blk * m.btc];
+                }
+                if (p >= m.pages) p = -1;
+            }
+            if (p >= 0) {
+                const int off = fast_b16 ? (tok & 15) : (bs_pow2 ? (tok & bs_mask) : (tok % bs));
+                const uint8_t* ptr = cache + (long)p * m.kp + (long)off * m.kt;
+                kp_ptr[k] = ptr;
+                std::memcpy(&ksc[k], ptr + 128, 4);
+            } else {
+                kp_ptr[k] = nullptr;
+                ksc[k] = 0.0f;
+            }
+        }
+
+        float acc[QT][4][KT];
+#pragma unroll
+        for (int qi = 0; qi < QT; ++qi)
+#pragma unroll
+            for (int h = 0; h < 4; ++h)
+#pragma unroll
+                for (int k = 0; k < KT; ++k)
+                    acc[qi][h][k] = 0.0f;
+
+#pragma unroll 1
+        for (int iter = 0; iter < 8; ++iter) {
+            uint4 kv[KT];
+#pragma unroll
+            for (int k = 0; k < KT; ++k) {
+                if (kp_ptr[k]) std::memcpy(&kv[k], kp_ptr[k] + iter * 16, 16);
+                else kv[k] = make_uint4(0u, 0u, 0u, 0u);
+            }
+            const int qb = iter * 8;
+#pragma unroll
+            for (int s2 = 0; s2 < 2; ++s2) {
+                uint32_t kh[2][KT][2];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                    for (int k = 0; k < KT; ++k) {
+                        const uint32_t w = (s2 * 2 + r == 0) ? kv[k].x
+                                         : (s2 * 2 + r == 1) ? kv[k].y
+                                         : (s2 * 2 + r == 2) ? kv[k].z : kv[k].w;
+                        kh[r][k][0] = (uint32_t)sh_lut[w & 0xffu]
+                                    | ((uint32_t)sh_lut[(w >> 8) & 0xffu] << 16);
+                        kh[r][k][1] = (uint32_t)sh_lut[(w >> 16) & 0xffu]
+                                    | ((uint32_t)sh_lut[w >> 24] << 16);
+                    }
+                }
+                const int qo = qb + s2 * 4;
+#pragma unroll
+                for (int qi = 0; qi < QT; ++qi) {
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        uint4 qv;
+                        std::memcpy(&qv, &sh_q[qi][h][qo], 16);
+#pragma unroll
+                        for (int k = 0; k < KT; ++k) {
+                            float a = acc[qi][h][k];
+                            a = nc_fdot2(a, qv.x, kh[0][k][0]);
+                            a = nc_fdot2(a, qv.y, kh[0][k][1]);
+                            a = nc_fdot2(a, qv.z, kh[1][k][0]);
+                            a = nc_fdot2(a, qv.w, kh[1][k][1]);
+                            acc[qi][h][k] = a;
+                        }
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int k = 0; k < KT; ++k) {
+            const int tok = my_tok[k];
+            if (tok < m.cols) {
+                const float kn = ksc[k] * m.norm;
+#pragma unroll
+                for (int qi = 0; qi < QT; ++qi) {
+                    if (qi < nq) {
+                        if (!kp_ptr[k] || tok >= sh_rem[qi]) {
+                            out[(long)(o_r0 + qi) * m.op + tok] = -INFINITY;
+                        } else {
+                            const float sum = fmaxf(acc[qi][0][k], 0.0f) * sh_cf[qi][0]
+                                            + fmaxf(acc[qi][1][k], 0.0f) * sh_cf[qi][1]
+                                            + fmaxf(acc[qi][2][k], 0.0f) * sh_cf[qi][2]
+                                            + fmaxf(acc[qi][3][k], 0.0f) * sh_cf[qi][3];
+                            out[(long)(o_r0 + qi) * m.op + tok] = sum * kn;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const int lane = tid & 31;
+    const int d = lane << 2;
+    for (int qi = 0; qi < nq; ++qi) {
+        const int o_r = o_r0 + qi;
+        const int seq = sh_seq[qi];
+        const int rem = sh_rem[qi];
+        if (seq < 0 || tb >= rem) {
+            for (int t = tid; t < kBlockKeys; t += 128) {
+                const int tok = tb + t;
+                if (tok < m.cols) out[(long)o_r * m.op + tok] = -INFINITY;
+            }
+            continue;
+        }
+        const int r = m.row0 + o_r;
+        const uint8_t* q_row = q + (long)r * m.qr + d;
+        uint32_t qh[4][2];
+        float cf[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const uint32_t qw = nc_bytes4(q_row + (long)h * m.qh);
+            qh[h][0] = nc_e4m3_pair_f16x2(qw & 0xffu, (qw >> 8) & 0xffu);
+            qh[h][1] = nc_e4m3_pair_f16x2((qw >> 16) & 0xffu, qw >> 24);
+            cf[h] = qs[(long)r * m.qsr + (long)h * m.qsc] *
+                    gate[(long)r * m.gr + (long)h * m.gc];
+        }
+        const int32_t* bt_row = bt + (long)seq * m.btr;
+        const int wave = tid >> 5;
+        for (int kb = wave; kb < kBlockKeys; kb += 4) {
+            const int tok = tb + kb;
+            if (tok >= m.cols) continue;
+            int p = -1;
+            if (tok < rem) {
+                const int blk = bs_pow2 ? (tok >> bs_shift) : (tok / bs);
+                p = bt_row[(long)blk * m.btc];
+                if (p >= m.pages) p = -1;
+            }
+            if (p < 0) {
+                if (lane == 0) out[(long)o_r * m.op + tok] = -INFINITY;
+                continue;
+            }
+            const int off = bs_pow2 ? (tok & bs_mask) : (tok % bs);
+            const uint8_t* kp = cache + (long)p * m.kp + (long)off * m.kt;
+            const uint32_t kw = nc_bytes4(kp + d);
+            const uint32_t kh0 = nc_e4m3_pair_f16x2(kw & 0xffu, (kw >> 8) & 0xffu);
+            const uint32_t kh1 = nc_e4m3_pair_f16x2((kw >> 16) & 0xffu, kw >> 24);
+            float d0 = r2d_wave_sum(nc_fdot2(nc_fdot2(0.0f, qh[0][0], kh0), qh[0][1], kh1));
+            float d1 = r2d_wave_sum(nc_fdot2(nc_fdot2(0.0f, qh[1][0], kh0), qh[1][1], kh1));
+            float d2 = r2d_wave_sum(nc_fdot2(nc_fdot2(0.0f, qh[2][0], kh0), qh[2][1], kh1));
+            float d3 = r2d_wave_sum(nc_fdot2(nc_fdot2(0.0f, qh[3][0], kh0), qh[3][1], kh1));
+            if (lane == 0) {
+                float ksc;
+                std::memcpy(&ksc, kp + 128, 4);
+                const float sum = fmaxf(d0, 0.0f) * cf[0] + fmaxf(d1, 0.0f) * cf[1]
+                                + fmaxf(d2, 0.0f) * cf[2] + fmaxf(d3, 0.0f) * cf[3];
+                out[(long)o_r * m.op + tok] = sum * ksc * m.norm;
+            }
+        }
+    }
+}
+
 /* 1-lane-per-key (1lpk) Q-tiled kernel for NemoChonk DSA (heads=4, n=128).
  * Block 128 (4 waves x 32 lanes): each wave handles 32 consecutive keys (1 key/lane),
  * so one WG covers 128 keys x QT query rows with zero wave shuffles and 100% coalesced
@@ -2470,6 +2737,7 @@ __device__ __forceinline__ void dsa_sel_split_p4_body(
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int nb, int bs, int topk, int win, int nseq, int s_cols, int cand_stride,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
+    __shared__ uint32_t sh_suf[kSelSplitBins];
     __shared__ uint32_t hist[kSelBins];
     __shared__ uint32_t suf[kSelBins];
     __shared__ uint32_t wsum[kSelWaves];
@@ -2491,10 +2759,186 @@ __device__ __forceinline__ void dsa_sel_split_p4_body(
     }
 
     if (rs.mode == kSelModeFallback) {
-        dsa_token_select_body(scores, bt, pos, cu, slots, length,
-                              nb, bs, topk, win, nseq, s_cols,
-                              s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s, 0, nullptr);
-        return;
+        const float*   sc = scores + (size_t)m * (size_t)s_ld;
+        const int32_t* tb = bt + (size_t)rs.seq * (size_t)bt_rs;
+        const bool vec4_ok = (bs == 16 && bt_cs == 1 && (((uintptr_t)sc & 15u) == 0u));
+        if (!vec4_ok) {
+            dsa_token_select_body(scores, bt, pos, cu, slots, length,
+                                  nb, bs, topk, win, nseq, s_cols,
+                                  s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s, 0, nullptr);
+            return;
+        }
+        const int rem_end = rs.rem_end;
+        const int g4_hi = (rem_end + 3) >> 2;
+        const uint32_t b0_u = (uint32_t)rs.b0;
+        const uint32_t want0 = rs.want0;
+        for (int i = t; i < kSelSplitBins; i += kSelThreads) sh_suf[i] = 0u;
+        __syncthreads();
+        for (int g4 = t; g4 < g4_hi; g4 += kSelThreads) {
+            const int tok0 = g4 << 2;
+            const int32_t pg = tb[(long)(tok0 >> 4)];
+            if (pg < 0) continue;
+            if (tok0 + 4 <= rem_end) {
+                const float4 v = *(const float4*)(sc + (size_t)tok0);
+                const uint32_t k0 = dsa_keyof(v.x, 0);
+                const uint32_t k1 = dsa_keyof(v.y, 0);
+                const uint32_t k2 = dsa_keyof(v.z, 0);
+                const uint32_t k3 = dsa_keyof(v.w, 0);
+                if (k0 != 0u && (k0 >> 20) == b0_u) atomicAdd(&sh_suf[(k0 >> 8) & 0xFFFu], 1u);
+                if (k1 != 0u && (k1 >> 20) == b0_u) atomicAdd(&sh_suf[(k1 >> 8) & 0xFFFu], 1u);
+                if (k2 != 0u && (k2 >> 20) == b0_u) atomicAdd(&sh_suf[(k2 >> 8) & 0xFFFu], 1u);
+                if (k3 != 0u && (k3 >> 20) == b0_u) atomicAdd(&sh_suf[(k3 >> 8) & 0xFFFu], 1u);
+            } else {
+                for (int tok = tok0; tok < rem_end; ++tok) {
+                    const uint32_t k = dsa_keyof(sc[(size_t)tok], 0);
+                    if (k != 0u && (k >> 20) == b0_u) atomicAdd(&sh_suf[(k >> 8) & 0xFFFu], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        {
+            const int base = t * 16;
+            const uint4 v0 = *(const uint4*)(sh_suf + base + 0);
+            const uint4 v1 = *(const uint4*)(sh_suf + base + 4);
+            const uint4 v2 = *(const uint4*)(sh_suf + base + 8);
+            const uint4 v3 = *(const uint4*)(sh_suf + base + 12);
+            const uint32_t lsum =
+                (v0.x + v0.y) + (v0.z + v0.w) + (v1.x + v1.y) + (v1.z + v1.w) +
+                (v2.x + v2.y) + (v2.z + v2.w) + (v3.x + v3.y) + (v3.z + v3.w);
+            const uint32_t w_suf = nc_wave_suffix_u32(lsum, lane);
+            if (lane == 0) hist[wave] = w_suf;
+            __syncthreads();
+            uint32_t carry = w_suf - lsum;
+            for (int w = wave + 1; w < kSelWaves; ++w) carry += hist[w];
+            uint4 o3, o2, o1, o0;
+            carry += v3.w; o3.w = carry; carry += v3.z; o3.z = carry;
+            carry += v3.y; o3.y = carry; carry += v3.x; o3.x = carry;
+            carry += v2.w; o2.w = carry; carry += v2.z; o2.z = carry;
+            carry += v2.y; o2.y = carry; carry += v2.x; o2.x = carry;
+            carry += v1.w; o1.w = carry; carry += v1.z; o1.z = carry;
+            carry += v1.y; o1.y = carry; carry += v1.x; o1.x = carry;
+            carry += v0.w; o0.w = carry; carry += v0.z; o0.z = carry;
+            carry += v0.y; o0.y = carry; carry += v0.x; o0.x = carry;
+            *(uint4*)(sh_suf + base + 0)  = o0;
+            *(uint4*)(sh_suf + base + 4)  = o1;
+            *(uint4*)(sh_suf + base + 8)  = o2;
+            *(uint4*)(sh_suf + base + 12) = o3;
+            __syncthreads();
+        }
+        if (t == 0) { sh_T = b0_u << 20; sh_need = want0; }
+        __syncthreads();
+        for (int b = t; b < kSelSplitBins; b += kSelThreads) {
+            const uint32_t s_cur = sh_suf[b];
+            const uint32_t s_nxt = (b + 1 < kSelSplitBins) ? sh_suf[b + 1] : 0u;
+            if (s_cur >= want0 && s_nxt < want0) {
+                sh_T    = (b0_u << 20) | ((uint32_t)b << 8);
+                sh_need = want0 - s_nxt;
+            }
+        }
+        __syncthreads();
+        const uint32_t b24_fixed = sh_T;
+        const uint32_t want24    = sh_need;
+        const uint32_t b24_hi    = b24_fixed >> 8;
+        for (int i = t; i < kSelBins; i += kSelThreads) hist[i] = 0u;
+        __syncthreads();
+        for (int g4 = t; g4 < g4_hi; g4 += kSelThreads) {
+            const int tok0 = g4 << 2;
+            const int32_t pg = tb[(long)(tok0 >> 4)];
+            if (pg < 0) continue;
+            if (tok0 + 4 <= rem_end) {
+                const float4 v = *(const float4*)(sc + (size_t)tok0);
+                const uint32_t k0 = dsa_keyof(v.x, 0);
+                const uint32_t k1 = dsa_keyof(v.y, 0);
+                const uint32_t k2 = dsa_keyof(v.z, 0);
+                const uint32_t k3 = dsa_keyof(v.w, 0);
+                if (k0 != 0u && (k0 >> 8) == b24_hi) atomicAdd(&hist[k0 & 255u], 1u);
+                if (k1 != 0u && (k1 >> 8) == b24_hi) atomicAdd(&hist[k1 & 255u], 1u);
+                if (k2 != 0u && (k2 >> 8) == b24_hi) atomicAdd(&hist[k2 & 255u], 1u);
+                if (k3 != 0u && (k3 >> 8) == b24_hi) atomicAdd(&hist[k3 & 255u], 1u);
+            } else {
+                for (int tok = tok0; tok < rem_end; ++tok) {
+                    const uint32_t k = dsa_keyof(sc[(size_t)tok], 0);
+                    if (k != 0u && (k >> 8) == b24_hi) atomicAdd(&hist[k & 255u], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        sel_bin_suffix(hist, suf, wsum);
+        if (t == 0) { sh_T = b24_fixed; sh_need = want24 - suf[0]; }
+        __syncthreads();
+        {
+            const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
+            if (suf[t] >= want24 && after < want24) {
+                sh_T    = b24_fixed | (uint32_t)t;
+                sh_need = want24 - after;
+            }
+        }
+        __syncthreads();
+        const uint32_t T = sh_T, need = sh_need;
+        uint32_t cur_h = 0u, cur_e = 0u;
+        int buf = 0;
+        for (int c0 = 0; c0 < rem_end; c0 += 1024) {
+            const int tok0 = c0 + t * 4;
+            int32_t pg = -1;
+            if (tok0 < rem_end) pg = tb[(long)(tok0 >> 4)];
+            uint32_t kk[4] = {0u, 0u, 0u, 0u};
+            bool hi[4] = {false, false, false, false};
+            bool eq[4] = {false, false, false, false};
+            if (pg >= 0) {
+                if (tok0 + 4 <= rem_end) {
+                    const float4 v = *(const float4*)(sc + (size_t)tok0);
+                    kk[0] = dsa_keyof(v.x, 0);
+                    kk[1] = dsa_keyof(v.y, 0);
+                    kk[2] = dsa_keyof(v.z, 0);
+                    kk[3] = dsa_keyof(v.w, 0);
+                } else {
+                    for (int j = 0; j < 4; ++j)
+                        if (tok0 + j < rem_end) kk[j] = dsa_keyof(sc[(size_t)(tok0 + j)], 0);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (tok0 + j < rem_end && kk[j] != 0u) {
+                        hi[j] = (kk[j] > T);
+                        eq[j] = (kk[j] == T);
+                    }
+                }
+            }
+            const uint32_t ch = (uint32_t)hi[0] + (uint32_t)hi[1] + (uint32_t)hi[2] + (uint32_t)hi[3];
+            const uint32_t ce = (uint32_t)eq[0] + (uint32_t)eq[1] + (uint32_t)eq[2] + (uint32_t)eq[3];
+            const uint32_t inch = nc_wave_prefix_u32(ch, lane);
+            const uint32_t ince = nc_wave_prefix_u32(ce, lane);
+            if (lane == 31) wsum2[buf][wave] = (inch << 16) | ince;
+            __syncthreads();
+            uint32_t before_h = 0u, tot_h = 0u, before_e = 0u, tot_e = 0u;
+#pragma unroll
+            for (int w = 0; w < kSelWaves; ++w) {
+                const uint32_t pk = wsum2[buf][w];
+                const uint32_t wh = pk >> 16;
+                const uint32_t we = pk & 0xFFFFu;
+                if (w < wave) { before_h += wh; before_e += we; }
+                tot_h += wh;
+                tot_e += we;
+            }
+            uint32_t dh = cur_h + before_h + (inch - ch);
+            uint32_t de = cur_e + before_e + (ince - ce);
+            const int32_t base_sl = pg * 16 + (tok0 & 15);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (hi[j]) {
+                    if (dh < (uint32_t)topk) ou[dh] = base_sl + j;
+                    ++dh;
+                }
+                if (eq[j]) {
+                    if (de < need) ou[(uint32_t)topk - need + de] = base_sl + j;
+                    ++de;
+                }
+            }
+            cur_h += tot_h;
+            cur_e += tot_e;
+            buf ^= 1;
+        }
+        if (t == 0) sh_out = (uint32_t)topk;
+        __syncthreads();
     }
 
     const uint64_t* cand_row = cand + (size_t)m * (size_t)cand_stride;
@@ -2504,7 +2948,7 @@ __device__ __forceinline__ void dsa_sel_split_p4_body(
         for (int i = t; i < n_cand; i += kSelThreads) ou[i] = (int32_t)(cand_row[i] >> 32);
         if (t == 0) sh_out = (uint32_t)n_cand;
         __syncthreads();
-    } else {
+    } else if (rs.mode == kSelModeFast) {
         /* ModeFast: refine remaining 20 bits of T starting from b0 << 20 and want0. */
         uint32_t fixed = (uint32_t)rs.b0 << 20;
         uint32_t want  = rs.want0;
@@ -4388,21 +4832,21 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
-        const unsigned gx = (unsigned)((out_cols + 127) / 128);
         if (rows >= 5) {
-            const dim3 grid(gx, (unsigned)((rows + 7) / 8));
-            return R2D_EMIT(stream, dsa_token_score_h4_n128_1lpk_kernel<8>, grid, dim3(128), 0,
+            const dim3 grid((unsigned)((rows + 7) / 8), (unsigned)((out_cols + 255) / 256));
+            return R2D_EMIT(stream, (dsa_token_score_h4_n128_dec2d_kernel<8, 2>), grid, dim3(128), 0,
                             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
         if (rows >= 2) {
-            const dim3 grid(gx, (unsigned)((rows + 3) / 4));
-            return R2D_EMIT(stream, dsa_token_score_h4_n128_1lpk_kernel<4>, grid, dim3(128), 0,
+            const dim3 grid((unsigned)((rows + 3) / 4), (unsigned)((out_cols + 255) / 256));
+            return R2D_EMIT(stream, (dsa_token_score_h4_n128_dec2d_kernel<4, 2>), grid, dim3(128), 0,
                             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
+        const unsigned gx = (unsigned)((out_cols + 127) / 128);
         const dim3 grid(gx, (unsigned)rows);
         return R2D_EMIT(stream, dsa_token_score_h4_n128_1lpk_kernel<1>, grid, dim3(128), 0,
                         (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
