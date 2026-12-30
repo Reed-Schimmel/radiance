@@ -42,6 +42,7 @@
 #include "r2d_emit.h"
 #include "r2d_chain.h"    // the chained forms of the rotated int8 producers
 #include "r2d_common.h"   // r2d_act_threads: the workgroup width, shared with the int8 path
+#include <cstdlib>
 #include "r2d_fwht.h"     // the in-register rotation the `_had_` forms put before the absmax
 
 template <int WS, typename S, int NPEERS>
@@ -1403,6 +1404,10 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_4rank_kernel(
     if constexpr (CH::on) r2d_chain_done();
 }
 
+static inline void r2d_fused_ar_fence(RadStream rs_st, int chain) {
+    if (chain) r2d_ar_aql_next_fence((hipStream_t)rs_st, kR2dArFenceAgent);
+}
+
 static int ar_rmsnorm_had_quant_i8g_4rank_launch(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2,
@@ -1462,6 +1467,7 @@ static int ar_rmsnorm_had_quant_i8g_4rank_launch(
     const size_t sh_bytes = (!res && !wp && n <= 4096) ? (size_t)n * sizeof(uint16_t) : 0u;
     RadStream rs_st = (RadStream)(uintptr_t)stream;
     int rc = RAD_OK;
+    r2d_fused_ar_fence(rs_st, chain);
 
 #define R2D_ARHQ4_E(WF, RS, PO, T, SUB)                                                            \
     do {                                                                                           \
@@ -1760,6 +1766,7 @@ extern "C" int r2d_ar_rmsnorm_4rank(
     const size_t sh_bytes = (n <= 4096) ? (size_t)n * sizeof(uint16_t) : 0u;
     RadStream rs_st = (RadStream)(uintptr_t)stream;
     int rc = RAD_OK;
+    r2d_fused_ar_fence(rs_st, chain);
 
 #define R2D_ARRN4_E(WF, RS, T)                                                                     \
     do {                                                                                           \
@@ -2098,6 +2105,7 @@ extern "C" int r2d_ar_gather_rmsnorm_had_quant_i8g_4rank(
     const size_t sh_bytes = (size_t)(1 + rb_max) * (size_t)n * sizeof(uint16_t);
     RadStream rs_st = (RadStream)(uintptr_t)stream;
     int rc = RAD_OK;
+    r2d_fused_ar_fence(rs_st, chain);
 
 #define R2D_ARGHQ4_E(WF, EWF, T, SUB)                                                              \
     do {                                                                                           \
@@ -2550,6 +2558,7 @@ extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
     const bool wf32 = args->wf32 != 0;
     RadStream rs_st = (RadStream)(uintptr_t)stream;
     int rc = RAD_OK;
+    r2d_fused_ar_fence(rs_st, chain);
 
 #define R2D_ARWR4_E(WF, P, T, SUB)                                                                 \
     do {                                                                                           \

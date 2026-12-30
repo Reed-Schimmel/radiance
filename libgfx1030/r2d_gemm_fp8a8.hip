@@ -1131,7 +1131,9 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
     if (SK < 1 || SK > 16 || (K / SB) % SK) return -1;
     const int MR = M;
     const int want = I8V_BLOCK_WAVES;
-    const int tpb = (want + SK - 1) / SK, waves = tpb * SK;
+    int tpb = (want + SK - 1) / SK;
+    if ((N / 16 + tpb - 1) / tpb < 72) tpb = 1;
+    const int waves = tpb * SK;
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
     const int yblocks = 1;
