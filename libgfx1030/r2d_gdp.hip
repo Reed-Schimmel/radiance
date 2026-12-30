@@ -3368,7 +3368,7 @@ static_assert(sizeof(ScanSmem16<4>) <= 43520, "ScanSmem16<4> must fit three WGs 
 // resident across 32 WGPs, matching the 512B-aligned 43.5 KB LDS budget). HN == 2 uses 57.4 KB
 // (2 WGs/WGP = 4 waves/SIMD), targeting 4 waves/SIMD.
 template <int HN>
-__global__ __launch_bounds__(256) R2D_WAVES(HN >= 3 ? 6 : 4) void r2d_gdp_scan_v16_kernel(GdpArgs g, GdpScr sc) {
+__global__ __launch_bounds__(256) R2D_WAVES(4) void r2d_gdp_scan_v16_kernel(GdpArgs g, GdpScr sc) {
   __shared__ ScanSmem16<HN> sm;
   constexpr bool kFourBar = ScanSmem16<HN>::kFourBar;
   constexpr int kPt0K = ScanSmem16<HN>::kPt0K;
