@@ -742,12 +742,18 @@ struct Ml5Mtp {
             issue_ar_ffn(c, L, tmp, r1);
         }
     }
-    void step_head(RadCtx* c, const RadBatch* batch) const {
+    void step_head_combine(RadCtx* c, const RadBatch* batch) const {
+        if (w.calib || !u2_replicated || !op_moe_combine) return;
+        const int64_t L = head_rows(batch, w.calib);
+        const rad_buf res = join_uses_x0(batch) ? x0 : r1;
+        RAD_ISSUE_N(c, op_moe_combine, L, brows(res, L), brows(w.branch, L), brows(res, L));
+    }
+    void step_head(RadCtx* c, const RadBatch* batch, bool skip_combine = false) const {
         if (w.calib) return;
         const int64_t L = head_rows(batch, w.calib);
         const rad_buf res = join_uses_x0(batch) ? x0 : r1;
         if (u2_replicated) {
-            if (op_moe_combine)
+            if (!skip_combine && op_moe_combine)
                 RAD_ISSUE_N(c, op_moe_combine, L, brows(res, L), brows(w.branch, L),
                             brows(res, L));
             if (op_ar_head) {
@@ -778,7 +784,7 @@ struct Ml5Mtp {
         if (q2) {
             const bool sl = sl_head != 0;
             dhead.step_logits(c, L, hidden, w.dq, w.ds, w.dsum, sl ? sl_logits : w.dlog,
-                               sl ? sl_head : 0);
+                              sl ? sl_head : 0);
             dhead.step_topk_rerank_merge(c, L, hidden, sl ? sl_logits : w.dlog, w.didx, w.dval,
                                          w.dpair, w.dgath, w.head);
             if (op_couple[0]) {

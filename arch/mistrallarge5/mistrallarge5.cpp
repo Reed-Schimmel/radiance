@@ -1886,8 +1886,10 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         rad_lane(c, 0);
         m.mtp_moe.step_routed_ar_norm(c, L);
         m.mtp_moe.step_routed_finish(c, L);
+        const bool combine_on_l0 = m.mtp.u2_replicated && m.mtp.op_moe_combine != 0;
+        if (combine_on_l0) m.mtp.step_head_combine(c, batch);
         rad_lane_join(c, 1, 0);
-        m.mtp.step_head(c, batch);
+        m.mtp.step_head(c, batch, combine_on_l0);
         return;
     }
     if (!m.mtp.w.calib && batch->draft_pass < 0 && batch->n_draft_out == 1 &&

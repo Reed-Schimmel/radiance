@@ -3968,7 +3968,7 @@ static __device__ __forceinline__ int mx_compact_expert_256(
     return sh_expert;
 }
 
-template <int AG, bool MULTI_ROW = false, bool FUSE_RELU2_FP8 = false>
+template <int AG, bool MULTI_ROW = false, bool FUSE_RELU2_FP8 = false, bool NT_W = false>
 __global__ __launch_bounds__(128) void mx_moe_decode_k768_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
@@ -4205,8 +4205,16 @@ __global__ __launch_bounds__(128) void mx_moe_decode_k768_kernel(
                 const int koff = (sub + 8 * g) * 32;
                 uint4 w0v = make_uint4(0u, 0u, 0u, 0u), w1v = make_uint4(0u, 0u, 0u, 0u);
                 uint32_t s0b = 0x7fu, s1b = 0x7fu;
-                if (cok[0]) { __builtin_memcpy(&w0v, wrow[0] + (koff >> 1), 16); s0b = (uint32_t)srow[0][koff >> 5]; }
-                if (cok[1]) { __builtin_memcpy(&w1v, wrow[1] + (koff >> 1), 16); s1b = (uint32_t)srow[1][koff >> 5]; }
+                if (cok[0]) {
+                    if constexpr (NT_W) w0v = mx_ld_nt_u4(wrow[0] + (koff >> 1));
+                    else __builtin_memcpy(&w0v, wrow[0] + (koff >> 1), 16);
+                    s0b = (uint32_t)srow[0][koff >> 5];
+                }
+                if (cok[1]) {
+                    if constexpr (NT_W) w1v = mx_ld_nt_u4(wrow[1] + (koff >> 1));
+                    else __builtin_memcpy(&w1v, wrow[1] + (koff >> 1), 16);
+                    s1b = (uint32_t)srow[1][koff >> 5];
+                }
                 uint4 a0, a1;
                 __builtin_memcpy(&a0, ap + koff, 16);
                 __builtin_memcpy(&a1, ap + koff + 16, 16);
@@ -4567,7 +4575,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_n768_k4096_kernel(
  * coalesced uint2 of A (256B/wave), runs 4x bit-exact FP16 v_dot2_f32_f16, reduces its 32-K group
  * with just 2 xor-shuffles (<2>, <1>), and folds (sub * act) * sb once per group with only a single
  * 3-shuffle reduction (<16>, <8>, <4>) at the end of K. Double-buffers 256-K W+scales across steps. */
-template <int COLS_W, int AG>
+template <int COLS_W, int AG, bool NT_W = false>
 __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
@@ -4656,7 +4664,8 @@ __global__ __launch_bounds__(128) void mx_moe_decode_kernel(
                         w_cur[nc] = make_uint4(0u, 0u, 0u, 0u);
                         s_cur[nc] = 0x7fu;
                         if (cok[nc]) {
-                            __builtin_memcpy(&w_cur[nc], wrow[nc] + (koff >> 1), 16);
+                            if constexpr (NT_W) w_cur[nc] = mx_ld_nt_u4(wrow[nc] + (koff >> 1));
+                            else __builtin_memcpy(&w_cur[nc], wrow[nc] + (koff >> 1), 16);
                             s_cur[nc] = (uint32_t)srow[nc][koff >> 5];
                         }
                     }
@@ -4823,16 +4832,16 @@ int mx_body(const RadArgs* a, RadStream stream) {
         const int max_act = (m.T < m.experts) ? m.T : m.experts;
         const unsigned gx_dec = (unsigned)(m.no_zero_tail ? max_act : (max_act + 1));
         if (dec_k768) {
-            const bool multi_k768 = (m.T >= 256);
+            const bool multi_k768 = (m.T >= 20);
             if (multi_k768) {
                 if (a_group == 32) {
-                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<32, true, false>),
+                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<32, true, false, true>),
                                        dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                                        (const int*)off->data, y->data, nullptr, m, max_act);
                 } else {
-                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<128, true, false>),
+                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<128, true, false, true>),
                                        dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
@@ -4840,13 +4849,13 @@ int mx_body(const RadArgs* a, RadStream stream) {
                 }
             } else {
                 if (a_group == 32) {
-                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<32, false, false>),
+                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<32, false, false, true>),
                                        dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                                        (const int*)off->data, y->data, nullptr, m, max_act);
                 } else {
-                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<128, false, false>),
+                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<128, false, false, true>),
                                        dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
@@ -4869,13 +4878,13 @@ int mx_body(const RadArgs* a, RadStream stream) {
             }
         } else if (dec_narrow) {
             if (a_group == 32) {
-                hipLaunchKernelGGL((mx_moe_decode_kernel<2, 32>),
+                hipLaunchKernelGGL((mx_moe_decode_kernel<2, 32, true>),
                                    dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                    s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                                    (const int*)off->data, (uint16_t*)y->data, m, max_act);
             } else {
-                hipLaunchKernelGGL((mx_moe_decode_kernel<2, 128>),
+                hipLaunchKernelGGL((mx_moe_decode_kernel<2, 128, true>),
                                    dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                    (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                    s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
@@ -5080,29 +5089,29 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
         const int max_act = (m.T < m.experts) ? m.T : m.experts;
         const unsigned gx_dec = (unsigned)(m.no_zero_tail ? max_act : (max_act + 1));
         if (m.k[0] == 768 && m.k[1] == 768) {
-            const bool multi_k768 = (m.T >= 256);
+            const bool multi_k768 = (m.T >= 20);
             if (multi_k768) {
                 if (a_group == 32)
-                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<32, true, true>),
+                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<32, true, true, true>),
                                        dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                                        (const int*)off->data, q->data, (float*)qs->data, m, max_act);
                 else
-                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<128, true, true>),
+                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<128, true, true, true>),
                                        dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                                        (const int*)off->data, q->data, (float*)qs->data, m, max_act);
             } else {
                 if (a_group == 32)
-                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<32, false, true>),
+                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<32, false, true, true>),
                                        dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
                                        (const int*)off->data, q->data, (float*)qs->data, m, max_act);
                 else
-                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<128, false, true>),
+                    hipLaunchKernelGGL((mx_moe_decode_k768_kernel<128, false, true, true>),
                                        dim3(gx_dec, (unsigned)gy_dec), dim3(128), 0, st,
                                        (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
                                        s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
