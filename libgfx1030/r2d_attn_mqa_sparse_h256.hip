@@ -1503,6 +1503,7 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
     __shared__ __align__(16) float sh_o[4][kD];
     __shared__ __align__(16) float sh_m[4];
     __shared__ __align__(16) float sh_l[4];
+    __shared__ uint16_t sh_e4m3_h[256];
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1621,6 +1622,9 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
                 sscale_h[h] = sscale;
             }
         }
+        sh_e4m3_h[tid]       = mqa_e4m3_to_f16((uint32_t)tid);
+        sh_e4m3_h[tid + 128] = mqa_e4m3_to_f16((uint32_t)(tid + 128));
+        lds_barrier();
     }
 
     float m_h[4], l_h[4], o_h[4][8];
@@ -1693,14 +1697,14 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
                 for (int b = 0; b < 4; ++b) {
                     if ((ok_mask >> b) & 1u) {
                         uint32_t kh[4];
-                        kh[0] = mqa_e4m3_pair_f16x2(k8[b][0] & 255u, (k8[b][0] >> 8) & 255u);
-                        kh[1] = mqa_e4m3_pair_f16x2((k8[b][0] >> 16) & 255u, k8[b][0] >> 24);
-                        kh[2] = mqa_e4m3_pair_f16x2(k8[b][1] & 255u, (k8[b][1] >> 8) & 255u);
-                        kh[3] = mqa_e4m3_pair_f16x2((k8[b][1] >> 16) & 255u, k8[b][1] >> 24);
-                        vh[b][0] = mqa_e4m3_pair_f16x2(v8[b][0] & 255u, (v8[b][0] >> 8) & 255u);
-                        vh[b][1] = mqa_e4m3_pair_f16x2((v8[b][0] >> 16) & 255u, v8[b][0] >> 24);
-                        vh[b][2] = mqa_e4m3_pair_f16x2(v8[b][1] & 255u, (v8[b][1] >> 8) & 255u);
-                        vh[b][3] = mqa_e4m3_pair_f16x2((v8[b][1] >> 16) & 255u, v8[b][1] >> 24);
+                        kh[0] = mqa_lut_pair(sh_e4m3_h, k8[b][0] & 255u, (k8[b][0] >> 8) & 255u);
+                        kh[1] = mqa_lut_pair(sh_e4m3_h, (k8[b][0] >> 16) & 255u, k8[b][0] >> 24);
+                        kh[2] = mqa_lut_pair(sh_e4m3_h, k8[b][1] & 255u, (k8[b][1] >> 8) & 255u);
+                        kh[3] = mqa_lut_pair(sh_e4m3_h, (k8[b][1] >> 16) & 255u, k8[b][1] >> 24);
+                        vh[b][0] = mqa_lut_pair(sh_e4m3_h, v8[b][0] & 255u, (v8[b][0] >> 8) & 255u);
+                        vh[b][1] = mqa_lut_pair(sh_e4m3_h, (v8[b][0] >> 16) & 255u, v8[b][0] >> 24);
+                        vh[b][2] = mqa_lut_pair(sh_e4m3_h, v8[b][1] & 255u, (v8[b][1] >> 8) & 255u);
+                        vh[b][3] = mqa_lut_pair(sh_e4m3_h, (v8[b][1] >> 16) & 255u, v8[b][1] >> 24);
                         const float sckb = sck[b];
 #pragma unroll
                         for (int h = 0; h < 4; ++h) {
