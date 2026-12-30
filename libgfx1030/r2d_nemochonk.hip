@@ -2277,6 +2277,689 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p4_finalize(
     if constexpr (CH::on) r2d_chain_done();
 }
 
+/* ========================================================================== dsa_token_select prefill12
+ * Zero-scratch, 1-WG-per-row 12-bit + float4 coalesced prefill selection (max_rem > 8192, topk <= 3584).
+ * Strictly <= 32 KB LDS (30,816 B -> 2 WGs/CU on gfx1030).
+ * 4-tier exact resolution:
+ *   Tier 1 (total_valid <= topk): 2 coalesced scans (hist + direct emit).
+ *   Tier 2 (n_cand <= 3584):      2 coalesced scans (hist + compact key/slot in LDS + in-LDS refine/emit).
+ *   Tier 3 (cnt0 <= 7168):        3 coalesced scans (hist + compact boundary keys + emit).
+ *   Tier 4 (cnt0 > 7168):         remaining 3 radix passes over [0, rem_end) + emit.
+ */
+constexpr int kSelPfCandCap = 3584; /* 3584 * 8 B = 28,672 B */
+constexpr int kSelPfKeyCap  = 7168; /* 7168 * 4 B = 28,672 B */
+
+__device__ __forceinline__ void dsa_token_select_prefill12_body(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length,
+    int nb, int bs, int topk, int win, int nseq, int s_cols,
+    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
+    __shared__ union {
+        uint32_t suf[kSelSplitBins];
+        struct {
+            uint32_t key[kSelPfCandCap];
+            int32_t  slot[kSelPfCandCap];
+        } cand;
+        uint32_t key_only[kSelPfKeyCap];
+    } u_lds;
+    __shared__ uint32_t hist[kSelBins];
+    __shared__ uint32_t suf[kSelBins];
+    __shared__ uint32_t wsum[kSelWaves];
+    __shared__ uint32_t sh_T, sh_need, sh_out, sh_tot, sh_ncand, sh_cnt0, sh_want0;
+    __shared__ int      sh_seq, sh_b0, sh_tier;
+
+    const int m    = (int)blockIdx.x;
+    const int t    = (int)threadIdx.x;
+    const int lane = t & 31;
+    const int wave = t >> 5;
+
+    if (t == 0) sh_seq = -1;
+    __syncthreads();
+    for (int i = t; i < nseq; i += kSelThreads)
+        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
+    __syncthreads();
+
+    const int seq = sh_seq;
+    const int p   = (seq >= 0) ? pos[(long)m * pos_s] : -1;
+    int32_t* ou   = slots + (size_t)m * (size_t)o_ld;
+
+    if (seq < 0 || p < 0) {
+        for (int i = t; i < topk + win; i += kSelThreads) ou[i] = -1;
+        if (t == 0) length[(long)m * len_s] = 0;
+        return;
+    }
+
+    const int max_tok = nb * bs;
+    const int win_lo  = max(0, p - win + 1);
+    const int win_hi  = min(p + 1, max_tok);
+    const int sc_lim  = min(s_cols, max_tok);
+    const int rem_end = min(win_lo, sc_lim);
+
+    const float*   sc = scores + (size_t)m * (size_t)s_ld;
+    const int32_t* tb = bt + (size_t)seq * (size_t)bt_rs;
+    const bool vec4_ok = (bs == 16 && bt_cs == 1 && (((uintptr_t)sc & 15u) == 0u));
+
+    auto slot_at = [&](int tok) -> int32_t {
+        const int32_t pg = (bs == 16 && bt_cs == 1)
+            ? tb[(long)(tok >> 4)]
+            : tb[(long)(tok / bs) * bt_cs];
+        return (pg >= 0)
+            ? ((bs == 16) ? (int32_t)(pg * 16 + (tok & 15))
+                          : (int32_t)(pg * bs + (tok % bs)))
+            : -1;
+    };
+
+    /* Pass 1: 12-bit coarse histogram over [0, rem_end). */
+    for (int i = t; i < kSelSplitBins; i += kSelThreads) u_lds.suf[i] = 0u;
+    __syncthreads();
+
+    if (vec4_ok) {
+        const int g4_hi = (rem_end + 3) >> 2;
+        for (int g4 = t; g4 < g4_hi; g4 += kSelThreads) {
+            const int tok0 = g4 << 2;
+            const int32_t pg = tb[(long)(tok0 >> 4)];
+            if (pg < 0) continue;
+            if (tok0 + 4 <= rem_end) {
+                const float4 v = *(const float4*)(sc + (size_t)tok0);
+                const uint32_t k0 = dsa_keyof(v.x, 0);
+                const uint32_t k1 = dsa_keyof(v.y, 0);
+                const uint32_t k2 = dsa_keyof(v.z, 0);
+                const uint32_t k3 = dsa_keyof(v.w, 0);
+                if (k0 != 0u) atomicAdd(&u_lds.suf[k0 >> 20], 1u);
+                if (k1 != 0u) atomicAdd(&u_lds.suf[k1 >> 20], 1u);
+                if (k2 != 0u) atomicAdd(&u_lds.suf[k2 >> 20], 1u);
+                if (k3 != 0u) atomicAdd(&u_lds.suf[k3 >> 20], 1u);
+            } else {
+                for (int tok = tok0; tok < rem_end; ++tok) {
+                    const uint32_t k = dsa_keyof(sc[(size_t)tok], 0);
+                    if (k != 0u) atomicAdd(&u_lds.suf[k >> 20], 1u);
+                }
+            }
+        }
+    } else {
+        for (int tok = t; tok < rem_end; tok += kSelThreads) {
+            const int32_t sl = slot_at(tok);
+            if (sl < 0) continue;
+            const uint32_t k = dsa_keyof(sc[(size_t)tok], sl);
+            if (k != 0u) atomicAdd(&u_lds.suf[k >> 20], 1u);
+        }
+    }
+    __syncthreads();
+
+    /* In-place 4096-bin suffix sum (16 contiguous bins/thread), using hist[0..7] for wave totals. */
+    {
+        const int base = t * 16;
+        const uint4 v0 = *(const uint4*)(u_lds.suf + base + 0);
+        const uint4 v1 = *(const uint4*)(u_lds.suf + base + 4);
+        const uint4 v2 = *(const uint4*)(u_lds.suf + base + 8);
+        const uint4 v3 = *(const uint4*)(u_lds.suf + base + 12);
+        const uint32_t lsum =
+            (v0.x + v0.y) + (v0.z + v0.w) + (v1.x + v1.y) + (v1.z + v1.w) +
+            (v2.x + v2.y) + (v2.z + v2.w) + (v3.x + v3.y) + (v3.z + v3.w);
+        const uint32_t w_suf = nc_wave_suffix_u32(lsum, lane);
+        if (lane == 0) hist[wave] = w_suf;
+        __syncthreads();
+
+        uint32_t carry = w_suf - lsum;
+        for (int w = wave + 1; w < kSelWaves; ++w) carry += hist[w];
+        uint4 o3, o2, o1, o0;
+        carry += v3.w; o3.w = carry; carry += v3.z; o3.z = carry;
+        carry += v3.y; o3.y = carry; carry += v3.x; o3.x = carry;
+        carry += v2.w; o2.w = carry; carry += v2.z; o2.z = carry;
+        carry += v2.y; o2.y = carry; carry += v2.x; o2.x = carry;
+        carry += v1.w; o1.w = carry; carry += v1.z; o1.z = carry;
+        carry += v1.y; o1.y = carry; carry += v1.x; o1.x = carry;
+        carry += v0.w; o0.w = carry; carry += v0.z; o0.z = carry;
+        carry += v0.y; o0.y = carry; carry += v0.x; o0.x = carry;
+        *(uint4*)(u_lds.suf + base + 0)  = o0;
+        *(uint4*)(u_lds.suf + base + 4)  = o1;
+        *(uint4*)(u_lds.suf + base + 8)  = o2;
+        *(uint4*)(u_lds.suf + base + 12) = o3;
+    }
+    __syncthreads();
+
+    if (t == 0) {
+        const uint32_t tot = u_lds.suf[0];
+        sh_tot = tot;
+        sh_b0 = 0;
+        sh_ncand = tot;
+        sh_cnt0 = 0u;
+        sh_want0 = 0u;
+        sh_tier = (rem_end <= topk || tot <= (uint32_t)topk) ? 1 : 4;
+    }
+    __syncthreads();
+
+    if (sh_tier != 1) {
+        const uint32_t want = (uint32_t)topk;
+        for (int b = t; b < kSelSplitBins; b += kSelThreads) {
+            const uint32_t s_cur = u_lds.suf[b];
+            const uint32_t s_nxt = (b + 1 < kSelSplitBins) ? u_lds.suf[b + 1] : 0u;
+            if (s_cur >= want && s_nxt < want) {
+                const uint32_t cnt0 = s_cur - s_nxt;
+                sh_b0    = b;
+                sh_ncand = s_cur;
+                sh_cnt0  = cnt0;
+                sh_want0 = want - s_nxt;
+                sh_tier  = (s_cur <= (uint32_t)kSelPfCandCap)
+                    ? 2
+                    : ((cnt0 <= (uint32_t)kSelPfKeyCap) ? 3 : 4);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int tier     = sh_tier;
+    const int b0_bin   = sh_b0;
+    const uint32_t n_cand = sh_ncand;
+    const uint32_t cnt0   = sh_cnt0;
+    const uint32_t want0  = sh_want0;
+    const uint32_t tot_v  = sh_tot;
+
+    /* Helper: emit hi (k > T) and eq (k == T) directly from scores -> ou[0..topk-1]. */
+    auto emit_from_scores = [&](uint32_t T, uint32_t need) {
+        if (t == 0) sh_out = 0u;
+        __syncthreads();
+        uint32_t taken_eq = 0u;
+        if (vec4_ok) {
+            for (int c0 = 0; c0 < rem_end; c0 += 1024) {
+                const uint32_t cur_h = sh_out;
+                const int tok0 = c0 + t * 4;
+                int32_t pg = -1;
+                if (tok0 < rem_end) pg = tb[(long)(tok0 >> 4)];
+                uint32_t kk[4] = {0u, 0u, 0u, 0u};
+                bool hi[4] = {false, false, false, false};
+                bool eq[4] = {false, false, false, false};
+                if (pg >= 0) {
+                    if (tok0 + 4 <= rem_end) {
+                        const float4 v = *(const float4*)(sc + (size_t)tok0);
+                        kk[0] = dsa_keyof(v.x, 0);
+                        kk[1] = dsa_keyof(v.y, 0);
+                        kk[2] = dsa_keyof(v.z, 0);
+                        kk[3] = dsa_keyof(v.w, 0);
+                    } else {
+                        for (int j = 0; j < 4; ++j)
+                            if (tok0 + j < rem_end) kk[j] = dsa_keyof(sc[(size_t)(tok0 + j)], 0);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (tok0 + j < rem_end && kk[j] != 0u) {
+                            hi[j] = (kk[j] > T);
+                            eq[j] = (kk[j] == T);
+                        }
+                    }
+                }
+                const uint32_t ch = (uint32_t)hi[0] + (uint32_t)hi[1] + (uint32_t)hi[2] + (uint32_t)hi[3];
+                const uint32_t ce = (uint32_t)eq[0] + (uint32_t)eq[1] + (uint32_t)eq[2] + (uint32_t)eq[3];
+                const uint32_t inch = nc_wave_prefix_u32(ch, lane);
+                if (lane == 31) wsum[wave] = inch;
+                __syncthreads();
+                uint32_t before_h = 0u, tot_h = 0u;
+                sel_counts_before(wsum, lane, wave, &before_h, &tot_h);
+                __syncthreads();
+                const uint32_t ince = nc_wave_prefix_u32(ce, lane);
+                if (lane == 31) wsum[wave] = ince;
+                __syncthreads();
+                uint32_t before_e = 0u, tot_e = 0u;
+                sel_counts_before(wsum, lane, wave, &before_e, &tot_e);
+                uint32_t dh = cur_h + before_h + (inch - ch);
+                uint32_t de = taken_eq + before_e + (ince - ce);
+                const int32_t base_sl = pg * 16 + (tok0 & 15);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (hi[j]) {
+                        if (dh < (uint32_t)topk) ou[dh] = base_sl + j;
+                        ++dh;
+                    }
+                    if (eq[j]) {
+                        if (de < need) ou[(uint32_t)topk - need + de] = base_sl + j;
+                        ++de;
+                    }
+                }
+                __syncthreads();
+                if (t == 0) sh_out = cur_h + tot_h;
+                taken_eq += tot_e;
+                __syncthreads();
+            }
+        } else {
+            for (int b0 = 0; b0 < rem_end; b0 += kSelThreads) {
+                const int b = b0 + t;
+                int32_t sl = -1;
+                uint32_t k = 0u;
+                if (b < rem_end) {
+                    sl = slot_at(b);
+                    k = dsa_keyof(sc[(size_t)b], sl);
+                }
+                const bool hi = (b < rem_end) && (k != 0u) && (k > T);
+                const bool eq = (b < rem_end) && (k != 0u) && (k == T);
+                const unsigned long long mh = __ballot(hi), me = __ballot(eq);
+                const uint32_t rh = (uint32_t)__popcll(mh & ((1ull << lane) - 1ull));
+                const uint32_t re = (uint32_t)__popcll(me & ((1ull << lane) - 1ull));
+                if (lane == 0) wsum[wave] = (uint32_t)__popcll(mh);
+                __syncthreads();
+                uint32_t before_h = 0u, tot_h = 0u;
+                sel_counts_before(wsum, lane, wave, &before_h, &tot_h);
+                const uint32_t base_h = sh_out + before_h;
+                __syncthreads();
+                if (lane == 0) wsum[wave] = (uint32_t)__popcll(me);
+                __syncthreads();
+                uint32_t before_e = 0u, tot_e = 0u;
+                sel_counts_before(wsum, lane, wave, &before_e, &tot_e);
+                const uint32_t base_e = taken_eq + before_e;
+                if (hi) {
+                    const uint32_t sl_idx = base_h + rh;
+                    if (sl_idx < (uint32_t)topk) ou[sl_idx] = sl;
+                }
+                if (eq) {
+                    const uint32_t rnk = base_e + re;
+                    if (rnk < need) ou[(uint32_t)topk - need + rnk] = sl;
+                }
+                __syncthreads();
+                if (t == 0) sh_out += tot_h;
+                taken_eq += tot_e;
+                __syncthreads();
+            }
+        }
+        if (t == 0) sh_out = (uint32_t)topk;
+        __syncthreads();
+    };
+
+    if (tier == 1) {
+        /* Tier 1: every valid remote token fits in topk -> single coalesced emit scan. */
+        if (t == 0) sh_out = 0u;
+        __syncthreads();
+        if (tot_v > 0u) {
+            if (vec4_ok) {
+                for (int c0 = 0; c0 < rem_end; c0 += 1024) {
+                    const uint32_t cur_base = sh_out;
+                    if (cur_base >= tot_v) break;
+                    const int tok0 = c0 + t * 4;
+                    int32_t pg = -1;
+                    if (tok0 < rem_end) pg = tb[(long)(tok0 >> 4)];
+                    bool keep[4] = {false, false, false, false};
+                    if (pg >= 0) {
+                        if (tok0 + 4 <= rem_end) {
+                            const float4 v = *(const float4*)(sc + (size_t)tok0);
+                            keep[0] = (dsa_keyof(v.x, 0) != 0u);
+                            keep[1] = (dsa_keyof(v.y, 0) != 0u);
+                            keep[2] = (dsa_keyof(v.z, 0) != 0u);
+                            keep[3] = (dsa_keyof(v.w, 0) != 0u);
+                        } else {
+                            for (int j = 0; j < 4; ++j)
+                                if (tok0 + j < rem_end)
+                                    keep[j] = (dsa_keyof(sc[(size_t)(tok0 + j)], 0) != 0u);
+                        }
+                    }
+                    const uint32_t cnt4 = (uint32_t)keep[0] + (uint32_t)keep[1]
+                                        + (uint32_t)keep[2] + (uint32_t)keep[3];
+                    const uint32_t inc = nc_wave_prefix_u32(cnt4, lane);
+                    if (lane == 31) wsum[wave] = inc;
+                    __syncthreads();
+                    uint32_t before_w = 0u, tot_c = 0u;
+                    sel_counts_before(wsum, lane, wave, &before_w, &tot_c);
+                    uint32_t dst = cur_base + before_w + (inc - cnt4);
+                    const int32_t base_sl = pg * 16 + (tok0 & 15);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (keep[j]) {
+                            if (dst < (uint32_t)topk) ou[dst] = base_sl + j;
+                            ++dst;
+                        }
+                    }
+                    __syncthreads();
+                    if (t == 0) sh_out = cur_base + tot_c;
+                    __syncthreads();
+                }
+            } else {
+                for (int b0 = 0; b0 < rem_end; b0 += kSelThreads) {
+                    const uint32_t cur_base = sh_out;
+                    if (cur_base >= tot_v) break;
+                    const int b = b0 + t;
+                    int32_t sl = -1;
+                    uint32_t k = 0u;
+                    if (b < rem_end) {
+                        sl = slot_at(b);
+                        k = dsa_keyof(sc[(size_t)b], sl);
+                    }
+                    const bool keep = (b < rem_end) && (k != 0u);
+                    const unsigned long long mv = __ballot(keep);
+                    const uint32_t rv = (uint32_t)__popcll(mv & ((1ull << lane) - 1ull));
+                    if (lane == 0) wsum[wave] = (uint32_t)__popcll(mv);
+                    __syncthreads();
+                    uint32_t before_w = 0u, tot_c = 0u;
+                    sel_counts_before(wsum, lane, wave, &before_w, &tot_c);
+                    if (keep && cur_base + before_w + rv < (uint32_t)topk)
+                        ou[cur_base + before_w + rv] = sl;
+                    __syncthreads();
+                    if (t == 0) sh_out = cur_base + tot_c;
+                    __syncthreads();
+                }
+            }
+        }
+    } else if (tier == 2) {
+        /* Tier 2 (2-scan hot path): compact all (k >> 20) >= b0_bin into u_lds.cand.{key,slot}. */
+        if (t == 0) sh_out = 0u;
+        __syncthreads();
+        if (vec4_ok) {
+            for (int c0 = 0; c0 < rem_end; c0 += 1024) {
+                const uint32_t cur_base = sh_out;
+                if (cur_base >= n_cand) break;
+                const int tok0 = c0 + t * 4;
+                int32_t pg = -1;
+                if (tok0 < rem_end) pg = tb[(long)(tok0 >> 4)];
+                uint32_t kk[4] = {0u, 0u, 0u, 0u};
+                bool keep[4] = {false, false, false, false};
+                if (pg >= 0) {
+                    if (tok0 + 4 <= rem_end) {
+                        const float4 v = *(const float4*)(sc + (size_t)tok0);
+                        kk[0] = dsa_keyof(v.x, 0);
+                        kk[1] = dsa_keyof(v.y, 0);
+                        kk[2] = dsa_keyof(v.z, 0);
+                        kk[3] = dsa_keyof(v.w, 0);
+                    } else {
+                        for (int j = 0; j < 4; ++j)
+                            if (tok0 + j < rem_end) kk[j] = dsa_keyof(sc[(size_t)(tok0 + j)], 0);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        keep[j] = (tok0 + j < rem_end) && (kk[j] != 0u) && ((kk[j] >> 20) >= (uint32_t)b0_bin);
+                }
+                const uint32_t cnt4 = (uint32_t)keep[0] + (uint32_t)keep[1]
+                                    + (uint32_t)keep[2] + (uint32_t)keep[3];
+                const uint32_t inc = nc_wave_prefix_u32(cnt4, lane);
+                if (lane == 31) wsum[wave] = inc;
+                __syncthreads();
+                uint32_t before_w = 0u, tot_c = 0u;
+                sel_counts_before(wsum, lane, wave, &before_w, &tot_c);
+                uint32_t dst = cur_base + before_w + (inc - cnt4);
+                const int32_t base_sl = pg * 16 + (tok0 & 15);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (keep[j]) {
+                        if (dst < (uint32_t)kSelPfCandCap) {
+                            u_lds.cand.key[dst]  = kk[j];
+                            u_lds.cand.slot[dst] = base_sl + j;
+                        }
+                        ++dst;
+                    }
+                }
+                __syncthreads();
+                if (t == 0) sh_out = cur_base + tot_c;
+                __syncthreads();
+            }
+        } else {
+            for (int b0 = 0; b0 < rem_end; b0 += kSelThreads) {
+                const uint32_t cur_base = sh_out;
+                if (cur_base >= n_cand) break;
+                const int b = b0 + t;
+                int32_t sl = -1;
+                uint32_t k = 0u;
+                if (b < rem_end) {
+                    sl = slot_at(b);
+                    k = dsa_keyof(sc[(size_t)b], sl);
+                }
+                const bool keep = (b < rem_end) && (k != 0u) && ((k >> 20) >= (uint32_t)b0_bin);
+                const unsigned long long mv = __ballot(keep);
+                const uint32_t rv = (uint32_t)__popcll(mv & ((1ull << lane) - 1ull));
+                if (lane == 0) wsum[wave] = (uint32_t)__popcll(mv);
+                __syncthreads();
+                uint32_t before_w = 0u, tot_c = 0u;
+                sel_counts_before(wsum, lane, wave, &before_w, &tot_c);
+                const uint32_t dst = cur_base + before_w + rv;
+                if (keep && dst < (uint32_t)kSelPfCandCap) {
+                    u_lds.cand.key[dst]  = k;
+                    u_lds.cand.slot[dst] = sl;
+                }
+                __syncthreads();
+                if (t == 0) sh_out = cur_base + tot_c;
+                __syncthreads();
+            }
+        }
+
+        /* 3 in-LDS refinement passes over u_lds.cand.key[0..n_cand-1]. */
+        const int nc = (int)n_cand;
+        uint32_t fixed = (uint32_t)b0_bin << 20;
+        uint32_t want  = want0;
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = (pass == 0) ? 16 : ((pass == 1) ? 8 : 0);
+            const uint32_t mask = (pass == 0) ? 0xFFF00000u : (0xFFFFFFFFu << (shift + 8));
+            const uint32_t bin_mask = (pass == 0) ? 15u : 255u;
+            for (int i = t; i < kSelBins; i += kSelThreads) hist[i] = 0u;
+            __syncthreads();
+            for (int b = t; b < nc; b += kSelThreads) {
+                const uint32_t k = u_lds.cand.key[b];
+                if ((k & mask) == (fixed & mask))
+                    atomicAdd(&hist[(k >> shift) & bin_mask], 1u);
+            }
+            __syncthreads();
+            sel_bin_suffix(hist, suf, wsum);
+            if (t == 0) { sh_T = fixed; sh_need = want - suf[0]; }
+            __syncthreads();
+            {
+                const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
+                if (suf[t] >= want && after < want) {
+                    sh_T    = fixed | ((uint32_t)t << shift);
+                    sh_need = want - after;
+                }
+            }
+            __syncthreads();
+            fixed = sh_T;
+            want  = sh_need;
+        }
+        const uint32_t T = fixed, need = want;
+
+        if (t == 0) sh_out = 0u;
+        __syncthreads();
+        uint32_t taken_eq = 0u;
+        for (int b0 = 0; b0 < nc; b0 += kSelThreads) {
+            const int b = b0 + t;
+            const uint32_t k = (b < nc) ? u_lds.cand.key[b] : 0u;
+            const bool hi = (b < nc) && (k > T);
+            const bool eq = (b < nc) && (k == T);
+            const unsigned long long mh = __ballot(hi), me = __ballot(eq);
+            const uint32_t rh = (uint32_t)__popcll(mh & ((1ull << lane) - 1ull));
+            const uint32_t re = (uint32_t)__popcll(me & ((1ull << lane) - 1ull));
+            if (lane == 0) wsum[wave] = (uint32_t)__popcll(mh);
+            __syncthreads();
+            uint32_t before_h = 0u, tot_h = 0u;
+            sel_counts_before(wsum, lane, wave, &before_h, &tot_h);
+            const uint32_t base_h = sh_out + before_h;
+            __syncthreads();
+            if (lane == 0) wsum[wave] = (uint32_t)__popcll(me);
+            __syncthreads();
+            uint32_t before_e = 0u, tot_e = 0u;
+            sel_counts_before(wsum, lane, wave, &before_e, &tot_e);
+            const uint32_t base_e = taken_eq + before_e;
+            if (hi) {
+                const uint32_t sl_idx = base_h + rh;
+                if (sl_idx < (uint32_t)topk) ou[sl_idx] = u_lds.cand.slot[b];
+            }
+            if (eq) {
+                const uint32_t rnk = base_e + re;
+                if (rnk < need) ou[(uint32_t)topk - need + rnk] = u_lds.cand.slot[b];
+            }
+            __syncthreads();
+            if (t == 0) sh_out += tot_h;
+            taken_eq += tot_e;
+            __syncthreads();
+        }
+        if (t == 0) sh_out = (uint32_t)topk;
+        __syncthreads();
+    } else if (tier == 3) {
+        /* Tier 3 (3-scan): collect only boundary bin (k >> 20) == b0_bin keys into u_lds.key_only. */
+        if (t == 0) sh_out = 0u;
+        __syncthreads();
+        if (vec4_ok) {
+            for (int c0 = 0; c0 < rem_end; c0 += 1024) {
+                const uint32_t cur_base = sh_out;
+                if (cur_base >= cnt0) break;
+                const int tok0 = c0 + t * 4;
+                int32_t pg = -1;
+                if (tok0 < rem_end) pg = tb[(long)(tok0 >> 4)];
+                uint32_t kk[4] = {0u, 0u, 0u, 0u};
+                bool keep[4] = {false, false, false, false};
+                if (pg >= 0) {
+                    if (tok0 + 4 <= rem_end) {
+                        const float4 v = *(const float4*)(sc + (size_t)tok0);
+                        kk[0] = dsa_keyof(v.x, 0);
+                        kk[1] = dsa_keyof(v.y, 0);
+                        kk[2] = dsa_keyof(v.z, 0);
+                        kk[3] = dsa_keyof(v.w, 0);
+                    } else {
+                        for (int j = 0; j < 4; ++j)
+                            if (tok0 + j < rem_end) kk[j] = dsa_keyof(sc[(size_t)(tok0 + j)], 0);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        keep[j] = (tok0 + j < rem_end) && (kk[j] != 0u) && ((kk[j] >> 20) == (uint32_t)b0_bin);
+                }
+                const uint32_t cnt4 = (uint32_t)keep[0] + (uint32_t)keep[1]
+                                    + (uint32_t)keep[2] + (uint32_t)keep[3];
+                const uint32_t inc = nc_wave_prefix_u32(cnt4, lane);
+                if (lane == 31) wsum[wave] = inc;
+                __syncthreads();
+                uint32_t before_w = 0u, tot_c = 0u;
+                sel_counts_before(wsum, lane, wave, &before_w, &tot_c);
+                uint32_t dst = cur_base + before_w + (inc - cnt4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (keep[j]) {
+                        if (dst < (uint32_t)kSelPfKeyCap) u_lds.key_only[dst] = kk[j];
+                        ++dst;
+                    }
+                }
+                __syncthreads();
+                if (t == 0) sh_out = cur_base + tot_c;
+                __syncthreads();
+            }
+        } else {
+            for (int b0 = 0; b0 < rem_end; b0 += kSelThreads) {
+                const uint32_t cur_base = sh_out;
+                if (cur_base >= cnt0) break;
+                const int b = b0 + t;
+                uint32_t k = 0u;
+                if (b < rem_end) {
+                    const int32_t sl = slot_at(b);
+                    k = dsa_keyof(sc[(size_t)b], sl);
+                }
+                const bool keep = (b < rem_end) && (k != 0u) && ((k >> 20) == (uint32_t)b0_bin);
+                const unsigned long long mv = __ballot(keep);
+                const uint32_t rv = (uint32_t)__popcll(mv & ((1ull << lane) - 1ull));
+                if (lane == 0) wsum[wave] = (uint32_t)__popcll(mv);
+                __syncthreads();
+                uint32_t before_w = 0u, tot_c = 0u;
+                sel_counts_before(wsum, lane, wave, &before_w, &tot_c);
+                const uint32_t dst = cur_base + before_w + rv;
+                if (keep && dst < (uint32_t)kSelPfKeyCap) u_lds.key_only[dst] = k;
+                __syncthreads();
+                if (t == 0) sh_out = cur_base + tot_c;
+                __syncthreads();
+            }
+        }
+
+        const int nc = (int)cnt0;
+        uint32_t fixed = (uint32_t)b0_bin << 20;
+        uint32_t want  = want0;
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = (pass == 0) ? 16 : ((pass == 1) ? 8 : 0);
+            const uint32_t mask = (pass == 0) ? 0xFFF00000u : (0xFFFFFFFFu << (shift + 8));
+            const uint32_t bin_mask = (pass == 0) ? 15u : 255u;
+            for (int i = t; i < kSelBins; i += kSelThreads) hist[i] = 0u;
+            __syncthreads();
+            for (int b = t; b < nc; b += kSelThreads) {
+                const uint32_t k = u_lds.key_only[b];
+                if ((k & mask) == (fixed & mask))
+                    atomicAdd(&hist[(k >> shift) & bin_mask], 1u);
+            }
+            __syncthreads();
+            sel_bin_suffix(hist, suf, wsum);
+            if (t == 0) { sh_T = fixed; sh_need = want - suf[0]; }
+            __syncthreads();
+            {
+                const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
+                if (suf[t] >= want && after < want) {
+                    sh_T    = fixed | ((uint32_t)t << shift);
+                    sh_need = want - after;
+                }
+            }
+            __syncthreads();
+            fixed = sh_T;
+            want  = sh_need;
+        }
+        emit_from_scores(fixed, want);
+    } else {
+        /* Tier 4 (pathological ties): refine remaining 20 bits directly over [0, rem_end). */
+        uint32_t fixed = (uint32_t)b0_bin << 20;
+        uint32_t want  = want0;
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = (pass == 0) ? 16 : ((pass == 1) ? 8 : 0);
+            const uint32_t mask = (pass == 0) ? 0xFFF00000u : (0xFFFFFFFFu << (shift + 8));
+            const uint32_t bin_mask = (pass == 0) ? 15u : 255u;
+            for (int i = t; i < kSelBins; i += kSelThreads) hist[i] = 0u;
+            __syncthreads();
+            for (int b = t; b < rem_end; b += kSelThreads) {
+                const int32_t sl = slot_at(b);
+                if (sl < 0) continue;
+                const uint32_t k = dsa_keyof(sc[(size_t)b], sl);
+                if (k != 0u && (k & mask) == (fixed & mask))
+                    atomicAdd(&hist[(k >> shift) & bin_mask], 1u);
+            }
+            __syncthreads();
+            sel_bin_suffix(hist, suf, wsum);
+            if (t == 0) { sh_T = fixed; sh_need = want - suf[0]; }
+            __syncthreads();
+            {
+                const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
+                if (suf[t] >= want && after < want) {
+                    sh_T    = fixed | ((uint32_t)t << shift);
+                    sh_need = want - after;
+                }
+            }
+            __syncthreads();
+            fixed = sh_T;
+            want  = sh_need;
+        }
+        emit_from_scores(fixed, want);
+    }
+
+    /* Common tail: append valid local window slots, pad -1, write length. */
+    for (int b0 = win_lo; b0 < win_hi; b0 += kSelThreads) {
+        const int b = b0 + t;
+        int32_t sl = -1;
+        if (b < win_hi) sl = slot_at(b);
+        const bool valid = (b < win_hi) && (sl >= 0);
+        const unsigned long long mv = __ballot(valid);
+        const uint32_t rv = (uint32_t)__popcll(mv & ((1ull << lane) - 1ull));
+        if (lane == 0) wsum[wave] = (uint32_t)__popcll(mv);
+        __syncthreads();
+        uint32_t before_v = 0u, tot_v = 0u;
+        sel_counts_before(wsum, lane, wave, &before_v, &tot_v);
+        const uint32_t base_v = sh_out + before_v;
+        if (valid) ou[base_v + rv] = sl;
+        __syncthreads();
+        if (t == 0) sh_out += tot_v;
+        __syncthreads();
+    }
+
+    const uint32_t total_out = sh_out;
+    for (int i = t + (int)total_out; i < topk + win; i += kSelThreads) ou[i] = -1;
+    if (t == 0) length[(long)m * len_s] = (int32_t)total_out;
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(kSelThreads) void dsa_token_select_prefill12_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length,
+    int nb, int bs, int topk, int win, int nseq, int s_cols,
+    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_select_prefill12_body(scores, bt, pos, cu, slots, length,
+                                    nb, bs, topk, win, nseq, s_cols,
+                                    s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 template <int MAX_DC, bool KV_FP8>
 __global__ __launch_bounds__(128) void sparse_mqa_attn_kernel(
     const void* __restrict__ q, const void* __restrict__ kv,
@@ -3423,6 +4106,26 @@ extern "C" int r2d_rad_dsa_token_select(const RadArgs* a, RadStream stream) {
                 }
             }
         }
+    }
+
+    if (scores && max_rem_l > kSelLdsCap && topk <= kSelPfCandCap) {
+        return chain
+            ? R2D_EMIT(stream, dsa_token_select_prefill12_kernel<r4dchain>, dim3((unsigned)M), dim3(kSelThreads), 0,
+                       (const float*)scores->data,
+                       (const int32_t*)bt.data, (const int32_t*)pos.data, (const int32_t*)cu.data,
+                       (int32_t*)slots.data, (int32_t*)length.data,
+                       (int)bt.shape[1], (int)bs, (int)topk, (int)win, (int)bt.shape[0], s_cols,
+                       s_stride,
+                       (long)bt.stride[0], (long)bt.stride[1], (long)slots.stride[0],
+                       (long)pos.stride[0], (long)cu.stride[0], (long)length.stride[0])
+            : R2D_EMIT(stream, dsa_token_select_prefill12_kernel<R2dUnchained>, dim3((unsigned)M), dim3(kSelThreads), 0,
+                       (const float*)scores->data,
+                       (const int32_t*)bt.data, (const int32_t*)pos.data, (const int32_t*)cu.data,
+                       (int32_t*)slots.data, (int32_t*)length.data,
+                       (int)bt.shape[1], (int)bs, (int)topk, (int)win, (int)bt.shape[0], s_cols,
+                       s_stride,
+                       (long)bt.stride[0], (long)bt.stride[1], (long)slots.stride[0],
+                       (long)pos.stride[0], (long)cu.stride[0], (long)length.stride[0]);
     }
 
     const int max_rem = (int)max_rem_l;
