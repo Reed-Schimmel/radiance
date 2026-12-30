@@ -2085,6 +2085,16 @@ void mx_prequant_e4m3_to_i8_g32_kernel(
     }
 }
 
+__device__ __forceinline__ uint32_t mx_e2m1_u16_to_i8x4(uint32_t b2) {
+    const uint32_t n4 = (b2 & 0x000fu) | ((b2 & 0x00f0u) << 4) |
+                        ((b2 & 0x0f00u) << 8) | ((b2 & 0xf000u) << 12);
+    const uint32_t sel = n4 & 0x07070707u;
+    const uint32_t pos = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, sel);
+    const uint32_t neg = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, sel);
+    const uint32_t sgn = ((n4 & 0x08080808u) >> 3) * 0xffu;
+    return (pos & ~sgn) | (neg & sgn);
+}
+
 template <bool FUSE_RELU2_FP8 = false>
 __global__ __launch_bounds__(256)
 void mx_moe_prefill_idot4_v9c_prequant_bm64_bn128_bk64_kernel(
@@ -2096,7 +2106,6 @@ void mx_moe_prefill_idot4_v9c_prequant_bm64_bn128_bk64_kernel(
 
     __shared__ __attribute__((aligned(16))) uint32_t sh_a[2][8 * BM];
     __shared__ __attribute__((aligned(16))) uint32_t sh_w[2][8 * BN];
-    __shared__ uint16_t sh_e2m1_i8x2[256];
     __shared__ float sh_act[2][BM];
     __shared__ float sh_sb[2][BN];
     __shared__ int   sh_ar[BM];
@@ -2107,11 +2116,6 @@ void mx_moe_prefill_idot4_v9c_prequant_bm64_bn128_bk64_kernel(
     const int lane = tid & 31;
     const int n0   = (int)blockIdx.y * BN;
     const int live = max(0, min(off[m.experts], m.T));
-    {
-        const uint8_t lo = (uint8_t)mx_e2m1_i8x2_val((uint32_t)(tid & 15));
-        const uint8_t hi = (uint8_t)mx_e2m1_i8x2_val((uint32_t)(tid >> 4));
-        sh_e2m1_i8x2[tid] = (uint16_t)lo | ((uint16_t)hi << 8);
-    }
 
     if (!m.no_zero_tail) {
         const int rt0 = (int)blockIdx.x * BM;
@@ -2258,22 +2262,14 @@ void mx_moe_prefill_idot4_v9c_prequant_bm64_bn128_bk64_kernel(
     load_all(0, w_cur, s_cur, a_cur, ac_cur);
 
     for (int kb = 0; kb < kc; kb += 64) {
-        sh_w[w_grp][0 * BN + w_row] = (uint32_t)sh_e2m1_i8x2[w_cur.x & 255u] |
-                                      ((uint32_t)sh_e2m1_i8x2[(w_cur.x >> 8) & 255u] << 16);
-        sh_w[w_grp][1 * BN + w_row] = (uint32_t)sh_e2m1_i8x2[(w_cur.x >> 16) & 255u] |
-                                      ((uint32_t)sh_e2m1_i8x2[w_cur.x >> 24] << 16);
-        sh_w[w_grp][2 * BN + w_row] = (uint32_t)sh_e2m1_i8x2[w_cur.y & 255u] |
-                                      ((uint32_t)sh_e2m1_i8x2[(w_cur.y >> 8) & 255u] << 16);
-        sh_w[w_grp][3 * BN + w_row] = (uint32_t)sh_e2m1_i8x2[(w_cur.y >> 16) & 255u] |
-                                      ((uint32_t)sh_e2m1_i8x2[w_cur.y >> 24] << 16);
-        sh_w[w_grp][4 * BN + w_row] = (uint32_t)sh_e2m1_i8x2[w_cur.z & 255u] |
-                                      ((uint32_t)sh_e2m1_i8x2[(w_cur.z >> 8) & 255u] << 16);
-        sh_w[w_grp][5 * BN + w_row] = (uint32_t)sh_e2m1_i8x2[(w_cur.z >> 16) & 255u] |
-                                      ((uint32_t)sh_e2m1_i8x2[w_cur.z >> 24] << 16);
-        sh_w[w_grp][6 * BN + w_row] = (uint32_t)sh_e2m1_i8x2[w_cur.w & 255u] |
-                                      ((uint32_t)sh_e2m1_i8x2[(w_cur.w >> 8) & 255u] << 16);
-        sh_w[w_grp][7 * BN + w_row] = (uint32_t)sh_e2m1_i8x2[(w_cur.w >> 16) & 255u] |
-                                      ((uint32_t)sh_e2m1_i8x2[w_cur.w >> 24] << 16);
+        sh_w[w_grp][0 * BN + w_row] = mx_e2m1_u16_to_i8x4(w_cur.x & 0xffffu);
+        sh_w[w_grp][1 * BN + w_row] = mx_e2m1_u16_to_i8x4(w_cur.x >> 16);
+        sh_w[w_grp][2 * BN + w_row] = mx_e2m1_u16_to_i8x4(w_cur.y & 0xffffu);
+        sh_w[w_grp][3 * BN + w_row] = mx_e2m1_u16_to_i8x4(w_cur.y >> 16);
+        sh_w[w_grp][4 * BN + w_row] = mx_e2m1_u16_to_i8x4(w_cur.z & 0xffffu);
+        sh_w[w_grp][5 * BN + w_row] = mx_e2m1_u16_to_i8x4(w_cur.z >> 16);
+        sh_w[w_grp][6 * BN + w_row] = mx_e2m1_u16_to_i8x4(w_cur.w & 0xffffu);
+        sh_w[w_grp][7 * BN + w_row] = mx_e2m1_u16_to_i8x4(w_cur.w >> 16);
         sh_sb[w_grp][w_row] = cok ? mx_e8m0(s_cur) : 0.f;
 
         sh_a[a_grp][(a_k4_base + 0) * BM + a_row] = a_cur.x;
