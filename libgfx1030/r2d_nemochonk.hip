@@ -3185,7 +3185,7 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
         emit_from_scores(fixed, want);
     } else {
         /* Tier 4 (clustered/repetitive scores): coalesced float4 12-bit pass (bits 19..8) +
-         * optional coalesced float4 8-bit pass (bits 7..0), replacing 3 scalar scans. */
+         * coalesced float4 8-bit pass (bits 7..0), replacing 3 scalar scans. */
         if (vec4_ok) {
             const int g4_hi = (rem_end + 3) >> 2;
             const uint32_t b0_u = (uint32_t)b0_bin;
@@ -3214,7 +3214,7 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
             }
             __syncthreads();
             suf4096();
-            if (t == 0) { sh_T = b0_u << 20; sh_need = want0; sh_tot = 0u; }
+            if (t == 0) { sh_T = b0_u << 20; sh_need = want0; }
             __syncthreads();
             for (int b = t; b < kSelSplitBins; b += kSelThreads) {
                 const uint32_t s_cur = u_lds.suf[b];
@@ -3222,55 +3222,48 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
                 if (s_cur >= want0 && s_nxt < want0) {
                     sh_T    = (b0_u << 20) | ((uint32_t)b << 8);
                     sh_need = want0 - s_nxt;
-                    sh_tot  = s_cur - s_nxt;
                 }
             }
             __syncthreads();
             const uint32_t b24_fixed = sh_T;
             const uint32_t want24    = sh_need;
-            const uint32_t cnt24     = sh_tot;
-            if (cnt24 == want24) {
-                /* Exact match at 24-bit granularity: every key >= b24_fixed fits. */
-                emit_from_scores(b24_fixed, want24);
-            } else {
-                const uint32_t b24_hi = b24_fixed >> 8;
-                for (int i = t; i < kSelBins; i += kSelThreads) hist[i] = 0u;
-                __syncthreads();
-                for (int g4 = t; g4 < g4_hi; g4 += kSelThreads) {
-                    const int tok0 = g4 << 2;
-                    const int32_t pg = tb[(long)(tok0 >> 4)];
-                    if (pg < 0) continue;
-                    if (tok0 + 4 <= rem_end) {
-                        const float4 v = *(const float4*)(sc + (size_t)tok0);
-                        const uint32_t k0 = dsa_keyof(v.x, 0);
-                        const uint32_t k1 = dsa_keyof(v.y, 0);
-                        const uint32_t k2 = dsa_keyof(v.z, 0);
-                        const uint32_t k3 = dsa_keyof(v.w, 0);
-                        if (k0 != 0u && (k0 >> 8) == b24_hi) atomicAdd(&hist[k0 & 255u], 1u);
-                        if (k1 != 0u && (k1 >> 8) == b24_hi) atomicAdd(&hist[k1 & 255u], 1u);
-                        if (k2 != 0u && (k2 >> 8) == b24_hi) atomicAdd(&hist[k2 & 255u], 1u);
-                        if (k3 != 0u && (k3 >> 8) == b24_hi) atomicAdd(&hist[k3 & 255u], 1u);
-                    } else {
-                        for (int tok = tok0; tok < rem_end; ++tok) {
-                            const uint32_t k = dsa_keyof(sc[(size_t)tok], 0);
-                            if (k != 0u && (k >> 8) == b24_hi) atomicAdd(&hist[k & 255u], 1u);
-                        }
+            const uint32_t b24_hi    = b24_fixed >> 8;
+            for (int i = t; i < kSelBins; i += kSelThreads) hist[i] = 0u;
+            __syncthreads();
+            for (int g4 = t; g4 < g4_hi; g4 += kSelThreads) {
+                const int tok0 = g4 << 2;
+                const int32_t pg = tb[(long)(tok0 >> 4)];
+                if (pg < 0) continue;
+                if (tok0 + 4 <= rem_end) {
+                    const float4 v = *(const float4*)(sc + (size_t)tok0);
+                    const uint32_t k0 = dsa_keyof(v.x, 0);
+                    const uint32_t k1 = dsa_keyof(v.y, 0);
+                    const uint32_t k2 = dsa_keyof(v.z, 0);
+                    const uint32_t k3 = dsa_keyof(v.w, 0);
+                    if (k0 != 0u && (k0 >> 8) == b24_hi) atomicAdd(&hist[k0 & 255u], 1u);
+                    if (k1 != 0u && (k1 >> 8) == b24_hi) atomicAdd(&hist[k1 & 255u], 1u);
+                    if (k2 != 0u && (k2 >> 8) == b24_hi) atomicAdd(&hist[k2 & 255u], 1u);
+                    if (k3 != 0u && (k3 >> 8) == b24_hi) atomicAdd(&hist[k3 & 255u], 1u);
+                } else {
+                    for (int tok = tok0; tok < rem_end; ++tok) {
+                        const uint32_t k = dsa_keyof(sc[(size_t)tok], 0);
+                        if (k != 0u && (k >> 8) == b24_hi) atomicAdd(&hist[k & 255u], 1u);
                     }
                 }
-                __syncthreads();
-                sel_bin_suffix(hist, suf, wsum);
-                if (t == 0) { sh_T = b24_fixed; sh_need = want24 - suf[0]; }
-                __syncthreads();
-                {
-                    const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
-                    if (suf[t] >= want24 && after < want24) {
-                        sh_T    = b24_fixed | (uint32_t)t;
-                        sh_need = want24 - after;
-                    }
-                }
-                __syncthreads();
-                emit_from_scores(sh_T, sh_need);
             }
+            __syncthreads();
+            sel_bin_suffix(hist, suf, wsum);
+            if (t == 0) { sh_T = b24_fixed; sh_need = want24 - suf[0]; }
+            __syncthreads();
+            {
+                const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
+                if (suf[t] >= want24 && after < want24) {
+                    sh_T    = b24_fixed | (uint32_t)t;
+                    sh_need = want24 - after;
+                }
+            }
+            __syncthreads();
+            emit_from_scores(sh_T, sh_need);
         } else {
             uint32_t fixed = (uint32_t)b0_bin << 20;
             uint32_t want  = want0;
