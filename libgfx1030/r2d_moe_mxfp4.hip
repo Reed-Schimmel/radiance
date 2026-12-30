@@ -4713,11 +4713,9 @@ __global__ __launch_bounds__(128) void mx_moe_decode_k768_ldsa_kernel(
 
         for (int bi = 0; bi < br; ++bi) {
             float t0 = tot0[bi], t1 = tot1[bi];
-#pragma unroll
-            for (int d = 4; d > 0; d >>= 1) {
-                t0 += __shfl_xor(t0, d, 8);
-                t1 += __shfl_xor(t1, d, 8);
-            }
+            t0 += r2d_xor_lane<4>(t0); t1 += r2d_xor_lane<4>(t1);
+            t0 += r2d_xor_lane<2>(t0); t1 += r2d_xor_lane<2>(t1);
+            t0 += r2d_xor_lane<1>(t0); t1 += r2d_xor_lane<1>(t1);
             float v0 = 0.f, v1 = 0.f;
             if (sub == 0) {
                 const bool ar_ok = ar_b[bi] >= 0;
@@ -5074,11 +5072,9 @@ __global__ __launch_bounds__(256) void mx_moe_decode_k768_ldsa_r2_256_kernel(
 
         for (int bi = 0; bi < br; ++bi) {
             float t0 = tot0[bi], t1 = tot1[bi];
-#pragma unroll
-            for (int d = 4; d > 0; d >>= 1) {
-                t0 += __shfl_xor(t0, d, 8);
-                t1 += __shfl_xor(t1, d, 8);
-            }
+            t0 += r2d_xor_lane<4>(t0); t1 += r2d_xor_lane<4>(t1);
+            t0 += r2d_xor_lane<2>(t0); t1 += r2d_xor_lane<2>(t1);
+            t0 += r2d_xor_lane<1>(t0); t1 += r2d_xor_lane<1>(t1);
             float v0 = 0.f, v1 = 0.f;
             if (sub == 0) {
                 const bool ar_ok = ar_b[bi] >= 0;
