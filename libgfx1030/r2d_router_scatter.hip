@@ -715,7 +715,8 @@ extern "C" int r2d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStr
     g.factor = factor;
 
     if (M <= 8 && K >= 256 && (K % 256) == 0) {
-        const dim3 grid_v((uint32_t)((ne + 7) / 8), 1u);
+        const uint32_t gy_v = (M > 4) ? 2u : 1u;
+        const dim3 grid_v((uint32_t)((ne + 7) / 8), gy_v);
 #define R2D_RSGV_I(OWN, BM_, INV)                                                                  \
     return R2D_EMIT(                                                                               \
         stream,                                                                                    \
@@ -734,8 +735,7 @@ extern "C" int r2d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStr
 #define R2D_RSGV_OWN(OWN)                                                                          \
     do {                                                                                           \
         if (M == 1)      R2D_RSGV(OWN, 1);                                                         \
-        else if (M <= 4) R2D_RSGV(OWN, 4);                                                         \
-        else             R2D_RSGV(OWN, 8);                                                         \
+        else             R2D_RSGV(OWN, 4);                                                         \
     } while (0)
         if (ne <= 9 * 32) R2D_RSGV_OWN(9);
         R2D_RSGV_OWN(16);
