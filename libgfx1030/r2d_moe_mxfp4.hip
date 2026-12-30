@@ -1925,6 +1925,7 @@ void mx_moe_prefill_idot4_v9b_bm64_bn128_bk64_kernel(
                     sub_acc[3][5] = r2d_sdot4((int)a4.w, (int)w1v.y, sub_acc[3][5]);
                     sub_acc[3][6] = r2d_sdot4((int)a4.w, (int)w1v.z, sub_acc[3][6]);
                     sub_acc[3][7] = r2d_sdot4((int)a4.w, (int)w1v.w, sub_acc[3][7]);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
                 const float act0 = sh_act[g][r_base + 0];
                 const float act1 = sh_act[g][r_base + 1];
@@ -2333,6 +2334,7 @@ void mx_moe_prefill_idot4_v9c_prequant_bm64_bn128_bk64_kernel(
                     sub_acc[3][5] = r2d_sdot4((int)a4.w, (int)w1v.y, sub_acc[3][5]);
                     sub_acc[3][6] = r2d_sdot4((int)a4.w, (int)w1v.z, sub_acc[3][6]);
                     sub_acc[3][7] = r2d_sdot4((int)a4.w, (int)w1v.w, sub_acc[3][7]);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
                 const float act0 = sh_act[g][r_base + 0];
                 const float act1 = sh_act[g][r_base + 1];
