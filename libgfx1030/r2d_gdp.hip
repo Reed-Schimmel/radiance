@@ -4237,11 +4237,11 @@ template <int HN>
 struct alignas(16) ScanSmemF32V4 {
   static constexpr int kMaxQ = (GCL + HN - 1) / HN;
   unsigned short kr[GCL][132];
-  alignas(16) float h[GVS4][132];
   alignas(16) float x[GVS4][68];
   alignas(16) float u[GVS4][68];
   alignas(16) union {
     struct {
+      float h[GVS4][132];
       unsigned short qr[kMaxQ][132];
       float egr[GCL];
       float egq[kMaxQ];
@@ -4249,13 +4249,12 @@ struct alignas(16) ScanSmemF32V4 {
     } p1;
     struct {
       float tw[GLT];
-      float pt[kMaxQ][68];
     } p2;
   } u2;
 };
-static_assert(sizeof(ScanSmemF32V4<2>) <= 65536, "ScanSmemF32V4<2> exceeds 64 KiB LDS");
-static_assert(sizeof(ScanSmemF32V4<3>) <= 65536, "ScanSmemF32V4<3> exceeds 64 KiB LDS");
-static_assert(sizeof(ScanSmemF32V4<4>) <= 65536, "ScanSmemF32V4<4> exceeds 64 KiB LDS");
+static_assert(sizeof(ScanSmemF32V4<2>) <= 32768, "ScanSmemF32V4<2> exceeds 32 KiB LDS");
+static_assert(sizeof(ScanSmemF32V4<3>) <= 32768, "ScanSmemF32V4<3> exceeds 32 KiB LDS");
+static_assert(sizeof(ScanSmemF32V4<4>) <= 32768, "ScanSmemF32V4<4> exceeds 32 KiB LDS");
 
 // 96-WG x 256T (8-wave, 8-way K-split, 2x4 tile, float2 state) native F32 scan.
 template <int HN>
@@ -4299,7 +4298,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
     const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
 
     // --------------------------------------------------- Stage H, K, Q, egr, egq, egl
-    *(float2*)&sm.h[h_e][h_k0] = st;
+    *(float2*)&sm.u2.p1.h[h_e][h_k0] = st;
 
     for (int idx = tid; idx < GCL * 16; idx += 256) {
       const int kr = idx >> 4;
@@ -4356,7 +4355,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
       for (int k0 = ks * 4; k0 < GKD; k0 += 32) {
         float4 hv[4];
 #pragma unroll
-        for (int c = 0; c < 4; ++c) hv[c] = *(const float4*)&sm.h[c][k0];
+        for (int c = 0; c < 4; ++c) hv[c] = *(const float4*)&sm.u2.p1.h[c][k0];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
           const float4 kv = gdp_unpack_bf16x4(*(const uint2*)&sm.kr[row0 + r][k0]);
@@ -4368,6 +4367,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
             acc[r][c] = __builtin_fmaf(kv.w, hv[c].w, acc[r][c]);
           }
         }
+        __builtin_amdgcn_sched_barrier(0);
       }
 #pragma unroll
       for (int r = 0; r < 2; ++r)
@@ -4405,7 +4405,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
         for (int k0 = ks * 4; k0 < GKD; k0 += 32) {
           float4 hv[4];
 #pragma unroll
-          for (int c = 0; c < 4; ++c) hv[c] = *(const float4*)&sm.h[c][k0];
+          for (int c = 0; c < 4; ++c) hv[c] = *(const float4*)&sm.u2.p1.h[c][k0];
 #pragma unroll
           for (int r = 0; r < 2; ++r) {
             const int qi = row0 + r;
@@ -4420,6 +4420,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
               }
             }
           }
+          __builtin_amdgcn_sched_barrier(0);
         }
       }
 #pragma unroll
@@ -4480,48 +4481,6 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
         }
         *(float4*)&sm.u2.p2.tw[idx * 4] = fv;
       }
-
-      const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
-      for (int idx = tid; idx < kMaxQ * 16; idx += 256) {
-        const int qi = idx >> 4;
-        const int j0 = (idx & 15) * 4;
-        float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (qi < nq) {
-          const unsigned short *dh = nullptr, *dl = nullptr;
-          bool valid = true;
-          if (qi < 16) {
-            if constexpr (HN == 2) {
-              valid = (j0 < 32);
-              dh = ptb + qi * 64 + j0;
-              dl = dh + 32;
-            } else if constexpr (HN == 3) {
-              valid = (j0 < 48);
-              dh = ptb + qi * 96 + j0;
-              dl = dh + 48;
-            } else {
-              dh = ptb + qi * 128 + j0;
-              dl = dh + 64;
-            }
-          } else {
-            if constexpr (HN == 2) {
-              dh = ptb + 1024 + (qi - 16) * 128 + j0;
-              dl = dh + 64;
-            } else {
-              dh = ptb + 1536 + (qi - 16) * 128 + j0;
-              dl = dh + 64;
-            }
-          }
-          if (valid) {
-            const uint2 h4 = *(const uint2*)dh;
-            const uint2 l4 = *(const uint2*)dl;
-            fv.x = gdp_bf2f_pair((uint16_t)h4.x, (uint16_t)l4.x);
-            fv.y = gdp_bf2f_pair((uint16_t)(h4.x >> 16), (uint16_t)(l4.x >> 16));
-            fv.z = gdp_bf2f_pair((uint16_t)h4.y, (uint16_t)l4.y);
-            fv.w = gdp_bf2f_pair((uint16_t)(h4.y >> 16), (uint16_t)(l4.y >> 16));
-          }
-        }
-        *(float4*)&sm.u2.p2.pt[qi][j0] = fv;
-      }
     }
     __syncthreads();
 
@@ -4564,6 +4523,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
       const bool q_live = (row0 < kMaxQ && row0 < nq);
       float oa[2][4] = {};
       if (q_live) {
+        const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
 #pragma unroll
         for (int k0 = ks * 4; k0 < GCL; k0 += 32) {
           float4 xv[4];
@@ -4573,16 +4533,49 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
           for (int r = 0; r < 2; ++r) {
             const int qi = row0 + r;
             if (qi < nq) {
-              const float4 pv = *(const float4*)&sm.u2.p2.pt[qi][k0];
+              const unsigned short *dh = nullptr, *dl = nullptr;
+              bool valid = true;
+              if (qi < 16) {
+                if constexpr (HN == 2) {
+                  valid = (k0 < 32);
+                  dh = ptb + qi * 64 + k0;
+                  dl = dh + 32;
+                } else if constexpr (HN == 3) {
+                  valid = (k0 < 48);
+                  dh = ptb + qi * 96 + k0;
+                  dl = dh + 48;
+                } else {
+                  dh = ptb + qi * 128 + k0;
+                  dl = dh + 64;
+                }
+              } else {
+                if constexpr (HN == 2) {
+                  dh = ptb + 1024 + (qi - 16) * 128 + k0;
+                  dl = dh + 64;
+                } else {
+                  dh = ptb + 1536 + (qi - 16) * 128 + k0;
+                  dl = dh + 64;
+                }
+              }
+              if (valid) {
+                const uint2 h4 = *(const uint2*)dh;
+                const uint2 l4 = *(const uint2*)dl;
+                const float4 pv = make_float4(
+                    gdp_bf2f_pair((uint16_t)h4.x, (uint16_t)l4.x),
+                    gdp_bf2f_pair((uint16_t)(h4.x >> 16), (uint16_t)(l4.x >> 16)),
+                    gdp_bf2f_pair((uint16_t)h4.y, (uint16_t)l4.y),
+                    gdp_bf2f_pair((uint16_t)(h4.y >> 16), (uint16_t)(l4.y >> 16)));
 #pragma unroll
-              for (int c = 0; c < 4; ++c) {
-                oa[r][c] = __builtin_fmaf(pv.x, xv[c].x, oa[r][c]);
-                oa[r][c] = __builtin_fmaf(pv.y, xv[c].y, oa[r][c]);
-                oa[r][c] = __builtin_fmaf(pv.z, xv[c].z, oa[r][c]);
-                oa[r][c] = __builtin_fmaf(pv.w, xv[c].w, oa[r][c]);
+                for (int c = 0; c < 4; ++c) {
+                  oa[r][c] = __builtin_fmaf(pv.x, xv[c].x, oa[r][c]);
+                  oa[r][c] = __builtin_fmaf(pv.y, xv[c].y, oa[r][c]);
+                  oa[r][c] = __builtin_fmaf(pv.z, xv[c].z, oa[r][c]);
+                  oa[r][c] = __builtin_fmaf(pv.w, xv[c].w, oa[r][c]);
+                }
               }
             }
           }
+          __builtin_amdgcn_sched_barrier(0);
         }
       }
 #pragma unroll
