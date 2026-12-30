@@ -7947,7 +7947,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   "f32 scores, i32 block_table/pos/cu/slots/length",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cNcDsaSelect), NOTUNE,
-  nullptr, nullptr, r2d_rad_dsa_token_select },
+  nullptr, nullptr, r2d_rad_dsa_token_select, r2d_rad_dsa_token_select_scratch },
 
 { "sparse_mqa_attn_bf16", "sparse_mqa_attn", "attn",
   "wave32 online-softmax NoPE Sparse MQA (n_kv_heads=1) over selected physical slots",

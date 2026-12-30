@@ -1178,6 +1178,7 @@ int r2d_rad_quant_fp8_pow2       (const RadArgs*, RadStream);
 int r2d_rad_dsa_index_store      (const RadArgs*, RadStream);
 int r2d_rad_dsa_token_score      (const RadArgs*, RadStream);
 int r2d_rad_dsa_token_select     (const RadArgs*, RadStream);
+int64_t r2d_rad_dsa_token_select_scratch(const RadArgs*);
 int r2d_rad_sparse_mqa_attn      (const RadArgs*, RadStream);
 int64_t r2d_rad_sparse_mqa_attn_scratch(const RadArgs*);
 /* Hy4 / Hy4.1-flash ops ported from libr4d */

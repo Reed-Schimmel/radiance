@@ -1744,7 +1744,588 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     if constexpr (CH::on) r2d_chain_done();
 }
 
-/* ========================================================================== sparse_mqa_attn */
+/* ========================================================================== dsa_token_select split-K
+ * 2-scan 12-bit Split-K + exact refinement for decode (M <= 32, max_rem > kSelLdsCap, topk <= 4096).
+ * Keeps bounded scratch independent of context length (<= ~4.75 MiB at topk=2048 up to 512K+ ctx).
+ * Preserves 100% bit-exact ordering & ascending-index tie-breaking against dsa_token_select_body.
+ */
+constexpr int kSelSplitMaxM      = 32;
+constexpr int kSelSplitMaxSplits = 64;
+constexpr int kSelSplitTargetWgs = 144;  /* 72 CUs * 2 WGs/CU on gfx1030 */
+constexpr int kSelSplitBins      = 4096; /* 12-bit top radix: k >> 20 */
+constexpr int kSelSplitMaxTopk   = 4096;
+constexpr int kSelSplitCandCap   = 8192;
+
+enum : int {
+    kSelModeEmpty    = 0,
+    kSelModeAll      = 1,
+    kSelModeFast     = 2,
+    kSelModeFallback = 3,
+};
+
+struct DsaSelSplitRow {
+    int seq;
+    int p;
+    int win_lo;
+    int win_hi;
+    int rem_end;
+    int blk_per_split;
+    int mode;
+    int b0;
+    int b_min;
+    uint32_t want0;
+    uint32_t n_cand;
+    uint32_t pad;
+};
+
+static inline int dsa_sel_choose_splits(int M, long max_rem) {
+    if (M < 1 || M > kSelSplitMaxM || max_rem <= kSelLdsCap) return 1;
+    int s = kSelSplitTargetWgs / M;
+    if (s > kSelSplitMaxSplits) s = kSelSplitMaxSplits;
+    long by_len = (max_rem + 2047L) / 2048L;
+    if ((long)s > by_len) s = (int)by_len;
+    if (s < 2) return 1;
+    return s;
+}
+
+static inline size_t dsa_sel_align16(size_t x) { return (x + 15u) & ~size_t(15u); }
+
+struct DsaSelScratchLayout {
+    size_t cand_off;
+    size_t hist_off;
+    size_t off_cand_off;
+    size_t row_st_off;
+    size_t total;
+    int    cand_stride;
+};
+
+static inline DsaSelScratchLayout dsa_sel_scratch_layout(int M, int S, int topk) {
+    DsaSelScratchLayout L{};
+    L.cand_stride = topk + kSelSplitCandCap;
+    L.cand_off = 0u;
+    size_t cur = dsa_sel_align16((size_t)M * (size_t)L.cand_stride * sizeof(uint64_t));
+    L.hist_off = cur;
+    cur += dsa_sel_align16((size_t)M * (size_t)S * (size_t)kSelSplitBins * sizeof(uint32_t));
+    L.off_cand_off = cur;
+    cur += dsa_sel_align16((size_t)M * (size_t)S * sizeof(uint32_t));
+    L.row_st_off = cur;
+    cur += dsa_sel_align16((size_t)M * sizeof(DsaSelSplitRow));
+    L.total = cur;
+    return L;
+}
+
+/* Kernel 1: Grid (S, M), Block 256, 16 KB LDS. First (and possibly only) full scan of scores. */
+__device__ __forceinline__ void dsa_sel_split_p1_body(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    uint32_t* __restrict__ part_hist, DsaSelSplitRow* __restrict__ row_st,
+    int nb, int bs, int win, int nseq, int s_cols, int S,
+    long s_ld, long bt_rs, long bt_cs, long pos_s, long cu_s) {
+    __shared__ uint32_t sh_hist[kSelSplitBins];
+    __shared__ int sh_seq;
+
+    const int s = (int)blockIdx.x;
+    const int m = (int)blockIdx.y;
+    const int t = (int)threadIdx.x;
+
+    if (t == 0) sh_seq = -1;
+    __syncthreads();
+    for (int i = t; i < nseq; i += kSelThreads)
+        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
+    __syncthreads();
+
+    const int seq = sh_seq;
+    const int p   = (seq >= 0) ? pos[(long)m * pos_s] : -1;
+    if (seq < 0 || p < 0) {
+        if (s == 0 && t == 0) {
+            DsaSelSplitRow r{};
+            r.seq = seq;
+            r.p = p;
+            r.mode = kSelModeEmpty;
+            row_st[m] = r;
+        }
+        return;
+    }
+
+    const int max_tok = nb * bs;
+    const int win_lo  = max(0, p - win + 1);
+    const int win_hi  = min(p + 1, max_tok);
+    const int sc_lim  = min(s_cols, max_tok);
+    const int rem_end = min(win_lo, sc_lim);
+    const int n_blks  = (rem_end + bs - 1) / bs;
+    const int bps     = (n_blks + S - 1) / S;
+
+    if (s == 0 && t == 0) {
+        DsaSelSplitRow r{};
+        r.seq = seq;
+        r.p = p;
+        r.win_lo = win_lo;
+        r.win_hi = win_hi;
+        r.rem_end = rem_end;
+        r.blk_per_split = bps;
+        r.mode = kSelModeAll;
+        row_st[m] = r;
+    }
+
+    for (int i = t; i < kSelSplitBins; i += kSelThreads) sh_hist[i] = 0u;
+    __syncthreads();
+
+    const int blk_lo = s * bps;
+    const int blk_hi = min(blk_lo + bps, n_blks);
+    const int tok_lo = blk_lo * bs;
+    const int tok_hi = min(blk_hi * bs, rem_end);
+
+    if (tok_lo < tok_hi) {
+        const float*   sc = scores + (size_t)m * (size_t)s_ld;
+        const int32_t* tb = bt + (size_t)seq * (size_t)bt_rs;
+        const bool vec4_ok = (bs == 16 && bt_cs == 1 && (((uintptr_t)sc & 15u) == 0u) &&
+                              ((tok_lo & 3) == 0));
+        if (vec4_ok) {
+            const int g4_lo = tok_lo >> 2;
+            const int g4_hi = (tok_hi + 3) >> 2;
+            for (int g4 = g4_lo + t; g4 < g4_hi; g4 += kSelThreads) {
+                const int tok0 = g4 << 2;
+                const int32_t pg = tb[(long)(tok0 >> 4)];
+                if (pg < 0) continue;
+                if (tok0 + 4 <= tok_hi) {
+                    const float4 v = *(const float4*)(sc + (size_t)tok0);
+                    const uint32_t k0 = dsa_keyof(v.x, 0);
+                    const uint32_t k1 = dsa_keyof(v.y, 0);
+                    const uint32_t k2 = dsa_keyof(v.z, 0);
+                    const uint32_t k3 = dsa_keyof(v.w, 0);
+                    if (k0 != 0u) atomicAdd(&sh_hist[k0 >> 20], 1u);
+                    if (k1 != 0u) atomicAdd(&sh_hist[k1 >> 20], 1u);
+                    if (k2 != 0u) atomicAdd(&sh_hist[k2 >> 20], 1u);
+                    if (k3 != 0u) atomicAdd(&sh_hist[k3 >> 20], 1u);
+                } else {
+                    for (int tok = tok0; tok < tok_hi; ++tok) {
+                        const uint32_t k = dsa_keyof(sc[(size_t)tok], 0);
+                        if (k != 0u) atomicAdd(&sh_hist[k >> 20], 1u);
+                    }
+                }
+            }
+        } else {
+            for (int tok = tok_lo + t; tok < tok_hi; tok += kSelThreads) {
+                const int32_t pg = tb[(long)(tok / bs) * bt_cs];
+                if (pg < 0) continue;
+                const uint32_t k = dsa_keyof(sc[(size_t)tok], 0);
+                if (k != 0u) atomicAdd(&sh_hist[k >> 20], 1u);
+            }
+        }
+        __syncthreads();
+    }
+
+    uint32_t* dst = part_hist + ((size_t)m * (size_t)S + (size_t)s) * (size_t)kSelSplitBins;
+    for (int i = t; i < kSelSplitBins; i += kSelThreads) dst[i] = sh_hist[i];
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p1_hist12(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    uint32_t* __restrict__ part_hist, DsaSelSplitRow* __restrict__ row_st,
+    int nb, int bs, int win, int nseq, int s_cols, int S,
+    long s_ld, long bt_rs, long bt_cs, long pos_s, long cu_s) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_sel_split_p1_body(scores, bt, pos, cu, part_hist, row_st,
+                          nb, bs, win, nseq, s_cols, S,
+                          s_ld, bt_rs, bt_cs, pos_s, cu_s);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Kernel 2: Grid (M,), Block 256, ~16.4 KB LDS. Reduces histograms, finds boundary bin B0,
+ * and computes exclusive per-split candidate offsets (strict ascending order, zero atomics). */
+__device__ __forceinline__ void dsa_sel_split_p2_body(
+    const uint32_t* __restrict__ part_hist,
+    uint32_t* __restrict__ off_cand, DsaSelSplitRow* __restrict__ row_st,
+    int topk, int S) {
+    __shared__ uint32_t sh_suf[kSelSplitBins];
+    __shared__ uint32_t sh_wave_tot[kSelWaves];
+    __shared__ uint32_t sh_part_cnt[kSelSplitMaxSplits];
+    __shared__ int      sh_mode, sh_b0, sh_b_min;
+    __shared__ uint32_t sh_want0;
+
+    const int m    = (int)blockIdx.x;
+    const int t    = (int)threadIdx.x;
+    const int lane = t & 31;
+    const int wave = t >> 5;
+
+    const DsaSelSplitRow rs = row_st[m];
+    if (rs.mode == kSelModeEmpty) return;
+
+    const size_t row_off = (size_t)m * (size_t)S * (size_t)kSelSplitBins;
+    for (int i = t; i < kSelSplitBins; i += kSelThreads) {
+        uint32_t acc = 0u;
+        for (int s = 0; s < S; ++s)
+            acc += part_hist[row_off + (size_t)s * (size_t)kSelSplitBins + (size_t)i];
+        sh_suf[i] = acc;
+    }
+    __syncthreads();
+
+    /* In-place 4096-bin suffix sum: each thread owns 16 contiguous bins [t*16, t*16+16). */
+    const int base = t * 16;
+    const uint4 v0 = *(const uint4*)(sh_suf + base + 0);
+    const uint4 v1 = *(const uint4*)(sh_suf + base + 4);
+    const uint4 v2 = *(const uint4*)(sh_suf + base + 8);
+    const uint4 v3 = *(const uint4*)(sh_suf + base + 12);
+    const uint32_t lsum =
+        (v0.x + v0.y) + (v0.z + v0.w) + (v1.x + v1.y) + (v1.z + v1.w) +
+        (v2.x + v2.y) + (v2.z + v2.w) + (v3.x + v3.y) + (v3.z + v3.w);
+    const uint32_t w_suf = nc_wave_suffix_u32(lsum, lane);
+    if (lane == 0) sh_wave_tot[wave] = w_suf;
+    __syncthreads();
+
+    uint32_t carry = w_suf - lsum;
+    for (int w = wave + 1; w < kSelWaves; ++w) carry += sh_wave_tot[w];
+    uint4 o3, o2, o1, o0;
+    carry += v3.w; o3.w = carry; carry += v3.z; o3.z = carry;
+    carry += v3.y; o3.y = carry; carry += v3.x; o3.x = carry;
+    carry += v2.w; o2.w = carry; carry += v2.z; o2.z = carry;
+    carry += v2.y; o2.y = carry; carry += v2.x; o2.x = carry;
+    carry += v1.w; o1.w = carry; carry += v1.z; o1.z = carry;
+    carry += v1.y; o1.y = carry; carry += v1.x; o1.x = carry;
+    carry += v0.w; o0.w = carry; carry += v0.z; o0.z = carry;
+    carry += v0.y; o0.y = carry; carry += v0.x; o0.x = carry;
+    *(uint4*)(sh_suf + base + 0)  = o0;
+    *(uint4*)(sh_suf + base + 4)  = o1;
+    *(uint4*)(sh_suf + base + 8)  = o2;
+    *(uint4*)(sh_suf + base + 12) = o3;
+    __syncthreads();
+
+    if (t == 0) {
+        sh_mode = kSelModeFallback;
+        sh_b0 = 0;
+        sh_b_min = 0;
+        sh_want0 = 0u;
+        if (rs.rem_end <= topk || sh_suf[0] <= (uint32_t)topk) {
+            sh_mode = kSelModeAll;
+            sh_b_min = 0;
+        }
+    }
+    __syncthreads();
+
+    if (sh_mode != kSelModeAll) {
+        const uint32_t want = (uint32_t)topk;
+        for (int b = t; b < kSelSplitBins; b += kSelThreads) {
+            const uint32_t s_cur = sh_suf[b];
+            const uint32_t s_nxt = (b + 1 < kSelSplitBins) ? sh_suf[b + 1] : 0u;
+            if (s_cur >= want && s_nxt < want) {
+                const uint32_t cnt0 = s_cur - s_nxt;
+                sh_b0 = b;
+                sh_b_min = b;
+                sh_want0 = want - s_nxt;
+                sh_mode = (cnt0 <= (uint32_t)kSelSplitCandCap) ? kSelModeFast : kSelModeFallback;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int mode = sh_mode;
+    if (mode == kSelModeAll || mode == kSelModeFast) {
+        const int b_min = sh_b_min;
+        for (int s0 = 0; s0 < S; s0 += kSelWaves) {
+            const int s = s0 + wave;
+            uint32_t c = 0u;
+            if (s < S) {
+                const uint32_t* h = part_hist + row_off + (size_t)s * (size_t)kSelSplitBins;
+                for (int b = b_min + lane; b < kSelSplitBins; b += 32) c += h[b];
+            }
+            c = nc_wave_prefix_u32(c, lane);
+            if (s < S && lane == 31) sh_part_cnt[s] = c;
+        }
+        __syncthreads();
+        if (t == 0) {
+            uint32_t run = 0u;
+            for (int s = 0; s < S; ++s) {
+                off_cand[(size_t)m * (size_t)S + (size_t)s] = run;
+                run += sh_part_cnt[s];
+            }
+            DsaSelSplitRow out_r = rs;
+            out_r.mode = mode;
+            out_r.b0 = sh_b0;
+            out_r.b_min = b_min;
+            out_r.want0 = sh_want0;
+            out_r.n_cand = run;
+            row_st[m] = out_r;
+        }
+    } else if (t == 0) {
+        DsaSelSplitRow out_r = rs;
+        out_r.mode = mode;
+        out_r.b0 = sh_b0;
+        out_r.b_min = sh_b_min;
+        out_r.want0 = sh_want0;
+        out_r.n_cand = 0u;
+        row_st[m] = out_r;
+    }
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p2_red12(
+    const uint32_t* __restrict__ part_hist,
+    uint32_t* __restrict__ off_cand, DsaSelSplitRow* __restrict__ row_st,
+    int topk, int S) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_sel_split_p2_body(part_hist, off_cand, row_st, topk, S);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Kernel 3: Grid (S, M), Block 256, ~36 B LDS. Second & final scan of scores.
+ * Splits with zero matching candidates return immediately without touching scores. */
+__device__ __forceinline__ void dsa_sel_split_p3_body(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const uint32_t* __restrict__ off_cand, const DsaSelSplitRow* __restrict__ row_st,
+    uint64_t* __restrict__ cand,
+    int nb, int bs, int S, int cand_stride,
+    long s_ld, long bt_rs, long bt_cs) {
+    __shared__ uint32_t wsum[kSelWaves];
+    __shared__ uint32_t sh_out;
+
+    const int s    = (int)blockIdx.x;
+    const int m    = (int)blockIdx.y;
+    const int t    = (int)threadIdx.x;
+    const int lane = t & 31;
+    const int wave = t >> 5;
+
+    const DsaSelSplitRow rs = row_st[m];
+    if (rs.mode != kSelModeAll && rs.mode != kSelModeFast) return;
+
+    const uint32_t my_off = off_cand[(size_t)m * (size_t)S + (size_t)s];
+    const uint32_t my_end = (s + 1 < S)
+        ? off_cand[(size_t)m * (size_t)S + (size_t)(s + 1)]
+        : rs.n_cand;
+    if (my_off >= my_end) return;
+
+    const int n_blks = (rs.rem_end + bs - 1) / bs;
+    const int blk_lo = s * rs.blk_per_split;
+    const int blk_hi = min(blk_lo + rs.blk_per_split, n_blks);
+    const int tok_lo = blk_lo * bs;
+    const int tok_hi = min(blk_hi * bs, rs.rem_end);
+    if (tok_lo >= tok_hi) return;
+
+    const bool all_valid = (rs.mode == kSelModeAll);
+    const int  b_min     = rs.b_min;
+    const float*   sc    = scores + (size_t)m * (size_t)s_ld;
+    const int32_t* tb    = bt + (size_t)rs.seq * (size_t)bt_rs;
+    uint64_t* cand_row   = cand + (size_t)m * (size_t)cand_stride;
+
+    if (t == 0) sh_out = my_off;
+    __syncthreads();
+
+    for (int b0 = tok_lo; b0 < tok_hi; b0 += kSelThreads) {
+        const uint32_t cur_base = sh_out;
+        if (cur_base >= my_end) break;
+
+        const int b = b0 + t;
+        int32_t sl = -1;
+        uint32_t k = 0u;
+        if (b < tok_hi) {
+            const int32_t pg = (bs == 16 && bt_cs == 1)
+                ? tb[(long)(b >> 4)]
+                : tb[(long)(b / bs) * bt_cs];
+            if (pg >= 0) {
+                sl = (bs == 16) ? (int32_t)(pg * 16 + (b & 15))
+                                : (int32_t)(pg * bs + (b % bs));
+                k = dsa_keyof(sc[(size_t)b], sl);
+            }
+        }
+        const bool keep = (b < tok_hi) && (k != 0u) && (all_valid || ((k >> 20) >= (uint32_t)b_min));
+        const unsigned long long mv = __ballot(keep);
+        const uint32_t rv = (uint32_t)__popcll(mv & ((1ull << lane) - 1ull));
+        if (lane == 0) wsum[wave] = (uint32_t)__popcll(mv);
+        __syncthreads();
+        uint32_t before_v = 0u, tot_v = 0u;
+        sel_counts_before(wsum, lane, wave, &before_v, &tot_v);
+        if (keep) {
+            const uint32_t dst_idx = cur_base + before_v + rv;
+            if (dst_idx < my_end)
+                cand_row[dst_idx] = ((uint64_t)(uint32_t)sl << 32) | (uint64_t)k;
+        }
+        __syncthreads();
+        if (t == 0) sh_out = cur_base + tot_v;
+        __syncthreads();
+    }
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p3_collect(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const uint32_t* __restrict__ off_cand, const DsaSelSplitRow* __restrict__ row_st,
+    uint64_t* __restrict__ cand,
+    int nb, int bs, int S, int cand_stride,
+    long s_ld, long bt_rs, long bt_cs) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_sel_split_p3_body(scores, bt, off_cand, row_st, cand,
+                          nb, bs, S, cand_stride, s_ld, bt_rs, bt_cs);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Kernel 4: Grid (M,), Block 256, ~2.1 KB LDS. Resolves remaining 20 bits of T inside cand,
+ * emits top-k in strict ascending token order, appends local window, pads -1, writes length. */
+__device__ __forceinline__ void dsa_sel_split_p4_body(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    const uint64_t* __restrict__ cand, const DsaSelSplitRow* __restrict__ row_st,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length,
+    int nb, int bs, int topk, int win, int nseq, int s_cols, int cand_stride,
+    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
+    __shared__ uint32_t hist[kSelBins];
+    __shared__ uint32_t suf[kSelBins];
+    __shared__ uint32_t wsum[kSelWaves];
+    __shared__ uint32_t sh_T, sh_need, sh_out;
+
+    const int m    = (int)blockIdx.x;
+    const int t    = (int)threadIdx.x;
+    const int lane = t & 31;
+    const int wave = t >> 5;
+
+    const DsaSelSplitRow rs = row_st[m];
+    int32_t* ou = slots + (size_t)m * (size_t)o_ld;
+
+    if (rs.mode == kSelModeEmpty) {
+        for (int i = t; i < topk + win; i += kSelThreads) ou[i] = -1;
+        if (t == 0) length[(long)m * len_s] = 0;
+        return;
+    }
+
+    if (rs.mode == kSelModeFallback) {
+        dsa_token_select_body(scores, bt, pos, cu, slots, length,
+                              nb, bs, topk, win, nseq, s_cols,
+                              s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s, 0, nullptr);
+        return;
+    }
+
+    const uint64_t* cand_row = cand + (size_t)m * (size_t)cand_stride;
+    const int n_cand = (int)rs.n_cand;
+
+    if (rs.mode == kSelModeAll) {
+        for (int i = t; i < n_cand; i += kSelThreads) ou[i] = (int32_t)(cand_row[i] >> 32);
+        if (t == 0) sh_out = (uint32_t)n_cand;
+        __syncthreads();
+    } else {
+        /* ModeFast: refine remaining 20 bits of T starting from b0 << 20 and want0. */
+        uint32_t fixed = (uint32_t)rs.b0 << 20;
+        uint32_t want  = rs.want0;
+        for (int pass = 0; pass < 3; ++pass) {
+            const int shift = (pass == 0) ? 16 : ((pass == 1) ? 8 : 0);
+            const uint32_t mask = (pass == 0) ? 0xFFF00000u : (0xFFFFFFFFu << (shift + 8));
+            const uint32_t bin_mask = (pass == 0) ? 15u : 255u;
+            for (int i = t; i < kSelBins; i += kSelThreads) hist[i] = 0u;
+            __syncthreads();
+            for (int b = t; b < n_cand; b += kSelThreads) {
+                const uint32_t k = (uint32_t)cand_row[b];
+                if ((k & mask) == (fixed & mask))
+                    atomicAdd(&hist[(k >> shift) & bin_mask], 1u);
+            }
+            __syncthreads();
+            sel_bin_suffix(hist, suf, wsum);
+            if (t == 0) { sh_T = fixed; sh_need = want - suf[0]; }
+            __syncthreads();
+            {
+                const uint32_t after = (t + 1 < kSelBins) ? suf[t + 1] : 0u;
+                if (suf[t] >= want && after < want) {
+                    sh_T    = fixed | ((uint32_t)t << shift);
+                    sh_need = want - after;
+                }
+            }
+            __syncthreads();
+            fixed = sh_T;
+            want  = sh_need;
+        }
+        const uint32_t T    = fixed;
+        const uint32_t need = want;
+
+        if (t == 0) sh_out = 0u;
+        __syncthreads();
+
+        uint32_t taken_eq = 0u;
+        for (int b0 = 0; b0 < n_cand; b0 += kSelThreads) {
+            const int b = b0 + t;
+            uint32_t k = 0u;
+            int32_t sl = -1;
+            if (b < n_cand) {
+                const uint64_t cv = cand_row[b];
+                k  = (uint32_t)cv;
+                sl = (int32_t)(cv >> 32);
+            }
+            const bool hi = (b < n_cand) && (k > T);
+            const bool eq = (b < n_cand) && (k == T);
+
+            const unsigned long long mh = __ballot(hi), me = __ballot(eq);
+            const uint32_t rh = (uint32_t)__popcll(mh & ((1ull << lane) - 1ull));
+            const uint32_t re = (uint32_t)__popcll(me & ((1ull << lane) - 1ull));
+            if (lane == 0) wsum[wave] = (uint32_t)__popcll(mh);
+            __syncthreads();
+            uint32_t before_h = 0u, tot_h = 0u;
+            sel_counts_before(wsum, lane, wave, &before_h, &tot_h);
+            const uint32_t base_h = sh_out + before_h;
+            __syncthreads();
+            if (lane == 0) wsum[wave] = (uint32_t)__popcll(me);
+            __syncthreads();
+            uint32_t before_e = 0u, tot_e = 0u;
+            sel_counts_before(wsum, lane, wave, &before_e, &tot_e);
+            const uint32_t base_e = taken_eq + before_e;
+
+            if (hi) {
+                const uint32_t sl_idx = base_h + rh;
+                if (sl_idx < (uint32_t)topk) ou[sl_idx] = sl;
+            }
+            if (eq) {
+                const uint32_t rnk = base_e + re;
+                if (rnk < need) {
+                    const uint32_t sl_idx = (uint32_t)topk - need + rnk;
+                    ou[sl_idx] = sl;
+                }
+            }
+            __syncthreads();
+            if (t == 0) sh_out += tot_h;
+            taken_eq += tot_e;
+            __syncthreads();
+        }
+        if (t == 0) sh_out = (uint32_t)topk;
+        __syncthreads();
+    }
+
+    const int32_t* tb = bt + (size_t)rs.seq * (size_t)bt_rs;
+    for (int b0 = rs.win_lo; b0 < rs.win_hi; b0 += kSelThreads) {
+        const int b = b0 + t;
+        int32_t sl = -1;
+        if (b < rs.win_hi) {
+            const int32_t pg = tb[(long)(b / bs) * bt_cs];
+            sl = (pg >= 0) ? (int32_t)(pg * bs + (b % bs)) : -1;
+        }
+        const bool valid = (b < rs.win_hi) && (sl >= 0);
+        const unsigned long long mv = __ballot(valid);
+        const uint32_t rv = (uint32_t)__popcll(mv & ((1ull << lane) - 1ull));
+        if (lane == 0) wsum[wave] = (uint32_t)__popcll(mv);
+        __syncthreads();
+        uint32_t before_v = 0u, tot_v = 0u;
+        sel_counts_before(wsum, lane, wave, &before_v, &tot_v);
+        const uint32_t base_v = sh_out + before_v;
+        if (valid) ou[base_v + rv] = sl;
+        __syncthreads();
+        if (t == 0) sh_out += tot_v;
+        __syncthreads();
+    }
+
+    const uint32_t total_out = sh_out;
+    for (int i = t + (int)total_out; i < topk + win; i += kSelThreads) ou[i] = -1;
+    if (t == 0) length[(long)m * len_s] = (int32_t)total_out;
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p4_finalize(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    const uint64_t* __restrict__ cand, const DsaSelSplitRow* __restrict__ row_st,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length,
+    int nb, int bs, int topk, int win, int nseq, int s_cols, int cand_stride,
+    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_sel_split_p4_body(scores, bt, pos, cu, cand, row_st, slots, length,
+                          nb, bs, topk, win, nseq, s_cols, cand_stride,
+                          s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s);
+    if constexpr (CH::on) r2d_chain_done();
+}
 
 template <int MAX_DC, bool KV_FP8>
 __global__ __launch_bounds__(128) void sparse_mqa_attn_kernel(
@@ -2735,6 +3316,38 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
                     (const int32_t*)cu.data, (float*)out.data, meta);
 }
 
+extern "C" int64_t r2d_rad_dsa_token_select_scratch(const RadArgs* a) {
+    if (!a) return 0;
+    const long topk = (long)r2d_geti_or(a, "topk", 0);
+    long M = (long)r2d_geti_or(a, "M", 0);
+    if (M <= 0 && a->t && a->n_t > 4 && a->t[4].rank >= 2) M = (long)a->t[4].shape[0];
+    if (M < 1 || topk < 1 || topk > kSelSplitMaxTopk) return 0;
+    if (a->t && a->n_t >= 6) {
+        if (!a->t[0].data || M > kSelSplitMaxM) return 0;
+        const long bs = (long)r2d_geti_or(a, "block_size", 0);
+        if (bs < 1) return 0;
+        const long live_cols = (long)a->t[1].shape[1] * bs;
+        const long s_cols = (a->t[0].rank == 2) ? (long)a->t[0].shape[1] : live_cols;
+        const long max_rem = std::min(s_cols, live_cols);
+        if (max_rem <= kSelLdsCap) return 0;
+        const int S = dsa_sel_choose_splits((int)M, max_rem);
+        if (S < 2) return 0;
+        return (int64_t)dsa_sel_scratch_layout((int)M, S, (int)topk).total;
+    }
+    /* Engine Registry::scratch_size passes a->t == nullptr with bucket upper bound M.
+     * Return the max across all 1 <= m <= min(M, kSelSplitMaxM) so every decode step fits. */
+    const int m_cap = (int)std::min<long>(M, kSelSplitMaxM);
+    size_t need = 0u;
+    for (int m = 1; m <= m_cap; ++m) {
+        const int S = dsa_sel_choose_splits(m, 524288L);
+        if (S >= 2) {
+            const size_t t = dsa_sel_scratch_layout(m, S, (int)topk).total;
+            if (t > need) need = t;
+        }
+    }
+    return (int64_t)need;
+}
+
 extern "C" int r2d_rad_dsa_token_select(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 6) return R2D_NO(RAD_E_INVAL);
     const RadTensor* scores = a->t[0].data ? &a->t[0] : nullptr;
@@ -2778,9 +3391,84 @@ extern "C" int r2d_rad_dsa_token_select(const RadArgs* a, RadStream stream) {
     const int cap = select_lds_cap();
     const int s_cols = scores ? (scores->rank == 2 ? (int)scores->shape[1] : (int)live_cols) : (int)live_cols;
     const long s_stride = scores ? (scores->rank == 2 ? (long)scores->stride[0] : live_cols) : 0L;
-    const int max_rem = std::min(s_cols, (int)(bt.shape[1] * bs));
-    const int use_cap = (cap > 0 && max_rem <= cap) ? max_rem : 0;
+    const long max_rem_l = std::min<long>((long)s_cols, live_cols);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
+
+    if (scores && M <= kSelSplitMaxM && max_rem_l > kSelLdsCap && topk <= kSelSplitMaxTopk) {
+        const int S = dsa_sel_choose_splits((int)M, max_rem_l);
+        if (S >= 2 && a->scratch && a->scratch_bytes > 0) {
+            const DsaSelScratchLayout L = dsa_sel_scratch_layout((int)M, S, (int)topk);
+            if ((size_t)a->scratch_bytes >= L.total) {
+                uint8_t* base = (uint8_t*)a->scratch;
+                uint64_t* cand       = (uint64_t*)(base + L.cand_off);
+                uint32_t* part_hist  = (uint32_t*)(base + L.hist_off);
+                uint32_t* off_cand   = (uint32_t*)(base + L.off_cand_off);
+                DsaSelSplitRow* rows = (DsaSelSplitRow*)(base + L.row_st_off);
+                const dim3 g_sm((unsigned)S, (unsigned)M);
+                const dim3 g_m((unsigned)M);
+                const dim3 blk(kSelThreads);
+                int rc;
+                if (chain) {
+                    rc = R2D_EMIT(stream, dsa_sel_split_p1_hist12<r4dchain>, g_sm, blk, 0,
+                                  (const float*)scores->data, (const int32_t*)bt.data,
+                                  (const int32_t*)pos.data, (const int32_t*)cu.data,
+                                  part_hist, rows,
+                                  (int)bt.shape[1], (int)bs, (int)win, (int)bt.shape[0], s_cols, S,
+                                  s_stride, (long)bt.stride[0], (long)bt.stride[1],
+                                  (long)pos.stride[0], (long)cu.stride[0]);
+                    if (rc != RAD_OK) return rc;
+                    rc = R2D_EMIT(stream, dsa_sel_split_p2_red12<r4dchain>, g_m, blk, 0,
+                                  part_hist, off_cand, rows, (int)topk, S);
+                    if (rc != RAD_OK) return rc;
+                    rc = R2D_EMIT(stream, dsa_sel_split_p3_collect<r4dchain>, g_sm, blk, 0,
+                                  (const float*)scores->data, (const int32_t*)bt.data,
+                                  off_cand, rows, cand,
+                                  (int)bt.shape[1], (int)bs, S, L.cand_stride,
+                                  s_stride, (long)bt.stride[0], (long)bt.stride[1]);
+                    if (rc != RAD_OK) return rc;
+                    return R2D_EMIT(stream, dsa_sel_split_p4_finalize<r4dchain>, g_m, blk, 0,
+                                    (const float*)scores->data, (const int32_t*)bt.data,
+                                    (const int32_t*)pos.data, (const int32_t*)cu.data,
+                                    cand, rows, (int32_t*)slots.data, (int32_t*)length.data,
+                                    (int)bt.shape[1], (int)bs, (int)topk, (int)win, (int)bt.shape[0],
+                                    s_cols, L.cand_stride,
+                                    s_stride, (long)bt.stride[0], (long)bt.stride[1],
+                                    (long)slots.stride[0], (long)pos.stride[0], (long)cu.stride[0],
+                                    (long)length.stride[0]);
+                } else {
+                    rc = R2D_EMIT(stream, dsa_sel_split_p1_hist12<R2dUnchained>, g_sm, blk, 0,
+                                  (const float*)scores->data, (const int32_t*)bt.data,
+                                  (const int32_t*)pos.data, (const int32_t*)cu.data,
+                                  part_hist, rows,
+                                  (int)bt.shape[1], (int)bs, (int)win, (int)bt.shape[0], s_cols, S,
+                                  s_stride, (long)bt.stride[0], (long)bt.stride[1],
+                                  (long)pos.stride[0], (long)cu.stride[0]);
+                    if (rc != RAD_OK) return rc;
+                    rc = R2D_EMIT(stream, dsa_sel_split_p2_red12<R2dUnchained>, g_m, blk, 0,
+                                  part_hist, off_cand, rows, (int)topk, S);
+                    if (rc != RAD_OK) return rc;
+                    rc = R2D_EMIT(stream, dsa_sel_split_p3_collect<R2dUnchained>, g_sm, blk, 0,
+                                  (const float*)scores->data, (const int32_t*)bt.data,
+                                  off_cand, rows, cand,
+                                  (int)bt.shape[1], (int)bs, S, L.cand_stride,
+                                  s_stride, (long)bt.stride[0], (long)bt.stride[1]);
+                    if (rc != RAD_OK) return rc;
+                    return R2D_EMIT(stream, dsa_sel_split_p4_finalize<R2dUnchained>, g_m, blk, 0,
+                                    (const float*)scores->data, (const int32_t*)bt.data,
+                                    (const int32_t*)pos.data, (const int32_t*)cu.data,
+                                    cand, rows, (int32_t*)slots.data, (int32_t*)length.data,
+                                    (int)bt.shape[1], (int)bs, (int)topk, (int)win, (int)bt.shape[0],
+                                    s_cols, L.cand_stride,
+                                    s_stride, (long)bt.stride[0], (long)bt.stride[1],
+                                    (long)slots.stride[0], (long)pos.stride[0], (long)cu.stride[0],
+                                    (long)length.stride[0]);
+                }
+            }
+        }
+    }
+
+    const int max_rem = (int)max_rem_l;
+    const int use_cap = (cap > 0 && max_rem <= cap) ? max_rem : 0;
     const uint32_t shmem = (uint32_t)use_cap * (uint32_t)sizeof(uint32_t);
     return chain
         ? R2D_EMIT(stream, dsa_token_select_kernel<r4dchain>, dim3((unsigned)M), dim3(kSelThreads), shmem,
