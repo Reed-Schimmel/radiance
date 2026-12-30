@@ -738,7 +738,8 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
   chk_launch("barrier2");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
-  int nb_local = (sh.sc_max < 72) ? sh.sc_max : 72;
+  const int max_local = (nb <= 8) ? 16 : 72;
+  int nb_local = (sh.sc_max < max_local) ? sh.sc_max : max_local;
   if (nb_local < 1) nb_local = 1;
   if (wres.ns == 3) {
     r2d_coded4::coded4_coarse_assemble_kernel<true, true><<<nb_local, 512, 0, st>>>(
