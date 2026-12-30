@@ -72,6 +72,9 @@ struct WideEnter {
     void step(RadCtx* c, rad_buf e, rad_buf S, int64_t T) const {
         RAD_ISSUE_N(c, op, T, brows(e, T), brows(S, T));
     }
+    void step_slice(RadCtx* c, rad_buf e, int64_t r0, int64_t rows, int64_t n, rad_buf S) const {
+        RAD_ISSUE_N(c, op, rows, brow_slice(e, r0, rows, n), brows(S, rows));
+    }
 };
 
 /* One read port and its RMSNorm: `x` (an ActQ, so the next linear's codes are written too) from
@@ -183,7 +186,7 @@ struct WideWrite {
     };
     WideResid::Config cfg{};
     rad_weight wl = 0, rl = 0;
-    rad_op     op = 0, op_add = 0, op_ar = 0;
+    rad_op     op = 0, op_add = 0, op_ar = 0, op_sp = 0;
     rad_buf    S = 0, u = 0, u2 = 0;
     int64_t    n_embd = 0;
     bool       reduce = false;
@@ -293,6 +296,24 @@ struct WideWrite {
         RAD_ISSUE_N(c, op, T, brows(u, T), (u2 && (!op_ar || u2_replicated)) ? brows(u2, T) : RAD_NONE,
                     RAD_W(wl), RAD_W(rl), brows(S, T));
     }
+    int declare_sp_write(RadBuilder* b, const Geom& g, rad_buf sp_u, rad_buf u2_buf) {
+        n_embd = g.n_embd;
+        const rad_weight ws[] = { wl, rl };
+        const RadParam ps[] = { RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                RAD_INT("streams", cfg.streams),
+                                RAD_F64("max_forget", cfg.max_forget),
+                                RAD_STR("dtype", "bf16") };
+        op_sp = rad_decl_op(b, "wres_write", ps, (int)(sizeof ps / sizeof ps[0]), ws, 2);
+        if (!op_sp) return RAD_E_INVAL;
+        if (u2_buf) op_sp = rw(b, op_sp, { sp_u, u2_buf, S }, { S });
+        else        op_sp = rw(b, op_sp, { sp_u, S }, { S });
+        return op_sp ? RAD_OK : RAD_E_INVAL;
+    }
+    void step_sp(RadCtx* c, rad_buf sp_u, int64_t rank, int64_t sp) const {
+        RAD_ISSUE_N(c, op_sp, sp, brows(sp_u, sp),
+                    u2 ? brow_slice(u2, rank * sp, sp, n_embd) : RAD_NONE,
+                    RAD_W(wl), RAD_W(rl), brows(S, sp));
+    }
 };
 
 /* A wide-residual junction: the write closing one sublayer (or null at block 0's entry) and the
@@ -306,6 +327,8 @@ struct WideJunction {
     const WideRead*  r[2] = {};
     rad_op           op_arw = 0;
     rad_op           op_dual = 0;
+    rad_op           op_sp_read = 0;
+    rad_op           op_sp_dual = 0;
 
     static bool can_fuse_ar_i8g(RadBuilder* b, const Geom& g, const WideResid::Config& c,
                                 const WideWrite* wr, const WideRead* rd0, const WideRead* rd1) {
@@ -422,6 +445,64 @@ struct WideJunction {
         if (r[0]) r[0]->step(c, T);
         if (r[1]) r[1]->step(c, T);
     }
+
+    int declare_sp_ops(RadBuilder* b, const Geom& g, const WideResid::Config& c, WideWrite* wr,
+                       rad_buf sp_u, const ActQ& sp_a0, const ActQ& sp_a1) {
+        op_sp_read = op_sp_dual = 0;
+        if (!r[0]) return RAD_E_INVAL;
+        if (wr) RAD_ARCH_TRY(wr->declare_sp_write(b, g, sp_u, wr->u2));
+        if (r[1]) {
+            if (!sp_a0.cq() || !sp_a0.cs() || !sp_a1.cq() || !sp_a1.cs() ||
+                sp_a0.cg() != sp_a1.cg())
+                return RAD_E_INVAL;
+            op_sp_dual = rw(b, RAD_OP_OPT(b, "wres_read_had_quant_i8g_dual",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                     RAD_INT("n", g.n_embd),
+                                                     RAD_INT("streams", c.streams),
+                                                     RAD_F64("eps", g.eps),
+                                                     RAD_F64("wadd", g.wadd),
+                                                     RAD_INT("group", sp_a0.cg()),
+                                                     RAD_STR("dtype", "bf16")),
+                                          RAD_WEIGHTS(r[0]->logit, r[0]->gain,
+                                                      r[1]->logit, r[1]->gain)),
+                            { r[0]->S },
+                            { sp_a0.cq(), sp_a0.cs(), sp_a0.x,
+                              sp_a1.cq(), sp_a1.cs(), sp_a1.x });
+            return op_sp_dual ? RAD_OK : RAD_E_UNSUPPORTED;
+        }
+        if (!sp_a0.cq() || !sp_a0.cs()) return RAD_E_INVAL;
+        op_sp_read = rw(b, RAD_OP_OPT(b, "wres_read_had_quant_i8g",
+                                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                 RAD_INT("n", g.n_embd),
+                                                 RAD_INT("streams", c.streams),
+                                                 RAD_F64("eps", g.eps),
+                                                 RAD_F64("wadd", g.wadd),
+                                                 RAD_INT("group", sp_a0.cg()),
+                                                 RAD_STR("dtype", "bf16")),
+                                      RAD_WEIGHTS(r[0]->logit, r[0]->gain)),
+                        { r[0]->S },
+                        { sp_a0.cq(), sp_a0.cs(), sp_a0.x });
+        return op_sp_read ? RAD_OK : RAD_E_UNSUPPORTED;
+    }
+
+    void step_sp_local(RadCtx* c, rad_buf sp_u, int64_t rank, int64_t sp,
+                       const ActQ& sp_a0, const ActQ& sp_a1) const {
+        if (w) w->step_sp(c, sp_u, rank, sp);
+        if (op_sp_dual) {
+            RAD_ISSUE_N(c, op_sp_dual, sp, brows(r[0]->S, sp),
+                        RAD_W(r[0]->logit), RAD_W(r[0]->gain),
+                        RAD_W(r[1]->logit), RAD_W(r[1]->gain),
+                        brows(sp_a0.cq(), sp), brows(sp_a0.cs(), sp),
+                        sp_a0.x ? brows(sp_a0.x, sp) : RAD_NONE,
+                        brows(sp_a1.cq(), sp), brows(sp_a1.cs(), sp),
+                        sp_a1.x ? brows(sp_a1.x, sp) : RAD_NONE);
+            return;
+        }
+        RAD_ISSUE_N(c, op_sp_read, sp, brows(r[0]->S, sp),
+                    RAD_W(r[0]->logit), RAD_W(r[0]->gain),
+                    brows(sp_a0.cq(), sp), brows(sp_a0.cs(), sp),
+                    sp_a0.x ? brows(sp_a0.x, sp) : RAD_NONE);
+    }
 };
 
 /* The final read port and the model's norm, into the plain bf16 plane the head gathers from. */
@@ -459,6 +540,10 @@ struct WideReadout {
     void step(RadCtx* c, int64_t T) const {
         RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
         RAD_ISSUE_N(c, op_norm, T, brows(rd, T), RAD_W(gain), brows(out, T));
+    }
+    void step_to(RadCtx* c, int64_t T, rad_buf dst) const {
+        RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
+        RAD_ISSUE_N(c, op_norm, T, brows(rd, T), RAD_W(gain), brows(dst, T));
     }
 };
 

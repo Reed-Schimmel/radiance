@@ -1082,6 +1082,25 @@ struct NemoChonkMoe {
         if (batch) moe.step(c, batch);
         else       moe.step_rows(c, T);
     }
+    void step_sp_route_and_latent(RadCtx* c, const ActQ& sp_route, const ActQ& sp_lat,
+                                  rad_buf sp_ids, rad_buf sp_ew, int64_t sp) const {
+        fc1.step(c, sp_route, sp_lat.x, sp);
+        if (lat_q.op)
+            RAD_ISSUE_N(c, lat_q.op, sp, brows(sp_lat.x, sp), brows(sp_lat.q, sp),
+                        brows(sp_lat.s, sp));
+        RAD_ISSUE_N(c, moe.glm_router.op_project, sp, brows(sp_route.x, sp),
+                    RAD_W(moe.glm_router.projection), brows(moe.glm_router.w.logits, sp));
+        RAD_ISSUE_N(c, moe.glm_router.op_select, sp, brows(moe.glm_router.w.logits, sp),
+                    RAD_W(moe.glm_router.correction), brows(sp_ids, sp), brows(sp_ew, sp));
+    }
+    void step_routed_sp_experts(RadCtx* c, int64_t T) const {
+        for (int64_t r0 = 0; r0 < T; r0 += moe.c.rows) {
+            const int64_t n = (T - r0 < moe.c.rows) ? (T - r0) : moe.c.rows;
+            moe.pass(c, T, r0, n, /*own_ar=*/true, /*beside=*/nullptr,
+                     /*ext_scatter=*/false, /*sp_routed=*/true);
+        }
+        moe.route_report(c);
+    }
 
     void step_routed_ar_norm(RadCtx* c, int64_t T) const {
         if (op_ar_gather_ln && T <= moe.gather_out_rows) {

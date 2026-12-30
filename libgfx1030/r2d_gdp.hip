@@ -96,6 +96,7 @@ struct GdpArgs {
   int cs0, cs1, cs2;                 // slot, channel, token strides in bf16 elements
   int cslots, cslen;
   int in_xp, ab_wp;                  // row pitches in bf16 elements
+  int ab_a0, ab_b0;                  // row offsets in ab_w for a and b
   int K_in;
   int ab_aligned;                    // 1 when in_x, ab_w, pitches and K_in allow 16B loads
   int zp, oqp, osp;
@@ -635,8 +636,8 @@ __device__ __forceinline__ void r2d_gdp_anchor_v64_body(GdpArgs g) {
     if constexpr (FUSE_AB) {
       const GdpKarg k1 = gdp_karg();
       const int ab0 = len < kAbBatch ? len : kAbBatch;
-      const unsigned short* wa = k1->ab_w + (long)h * k1->ab_wp;
-      const unsigned short* wb0 = k1->ab_w + (long)(k1->H + h * n) * k1->ab_wp;
+      const unsigned short* wa = k1->ab_w + (long)(k1->ab_a0 + h) * k1->ab_wp;
+      const unsigned short* wb0 = k1->ab_w + (long)(k1->ab_b0 + h * n) * k1->ab_wp;
       if (ab0 == 1) {
         const unsigned short* x_row = k1->in_x + (long)b0 * k1->in_xp;
         if (k1->ab_aligned && w * 32 * 8 >= k1->K_in) {
@@ -1107,8 +1108,8 @@ __device__ __forceinline__ void r2d_gdp_anchor_v64_body(GdpArgs g) {
         }
       }
       if (len > kAbBatch) {
-        const unsigned short* wa = k1r->ab_w + (long)h * k1r->ab_wp;
-        const unsigned short* wb0 = k1r->ab_w + (long)(k1r->H + h * n) * k1r->ab_wp;
+        const unsigned short* wa = k1r->ab_w + (long)(k1r->ab_a0 + h) * k1r->ab_wp;
+        const unsigned short* wb0 = k1r->ab_w + (long)(k1r->ab_b0 + h * n) * k1r->ab_wp;
         for (int ab_t = kAbBatch; ab_t < len; ++ab_t) {
           lds_barrier();
           const unsigned short* x_row = k1r->in_x + (long)(b0 + ab_t) * k1r->in_xp;
@@ -5645,14 +5646,22 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
       return R2D_NO(RAD_E_SHAPE);
     const long long K_in = in_x->shape[1];
     if (K_in >= (1LL << 31)) return R2D_NO(RAD_E_SHAPE);
-    if (ab_w->rank != 2 || ab_w->shape[0] != H + H * n || ab_w->shape[1] != K_in ||
+    const long long ab_a0 = r2d_geti_or(a, "ab_row_a0", 0);
+    const long long ab_b0 = r2d_geti_or(a, "ab_row_b0", H);
+    if (ab_a0 < 0 || ab_b0 < 0) return R2D_NO(RAD_E_SHAPE);
+    const long long ab_need = (ab_a0 + H > ab_b0 + H * n) ? (ab_a0 + H) : (ab_b0 + H * n);
+    if (ab_w->rank != 2 || ab_w->shape[0] < ab_need || ab_w->shape[1] != K_in ||
         ab_w->stride[1] != 1)
       return R2D_NO(RAD_E_SHAPE);
-    if (!fits_i32(in_x->stride[0]) || !fits_i32(ab_w->stride[0])) return R2D_NO(RAD_E_STRIDE);
+    if (!fits_i32(in_x->stride[0]) || !fits_i32(ab_w->stride[0]) ||
+        !fits_i32(ab_a0) || !fits_i32(ab_b0))
+      return R2D_NO(RAD_E_STRIDE);
     g.in_x = (const unsigned short*)in_x->data;
     g.ab_w = (const unsigned short*)ab_w->data;
     g.in_xp = (int)in_x->stride[0];
     g.ab_wp = (int)ab_w->stride[0];
+    g.ab_a0 = (int)ab_a0;
+    g.ab_b0 = (int)ab_b0;
     g.K_in = (int)K_in;
     g.ab_aligned = ((K_in % 8) == 0 && aligned(in_x->data, 16) && aligned(ab_w->data, 16) &&
                     (in_x->stride[0] % 8) == 0 && (ab_w->stride[0] % 8) == 0) ? 1 : 0;
