@@ -3635,9 +3635,9 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
             const float xf = i8g_bf2f(i8g_f2bf(acc[m]));
             y_buf[(size_t)m * y_ld + col] = i8g_f2bf(i8g_relu2c(xf, limit, inv_lim, round_mid));
         }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     }
 
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     __shared__ int s_last;
     if (threadIdx.x == 0) {
@@ -3652,24 +3652,26 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
     }
     __syncthreads();
     if (s_last) {
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-        const int ql = lane;
-        const int c0 = ggrp * 128 + ql * 4;
-        for (int m = ks; m < MR; m += SK) {
-            const uint2 hv = *(const uint2*)(y_buf + (size_t)m * y_ld + c0);
-            float v[4] = {
-                i8g_bf2f((uint16_t)(hv.x & 0xffffu)),
-                i8g_bf2f((uint16_t)(hv.x >> 16)),
-                i8g_bf2f((uint16_t)(hv.y & 0xffffu)),
-                i8g_bf2f((uint16_t)(hv.y >> 16)),
-            };
-            r2d_fwht_wave<128>(v, ql);
-            float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-            mx = r2d_xor_max<32>(mx);
-            const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
-            if (ql == 0) Qs[(size_t)m * s_ld + ggrp] = sc;
-            *(uint32_t*)(Q + (size_t)m * q_ld + c0) =
-                q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+        if (ks < MR) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            const int ql = lane;
+            const int c0 = ggrp * 128 + ql * 4;
+            for (int m = ks; m < MR; m += SK) {
+                const uint2 hv = *(const uint2*)(y_buf + (size_t)m * y_ld + c0);
+                float v[4] = {
+                    i8g_bf2f((uint16_t)(hv.x & 0xffffu)),
+                    i8g_bf2f((uint16_t)(hv.x >> 16)),
+                    i8g_bf2f((uint16_t)(hv.y & 0xffffu)),
+                    i8g_bf2f((uint16_t)(hv.y >> 16)),
+                };
+                r2d_fwht_wave<128>(v, ql);
+                float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+                mx = r2d_xor_max<32>(mx);
+                const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+                if (ql == 0) Qs[(size_t)m * s_ld + ggrp] = sc;
+                *(uint32_t*)(Q + (size_t)m * q_ld + c0) =
+                    q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+            }
         }
     }
     if constexpr (CH::on) r2d_chain_done();

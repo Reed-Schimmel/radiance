@@ -43,6 +43,33 @@
 #include "r2d_chain.h"    // the chained forms of the rotated int8 producers
 #include "r2d_common.h"   // r2d_act_threads: the workgroup width, shared with the int8 path
 #include "r2d_fwht.h"     // the in-register rotation the `_had_` forms put before the absmax
+
+template <int WS, typename S, int NPEERS>
+__device__ __forceinline__ void r2d_ar_await_rank(const R2dArWidePeers<S, NPEERS>& peers,
+                                                  unsigned int* __restrict__ my_flags, int b,
+                                                  int rank, unsigned int val, int acq) {
+    const int tid = threadIdx.x;
+    const bool shared_mb = (peers.flags[0] == my_flags);
+    if (tid < NPEERS) {
+        const int prank = (tid < rank) ? tid : (tid + 1);
+        const unsigned int* f = shared_mb
+            ? &my_flags[((size_t)b * WS + prank) * 16]
+            : &my_flags[(size_t)b * WS + prank];
+        unsigned long long z = 0;
+        while ((int)(r2d_ar_load_sys_rlx(f) - val) < 0) {
+            if (z >= 8) __builtin_amdgcn_s_sleep(1);
+            if (++z > R2D_AR_SPIN_MAX) __builtin_trap();
+        }
+    }
+    if (!shared_mb && acq == 2) {
+        __syncthreads();
+    } else {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+        __builtin_amdgcn_s_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    }
+    r2d_ar_acquire(acq);
+}
 #include "r2d_q8.h"       // the 8-bit codes: E4M3, or int8 for an int8 trunk linear
 
 namespace {
@@ -2153,9 +2180,12 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
         ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
     const bool shared_mb = (peers.scratch[0] == my_base);
 
+    const bool fast_1row = ((r1 - r0) == 1 && wpr <= (int)THR);
+
     // Load coeffs into LDS on tid==0 ahead of r2d_ar_handshake (which starts and ends with
     // __syncthreads()) so zero threads carry local-memory coefficient arrays (SP=0).
-    if (tid == 0) {
+    // On fast_1row, coeff setup is parallelised between r2d_ar_publish and r2d_ar_await_rank.
+    if (!fast_1row && tid == 0) {
         for (int k = 0; k < ns; ++k) {
             s_beta[k] = arw_rnd(2.0f * arw_sigm(arw_coef_at(A.wl, A.wbf16, A.wst, k)));
             const float fg = A.mf * arw_sigm(-arw_coef_at(A.rl, A.rbf16, A.rst, k));
@@ -2171,9 +2201,9 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
     uint16_t* const sh_h0 = sh_dyn;
     uint16_t* const sh_h1 = (PORTS == 2) ? (sh_dyn + n) : nullptr;
 
-    // Single-row-per-block decode fast path: preload s_buf (and replicated u2) ahead of the
-    // 4-rank P2P handshake to hide HBM latency, and keep ns==3 stream state in scalar regs.
-    if ((r1 - r0) == 1 && wpr <= (int)THR) {
+    // Single-row-per-block decode fast path: publish immediately, then overlap parallel coeff
+    // setup + s_buf (and replicated u2) preloads with the 4-rank P2P wait.
+    if (fast_1row) {
         const int gk = k0 + (int)tid;
         const bool active = ((int)tid < wpr);
         uint16_t* const srow = A.s_buf + (long)r0 * A.sld;
@@ -2197,6 +2227,20 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
                     r2d_ar_store_nt_i4(&dst[gk], uw_loc);
                 }
             }
+        }
+        r2d_ar_publish<WS>(peers, bk, rank, 2u * sq, drain, pub);
+        if ((int)tid < ns) {
+            const int k = (int)tid;
+            s_beta[k] = arw_rnd(2.0f * arw_sigm(arw_coef_at(A.wl, A.wbf16, A.wst, k)));
+            const float fg = A.mf * arw_sigm(-arw_coef_at(A.rl, A.rbf16, A.rst, k));
+            s_gamma[k] = arw_rnd(1.0f - fg);
+        }
+        if ((int)tid < PORTS * ns) {
+            const int p = (int)tid / ns;
+            const int k = (int)tid - p * ns;
+            s_rf[p][k] = arw_rnd(arw_sigm(arw_coef_at(A.r[p], A.pbf16[p], A.rst_p[p], k)));
+        }
+        if (active) {
             if (add_u2_post) u2_w = u2_4[gk];
             if (ns == 3) {
                 pre0 = *reinterpret_cast<const int4*>(srow + i0);
@@ -2204,7 +2248,7 @@ __global__ __launch_bounds__(THR) void ar_wres_write_read_had_quant_i8g_4rank_ke
                 pre2 = *reinterpret_cast<const int4*>(srow + (long)2 * n + i0);
             }
         }
-        r2d_ar_handshake<WS>(peers, my_flags, bk, rank, 2u * sq, drain, acq, pub);
+        r2d_ar_await_rank<WS>(peers, my_flags, bk, rank, 2u * sq, acq);
 
         const int4* src4[WS];
 #pragma unroll
