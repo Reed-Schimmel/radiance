@@ -645,6 +645,7 @@ int  r2d_rad_ar_hc_write_3rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_wres_write_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs*, RadStream);
+int  r2d_rad_wres_write_read_had_quant_i8g(const RadArgs*, RadStream);
 int  r2d_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int64_t r2d_rad_ar_gather_hc_write_scratch(const RadArgs*);
 /* ar_gather_hc_write at three and four ranks, exact wire only, on an instance from the same init. */

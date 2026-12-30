@@ -794,6 +794,7 @@ static const RadOperandSpec kRadSo_mqa_sparse[] = { RAD_SO_IN("q"), RAD_SO_IN("k
 static const RadParamSpec kRadSp_wres_w[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_ar_wres_w[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_IO("overlap"), RAD_SP_IO("u2_rep") };
 static const RadParamSpec kRadSp_ar_wres_wr_hi8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_F("eps"), RAD_SP_FO("wadd"), RAD_SP_I("group"), RAD_SP_I("world_size"), RAD_SP_S("dtype"), RAD_SP_IO("overlap"), RAD_SP_IO("u2_rep") };
+static const RadParamSpec kRadSp_wres_wr_hi8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("max_forget"), RAD_SP_F("eps"), RAD_SP_FO("wadd"), RAD_SP_I("group"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_wres_r_hi8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("streams"), RAD_SP_F("eps"), RAD_SP_FO("wadd"), RAD_SP_I("group"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_gdp_gn_hi8[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("head_dim"), RAD_SP_F("eps"), RAD_SP_I("group"), RAD_SP_S("dtype") };
 static const RadOperandSpec kRadSo_wres_r[] = { RAD_SO_IN("s"), RAD_SO_WGT("r"), RAD_SO_OUT("y") };
@@ -1346,6 +1347,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "wres_read_had_quant_i8g", RAD_SCH_ARR(kRadSp_wres_r_hi8), RAD_SCH_ARR(kRadSo_wres_r_hi8), "Fused wres_read + rmsnorm_had_quant_i8g: collapses the packed wide-residual streams with rounded sigmoid gains, applies RMSNorm with weight `w` (+ `wadd`), stores the unrotated BF16 norm output into optional `out_bf16` when bound, then applies width-128 Walsh-Hadamard rotation and per-group int8 quantisation (amax / 127)." },
     { "wres_read_had_quant_i8g_dual", RAD_SCH_ARR(kRadSp_wres_r_hi8), RAD_SCH_ARR(kRadSo_wres_r_hi8_dual), "Two wres_read_had_quant_i8g ports over the same wide-residual state `s` in one pass (reading `s` once for both mixer and shortcut-MoE router ports), byte-identical to issuing the two wres_read_had_quant_i8g ops back-to-back." },
     { "wres_write", RAD_SCH_ARR(kRadSp_wres_w), RAD_SCH_ARR(kRadSo_wres_w), "NemoChonk's wide-residual write port, in place: s_k = round(round(s_k gamma_k) + U beta_k) with beta_k = 2 sigmoid(w_k) and gamma_k = 1 - max_forget sigmoid(-ret_k), each rounded to the stream dtype; U = u, or round(u + u2) when `u2` is present (the shortcut MoE's routed and shared outputs, summed in the stream dtype first). The same U goes into every stream." },
+    { "wres_write_read_had_quant_i8g", RAD_SCH_ARR(kRadSp_wres_wr_hi8), RAD_SCH_ARR(kRadSo_ar_wres_wr_hi8), "Local (post-all-reduce) fused wide-residual write port and 1- or 2-port read + RMSNorm + width-128 Walsh-Hadamard + per-group (128 or 256) int8 quantisation in one kernel; byte-identical to wres_write followed by wres_read_had_quant_i8g (1-port) or wres_read_had_quant_i8g_dual (2-port)." },
 };
 
 enum { RAD_OP_SCHEMA_COUNT = (int)(sizeof(kRadOpSchemas) / sizeof(kRadOpSchemas[0])) };

@@ -15,6 +15,7 @@
 #include "r2d.h"
 #include "r2d_args.h"
 #include "r2d_common.h"
+#include "r2d_chain.h"
 #include "r2d_emit.h"
 #include "r2d_fp8_wmma.h"
 #include "r2d_plugin.h"
@@ -962,7 +963,7 @@ __global__ __launch_bounds__(128) void quant_fp8_pow2_kernel(
 
 /* ========================================================================== dsa_index_store */
 
-__global__ __launch_bounds__(128) void dsa_index_store_kernel(
+__device__ __forceinline__ void dsa_index_store_body(
     const uint8_t* __restrict__ k, const float* __restrict__ ks,
     const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
     int M, int n, int bs, long pages, long kp, long ksp, long smp, long cp, long ct) {
@@ -978,6 +979,16 @@ __global__ __launch_bounds__(128) void dsa_index_store_kernel(
     for (int d = lane * 4; d < n; d += 128)
         *(uint32_t*)(dst + d) = nc_bytes4(k + (long)m * kp + d);
     if (lane == 0) *(float*)(dst + n) = ks[(long)m * ksp];
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(128) void dsa_index_store_kernel(
+    const uint8_t* __restrict__ k, const float* __restrict__ ks,
+    const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
+    int M, int n, int bs, long pages, long kp, long ksp, long smp, long cp, long ct) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_index_store_body(k, ks, sm, cache, M, n, bs, pages, kp, ksp, smp, cp, ct);
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 /* ========================================================================== dsa_token_score */
@@ -1528,18 +1539,18 @@ __device__ __forceinline__ void sel_counts_before(const uint32_t* wsum, int lane
     *total  = (uint32_t)__builtin_amdgcn_readlane((int)inc, kSelWaves - 1);
 }
 
-__global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
+__device__ __forceinline__ void dsa_token_select_body(
     const float* __restrict__ scores, const int32_t* __restrict__ bt,
     const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int nb, int bs, int topk, int win, int nseq, int s_cols,
-    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s, int cap) {
+    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s, int cap,
+    uint32_t* sh_key) {
     __shared__ uint32_t hist[kSelBins];
     __shared__ uint32_t suf[kSelBins];
     __shared__ uint32_t wsum[kSelWaves];
     __shared__ uint32_t sh_T, sh_need, sh_out;
     __shared__ int      sh_seq;
-    extern __shared__ uint32_t sh_key[];
 
     const int m    = (int)blockIdx.x;
     const int t    = (int)threadIdx.x;
@@ -1717,6 +1728,20 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     const uint32_t total_out = sh_out;
     for (int i = t + (int)total_out; i < topk + win; i += kSelThreads) ou[i] = -1;
     if (t == 0) length[(long)m * len_s] = (int32_t)total_out;
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt,
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length,
+    int nb, int bs, int topk, int win, int nseq, int s_cols,
+    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s, int cap) {
+    extern __shared__ uint32_t sh_key[];
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_select_body(scores, bt, pos, cu, slots, length, nb, bs, topk, win, nseq, s_cols,
+                          s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s, cap, sh_key);
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 /* ========================================================================== sparse_mqa_attn */
@@ -2406,7 +2431,7 @@ __device__ __forceinline__ float dsa_isf_bf16_rne(float f) {
     return __uint_as_float(r);
 }
 
-__global__ __launch_bounds__(128) void dsa_index_store_fused_kernel(
+__device__ __forceinline__ void dsa_index_store_fused_body(
     const uint16_t* __restrict__ k, const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
     const float* __restrict__ norm_w, const float* __restrict__ norm_b,
     const uint16_t* __restrict__ gate_in, float* __restrict__ gate_out,
@@ -2472,6 +2497,19 @@ __global__ __launch_bounds__(128) void dsa_index_store_fused_kernel(
     if (lane == 0) *(float*)(dst + 128) = sc;
 }
 
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(128) void dsa_index_store_fused_kernel(
+    const uint16_t* __restrict__ k, const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
+    const float* __restrict__ norm_w, const float* __restrict__ norm_b,
+    const uint16_t* __restrict__ gate_in, float* __restrict__ gate_out,
+    int M, int bs, int gate_cols, float eps, long pages, long kp, long smp, long cp, long ct,
+    long gip, long gop) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_index_store_fused_body(k, sm, cache, norm_w, norm_b, gate_in, gate_out,
+                               M, bs, gate_cols, eps, pages, kp, smp, cp, ct, gip, gop);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 extern "C" int r2d_rad_dsa_index_store(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4) return R2D_NO(RAD_E_INVAL);
     const RadTensor* k_t  = r2d_opt(a, 0);
@@ -2522,16 +2560,26 @@ extern "C" int r2d_rad_dsa_index_store(const RadArgs* a, RadStream stream) {
             gip = (long)gi_t->stride[0];
             gop = (long)go_t->stride[0];
         }
+        const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
         const dim3 grid((unsigned)((M + 3) / 4));
         const unsigned blk_thr = (M <= 4) ? (unsigned)(M * 32) : 128u;
-        return R2D_EMIT(stream, dsa_index_store_fused_kernel, grid, dim3(blk_thr), 0,
-                        (const uint16_t*)k_t->data, (const int32_t*)sm_t->data, (uint8_t*)ca_t->data,
-                        (const float*)nw_t->data, nb_t ? (const float*)nb_t->data : nullptr,
-                        gi_t ? (const uint16_t*)gi_t->data : nullptr,
-                        go_t ? (float*)go_t->data : nullptr,
-                        (int)M, (int)bs, gate_cols, eps, (long)ca_t->shape[0],
-                        (long)k_t->stride[0], (long)sm_t->stride[0],
-                        (long)ca_t->stride[0], (long)ca_t->stride[2], gip, gop);
+        return chain
+            ? R2D_EMIT(stream, dsa_index_store_fused_kernel<r4dchain>, grid, dim3(blk_thr), 0,
+                       (const uint16_t*)k_t->data, (const int32_t*)sm_t->data, (uint8_t*)ca_t->data,
+                       (const float*)nw_t->data, nb_t ? (const float*)nb_t->data : nullptr,
+                       gi_t ? (const uint16_t*)gi_t->data : nullptr,
+                       go_t ? (float*)go_t->data : nullptr,
+                       (int)M, (int)bs, gate_cols, eps, (long)ca_t->shape[0],
+                       (long)k_t->stride[0], (long)sm_t->stride[0],
+                       (long)ca_t->stride[0], (long)ca_t->stride[2], gip, gop)
+            : R2D_EMIT(stream, dsa_index_store_fused_kernel<R2dUnchained>, grid, dim3(blk_thr), 0,
+                       (const uint16_t*)k_t->data, (const int32_t*)sm_t->data, (uint8_t*)ca_t->data,
+                       (const float*)nw_t->data, nb_t ? (const float*)nb_t->data : nullptr,
+                       gi_t ? (const uint16_t*)gi_t->data : nullptr,
+                       go_t ? (float*)go_t->data : nullptr,
+                       (int)M, (int)bs, gate_cols, eps, (long)ca_t->shape[0],
+                       (long)k_t->stride[0], (long)sm_t->stride[0],
+                       (long)ca_t->stride[0], (long)ca_t->stride[2], gip, gop);
     }
     if (nw_t || nb_t || gi_t || go_t)
         return R2D_NO(RAD_E_UNSUPPORTED);
@@ -2561,12 +2609,19 @@ extern "C" int r2d_rad_dsa_index_store(const RadArgs* a, RadStream stream) {
     } else {
         return R2D_NO(RAD_E_SHAPE);
     }
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
     const dim3 grid((unsigned)((M + 3) / 4));
-    return R2D_EMIT(stream, dsa_index_store_kernel, grid, dim3(128), 0,
-                    (const uint8_t*)k.data, (const float*)ks.data, (const int32_t*)sm.data,
-                    (uint8_t*)cache.data, (int)M, (int)n, (int)bs, (long)cache.shape[0],
-                    (long)k.stride[0], (long)ks.stride[0], (long)sm.stride[0],
-                    (long)cache.stride[0], (long)cache.stride[2]);
+    return chain
+        ? R2D_EMIT(stream, dsa_index_store_kernel<r4dchain>, grid, dim3(128), 0,
+                   (const uint8_t*)k.data, (const float*)ks.data, (const int32_t*)sm.data,
+                   (uint8_t*)cache.data, (int)M, (int)n, (int)bs, (long)cache.shape[0],
+                   (long)k.stride[0], (long)ks.stride[0], (long)sm.stride[0],
+                   (long)cache.stride[0], (long)cache.stride[2])
+        : R2D_EMIT(stream, dsa_index_store_kernel<R2dUnchained>, grid, dim3(128), 0,
+                   (const uint8_t*)k.data, (const float*)ks.data, (const int32_t*)sm.data,
+                   (uint8_t*)cache.data, (int)M, (int)n, (int)bs, (long)cache.shape[0],
+                   (long)k.stride[0], (long)ks.stride[0], (long)sm.stride[0],
+                   (long)cache.stride[0], (long)cache.stride[2]);
 }
 
 extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
@@ -2725,15 +2780,25 @@ extern "C" int r2d_rad_dsa_token_select(const RadArgs* a, RadStream stream) {
     const long s_stride = scores ? (scores->rank == 2 ? (long)scores->stride[0] : live_cols) : 0L;
     const int max_rem = std::min(s_cols, (int)(bt.shape[1] * bs));
     const int use_cap = (cap > 0 && max_rem <= cap) ? max_rem : 0;
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
     const uint32_t shmem = (uint32_t)use_cap * (uint32_t)sizeof(uint32_t);
-    return R2D_EMIT(stream, dsa_token_select_kernel, dim3((unsigned)M), dim3(kSelThreads), shmem,
-                    scores ? (const float*)scores->data : nullptr,
-                    (const int32_t*)bt.data, (const int32_t*)pos.data, (const int32_t*)cu.data,
-                    (int32_t*)slots.data, (int32_t*)length.data,
-                    (int)bt.shape[1], (int)bs, (int)topk, (int)win, (int)bt.shape[0], s_cols,
-                    s_stride,
-                    (long)bt.stride[0], (long)bt.stride[1], (long)slots.stride[0],
-                    (long)pos.stride[0], (long)cu.stride[0], (long)length.stride[0], use_cap);
+    return chain
+        ? R2D_EMIT(stream, dsa_token_select_kernel<r4dchain>, dim3((unsigned)M), dim3(kSelThreads), shmem,
+                   scores ? (const float*)scores->data : nullptr,
+                   (const int32_t*)bt.data, (const int32_t*)pos.data, (const int32_t*)cu.data,
+                   (int32_t*)slots.data, (int32_t*)length.data,
+                   (int)bt.shape[1], (int)bs, (int)topk, (int)win, (int)bt.shape[0], s_cols,
+                   s_stride,
+                   (long)bt.stride[0], (long)bt.stride[1], (long)slots.stride[0],
+                   (long)pos.stride[0], (long)cu.stride[0], (long)length.stride[0], use_cap)
+        : R2D_EMIT(stream, dsa_token_select_kernel<R2dUnchained>, dim3((unsigned)M), dim3(kSelThreads), shmem,
+                   scores ? (const float*)scores->data : nullptr,
+                   (const int32_t*)bt.data, (const int32_t*)pos.data, (const int32_t*)cu.data,
+                   (int32_t*)slots.data, (int32_t*)length.data,
+                   (int)bt.shape[1], (int)bs, (int)topk, (int)win, (int)bt.shape[0], s_cols,
+                   s_stride,
+                   (long)bt.stride[0], (long)bt.stride[1], (long)slots.stride[0],
+                   (long)pos.stride[0], (long)cu.stride[0], (long)length.stride[0], use_cap);
 }
 
 extern "C" int64_t r2d_rad_sparse_mqa_attn_scratch(const RadArgs* a) {

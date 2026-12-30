@@ -232,6 +232,9 @@ extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
     int rank, int nblocks, int drain, int acq, int pub,
     int ports, int group, int chain, long stream);
 
+extern "C" int r2d_wres_write_read_had_quant_i8g(
+    const R2dArWresI8gArgs* args, int ports, int group, int chain, long stream);
+
 extern "C" void r2d_ar_wres_write_4rank_coded_coarse_pre(
     long peer_scratch0, long peer_scratch1, long peer_scratch2,
     long peer_flags0, long peer_flags1, long peer_flags2,

@@ -2530,7 +2530,200 @@ extern "C" int r2d_ar_wres_write_read_had_quant_i8g_4rank(
     return (rc == RAD_OK && hipGetLastError() == hipSuccess) ? 0 : -4;
 }
 
-// ===================================== coded4_coarse_assemble_wres_read_i8g (Wave 26A)
+// Local (post-all-reduce) fused wide-residual write + 1/2-port read + RMSNorm + FWHT-128 +
+// per-(row, group) int8 quantisation in ONE kernel (0-ULP bit-identical to
+// ar_wres_write_read_had_quant_i8g_4rank after u2 has already been reduced across ranks).
+template <bool WF32, int PORTS, uint32_t THR, uint32_t SUB, class CH>
+__global__ __launch_bounds__(THR) void wres_write_read_had_quant_i8g_kernel(R2dArWresI8gArgs A) {
+    if constexpr (CH::on) r2d_chain_wait();
+    extern __shared__ uint16_t sh_dyn[];
+    __shared__ float lds[PORTS][THR / kWave];
+    __shared__ float s_beta[R2D_ARWRES_MAX];
+    __shared__ float s_gamma[R2D_ARWRES_MAX];
+    __shared__ float s_rf[PORTS][R2D_ARWRES_MAX];
+    const int row = (int)blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const int n = A.n, ns = A.ns;
+    const int wpr = n >> 3;
+    if (tid == 0) {
+        for (int k = 0; k < ns; ++k) {
+            s_beta[k] = arw_rnd(2.0f * arw_sigm(arw_coef_at(A.wl, A.wbf16, A.wst, k)));
+            const float fg = A.mf * arw_sigm(-arw_coef_at(A.rl, A.rbf16, A.rst, k));
+            s_gamma[k] = arw_rnd(1.0f - fg);
+        }
+#pragma unroll
+        for (int p = 0; p < PORTS; ++p) {
+            for (int k = 0; k < ns; ++k)
+                s_rf[p][k] = arw_rnd(arw_sigm(arw_coef_at(A.r[p], A.pbf16[p], A.rst_p[p], k)));
+        }
+    }
+    __syncthreads();
+
+    uint16_t* const sh_h0 = sh_dyn;
+    uint16_t* const sh_h1 = (PORTS == 2) ? (sh_dyn + n) : nullptr;
+    const int4* const u4 = (const int4*)A.u;
+    const int4* const u2_4 = (const int4*)A.u2;
+    uint16_t* const srow = A.s_buf + (long)row * A.sld;
+    const bool active = ((int)tid < wpr);
+    float ss[PORTS];
+#pragma unroll
+    for (int p = 0; p < PORTS; ++p) ss[p] = 0.0f;
+
+    if (active) {
+        const int gk = row * wpr + (int)tid;
+        const int i0 = (int)tid * 8;
+        int4 pre0 = make_int4(0, 0, 0, 0);
+        int4 pre1 = make_int4(0, 0, 0, 0);
+        int4 pre2 = make_int4(0, 0, 0, 0);
+        if (ns == 3) {
+            pre0 = *reinterpret_cast<const int4*>(srow + i0);
+            pre1 = *reinterpret_cast<const int4*>(srow + (long)n + i0);
+            pre2 = *reinterpret_cast<const int4*>(srow + (long)2 * n + i0);
+        }
+        const int4 u_word = u2_4 ? r2d_ar_wres_add_word(u4[gk], u2_4[gk]) : u4[gk];
+        const uint32_t wu[4] = { (uint32_t)u_word.x, (uint32_t)u_word.y,
+                                 (uint32_t)u_word.z, (uint32_t)u_word.w };
+        float uv[8];
+#pragma unroll
+        for (int q_i = 0; q_i < 4; ++q_i) {
+            uv[2 * q_i]     = arw_bf((unsigned short)wu[q_i]);
+            uv[2 * q_i + 1] = arw_bf((unsigned short)(wu[q_i] >> 16));
+        }
+        float acc[PORTS][8];
+#pragma unroll
+        for (int p = 0; p < PORTS; ++p)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[p][j] = 0.0f;
+
+        auto step_stream = [&](int k, int4 in) {
+            const float g = s_gamma[k], b = s_beta[k];
+            const uint32_t wd[4] = { (uint32_t)in.x, (uint32_t)in.y,
+                                     (uint32_t)in.z, (uint32_t)in.w };
+            uint32_t od[4];
+            float sn[8];
+#pragma unroll
+            for (int q_i = 0; q_i < 4; ++q_i) {
+                const float k_lo = arw_rnd(arw_bf((unsigned short)wd[q_i]) * g);
+                const float k_hi = arw_rnd(arw_bf((unsigned short)(wd[q_i] >> 16)) * g);
+                const unsigned short h_lo = arw_rne(k_lo + uv[2 * q_i] * b);
+                const unsigned short h_hi = arw_rne(k_hi + uv[2 * q_i + 1] * b);
+                od[q_i] = (uint32_t)h_lo | ((uint32_t)h_hi << 16);
+                sn[2 * q_i]     = arw_bf(h_lo);
+                sn[2 * q_i + 1] = arw_bf(h_hi);
+            }
+            *reinterpret_cast<int4*>(srow + (long)k * n + i0) =
+                make_int4((int)od[0], (int)od[1], (int)od[2], (int)od[3]);
+#pragma unroll
+            for (int p = 0; p < PORTS; ++p) {
+                const float fk = s_rf[p][k];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[p][j] = acc[p][j] + fk * sn[j];
+            }
+        };
+
+        if (ns == 3) {
+            step_stream(0, pre0);
+            step_stream(1, pre1);
+            step_stream(2, pre2);
+        } else {
+            for (int k = 0; k < ns; ++k) {
+                const int4 in = *reinterpret_cast<const int4*>(srow + (long)k * n + i0);
+                step_stream(k, in);
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < PORTS; ++p) {
+            uint16_t* const dst_h = (p == 0 ? sh_h0 : sh_h1) + i0;
+            uint32_t pk[4];
+#pragma unroll
+            for (int q_i = 0; q_i < 4; ++q_i) {
+                const uint16_t h0 = arw_rne(acc[p][2 * q_i]);
+                const uint16_t h1 = arw_rne(acc[p][2 * q_i + 1]);
+                const float v0 = bf2f(h0), v1 = bf2f(h1);
+                ss[p] += v0 * v0 + v1 * v1;
+                pk[q_i] = (uint32_t)h0 | ((uint32_t)h1 << 16);
+            }
+            *reinterpret_cast<uint4*>(dst_h) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+        }
+    }
+
+    if constexpr (PORTS == 2 && THR == 512) {
+        const float s0_w = r2d_wave_sum(ss[0]);
+        const float s1_w = r2d_wave_sum(ss[1]);
+        const uint32_t lane_r = tid & (kWave - 1u), wave_r = tid / kWave;
+        if (lane_r == 0u) { lds[0][wave_r] = s0_w; lds[1][wave_r] = s1_w; }
+        __syncthreads();
+        float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+        for (uint32_t w_k = 0; w_k < THR / kWave; ++w_k) {
+            b0 += lds[0][w_k];
+            b1 += lds[1][w_k];
+        }
+        const float rs0 = rsqrtf(b0 / (float)n + A.eps);
+        const float rs1 = rsqrtf(b1 / (float)n + A.eps);
+        constexpr uint32_t kHalfNW = (THR / kWave) / 2u;
+        if (wave_r < kHalfNW) {
+            norm_quant_row<WF32, THR, true, SUB, 0u, kHalfNW>(
+                sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
+                A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
+                (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+        } else {
+            norm_quant_row<WF32, THR, true, SUB, kHalfNW, kHalfNW>(
+                sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
+                A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
+                (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+        }
+    } else {
+        const float rs0 = rsqrtf(block_sum<THR / kWave>(ss[0], lds[0]) / (float)n + A.eps);
+        norm_quant_row<WF32, THR, true, SUB>(
+            sh_h0, A.w[0], A.y[0] ? A.y[0] + (size_t)row * A.yld[0] : nullptr,
+            A.q[0] + (size_t)row * A.qld[0], A.sc[0], (size_t)row * A.scld[0],
+            (uint32_t)n, (uint32_t)A.nkb, rs0, A.wadd);
+        if constexpr (PORTS == 2) {
+            const float rs1 = rsqrtf(block_sum<THR / kWave>(ss[1], lds[1]) / (float)n + A.eps);
+            norm_quant_row<WF32, THR, true, SUB>(
+                sh_h1, A.w[1], A.y[1] ? A.y[1] + (size_t)row * A.yld[1] : nullptr,
+                A.q[1] + (size_t)row * A.qld[1], A.sc[1], (size_t)row * A.scld[1],
+                (uint32_t)n, (uint32_t)A.nkb, rs1, A.wadd);
+        }
+    }
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+extern "C" int r2d_wres_write_read_had_quant_i8g(
+    const R2dArWresI8gArgs* args, int ports, int group, int chain, long stream) {
+    if (!args || !args->u || !args->s_buf) return -1;
+    if (ports != 1 && ports != 2) return -1;
+    if (group != (int)kGroup && group != 2 * (int)kGroup) return -2;
+    if (args->M <= 0 || args->n <= 0 || (args->n % group) != 0) return -2;
+    if (args->ns < 1 || args->ns > R2D_ARWRES_MAX) return -2;
+    const size_t sh_bytes = (size_t)ports * (size_t)args->n * sizeof(uint16_t);
+    if (sh_bytes > 32768u) return -2;
+    const int thr = (args->n >= 3072) ? 512 : 256;
+    if ((args->n >> 3) > thr) return -2;
+    const bool wide = (group == 2 * (int)kGroup);
+    const bool wf32 = args->wf32 != 0;
+    RadStream rs_st = (RadStream)(uintptr_t)stream;
+    int rc = RAD_OK;
+
+#define R2D_WR_E(WF, P, T, SUB)                                                                    \
+    do {                                                                                           \
+        rc = chain ? R2D_EMIT(rs_st, (wres_write_read_had_quant_i8g_kernel<WF, P, T, SUB, r4dchain>), \
+                              dim3((uint32_t)args->M), dim3(T), sh_bytes, *args)                   \
+                   : R2D_EMIT(rs_st, (wres_write_read_had_quant_i8g_kernel<WF, P, T, SUB, R2dUnchained>), \
+                              dim3((uint32_t)args->M), dim3(T), sh_bytes, *args);                  \
+    } while (0)
+#define R2D_WR_S(WF, P, T) do { if (wide) R2D_WR_E(WF, P, T, 2u); else R2D_WR_E(WF, P, T, 1u); } while (0)
+#define R2D_WR_T(WF, P) do { if (thr == 512) R2D_WR_S(WF, P, 512); else R2D_WR_S(WF, P, 256); } while (0)
+#define R2D_WR_P(WF) do { if (ports == 2) R2D_WR_T(WF, 2); else R2D_WR_T(WF, 1); } while (0)
+    if (wf32) R2D_WR_P(true);
+    else      R2D_WR_P(false);
+#undef R2D_WR_P
+#undef R2D_WR_T
+#undef R2D_WR_S
+#undef R2D_WR_E
+    return (rc == RAD_OK && hipGetLastError() == hipSuccess) ? 0 : -4;
+}
 __device__ __forceinline__ int4 w26_coded4_dec_fast(unsigned w0, unsigned w1, unsigned w2,
                                                     unsigned base) {
     unsigned c[8];

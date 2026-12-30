@@ -477,6 +477,7 @@ struct Model {
     rad_op  op_rs_fast = 0, op_rs_ov = 0;
     rad_op  op_ag_q8_fast = 0, op_ag_q8_ov = 0;
     rad_op  op_ag_gdp = 0, op_ag_sdsa = 0, op_ag_moe_sp = 0, op_ag_final = 0;
+    rad_op  op_ar_sout = 0;
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
     /* The vision tower and the scatter of its rows into the embedding (0 when not declared). */
@@ -1593,6 +1594,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             write_src(nm, j, "ffn_connection"), wr_u, wr_u2, m.S, ffn_reduce, u2_rep));
         pending = &lay.ffn_write;
     }
+    if (m.dual_lane && g.world == 4 && g.wire_exact && s.n_moe > 0 &&
+        rad_op_declared(b, "wres_write_read_had_quant_i8g") != 0) {
+        const int64_t ar_hi = 1;
+        m.op_ar_sout = decl_all_reduce(b, g, m.moe_wire.sout, g.n_embd, ar_hi, "bf16");
+        if (m.op_ar_sout) {
+            for (size_t bi = 1; bi < m.layers.size(); ++bi) {
+                if (m.layers[bi - 1].bl.ffn == 'E' && m.layers[bi].mix_junc.op_arw &&
+                    m.layers[bi].mix_junc.w && m.layers[bi].mix_junc.w->u2_replicated) {
+                    RAD_ARCH_TRY(m.layers[bi].mix_junc.declare_local_wr(b, g, s.wr, 1));
+                }
+            }
+        }
+    }
     if (m.sp_wres_ok && m.headstart) m.sp_wres_ok = false;
     bool sp_ops_ok = m.sp_wres_ok;
     if (m.sp_wres_ok) {
@@ -1943,6 +1957,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int64_t ng = E / m.trunk_g8;
     if (sp_on) m.enter.step_slice(c, m.embd, (int64_t)m.g.rank * sp, sp, E, m.S);
     else       m.enter.step(c, m.embd, m.S, T);
+    bool sout_pre_ar = false;
     for (size_t bi = 0; bi < m.layers.size(); ++bi) {
         const Layer& l = m.layers[bi];
         if (sp_on) {
@@ -2025,7 +2040,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
             continue;
         }
         /* Both reads of a shortcut block see the block input (skeleton.md §3.5). */
-        l.mix_junc.step(c, T);
+        if (sout_pre_ar && l.mix_junc.op_local_wr)
+            l.mix_junc.step_local_wr(c, T);
+        else
+            l.mix_junc.step(c, T);
+        sout_pre_ar = false;
         if (m.have_df && bi > 0) {
             for (int ti = 0; ti < m.n_taps; ++ti)
                 if (m.tap_block[ti] == (int)(bi - 1))
@@ -2051,9 +2070,17 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.ffn_junc.step(c, T);
             rad_lane(c, 0);
             l.moe.step_routed_compute(c, batch, T);
+            const bool do_pre_ar = (T == 1) && (m.op_ar_sout != 0) &&
+                                   (bi + 1 < m.layers.size()) &&
+                                   (m.layers[bi + 1].mix_junc.op_local_wr != 0);
             rad_lane_join(c, 1, 0);
             rad_lane(c, 1);
             l.moe.step_shared(c, T);
+            if (do_pre_ar) {
+                RAD_ISSUE_N(c, m.op_ar_sout, T * E, brows(m.moe_wire.sout, T),
+                            brows(m.moe_wire.sout, T));
+                sout_pre_ar = true;
+            }
             rad_lane(c, 0);
             l.moe.step_routed_ar_norm(c, T);
             l.moe.step_routed_finish(c, T);

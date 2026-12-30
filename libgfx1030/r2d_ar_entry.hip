@@ -3423,6 +3423,120 @@ extern "C" int r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs* a, 
     return RAD_OK;
 }
 
+extern "C" int r2d_rad_wres_write_read_had_quant_i8g(const RadArgs* a, RadStream s) {
+    if (!a || a->n_t < 9) return RAD_E_INVAL;
+    const RadTensor* u  = r2d_opt(a, 0);
+    const RadTensor* u2 = r2d_opt(a, 1);
+    const RadTensor* wl = r2d_opt(a, 2);
+    const RadTensor* rl = r2d_opt(a, 3);
+    const RadTensor* st = r2d_opt(a, 4);
+    const RadTensor* rp[2] = { r2d_opt(a, 5), a->n_t > 10 ? r2d_opt(a, 10) : nullptr };
+    const RadTensor* wp[2] = { r2d_opt(a, 6), a->n_t > 11 ? r2d_opt(a, 11) : nullptr };
+    const RadTensor* qp[2] = { r2d_opt(a, 7), a->n_t > 12 ? r2d_opt(a, 12) : nullptr };
+    const RadTensor* sp[2] = { r2d_opt(a, 8), a->n_t > 13 ? r2d_opt(a, 13) : nullptr };
+    const RadTensor* yp[2] = { a->n_t > 9 ? r2d_opt(a, 9) : nullptr,
+                               a->n_t > 14 ? r2d_opt(a, 14) : nullptr };
+    if (u2 && !u2->data) u2 = nullptr;
+    for (int p = 0; p < 2; ++p)
+        if (yp[p] && !yp[p]->data) yp[p] = nullptr;
+    if (rp[1] && !rp[1]->data) rp[1] = nullptr;
+    if (wp[1] && !wp[1]->data) wp[1] = nullptr;
+    if (qp[1] && !qp[1]->data) qp[1] = nullptr;
+    if (sp[1] && !sp[1]->data) sp[1] = nullptr;
+    if (!u || !wl || !rl || !st || !rp[0] || !wp[0] || !qp[0] || !sp[0] ||
+        !u->data || !wl->data || !rl->data || !st->data ||
+        !rp[0]->data || !wp[0]->data || !qp[0]->data || !sp[0]->data)
+        return RAD_E_INVAL;
+    if ((rp[1] != nullptr) != (wp[1] != nullptr) ||
+        (rp[1] != nullptr) != (qp[1] != nullptr) ||
+        (rp[1] != nullptr) != (sp[1] != nullptr) ||
+        (yp[1] && !rp[1]))
+        return RAD_E_INVAL;
+    const int ports = rp[1] ? 2 : 1;
+    if (u->dtype != RAD_BF16 || st->dtype != RAD_BF16 || (u2 && u2->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    if ((wl->dtype != RAD_F32 && wl->dtype != RAD_BF16) ||
+        (rl->dtype != RAD_F32 && rl->dtype != RAD_BF16))
+        return RAD_E_DTYPE;
+    if (wp[0]->dtype != RAD_F32 && wp[0]->dtype != RAD_BF16) return RAD_E_DTYPE;
+    if (ports == 2 && wp[1]->dtype != wp[0]->dtype) return RAD_E_DTYPE;
+
+    const long long n = r2d_geti_or(a, "n", 0);
+    const long long ns = r2d_geti_or(a, "streams", 0);
+    const long long grp = r2d_geti_or(a, "group", 128);
+    const double mf = r2d_getf(a, "max_forget", -1.0);
+    const double eps = r2d_getf(a, "eps", -1.0);
+    const double wadd = r2d_getf(a, "wadd", 0.0);
+    if ((grp != 128 && grp != 256) || n <= 0 || (n % grp) != 0 || ns < 1 || ns > R2D_ARWRES_MAX)
+        return RAD_E_SHAPE;
+    if ((n >> 3) > 512 || (size_t)ports * (size_t)n * 2u > 32768u) return RAD_E_SHAPE;
+    if (!(mf >= 0.0 && mf <= 1.0) || !(eps >= 0.0)) return RAD_E_INVAL;
+    if (r2d_numel(wl) < ns || r2d_numel(rl) < ns) return RAD_E_SHAPE;
+
+    const long long nkb = n / grp;
+    long long M = 0, urows = 0, u2rows = 0;
+    const long long sld = r2d_rows_pitch(st, ns * n, &M);
+    const long long uld = r2d_rows_pitch(u, n, &urows);
+    const long long u2ld = u2 ? r2d_rows_pitch(u2, n, &u2rows) : n;
+    if (sld < 0 || uld < 0 || u2ld < 0) return RAD_E_STRIDE;
+    if (M <= 0 || M > 0x7fffffffLL || urows < M || (u2 && u2rows < M)) return RAD_E_SHAPE;
+    if (uld != n || u2ld != n || (sld & 7)) return RAD_E_STRIDE;
+    if (((uintptr_t)u->data & 15u) || ((uintptr_t)st->data & 15u) ||
+        (u2 && ((uintptr_t)u2->data & 15u)))
+        return RAD_E_ALIGN;
+
+    R2dArWresI8gArgs A{};
+    A.u = u->data;
+    A.u2 = u2 ? u2->data : nullptr;
+    A.wl = wl->data;
+    A.rl = rl->data;
+    A.s_buf = (uint16_t*)st->data;
+    A.sld = (long)sld;
+    A.wst = wl->rank >= 1 && wl->stride[wl->rank - 1] > 0 ? (long)wl->stride[wl->rank - 1] : 1;
+    A.rst = rl->rank >= 1 && rl->stride[rl->rank - 1] > 0 ? (long)rl->stride[rl->rank - 1] : 1;
+    A.M = (int)M;
+    A.n = (int)n;
+    A.ns = (int)ns;
+    A.nkb = (int)nkb;
+    A.wbf16 = wl->dtype == RAD_BF16 ? 1 : 0;
+    A.rbf16 = rl->dtype == RAD_BF16 ? 1 : 0;
+    A.wf32 = wp[0]->dtype == RAD_F32 ? 1 : 0;
+    A.u2_rep = 0;
+    A.mf = (float)mf;
+    A.eps = (float)eps;
+    A.wadd = (float)wadd;
+    for (int p = 0; p < ports; ++p) {
+        if ((rp[p]->dtype != RAD_F32 && rp[p]->dtype != RAD_BF16) ||
+            qp[p]->dtype != RAD_I8 || sp[p]->dtype != RAD_F32 ||
+            (yp[p] && yp[p]->dtype != RAD_BF16))
+            return RAD_E_DTYPE;
+        if (r2d_numel(rp[p]) < ns || r2d_numel(wp[p]) < n || !r2d_contig(wp[p]))
+            return RAD_E_SHAPE;
+        long long qrows = 0, scrows = 0, yrows = 0;
+        const long long qld = r2d_rows_pitch(qp[p], n, &qrows);
+        const long long scld = r2d_rows_pitch(sp[p], nkb, &scrows);
+        const long long yld = yp[p] ? r2d_rows_pitch(yp[p], n, &yrows) : 0;
+        if (qld < 0 || scld < 0 || yld < 0) return RAD_E_STRIDE;
+        if (qrows < M || scrows < M || (yp[p] && yrows < M)) return RAD_E_SHAPE;
+        if ((qld & 3) || ((uintptr_t)qp[p]->data & 3u)) return RAD_E_STRIDE;
+        A.r[p] = rp[p]->data;
+        A.w[p] = wp[p]->data;
+        A.q[p] = (uint8_t*)qp[p]->data;
+        A.sc[p] = (float*)sp[p]->data;
+        A.y[p] = yp[p] ? (uint16_t*)yp[p]->data : nullptr;
+        A.rst_p[p] = rp[p]->rank >= 1 && rp[p]->stride[rp[p]->rank - 1] > 0
+                         ? (long)rp[p]->stride[rp[p]->rank - 1] : 1;
+        A.qld[p] = (long)qld;
+        A.scld[p] = (long)scld;
+        A.yld[p] = (long)yld;
+        A.pbf16[p] = rp[p]->dtype == RAD_BF16 ? 1 : 0;
+    }
+    const int chain = (r2d_geti_or(a, "chain", 0) != 0 && r2d_chain_rows_ok(M)) ? 1 : 0;
+    const int rc = r2d_wres_write_read_had_quant_i8g(&A, ports, (int)grp, chain, (long)(uintptr_t)s);
+    if (rc != 0) return rc == -1 ? RAD_E_INVAL : rc == -2 ? RAD_E_SHAPE : RAD_E_DEVICE;
+    return RAD_OK;
+}
+
 extern "C" int r2d_rad_ar_hc_write_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
