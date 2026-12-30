@@ -21244,6 +21244,36 @@ static void qk_norm_rope_neox_numeric(const Plugin& pl) {
         dfree_all();
     }
 
+    /* Positions [M, 1] taken down a column of a wider buffer (row stride 2). The kernel reads the
+     * positions one after another, so the row refuses this view instead of turning by the wrong ones. */
+    {
+        const int64_t M = 7, hd = 256, width = (16 + 2 * 8) * hd;
+        const size_t n = (size_t)(M * width);
+        std::vector<uint16_t> x(n);
+        for (size_t i = 0; i < n; ++i) x[i] = h_to_bf16(2.0f * rnd());
+        std::vector<int32_t> pi((size_t)(2 * M));
+        for (size_t i = 0; i < pi.size(); ++i) pi[i] = (int32_t)(i * 37 % 1000);
+        void* dq = dalloc(n * 2);
+        void* dp = up_i32(pi);
+        const char* nm = "qk_norm_rope_neox_bf16 refuses positions [M, 1] with row stride 2";
+        if (!dq || !dp) {
+            ok(nm, false, "alloc");
+        } else {
+            st_memcpy(dq, x.data(), n * 2, hipMemcpyHostToDevice);
+            RadTensor tp = T(dp, RAD_I32, { M, 1 });
+            tp.stride[0] = 2;
+            const std::vector<RadParam> ps = { PI("M", M), PI("head_dim", hd), PI("n_head", 16),
+                                               PI("n_head_kv", 8), PF("theta", 1e4), PF("eps", 1e-6),
+                                               PS("mode", "neox"), PI("rotary_dim", hd),
+                                               PF("wadd", 0.0), PI("v_norm", 1), PF("scale", 1.0) };
+            const int rc = launch(rn, { T(dq, RAD_BF16, { M, width }), tp,
+                                        T(nullptr, RAD_BF16, { hd }), T(nullptr, RAD_BF16, { hd }) }, ps);
+            const std::vector<uint16_t> y = dget<uint16_t>(dq, n);
+            ok(nm, rc == RAD_E_STRIDE && y == x, fmt("rc %d, buffer %s", rc, y == x ? "untouched" : "written"));
+        }
+        dfree_all();
+    }
+
     /* Declare: Gemma 4's parameters match; the forms libgeneric's other kernels serve do not. */
     auto params = [](const char* mode, long long hd, long long rot, bool with_mode, bool with_rot,
                      long long M = 1024) {

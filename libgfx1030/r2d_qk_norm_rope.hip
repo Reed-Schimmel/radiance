@@ -142,7 +142,8 @@ enum { QN_QKV = 0, QN_POS, QN_QW, QN_KW };
 /* The RadArgs entry. Every refusal here is one libgeneric's qk_norm_rope makes for the same
  * call, or a form the row's constraints already keep away (mode, rotary_dim, head_dim), so a call
  * that resolved to this row at declare is not refused at issue for a reason libgeneric would have
- * served. */
+ * served. One exception: positions [M, 1] whose rows are not adjacent (stride[0] != 1).
+ * libgeneric checks only stride[1] there and reads them as adjacent; this row refuses them. */
 extern "C" int r2d_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
     const RadTensor* qkv = r2d_opt(a, QN_QKV);
     const RadTensor* pos = r2d_opt(a, QN_POS);
@@ -167,7 +168,10 @@ extern "C" int r2d_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
         rot / 2 > (long long)kR2dQkMaxHalf)
         return R2D_NO(RAD_E_SHAPE);
     if (pos->dtype != RAD_I32 && pos->dtype != RAD_F32) return R2D_NO(RAD_E_DTYPE);
-    if (pos->rank == 2 ? pos->stride[1] != 1 : !r2d_contig(pos)) return R2D_NO(RAD_E_STRIDE);
+    /* The kernel reads the positions one after another: [1, M] steps along stride[1], [M, 1]
+     * along stride[0]. */
+    if (pos->rank == 2 ? pos->stride[pos->shape[0] == 1 ? 1 : 0] != 1 : !r2d_contig(pos))
+        return R2D_NO(RAD_E_STRIDE);
     /* neox turns by one position a row: [M], or [1, M] / [M, 1]. */
     if (pos->rank >= 2 && pos->shape[0] != 1 && pos->shape[pos->rank - 1] != 1)
         return R2D_NO(RAD_E_SHAPE);
