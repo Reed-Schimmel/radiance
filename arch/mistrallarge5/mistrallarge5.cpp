@@ -507,7 +507,9 @@ struct Model {
      * (read_draft_vocab), ascending; empty for the whole vocabulary. */
     std::vector<int32_t> draft_vocab;
     Ml5Mtp       mtp{};
+    bool                 mtp_dual_lane = false;
     Sdsa         mtp_sdsa{};
+    Sdsa::Wire   mtp_sdsa_wire{};
     Sdsa::Config mtp_sdsa_cfg{};
     Sdsa::Caches mtp_caches{};   /* its own core group when its row differs from the trunk's */
     NemoChonkMoe mtp_moe{};
@@ -1082,11 +1084,11 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     m.mtp_sdsa_cfg.prune_history = !m.mtp_calib && w.shortcut_moe && g.max_seqs > 1;
     if (g.world == 1 && w.shortcut_moe && !m.mtp_calib && !m.own_mtp_moe_wire && m.s.n_moe > 0)
         RAD_ARCH_TRY(m.mtp.declare_route(b));
-    Sdsa::Wire mtp_sdsa_wire{};
-    mtp_sdsa_wire.in = m.act;
-    mtp_sdsa_wire.out = m.y;
-    RAD_ARCH_TRY(Sdsa::declare_wire(b, m.mtp.nm, g, &mtp_sdsa_wire, m.s.idx_heads));
-    RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, mtp_sdsa_wire,
+    m.mtp_sdsa_wire = Sdsa::Wire{};
+    m.mtp_sdsa_wire.in = m.act;
+    m.mtp_sdsa_wire.out = m.y;
+    RAD_ARCH_TRY(Sdsa::declare_wire(b, m.mtp.nm, g, &m.mtp_sdsa_wire, m.s.idx_heads));
+    RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.mtp_sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc,
                                     m.mtp_sdsa_cfg));
     RAD_ARCH_TRY(m.mtp.declare_join(b, fuse_sdsa_ar));
@@ -1100,6 +1102,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     NemoChonkMoe::Config mc = m.mtp_moe_cfg;
     mc.combine = true;
     mc.own_reduce = !can_ar_head;
+    mc.overlap_lane = m.dual_lane;
     NemoChonkMoe::Wire mw = m.own_mtp_moe_wire ? m.mtp_moe_wire : m.moe_wire;
     if (!m.own_mtp_moe_wire) {
         RAD_ARCH_TRY(NemoChonkMoe::declare_expert_wire(b, m.mtp.nm, g, m.mtp_moe_shape, mc,
@@ -1109,6 +1112,8 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     RAD_ARCH_TRY(m.mtp_moe.declare(b, m.mtp.nm, g, l, m.mtp_moe_shape, mc, mw,
                                    Ml5Mtp::kPre,
                                    m.have_probed_mtp_moe ? &m.probed_mtp_moe : nullptr));
+    m.mtp_dual_lane = m.dual_lane && !m.mtp_calib && w.shortcut_moe && fuse_sdsa_ar &&
+                      m.mtp_moe.can_overlap();
     RAD_ARCH_TRY(m.mtp.declare_head(b, m.mtp_moe.needs_reduce(),
                                     m.mtp_moe.combined_out() ? 0 : mw.sout,
                                     m.mtp_moe.u2_replicated()));
@@ -1719,31 +1724,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         m.sp_wres_ok = sp_ops_ok;
     }
-    if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
-    if (m.dual_lane) {
-        const rad_buf cbufs[] = {
-            m.S, m.y, m.act.x, m.act.cq(), m.act.cs(),
-            m.moe_wire.moe.edn, m.moe_wire.moe.ew,
-            lane1_gather_inv ? m.moe_wire.moe.inv : (rad_buf)0,
-            lane1_gather_sorted ? m.moe_wire.moe.sorted : (rad_buf)0,
-            m.moe_wire.lat.x,
-            m.moe_wire.ln.x, m.moe_wire.ln.cq(), m.moe_wire.ln.cs(),
-            m.moe_wire.lat.q, m.moe_wire.lat.s, m.moe_wire.moe.ids,
-            m.sp_y, m.sp_act.x, m.sp_act.cq(), m.sp_act.cs(),
-            m.sp_route.x, m.sp_route.cq(), m.sp_route.cs(),
-            m.sp_ab, m.ab_all, m.sp_lat.x, m.sp_lat.q, m.sp_lat.s, m.sp_ids, m.sp_ew,
-            m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw, m.sdsa_iqq, m.sdsa_iqs, m.sdsa_kw,
-            m.gdp_wire.in, m.gdp_wire.ab, m.gdp_wire.qkv, m.gdp_wire.core,
-            m.gdp_wire.o.x, m.gdp_wire.o.cq(), m.gdp_wire.o.cs(),
-            m.sdsa_wire.qkv, m.sdsa_wire.qin.x, m.sdsa_wire.qin.cq(), m.sdsa_wire.qin.cs(),
-            m.sdsa_wire.iq, m.sdsa_wire.iqq, m.sdsa_wire.iqs, m.sdsa_wire.kw,
-            m.sdsa_wire.gate, m.sdsa_wire.scores, m.sdsa_wire.slots, m.sdsa_wire.length,
-            m.sdsa_wire.slots_part, m.sdsa_wire.length_part, m.sdsa_wire.cu_step, m.sdsa_wire.cu_part,
-            m.sdsa_wire.attn.x, m.sdsa_wire.attn.cq(), m.sdsa_wire.attn.cs(),
-        };
-        for (rad_buf cb : cbufs)
-            if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
-    }
     if (pending) {
         RAD_ARCH_TRY(pending->declare_ops(b, g));
         m.tail_write = pending;
@@ -1780,6 +1760,60 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     if (m.want_mtp && (!m.want_df || both_drafters(meta))) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
+    if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_end(b));
+    if (m.dual_lane) {
+        const rad_buf cbufs[] = {
+            m.S, m.y, m.act.x, m.act.cq(), m.act.cs(),
+            m.moe_wire.moe.edn, m.moe_wire.moe.ew,
+            lane1_gather_inv ? m.moe_wire.moe.inv : (rad_buf)0,
+            lane1_gather_sorted ? m.moe_wire.moe.sorted : (rad_buf)0,
+            m.moe_wire.lat.x,
+            m.moe_wire.ln.x, m.moe_wire.ln.cq(), m.moe_wire.ln.cs(),
+            m.moe_wire.lat.q, m.moe_wire.lat.s, m.moe_wire.moe.ids,
+            m.moe_wire.sup, m.moe_wire.sff.x, m.moe_wire.sff.cq(), m.moe_wire.sff.cs(), m.moe_wire.sout,
+            m.sp_y, m.sp_act.x, m.sp_act.cq(), m.sp_act.cs(),
+            m.sp_route.x, m.sp_route.cq(), m.sp_route.cs(),
+            m.sp_ab, m.ab_all, m.sp_lat.x, m.sp_lat.q, m.sp_lat.s, m.sp_ids, m.sp_ew,
+            m.sp_sdsa_iqq, m.sp_sdsa_iqs, m.sp_sdsa_kw, m.sdsa_iqq, m.sdsa_iqs, m.sdsa_kw,
+            m.gdp_wire.in, m.gdp_wire.ab, m.gdp_wire.qkv, m.gdp_wire.core,
+            m.gdp_wire.o.x, m.gdp_wire.o.cq(), m.gdp_wire.o.cs(),
+            m.sdsa_wire.qkv, m.sdsa_wire.qin.x, m.sdsa_wire.qin.cq(), m.sdsa_wire.qin.cs(),
+            m.sdsa_wire.iq, m.sdsa_wire.iqq, m.sdsa_wire.iqs, m.sdsa_wire.kw,
+            m.sdsa_wire.gate, m.sdsa_wire.scores, m.sdsa_wire.slots, m.sdsa_wire.length,
+            m.sdsa_wire.slots_part, m.sdsa_wire.length_part, m.sdsa_wire.cu_step, m.sdsa_wire.cu_part,
+            m.sdsa_wire.attn.x, m.sdsa_wire.attn.cq(), m.sdsa_wire.attn.cs(),
+        };
+        for (rad_buf cb : cbufs)
+            if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
+        if (m.mtp_dual_lane) {
+            const rad_buf mtp_cbufs[] = {
+                m.mtp.x0, m.mtp.r1, m.mtp.tmp, m.mtp.out,
+                m.mtp_sdsa_wire.qkv, m.mtp_sdsa_wire.qin.x, m.mtp_sdsa_wire.qin.cq(), m.mtp_sdsa_wire.qin.cs(),
+                m.mtp_sdsa_wire.iq, m.mtp_sdsa_wire.iqq, m.mtp_sdsa_wire.iqs, m.mtp_sdsa_wire.kw,
+                m.mtp_sdsa_wire.gate, m.mtp_sdsa_wire.scores, m.mtp_sdsa_wire.slots, m.mtp_sdsa_wire.length,
+                m.mtp_sdsa_wire.slots_part, m.mtp_sdsa_wire.length_part, m.mtp_sdsa_wire.cu_step, m.mtp_sdsa_wire.cu_part,
+                m.mtp_sdsa_wire.attn.x, m.mtp_sdsa_wire.attn.cq(), m.mtp_sdsa_wire.attn.cs(),
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.moe.edn : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.moe.ew : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.moe.inv : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.moe.sorted : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.lat.x : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.lat.q : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.lat.s : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.ln.x : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.ln.cq() : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.ln.cs() : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.moe.ids : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.sup : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.sff.x : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.sff.cq() : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.sff.cs() : (rad_buf)0,
+                m.own_mtp_moe_wire ? m.mtp_moe_wire.sout : (rad_buf)0,
+            };
+            for (rad_buf cb : mtp_cbufs)
+                if (cb) RAD_ARCH_TRY(rad_buf_concurrent(b, cb));
+        }
+    }
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu distinct "
@@ -1821,6 +1855,34 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
     if (headstart) {
         m.mtp.step_route(c, batch);
         m.mtp_moe.step_route_rows(c, L);
+    }
+    const bool can_mtp_ov =
+        m.mtp_dual_lane && !m.mtp.w.calib && !headstart && batch->n_tok <= 32;
+    if (can_mtp_ov) {
+        const bool tail1 = batch->draft_pass < 0 && batch->n_draft_out == 1 &&
+                           batch->n_seq == 1 && batch->n_tok > 1;
+        const bool pruned = !tail1 && m.mtp_sdsa.can_prune_history(batch);
+        const bool use_pruned = tail1 || pruned;
+        rad_lane_join(c, 0, 1);
+        rad_lane(c, 1);
+        if (tail1)       m.mtp_sdsa.step_history_tail1(c, batch);
+        else if (pruned) m.mtp_sdsa.step_history_pruned(c, batch);
+        else             m.mtp_sdsa.step(c, batch);
+        rad_lane(c, 0);
+        m.mtp.step_join_route_only(c, batch, use_pruned);
+        rad_lane_join(c, 0, 1);
+        m.mtp_moe.step_routed_compute(c, nullptr, L);
+        rad_lane(c, 1);
+        m.mtp.step_join_ar_ffn_only(c, batch, use_pruned);
+        rad_lane_join(c, 1, 0);
+        rad_lane(c, 1);
+        m.mtp_moe.step_shared(c, L);
+        rad_lane(c, 0);
+        m.mtp_moe.step_routed_ar_norm(c, L);
+        m.mtp_moe.step_routed_finish(c, L);
+        rad_lane_join(c, 1, 0);
+        m.mtp.step_head(c, batch);
+        return;
     }
     if (!m.mtp.w.calib && batch->draft_pass < 0 && batch->n_draft_out == 1 &&
         batch->n_seq == 1 && batch->n_tok > 1) {
@@ -1982,13 +2044,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
             rad_lane(c, 0);
             l.moe.step_routed_compute(c, batch, T);
             rad_lane_join(c, 1, 0);
-            rad_lane_join(c, 0, 1);
             rad_lane(c, 1);
-            l.moe.step_routed_ar_norm(c, T);
-            rad_lane(c, 0);
             l.moe.step_shared(c, T);
-            rad_lane_join(c, 1, 0);
+            rad_lane(c, 0);
+            l.moe.step_routed_ar_norm(c, T);
             l.moe.step_routed_finish(c, T);
+            rad_lane_join(c, 1, 0);
             continue;
         }
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);

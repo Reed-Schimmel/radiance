@@ -689,6 +689,31 @@ struct Ml5Mtp {
         ffn_nq.step(c, L, fn, r1, w.act);
         if (w.shortcut_moe && !headstart) route_nq.step(c, L, sn, tmp, w.route);
     }
+    /* Split join helpers for dual-lane overlap when fuse_sdsa_ar && w.shortcut_moe && !headstart. */
+    void step_join_route_only(RadCtx* c, const RadBatch* batch, bool pruned) const {
+        const int64_t T = batch->n_tok;
+        const int64_t L = pruned ? batch->n_draft_out : head_rows(batch, w.calib);
+        if (!pruned && join_uses_x0(batch)) {
+            route_nq.step(c, L, sn, x0, w.route);
+        } else {
+            const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
+            RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(r1, L));
+            route_nq.step(c, L, sn, r1, w.route);
+        }
+    }
+    void step_join_ar_ffn_only(RadCtx* c, const RadBatch* batch, bool pruned) const {
+        const int64_t T = batch->n_tok;
+        const int64_t L = pruned ? batch->n_draft_out : head_rows(batch, w.calib);
+        if (!pruned && join_uses_x0(batch)) {
+            issue_ar_ffn(c, L, w.branch, x0);
+        } else if (pruned) {
+            issue_ar_ffn(c, L, w.branch, r1);
+        } else {
+            const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
+            RAD_ISSUE_N(c, op_sel_b, L, brows(w.branch, T), ids, brows(tmp, L));
+            issue_ar_ffn(c, L, tmp, r1);
+        }
+    }
     void step_head(RadCtx* c, const RadBatch* batch) const {
         if (w.calib) return;
         const int64_t L = head_rows(batch, w.calib);

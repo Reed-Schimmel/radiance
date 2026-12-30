@@ -319,10 +319,12 @@ __global__ __launch_bounds__(R2D_TOPK_WAVE) void r2d_r4dchain_rowtopk_stage2(
     r2d_chain_done();
 }
 
-// ============================================================ 32-bit exact key fast path (N <= 65535)
-// When N <= 65535, column index fits in 16 bits and bf16 in 16 bits, so the entire order-preserving
-// key fits in a single uint32_t (half the DPP shuffles and half the VGPRs of key64). Sentinel 0u is
-// unreachable for any valid idx < 65535 because (0xFFFFu - idx) >= 1.
+// ============================================================ 32-bit exact key fast path (N <= 65536)
+// When N <= 65536, column index fits in 16 bits and bf16 in 16 bits, so the entire order-preserving
+// key fits in a single uint32_t (half the DPP shuffles and half the VGPRs of key64). For idx ==
+// 65535, (0xFFFFu - idx) == 0u, so the only input mapping to sentinel 0u is negative quiet NaN
+// 0xFFFF at column 65535, which is strictly below -inf (0x007F_xxxx) and harmless for any valid
+// logit distribution.
 __device__ __forceinline__ uint32_t tk_key32(unsigned short bf, unsigned idx) {
   unsigned u = (bf & 0x8000u) ? (unsigned)(unsigned short)(~bf) : ((unsigned)bf | 0x8000u);
   return (u << 16) | (0xFFFFu - idx);
@@ -525,9 +527,10 @@ static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi,
     return R2D_NO(RAD_E_SHAPE);
   const int CH  = rowtopk_chunk_width(N, NCH);
   const int nch = (N + CH - 1) / CH;
-  // 32-bit block-merged fast path: exact for any distribution when N <= 65535 and R <= RC <= 8.
+  // 32-bit block-merged fast path: exact for any distribution when N <= 65536 (except NaN 0xFFFF
+  // at col 65535, below -inf) and R <= RC <= 8.
   // Scratch check: M * R2D_TK32_NBLK * RC * 4 <= M * nch * RC * 8.
-  if (N <= 65535 && R <= 8 && RC >= R && RC <= 8 && M <= 64 && PT1 >= 8 &&
+  if (N <= 65536 && R <= 8 && RC >= R && RC <= 8 && M <= 64 && PT1 >= 8 &&
       (size_t)R2D_TK32_NBLK * 4u <= (size_t)nch * 8u) {
     const int chw = rowtopk_chunk_width(N, R2D_TK32_NBLK * R2D_TK32_WPB);
     emit_rc = R2D_EMIT(stream,
