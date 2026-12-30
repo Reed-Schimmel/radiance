@@ -4373,6 +4373,93 @@ TEST(a_sizing_declare_leaves_the_step_state_alone_and_shrinks_only_rows) {
     }
 }
 
+/* --prefill-span-pass step makes the routed pass the whole step, so at 8192 tokens its split
+ * router's fused `router_gemm_topk` op is past that kernel's 2048-row-a-rank bound and the real
+ * declare drops it. A sizing declare runs at a smaller max_tok and must take the real declare's
+ * decision, or the arena levels refuse the whole graph (the check this mirrors: the real builder's
+ * sizing refuse, "sizing declare: op N is 'router_gemm_topk', and the real declare had
+ * 'all_reduce' there" -- arch_test runs against tests/arch_fakes.h's builder by design, so the
+ * production refuse site itself is not driven here). Case split: world 1 never declares the op
+ * at all (the block needs op_topk_part, which needs world > 1), so its cases pin the flag only;
+ * world 4 at 8192 and 6144/3 and 4096/3 sit at or under the 2048-row bound (8192/4 = 2048,
+ * 6144/3 = 2048, 4096/3 = 1365) and keep it before and after the fix, so they pin inheritance
+ * across the levels; world 2/3 at 8192 is what discriminates: the real graph drops the op and
+ * an un-carried probe would have kept it at levels 256/1024/2048. */
+TEST(flashnext_span_pass_step_sizing_declare_matches_at_8192) {
+    RadModelMeta meta = qwen4exp_meta();
+    struct Case { int64_t tok, mixed; int world; bool fused; };
+    const Case cases[] = {
+        { 8192, 2048, 1, false },
+        { 8192, 2048, 2, false },
+        { 8192, 2048, 3, false },
+        { 8192, 2048, 4, true },
+        { 8192, 4096, 3, false },
+        { 6144, 2048, 3, true },
+        { 4096, 2048, 3, true },
+        { 4096, 2048, 1, false },
+    };
+    for (const Case& cs : cases) {
+        for (int rank = 0; rank < cs.world; ++rank) {
+            RadBuildCtx c = build_ctx(rank, cs.world);
+            c.max_tok       = cs.tok;
+            c.max_mixed_tok = cs.mixed;
+            c.span_pass_step = 1;
+            c.max_seqs      = 8;
+            c.max_spec      = 3;
+            c.max_ctx       = 200000;
+            RadBuilder full;
+            REQUIRE_EQ(qwen4exp_fp8::declare(&full, &meta, &c), RAD_OK);
+            const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+            CHECK_EQ(m.moecfg.route_sp_fused, cs.fused ? 1 : 0);
+            const int64_t full_rfused = count_op(full, "router_gemm_topk");
+            CHECK_EQ(full_rfused > 0, cs.fused);
+            const rad_op last_op = (rad_op)full.ops.size();
+
+            for (int64_t level : { 256, 1024, 2048, 4096 }) {
+                if (level >= cs.tok) continue;
+                RadBuildCtx p = c;
+                p.max_tok = level;
+                p.shape_probe = 1;
+                RadBuilder small;
+                REQUIRE_EQ(qwen4exp_fp8::declare(&small, &meta, &p), RAD_OK);
+                /* The probe leaves the real model's state and graph alone. */
+                CHECK_EQ(m.g.max_tok, cs.tok);
+                CHECK_EQ((rad_op)full.ops.size(), last_op);
+                CHECK_EQ(count_op(small, "router_gemm_topk"), full_rfused);
+                REQUIRE_EQ(small.ops.size(), full.ops.size());
+                for (size_t i = 0; i < full.ops.size(); ++i) {
+                    CHECK_EQ(small.ops[i].op, full.ops[i].op);
+                    REQUIRE_EQ(small.ops[i].p.size(), full.ops[i].p.size());
+                    for (size_t k = 0; k < full.ops[i].p.size(); ++k) {
+                        const RecParam& a = full.ops[i].p[k];
+                        const RecParam& q = small.ops[i].p[k];
+                        if (a.kind == RAD_P_RANGE) continue;
+                        const bool cap = ((full.ops[i].op == "qsa_work" ||
+                                           full.ops[i].op == "qsa_work_bkey_tail") &&
+                                          a.key == "work") ||
+                                         (full.ops[i].op == "attn_paged_gate_quant" &&
+                                          a.key == "max_seqs");
+                        if (cap && q.ival <= a.ival) continue;
+                        CHECK_EQ(a.ival, q.ival);
+                        CHECK_EQ(a.sval, q.sval);
+                        CHECK_EQ(a.dval, q.dval);
+                    }
+                }
+                REQUIRE_EQ(small.bufs.size(), full.bufs.size());
+                for (size_t i = 0; i < full.bufs.size(); ++i) {
+                    const RadBufDecl& f = full.bufs[i].d;
+                    const RadBufDecl& q = small.bufs[i].d;
+                    CHECK_EQ(small.bufs[i].name, full.bufs[i].name);
+                    CHECK_EQ(q.rank, f.rank);
+                    CHECK_EQ(q.kind, f.kind);
+                    for (uint32_t d = 1; d < f.rank; ++d) CHECK_EQ(q.shape[d], f.shape[d]);
+                    CHECK(q.shape[0] <= f.shape[0]);
+                }
+            }
+        }
+    }
+}
+
 TEST(qwen4exp_cast_pid_pipelines_pure_prefill_and_serializes_decode) {
     RadModelMeta meta = qwen4exp_meta();
     const int64_t E = meta.n_embd;

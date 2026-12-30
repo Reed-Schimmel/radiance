@@ -88,6 +88,18 @@ static const int64_t kMoeSortRows = 1024;
  * arithmetic; above it the router uses the tiled kernel and the unfused pair. */
 static const int64_t kMoeRouterFusedRows = 64;
 
+/* The split router's fused `router_gemm_topk` op is declared for a pass of at most this many rows
+ * a rank (r2d_rad_router_gemm_topk's M bound). */
+static const int64_t kMoeRouterSpRows = 2048;
+
+/* Whether to declare the split router's fused `router_gemm_topk` op for a pass of `rpart`
+ * rows a rank. `carried` is Config::route_sp_fused: -1 derives from `rpart`, a carried 0/1 is the
+ * real declare's answer. A carried answer may only drop the op, and this pass's own M bound holds
+ * either way, so no caller can carry a keep past the kernel's bound. */
+inline bool moe_route_sp_keep(int64_t rpart, int carried) {
+    return (carried < 0 ? true : carried != 0) && rpart <= kMoeRouterSpRows;
+}
+
 /* ---- RADIANCE_DEBUG_ROUTING: prints token 0's routing weights once per layer.
  *
  * The core's histogram (core/runtime/ctx.cpp) shows which experts were chosen and dbg_resid shows
@@ -371,6 +383,13 @@ struct MoeQ {
             return calib_rows_target > 0 ? calib_rows_target : calib_target();
         }
         int64_t rows         = 0;   /* tokens per pass; 0 means the whole step */
+        /* Whether the split router's fused `router_gemm_topk` op is declared, up to
+         * kMoeRouterSpRows rows a rank. -1: decide from rows/world. An architecture whose sizing
+         * declare runs at a smaller max_tok carries the real declare's answer here so both
+         * declare the same graph. The sizing flow declares the real model first and probes
+         * after it, so a carried answer is already computed; a carried keep may not cross the
+         * kernel's M bound (moe_route_sp_keep). */
+        int     route_sp_fused = -1;
         /* The caller routes (ERNIE-5.5's split-feature router, rad_block_ernie_moe.h): it writes
          * Wire::ids (i32) and Wire::ew (f32) for the whole step before step(), and this block
          * declares no router, no selection and none of their fused forms; the scatter starts the
@@ -3046,8 +3065,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         !c.ext_router && c.n_expert_all <= 512 && c.top_k <= 32 && (g.n_embd % 64) == 0 &&
         rad_op_declared(b, "router_gemm_topk")) {
         const int64_t rpart = c.rows / g.world;
+        const bool route_sp_ok = moe_route_sp_keep(rpart, c.route_sp_fused);
         const bool gate = op_sgate != 0 && sgate_concurrent;
-        if (rpart <= 2048 && (!op_sgate || gate)) {
+        if (route_sp_ok && (!op_sgate || gate)) {
             const RadParam rp[] = {
                 RAD_RANGE("M", 1, rpart), RAD_INT("K", g.n_embd),
                 RAD_INT("n_expert", c.n_expert_all), RAD_INT("top_k", c.top_k),
