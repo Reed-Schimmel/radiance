@@ -153,7 +153,7 @@ struct Sdsa {
     rad_weight w_qn_w = 0, w_qn_b = 0, w_kn_w = 0, w_kn_b = 0;
     rad_op op_kv_store = 0, op_qnorm = 0, op_iqq = 0, op_idx_store = 0;
     rad_op op_gate = 0, op_score = 0, op_select = 0, op_attn = 0, op_ar = 0;
-    rad_op op_ag_slots = 0, op_ag_len = 0;
+    rad_op op_ag_slots = 0, op_ag_len = 0, op_ag_pack = 0;
     rad_op op_cu_fill = 0, op_cu_add0 = 0, op_cu_add = 0;
     rad_op op_cu_fill_step[3] = { 0, 0, 0 }; /* -64, -128, -256 */
     rad_op op_cu_fill_base[kMaxBaseShift] = {}; /* -(k+1)*256 */
@@ -515,7 +515,7 @@ struct Sdsa {
         }
         row_shard = g.world == 4 && T >= 256 &&
                     w.slots_part && w.length_part && rad_op_declared(b, "all_gather") != 0;
-        op_ag_slots = op_ag_len = 0;
+        op_ag_slots = op_ag_len = op_ag_pack = 0;
         if (row_shard) {
             /* Copy opaque i32 slot/length words over the exact f32 all_gather transport. */
             op_ag_slots = rw(b, RAD_OP(b, "all_gather",
@@ -531,6 +531,18 @@ struct Sdsa {
                                      RAD_NOWEIGHTS),
                            { w.length_part }, { w.length });
             if (!op_ag_slots || !op_ag_len) return RAD_E_INVAL;
+            if (rad_op_declared(b, "all_gather_pack")) {
+                op_ag_pack = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                   RAD_PARAMS(RAD_INT("world_size", 4),
+                                              RAD_RANGE("numel", 4 * (kTopk + 1) * 2,
+                                                        kAgQ * (kTopk + 1) * 2),
+                                              RAD_STR("dtype", "bf16"),
+                                              RAD_INT("n_seg", 2),
+                                              RAD_INT("n0", kTopk), RAD_STR("d0", "i32"),
+                                              RAD_INT("n1", 1), RAD_STR("d1", "i32")),
+                                   nullptr, 0),
+                                { w.slots_part, w.length_part }, { w.slots, w.length });
+            }
             RAD_ARCH_TRY(rad_op_writes(b, op_select, RAD_BUFS(w.slots_part, w.length_part)));
             if (multi_chunk) {
                 static constexpr int64_t kSteps[3] = { 64, 128, 256 };
@@ -841,12 +853,20 @@ struct Sdsa {
                                         brow_slice(w.slots_part, lo, rn, kTopk),
                                         brow_slice(w.length_part, lo, rn, 1));
                         }
-                        RAD_ISSUE_N(ctx, op_ag_slots, q_n * kTopk,
-                                    brow_slice(w.slots_part, 0, q_n, kTopk),
-                                    brow_slice(w.slots, c0, c_n, kTopk));
-                        RAD_ISSUE_N(ctx, op_ag_len, q_n,
-                                    brow_slice(w.length_part, 0, q_n, 1),
-                                    brow_slice(w.length, c0, c_n, 1));
+                        if (op_ag_pack && (q_n % 4) == 0) {
+                            RAD_ISSUE_N(ctx, op_ag_pack, q_n * (kTopk + 1) * 2,
+                                        brow_slice(w.slots_part, 0, q_n, kTopk),
+                                        brow_slice(w.slots, c0, c_n, kTopk),
+                                        brow_slice(w.length_part, 0, q_n, 1),
+                                        brow_slice(w.length, c0, c_n, 1));
+                        } else {
+                            RAD_ISSUE_N(ctx, op_ag_slots, q_n * kTopk,
+                                        brow_slice(w.slots_part, 0, q_n, kTopk),
+                                        brow_slice(w.slots, c0, c_n, kTopk));
+                            RAD_ISSUE_N(ctx, op_ag_len, q_n,
+                                        brow_slice(w.length_part, 0, q_n, 1),
+                                        brow_slice(w.length, c0, c_n, 1));
+                        }
                         c0 += c_n;
                     } else {
                         for (int64_t r0 = c0; r0 < T; r0 += step_rows) {
