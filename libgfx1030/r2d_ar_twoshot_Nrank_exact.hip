@@ -719,10 +719,17 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
   chk_launch("barrier1");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceBothSys);
-  r2d_coded4::coded4_coarse_reduce2_kernel<true><<<nb, 512, 0, st>>>(
-      (const int4*)u, peers, (const char*)my_scratch, (int4*)u,
-      (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
-      (int)rank, pre_u2, wres);
+  if (wres.ns == 3) {
+    r2d_coded4::coded4_coarse_reduce2_kernel<true, true><<<nb, 512, 0, st>>>(
+        (const int4*)u, peers, (const char*)my_scratch, (int4*)u,
+        (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
+        (int)rank, pre_u2, wres);
+  } else {
+    r2d_coded4::coded4_coarse_reduce2_kernel<true, false><<<nb, 512, 0, st>>>(
+        (const int4*)u, peers, (const char*)my_scratch, (int4*)u,
+        (const unsigned int*)seq_ctrs, sh, slot_stride_bytes, base_off, shad_off, b_off,
+        (int)rank, pre_u2, wres);
+  }
   chk_launch("reduce2");
   r2d_ar_hip_sys_fence(st);
   r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
@@ -733,9 +740,15 @@ extern "C" void r2d_ar_wres_write_4rank_coded_coarse(
   r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
   int nb_local = (sh.sc_max < 72) ? sh.sc_max : 72;
   if (nb_local < 1) nb_local = 1;
-  r2d_coded4::coded4_coarse_assemble_kernel<true><<<nb_local, 512, 0, st>>>(
-      (const char*)my_scratch, (int4*)u, (const unsigned int*)seq_ctrs, sh,
-      slot_stride_bytes, base_off, shad_off, b_off, (int)rank, wres);
+  if (wres.ns == 3) {
+    r2d_coded4::coded4_coarse_assemble_kernel<true, true><<<nb_local, 512, 0, st>>>(
+        (const char*)my_scratch, (int4*)u, (const unsigned int*)seq_ctrs, sh,
+        slot_stride_bytes, base_off, shad_off, b_off, (int)rank, wres);
+  } else {
+    r2d_coded4::coded4_coarse_assemble_kernel<true, false><<<nb_local, 512, 0, st>>>(
+        (const char*)my_scratch, (int4*)u, (const unsigned int*)seq_ctrs, sh,
+        slot_stride_bytes, base_off, shad_off, b_off, (int)rank, wres);
+  }
   chk_launch("assemble");
 }
 

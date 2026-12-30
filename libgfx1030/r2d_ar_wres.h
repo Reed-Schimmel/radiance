@@ -20,6 +20,10 @@ struct R2dArWresCoeff {
   float gamma[R2D_ARWRES_MAX];
 };
 
+struct R2dArWresCoeff3 {
+  float g0, b0, g1, b1, g2, b2;
+};
+
 struct R2dArWresPre {
   int4 h[R2D_ARWRES_MAX];
 };
@@ -141,6 +145,51 @@ __device__ __forceinline__ void r2d_ar_wres_word(
     }
     *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
   }
+}
+
+
+// Scalar 3-stream coefficients & apply (zero array indexing -> avoids LLVM LDS/scratch promotion).
+__device__ __forceinline__ void r2d_ar_wres_load_coeffs3(
+    const void* __restrict__ wl, const void* __restrict__ rl, int wbf16, long wst,
+    int rbf16, long rst, float mf, R2dArWresCoeff3& c) {
+  c.b0 = arw_rnd(2.0f * arw_sigm(arw_coef_at(wl, wbf16, wst, 0)));
+  c.g0 = arw_rnd(1.0f - mf * arw_sigm(-arw_coef_at(rl, rbf16, rst, 0)));
+  c.b1 = arw_rnd(2.0f * arw_sigm(arw_coef_at(wl, wbf16, wst, 1)));
+  c.g1 = arw_rnd(1.0f - mf * arw_sigm(-arw_coef_at(rl, rbf16, rst, 1)));
+  c.b2 = arw_rnd(2.0f * arw_sigm(arw_coef_at(wl, wbf16, wst, 2)));
+  c.g2 = arw_rnd(1.0f - mf * arw_sigm(-arw_coef_at(rl, rbf16, rst, 2)));
+}
+
+__device__ __forceinline__ void r2d_ar_wres_word3_one(
+    int4* sp, const float uv[8], float g, float b) {
+  const int4 in = *sp;
+  const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+  uint32_t o[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
+    const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
+    const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
+    o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+  }
+  *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+}
+
+__device__ __forceinline__ void r2d_ar_wres_word3(
+    unsigned short* __restrict__ s, int row, int i0, int n, long sld,
+    int4 u_word, const R2dArWresCoeff3& c) {
+  const uint32_t wu[4] = { (uint32_t)u_word.x, (uint32_t)u_word.y,
+                           (uint32_t)u_word.z, (uint32_t)u_word.w };
+  float uv[8];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    uv[2 * q] = arw_bf((unsigned short)wu[q]);
+    uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
+  }
+  unsigned short* srow = s + (long)row * sld + i0;
+  r2d_ar_wres_word3_one(reinterpret_cast<int4*>(srow), uv, c.g0, c.b0);
+  r2d_ar_wres_word3_one(reinterpret_cast<int4*>(srow + (long)n), uv, c.g1, c.b1);
+  r2d_ar_wres_word3_one(reinterpret_cast<int4*>(srow + (long)n * 2), uv, c.g2, c.b2);
 }
 
 struct R2dArWresI8gArgs {

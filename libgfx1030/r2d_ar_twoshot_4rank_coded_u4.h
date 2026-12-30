@@ -1,3 +1,4 @@
+#include <type_traits>
 #pragma once
 // r2d_ar_twoshot_4rank_coded_u4.h: zero-spill, zero-LDS-barrier 4-rank two-shot all-reduce
 // using the 100% bit-exact lossless 12.125-bit BF16 exponent-delta codec packed in
@@ -1342,7 +1343,9 @@ __global__ __launch_bounds__(512) void coded4_coarse_push1_kernel(
   }
 }
 
-template <bool WRES = false>
+struct EmptyWresCoeff {};
+
+template <bool WRES = false, bool NS3 = false>
 __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
     const int4* __restrict__ in4, R2dArWidePeers<char, 3> peers,
     const char* __restrict__ my_base, int4* __restrict__ out4,
@@ -1374,8 +1377,12 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
   const int4* my_u2  = u2_4 ? (u2_4 + (size_t)sh.off[rank] * kLpg) : nullptr;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
 
-  R2dArWresCoeff wcoef;
-  if constexpr (WRES) {
+  typename std::conditional<WRES && NS3, R2dArWresCoeff3,
+      typename std::conditional<WRES, R2dArWresCoeff, EmptyWresCoeff>::type>::type wcoef{};
+  if constexpr (WRES && NS3) {
+    r2d_ar_wres_load_coeffs3(wres.wl, wres.rl, wres.wbf16, wres.wst,
+                             wres.rbf16, wres.rst, wres.mf, wcoef);
+  } else if constexpr (WRES) {
     r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
                             wres.rbf16, wres.rst, wres.mf, wcoef);
   }
@@ -1452,7 +1459,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
           while ((row + 1u) * n8 <= u) ++row;
           const int col = (int)((u - row * n8) << 3);
           const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(o, wres.u2_4[u]) : o;
-          r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+          if constexpr (NS3) {
+              r2d_ar_wres_word3(wres.s_buf, (int)row, col, wres.n, wres.sld, wv, wcoef);
+            } else {
+              r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+            }
         } else {
           my_out[(size_t)g * kLpg + lig] = o;
         }
@@ -1507,7 +1518,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
   }
 }
 
-template <bool WRES = false>
+template <bool WRES = false, bool NS3 = false>
 __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
     const char* __restrict__ my_base, int4* __restrict__ out4,
     const unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
@@ -1529,8 +1540,12 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
   const int cA = b * cpb;
   const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
 
-  R2dArWresCoeff wcoef;
-  if constexpr (WRES) {
+  typename std::conditional<WRES && NS3, R2dArWresCoeff3,
+      typename std::conditional<WRES, R2dArWresCoeff, EmptyWresCoeff>::type>::type wcoef{};
+  if constexpr (WRES && NS3) {
+    r2d_ar_wres_load_coeffs3(wres.wl, wres.rl, wres.wbf16, wres.wst,
+                             wres.rbf16, wres.rst, wres.mf, wcoef);
+  } else if constexpr (WRES) {
     r2d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
                             wres.rbf16, wres.rst, wres.mf, wcoef);
   }
@@ -1568,7 +1583,11 @@ __global__ __launch_bounds__(512) void coded4_coarse_assemble_kernel(
             while ((row + 1u) * n8 <= u) ++row;
             const int col = (int)((u - row * n8) << 3);
             const int4 wv = (wres.u2_rep && wres.u2_4) ? r2d_ar_wres_add_word(v, wres.u2_4[u]) : v;
-            r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+            if constexpr (NS3) {
+              r2d_ar_wres_word3(wres.s_buf, (int)row, col, wres.n, wres.sld, wv, wcoef);
+            } else {
+              r2d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, wv, wcoef);
+            }
           } else {
             dst[(size_t)g * kLpg + lig] = v;
           }
