@@ -91,7 +91,7 @@ jobs:
       - name: OpenCodeReview
         uses: alibaba/open-code-review@6678704e617c22fdfd339dddf45b8a8d2fe8e99e # v1.15.3
         with:
-          llm_url: https://opencode.ai/inference/go/openai/v1
+          llm_url: ${{ vars.OCR_LLM_URL || 'https://opencode.ai/inference/go/openai/v1' }}
           llm_auth_token: ${{ steps.signin.outputs.token }}
           llm_model: ${{ vars.OCR_LLM_MODEL || 'deepseek-v4.1-flash' }}
           llm_protocol: openai
@@ -104,3 +104,4 @@ jobs:
           incremental: 'true'
           resolve_outdated: 'true'
           effort: medium
+          stream_progress: 'true'
