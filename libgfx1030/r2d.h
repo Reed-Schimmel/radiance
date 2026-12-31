@@ -457,6 +457,18 @@ int  r2d_ar_mhc_pcn_3rank(long peer_scratch0, long peer_scratch1, long peer_flag
                           int hc, float eps, float wadd, float mult, int rank, long stream,
                           int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
                           long tail_ctr, int tail_nbt, int chain);
+// The same at eight ranks (seven peers): exact ascending-rank fold in place into `x`.
+int  r2d_ar_mhc_pcn_8rank(long peer_scratch0, long peer_scratch1, long peer_scratch2,
+                          long peer_scratch3, long peer_scratch4, long peer_scratch5,
+                          long peer_scratch6, long peer_flags0, long peer_flags1,
+                          long peer_flags2, long peer_flags3, long peer_flags4, long peer_flags5,
+                          long peer_flags6, long my_scratch, long my_flags, long seq_ctrs,
+                          long slot_stride16, long x, long h, long hp, long post, long ptp,
+                          long comb, long cbp, long out, long op, long pre, long pp, long pst,
+                          long xc, long xc_ld, long w, int w_f32, long y, long y_ld, int M, int n,
+                          int hc, float eps, float wadd, float mult, int rank, long stream,
+                          int nblocks, int drain, int acq, int pub, long gate, long gate_ctr,
+                          long tail_ctr, int tail_nbt, int chain);
 
 // ---- all-reduce: two-shot, 3, 4 or 8 ranks over P2P ----------------------------------------
 // Reduce-scatter + all-gather on the wide one-shot's buffer trio and peer order
@@ -815,6 +827,11 @@ void r2d_mla_rows_pin_form(int form);
 // push ~20 us later, so each reader finds a flag whose bytes have not landed; the push check
 // (r2d_ar_seq.h) must still give exact sums. 0 is the normal order.
 void r2d_ar_late_push_pin(int on);
+// Test hooks: force IqrWCache cold allocations to fail (recording the key in `failed`), and inspect
+// shared entry / total refcount counts for IqrWCache and HcWCache in r2d_selftest.
+void r2d_iqr_wcache_pin_fail(int fail);
+void r2d_iqr_wcache_stats(size_t* shared_entries, size_t* total_refs);
+void r2d_hc_wcache_stats(size_t* shared_entries, size_t* total_refs);
 // Test hook: records the function each launch dispatches into `fns[0..cap)`, in order, until the
 // next call, and returns how many launches the previous recording saw (which may exceed its cap).
 // Null `fns` stops recording. r2d_selftest uses it to show that a pinned form dispatches a kernel
@@ -877,7 +894,8 @@ int  r2d_quant_act_fp8_group(void);
 // The same quantiser fused into the pass that produced the row. Both write the bf16 output the
 // unfused producer wrote and the E4M3 pair, quantising the bf16-rounded value so the codes match
 // the unfused pair (see r2d_fused_quant_fp8.hip). `y` may be null where nothing reads the bf16.
-// `w_f32` gives the norm gain's width; `mode` is 0 for silu and 1 for sigmoid.
+// `w_f32` gives the norm gain's width; `mode` is 0 for silu, 1 for sigmoid and 2 for gelu_tanh
+// (the [gate|up] forms only: gated_quant_fp8 and its rotated twins).
 // A non-null `res` is the fused_add_rms_norm form: `res += x`, rounded to bf16 and stored, then
 // normalised, bit-identical to the `add` + `rmsnorm` pair. It may alias `y`.
 int  r2d_rmsnorm_quant_fp8(long x, long res, long w, long y, long q, long s, int M, int n,

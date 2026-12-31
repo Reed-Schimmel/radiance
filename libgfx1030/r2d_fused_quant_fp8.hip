@@ -295,8 +295,14 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_fp8_kernel(
 }
 
 // ---------------------------------------------------------------------------- gate -> quant
-// silu(gate) * up or sigmoid(gate) * up, then the same quantiser. No row reduction, so no first
-// pass and no barrier: one wave per group.
+// silu(gate) * up, sigmoid(gate) * up or gelu_tanh(gate) * up, then the same quantiser. No row
+// reduction, so no first pass and no barrier: one wave per group.
+//
+// ACT 2, the tanh GELU (Gemma's GeGLU), is gelu_mul_kernel's expression with its constants and one
+// bf16 rounding (of the product), as libref's ref_gated_quant_fp8 and libr4d's gelu_tanh arm: the
+// bf16 product, and the codes over it, are byte-identical to gelu_mul followed by the quantiser.
+// act_mul (act gelu_tanh) also rounds the activation before the product, so it may differ by that
+// rounding.
 //
 // ROT inserts the width-128 Hadamard between the product and the absmax, in registers, since this
 // mapping (one wave per group, four values per lane) is r2d_fwht_wave<128>'s. `y` still receives
@@ -338,7 +344,13 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float g = bf2f(gb[j]);
-                    const float a = ACT == 0 ? g / (1.0f + __expf(-g)) : 1.0f / (1.0f + __expf(-g));
+                    float a;
+                    if constexpr (ACT == 0) a = g / (1.0f + __expf(-g));
+                    else if constexpr (ACT == 1) a = 1.0f / (1.0f + __expf(-g));
+                    else {
+                        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                        a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                    }
                     const uint16_t h = f2bf(a * bf2f(ub[j]));
                     if (yr) yr[c0[b] + j] = h;
                     v[b][j] = bf2f(h);
@@ -937,8 +949,8 @@ extern "C" int r2d_rmsnorm_had_quant_i8g(long x, long res, long w, long y, long 
                                 q_ld, s_ld, stream, true);
 }
 
-// `mode` is 0 for silu (down_proj's input) and 1 for sigmoid (a gated attention o_proj's), as in
-// r2d_gated_had_quant_i8.
+// `mode` is 0 for silu (down_proj's input), 1 for sigmoid (a gated attention o_proj's), as in
+// r2d_gated_had_quant_i8, and 2 for gelu_tanh (Gemma's GeGLU down_proj input).
 //
 //   gu [M][2n]             bf16, gate first then up, `gu_ld` elements a row (0 = 2n)
 //   y  [M][n]              bf16, `y_ld` elements a row (0 = n), optional
@@ -958,7 +970,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     if (!gu || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % 4) return -3;
-    if (mode != 0 && mode != 1) return -5;
+    if (mode < 0 || mode > 2) return -5;
     if (rot && (n % (int)kGroup)) return -6;
     if (wide && (!rot || !i8 || n % (2 * (int)kGroup))) return -6;
     if (!gu_ld) gu_ld = 2 * n;
@@ -994,8 +1006,9 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
          else if (rot) R2D_GQ_R(a, true, false);                                                \
          else if (i8) R2D_GQ_R(a, false, true);                                                 \
          else R2D_GQ_R(a, false, false); } while (0)
-    if (mode == 0) R2D_GQ(0);
-    else           R2D_GQ(1);
+    if (mode == 0)      R2D_GQ(0);
+    else if (mode == 1) R2D_GQ(1);
+    else                R2D_GQ(2);
 #undef R2D_GQ
 #undef R2D_GQ_R
 #undef R2D_GQ_RS
@@ -1024,8 +1037,8 @@ extern "C" int r2d_gated_had_quant_i8g(long gu, long y, long q, long s, int M, i
 }
 
 // act . x with the gate and x in separate buffers; see the kernel for why a row is a (token, head)
-// pair and why the activation is rounded to bf16 before the product. `mode` as in
-// r2d_gated_quant_fp8.
+// pair and why the activation is rounded to bf16 before the product. `mode` 0 silu or 1 sigmoid, as
+// in r2d_gated_quant_fp8; this form has no gelu_tanh arm.
 //
 //   g  [M][.]              bf16, `g_ld` elements a row; the gate starts at element 0 of the row,
 //                          so a caller with a [q|gate] projection passes g already offset
@@ -3345,13 +3358,19 @@ extern "C" int r2d_rad_rmsnorm_post_had_quant_i8g(const RadArgs* A, RadStream s)
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
-/* The gate's activation: `act` by name overrides `mode` (libr2d's integer: 0 silu, 1 sigmoid) when
- * both are given, as for r2d_gated_had_quant_i8. Returns -1 for an unknown name. */
+/* The gate's activation: `act` by name overrides `mode` when both are given, as for
+ * r2d_gated_had_quant_i8. The `mode` parameter is libr4d's spelling, where 2 is `none` and 4 is
+ * gelu_tanh, so only its 0 silu and 1 sigmoid are taken. The name also takes gelu_tanh, which maps
+ * to the launchers' internal mode 2 (the [gate|up] forms only). Returns -1 for anything else. */
 static int act_mode(const RadArgs* a, int dflt) {
     const char* act = r2d_gets(a, "act");
-    if (!act) return (int)r2d_geti_or(a, "mode", dflt);
+    if (!act) {
+        const long long m = r2d_geti_or(a, "mode", dflt);
+        return m == 0 || m == 1 ? (int)m : -1;
+    }
     if (!std::strcmp(act, "silu")) return 0;
     if (!std::strcmp(act, "sigmoid")) return 1;
+    if (!std::strcmp(act, "gelu_tanh")) return 2;
     return -1;
 }
 
@@ -3459,7 +3478,7 @@ static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
     const long long yp = y ? tq_pitch(y, K) : 0;
     if (gp < 0 || xp < 0 || qp < 0 || sp < 0 || yp < 0) return R2D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 1);                 /* sigmoid: gated attention */
-    if (mode < 0) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (mode != 0 && mode != 1) return R2D_NO(RAD_E_UNSUPPORTED);   /* no gelu_tanh arm here */
     const int e = gate_quant_fp8_emit(r2d_addr(g), r2d_addr(x), y ? r2d_addr(y) : 0,
                                       r2d_addr(q), r2d_addr(sc), (int)M, (int)K, mode,
                                       (int)gp, (int)xp, (int)yp, (int)qp, (int)sp, stream,

@@ -1228,8 +1228,11 @@ typedef struct RadCpuTail {
 enum {
     RAD_CPU_TAIL_FMT_INT8_GATED    = 0,   /* int8 rotated (fmt 10) both projections, gated silu */
     RAD_CPU_TAIL_FMT_TRELLIS_GATED = 1,   /* IQR-V4 trellis gate_up (fmt 11), w4nl64 codebook down (fmt 5) */
-    RAD_CPU_TAIL_FMT_MXFP4_RELU2   = 2    /* MXFP4 (fmt 8) both projections, ungated relu^2 clamped at
+    RAD_CPU_TAIL_FMT_MXFP4_RELU2   = 2,   /* MXFP4 (fmt 8) both projections, ungated relu^2 clamped at
                                              16, E4M3 activations under an E8M0 scale a 32 */
+    RAD_CPU_TAIL_FMT_TRELLIS_BOTH  = 3,   /* IQR-V4 trellis (fmt 11) both projections, gated silu */
+    RAD_CPU_TAIL_FMT_TRELLIS_RELU2 = 4    /* IQR-V4 trellis (fmt 11) both projections, ungated relu^2
+                                             clamped at 16 (bf16-rounded), rotated int8 activations */
 };
 int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);

@@ -88,6 +88,18 @@ static const int64_t kMoeSortRows = 1024;
  * arithmetic; above it the router uses the tiled kernel and the unfused pair. */
 static const int64_t kMoeRouterFusedRows = 64;
 
+/* The split router's fused `router_gemm_topk` op is declared for a pass of at most this many rows
+ * a rank (r2d_rad_router_gemm_topk's M bound). */
+static const int64_t kMoeRouterSpRows = 2048;
+
+/* Whether to declare the split router's fused `router_gemm_topk` op for a pass of `rpart`
+ * rows a rank. `carried` is Config::route_sp_fused: -1 derives from `rpart`, a carried 0/1 is the
+ * real declare's answer. A carried answer may only drop the op, and this pass's own M bound holds
+ * either way, so no caller can carry a keep past the kernel's bound. */
+inline bool moe_route_sp_keep(int64_t rpart, int carried) {
+    return (carried < 0 ? true : carried != 0) && rpart <= kMoeRouterSpRows;
+}
+
 /* ---- RADIANCE_DEBUG_ROUTING: prints token 0's routing weights once per layer.
  *
  * The core's histogram (core/runtime/ctx.cpp) shows which experts were chosen and dbg_resid shows
@@ -371,6 +383,13 @@ struct MoeQ {
             return calib_rows_target > 0 ? calib_rows_target : calib_target();
         }
         int64_t rows         = 0;   /* tokens per pass; 0 means the whole step */
+        /* Whether the split router's fused `router_gemm_topk` op is declared, up to
+         * kMoeRouterSpRows rows a rank. -1: decide from rows/world. An architecture whose sizing
+         * declare runs at a smaller max_tok carries the real declare's answer here so both
+         * declare the same graph. The sizing flow declares the real model first and probes
+         * after it, so a carried answer is already computed; a carried keep may not cross the
+         * kernel's M bound (moe_route_sp_keep). */
+        int     route_sp_fused = -1;
         /* The caller routes (ERNIE-5.5's split-feature router, rad_block_ernie_moe.h): it writes
          * Wire::ids (i32) and Wire::ew (f32) for the whole step before step(), and this block
          * declares no router, no selection and none of their fused forms; the scatter starts the
@@ -798,6 +817,7 @@ struct MoeQ {
         int64_t view = 0, view_s = 0;
         Serve   s[2]{};
         rad_op  op[2] = { 0, 0 };                             /* gate_up, down */
+        rad_op  op_gu_gated_m1 = 0;
         rad_op  op_gu_relu2_fp8 = 0;
     };
     /* Most cohorts a layer serves (MoeQ::cohorts): one GEMM pair a cohort, and a layer's experts
@@ -1928,20 +1948,28 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                                           : kMoeFmts[f].served;
     };
     /* Formats served by the CPU tail: int8 rotated (fmt 10/10), IQR-V4 trellis gate_up (fmt 11)
-     * over w4nl64 codebook down (fmt 5), and MXFP4 (fmt 8/8). One format a layer: every cohort
-     * must be the same pair. */
+     * over w4nl64 codebook down (fmt 5), IQR-V4 trellis both projections (fmt 11/11, gated silu or
+     * ungated relu^2), and MXFP4 (fmt 8/8). One format a layer: every cohort must be the same pair. */
     ct_fmt = -1;
     bool ct_mixed = false;
-    int ct_trellis_cdt = -1;
+    int ct_trellis_gu_cdt = -1, ct_trellis_dn_cdt = -1;
     for (const Cohort& co : cohorts) {
         const int f = (co.s[0].f == 10 && co.s[1].f == 10) ? RAD_CPU_TAIL_FMT_INT8_GATED
                     : (co.s[0].f == 11 && co.s[1].f == 5)  ? RAD_CPU_TAIL_FMT_TRELLIS_GATED
+                    : (co.s[0].f == 11 && co.s[1].f == 11)
+                        ? (c.ungated ? RAD_CPU_TAIL_FMT_TRELLIS_RELU2 : RAD_CPU_TAIL_FMT_TRELLIS_BOTH)
                     : (co.s[0].f == 8 && co.s[1].f == 8)   ? RAD_CPU_TAIL_FMT_MXFP4_RELU2 : -2;
         if (ct_fmt != -1 && ct_fmt != f) ct_mixed = true;
-        if (f == RAD_CPU_TAIL_FMT_TRELLIS_GATED) {
-            const int cdt = (int)co.s[0].ef.cdt;
-            if (ct_trellis_cdt != -1 && ct_trellis_cdt != cdt) ct_mixed = true;
-            ct_trellis_cdt = cdt;
+        if (f == RAD_CPU_TAIL_FMT_TRELLIS_GATED || f == RAD_CPU_TAIL_FMT_TRELLIS_BOTH ||
+            f == RAD_CPU_TAIL_FMT_TRELLIS_RELU2) {
+            const int gu_cdt = (int)co.s[0].ef.cdt;
+            if (ct_trellis_gu_cdt != -1 && ct_trellis_gu_cdt != gu_cdt) ct_mixed = true;
+            ct_trellis_gu_cdt = gu_cdt;
+            if (f != RAD_CPU_TAIL_FMT_TRELLIS_GATED) {
+                const int dn_cdt = (int)co.s[1].ef.cdt;
+                if (ct_trellis_dn_cdt != -1 && ct_trellis_dn_cdt != dn_cdt) ct_mixed = true;
+                ct_trellis_dn_cdt = dn_cdt;
+            }
         }
         ct_fmt = ct_fmt == -1 ? f : ct_fmt == f ? f : -2;
     }
@@ -2361,9 +2389,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * (moe_gemm_q_iqr_gated for 2-class cohorts, moe_gemm_q_mod4_gated for 4-class cohorts).
      * Eliminates the intermediate bf16 plane and swiglu/gated_had_quant_i8g launch on single-token
      * decode; unfused op_gu + gq_exp stay declared for fallback (M >= 2, CPU tail, etc.). */
-    if (cohorts.size() == 1 && cohorts[0].s[0].f == 11 &&
-        ((ncls == 4 && cohorts[0].len >= 4 && rad_op_declared(b, "moe_gemm_q_mod4_gated")) ||
-         (ncls == 2 && cohorts[0].len >= 2 && rad_op_declared(b, "moe_gemm_q_iqr_gated"))) &&
+    if (!cohorts.empty() &&
+        ((ncls == 4 && cohorts.size() == 1 && rad_op_declared(b, "moe_gemm_q_mod4_gated")) ||
+         (ncls == 2 && rad_op_declared(b, "moe_gemm_q_iqr_gated"))) &&
         !c.cyclic6 && prot.empty() && gu == 2 &&
         !src.experts_gate_up_bias && !down_codebook_fp8 && a8 && rot && dn_g == RAD_SCALE_GROUP &&
         (wq[0] % 128) == 0 && (wq[1] % 128) == 0 &&
@@ -2372,9 +2400,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         c.swiglu_step == 0 &&
         c.swiglu_alpha == 0.0 && c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 &&
         !c.calib) {
-        const Cohort& co = cohorts[0];
-        const char* const dtype = edtype_of(co, 0);
-        if (dtype && !std::strcmp(dtype, "i8a8h")) {
+        bool all_ok = true;
+        for (const Cohort& co : cohorts) {
+            const char* const dt = edtype_of(co, 0);
+            if (co.s[0].f != 11 || co.len < ncls || (co.w_local > 0 && co.w_local < c.n_ff_exp) || !dt || std::strcmp(dt, "i8a8h")) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (all_ok) {
             int64_t fc_max = wq[0] > wq[1] ? wq[0] : wq[1];
             if (ncls == 4) {
                 if (wq[2] > fc_max) fc_max = wq[2];
@@ -2387,30 +2421,36 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             int64_t m_hi = (ncls == 2 && c.n_expert_all >= 256) ? (c.rows < 8 ? c.rows : 8) : 1;
             if (m_hi > m_ctr) m_hi = m_ctr;
             if (m_hi >= 1) {
-                const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
-                std::vector<RadParam> pg = {
-                    RAD_RANGE("M", 1, m_hi),
-                    RAD_INT("N", gu * wq[0]), RAD_INT("K", g.n_embd),
-                    RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
-                    RAD_INT("group", RAD_SCALE_GROUP),
-                    RAD_STR("a_order", "token"), RAD_STR("dtype", dtype),
-                };
-                if (ncls == 4) {
-                    pg.push_back(RAD_INT("N_1", gu * wq[1])); pg.push_back(RAD_INT("K_1", g.n_embd));
-                    pg.push_back(RAD_INT("N_2", gu * wq[2])); pg.push_back(RAD_INT("K_2", g.n_embd));
-                    pg.push_back(RAD_INT("N_3", gu * wq[3])); pg.push_back(RAD_INT("K_3", g.n_embd));
-                } else {
-                    pg.push_back(RAD_INT("N_odd", gu * wq[1])); pg.push_back(RAD_INT("K_odd", g.n_embd));
-                }
-                pg.push_back(RAD_INT("parts", gu));
-                pg.push_back(RAD_INT("a_group", gin_g));
-                if (c.swiglu_limit > 0.0) pg.push_back(RAD_F64("limit", c.swiglu_limit));
+                const bool multi = cohorts.size() > 1;
                 const char* const op_name =
                     ncls == 4 ? "moe_gemm_q_mod4_gated" : "moe_gemm_q_iqr_gated";
-                rad_op hg = decl_q(op_name, pg.data(), (int)pg.size(), tab, true);
-                if (hg) {
-                    op_gu_gated_m1 = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff},
-                                        {down_eff.cq(), down_eff.cs()});
+                for (Cohort& co : cohorts) {
+                    const std::vector<rad_weight> tab = tables(co, w_gu, w_gus);
+                    std::vector<RadParam> pg = {
+                        RAD_RANGE("M", 1, m_hi),
+                        RAD_INT("N", gu * wq[0]), RAD_INT("K", g.n_embd),
+                        RAD_INT("n_expert", co.len), RAD_INT("top_k", c.top_k),
+                        RAD_INT("group", RAD_SCALE_GROUP),
+                        RAD_STR("a_order", "token"), RAD_STR("dtype", "i8a8h"),
+                    };
+                    if (ncls == 4) {
+                        pg.push_back(RAD_INT("N_1", gu * wq[1])); pg.push_back(RAD_INT("K_1", g.n_embd));
+                        pg.push_back(RAD_INT("N_2", gu * wq[2])); pg.push_back(RAD_INT("K_2", g.n_embd));
+                        pg.push_back(RAD_INT("N_3", gu * wq[3])); pg.push_back(RAD_INT("K_3", g.n_embd));
+                    } else {
+                        pg.push_back(RAD_INT("N_odd", gu * wq[1])); pg.push_back(RAD_INT("K_odd", g.n_embd));
+                    }
+                    pg.push_back(RAD_INT("parts", gu));
+                    pg.push_back(RAD_INT("a_group", gin_g));
+                    if (multi) pg.push_back(RAD_INT("no_zero_tail", 1));
+                    if (c.swiglu_limit > 0.0) pg.push_back(RAD_F64("limit", c.swiglu_limit));
+                    rad_op hg = decl_q(op_name, pg.data(), (int)pg.size(), tab, true);
+                    if (!hg) { all_ok = false; break; }
+                    co.op_gu_gated_m1 = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff},
+                                           {down_eff.cq(), down_eff.cs()});
+                }
+                if (all_ok) {
+                    op_gu_gated_m1 = cohorts[0].op_gu_gated_m1;
                     gu_gated_m1_rows = m_hi;
                 }
             }
@@ -3038,8 +3078,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         !c.ext_router && c.n_expert_all <= 512 && c.top_k <= 32 && (g.n_embd % 64) == 0 &&
         rad_op_declared(b, "router_gemm_topk")) {
         const int64_t rpart = c.rows / g.world;
+        const bool route_sp_ok = moe_route_sp_keep(rpart, c.route_sp_fused);
         const bool gate = op_sgate != 0 && sgate_concurrent;
-        if (rpart <= 2048 && (!op_sgate || gate)) {
+        if (route_sp_ok && (!op_sgate || gate)) {
             const RadParam rp[] = {
                 RAD_RANGE("M", 1, rpart), RAD_INT("K", g.n_embd),
                 RAD_INT("n_expert", c.n_expert_all), RAD_INT("top_k", c.top_k),
@@ -3215,17 +3256,20 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         chk(!cohorts.empty(), "the layer has no expert cohort%.0lld%.0lld");
         chk(!ct_mixed, "the layer's expert cohorts have different formats, the tail serves one a layer%.0lld%.0lld");
         chk(!ct_var_width, "the layer's expert cohorts have pruned variable widths, which stay on the card%.0lld%.0lld");
-        chk(ct_fmt >= 0, "the experts' formats (gate_up %lld, down %lld) are not a pair the tail serves (int8 10/10, trellis 11/5, MXFP4 8/8)",
+        const bool tr_relu2 = ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_RELU2;
+        const bool tr_any = ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED ||
+                            ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_BOTH || tr_relu2;
+        chk(ct_fmt >= 0, "the experts' formats (gate_up %lld, down %lld) are not a pair the tail serves (int8 10/10, trellis 11/5 or 11/11, MXFP4 8/8)",
             cohorts.empty() ? -1 : (long long)cohorts[0].s[0].f, cohorts.empty() ? -1 : (long long)cohorts[0].s[1].f);
         chk(a8 || mx, "the routed arm's activations are not int8 codes (a8 %lld)%.0lld", (long long)a8);
         chk(ncls == 2, "the layer has %lld parity classes, the tail serves two%.0lld", (long long)ncls);
         chk(prot.empty(), "the layer has %lld protected (bf16) experts%.0lld", (long long)prot.size());
         chk(!act_bf16(), "the experts read bf16 activations%.0lld%.0lld");
-        chk(!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED, "the gate_up is a trellis form of another pair%.0lld%.0lld");
+        chk(!gu_trellis || tr_any, "the gate_up is a trellis form of another pair%.0lld%.0lld");
         chk(!ct_whole, "this rank holds %lld of the layer's %lld experts whole, and the tail needs every routed slot on the rank (experts split by width)", (long long)c.n_expert, (long long)c.n_expert_all);
         chk(n_reg > 0, "the layer has %lld quantised experts%.0lld", (long long)n_reg);
         chk(!op_gu_bias && !op_dn_bias, "the experts have biases (gate_up %lld, down %lld)", (long long)(op_gu_bias != 0), (long long)(op_dn_bias != 0));
-        chk(mx || ct_plain, "");
+        chk(mx || tr_relu2 || ct_plain, "");
         if (why_no == n_chk && !why[0])
             std::snprintf(why, sizeof why, "the experts' product is '%s' with limit %g, and the CPU computes the plain silu(gate) * up only", gact, act_limit);
         chk(ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0, "class widths %lld and %lld are not multiples of the scale group", (long long)ct_wq[0], (long long)ct_wq[1]);
@@ -3252,10 +3296,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             }
         }
     }
+    const bool ct_tr_any = ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED ||
+                           ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_BOTH ||
+                           ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_RELU2;
     ct_ok = ct_ok && !c.calib && !c.calib_exp_hook.fn && !ct_whole && !ct_var_width && ncls == 2 &&
             prot.empty() && !act_bf16() &&
-            (!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED) && n_reg > 0 &&
-            !op_gu_bias && !op_dn_bias && (ct_plain || ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2) &&
+            (!gu_trellis || ct_tr_any) && n_reg > 0 &&
+            !op_gu_bias && !op_dn_bias &&
+            (ct_plain || ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2 ||
+             ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_RELU2) &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
     /* What the CPU's MXFP4 chain assumes of the layer (cputail_mxfp4.h): one cohort, ungated relu^2
      * with limit 16 and the bf16-rounded clamp, no rotation, a per-32 E4M3 activation under E8M0
@@ -3265,6 +3314,10 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 w.eff.ue8m0 && gin_g == 32 && act_limit == 16.0 && c.relu2_round &&
                 !std::strcmp(gact, "relu2") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 &&
                 c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 && g.n_embd % 32 == 0;
+    if (ct_ok && ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_RELU2)
+        ct_ok = gu == 1 && c.ungated && a8 && rot && act_limit == 16.0 && c.relu2_round &&
+                !std::strcmp(gact, "relu2") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 &&
+                c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0;
     if (ct_ok) {
         ct_parts.assign((size_t)(n_reg * 4), 0);
         for (int64_t s = 0; s < n_reg; ++s) {
@@ -3801,32 +3854,33 @@ inline void MoeQ::pass_experts(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, 
             brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1), brows(w.egu, rows * k), sp };
         rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
     } else if (use_gu_gated_m1) {
-        const Cohort& co = cohorts[0];
-        const int64_t b = co.base;
-        const RadOperand coff = brow_slice(w.eoff, b, co.len + 1, 1);
-        if (ncls == 4) {
-            const int64_t nq[4] = { (co.len + 3) / 4, (co.len + 2) / 4,
-                                    (co.len + 1) / 4, (co.len + 0) / 4 };
-            const RadOperand o_[] = {
-                brow_slice(gin_q, r0, rows, g.n_embd),
-                brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
-                RAD_WTAB(w_gu[(size_t)(b + 0)], nq[0]), RAD_WTAB(w_gus[(size_t)(b + 0)], nq[0]),
-                brows(w.sorted, rows * k), coff,
-                RAD_WTAB(w_gu[(size_t)(b + 1)], nq[1]), RAD_WTAB(w_gus[(size_t)(b + 1)], nq[1]),
-                RAD_WTAB(w_gu[(size_t)(b + 2)], nq[2]), RAD_WTAB(w_gus[(size_t)(b + 2)], nq[2]),
-                RAD_WTAB(w_gu[(size_t)(b + 3)], nq[3]), RAD_WTAB(w_gus[(size_t)(b + 3)], nq[3]),
-                brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
-            rad_issue(c_, op_gu_gated_m1, o_, (int)(sizeof o_ / sizeof *o_), rows);
-        } else {
-            const int64_t n0 = (co.len + 1) / 2, n1 = co.len / 2;
-            const RadOperand o_[] = {
-                brow_slice(gin_q, r0, rows, g.n_embd),
-                brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
-                RAD_WTAB(w_gu[(size_t)(b + 0)], n0), RAD_WTAB(w_gus[(size_t)(b + 0)], n0),
-                brows(w.sorted, rows * k), coff,
-                RAD_WTAB(w_gu[(size_t)(b + 1)], n1), RAD_WTAB(w_gus[(size_t)(b + 1)], n1),
-                brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
-            rad_issue(c_, op_gu_gated_m1, o_, (int)(sizeof o_ / sizeof *o_), rows);
+        for (const Cohort& co : cohorts) {
+            const int64_t b = co.base;
+            const RadOperand coff = brow_slice(w.eoff, b, co.len + 1, 1);
+            if (ncls == 4) {
+                const int64_t nq[4] = { (co.len + 3) / 4, (co.len + 2) / 4,
+                                        (co.len + 1) / 4, (co.len + 0) / 4 };
+                const RadOperand o_[] = {
+                    brow_slice(gin_q, r0, rows, g.n_embd),
+                    brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
+                    RAD_WTAB(w_gu[(size_t)(b + 0)], nq[0]), RAD_WTAB(w_gus[(size_t)(b + 0)], nq[0]),
+                    brows(w.sorted, rows * k), coff,
+                    RAD_WTAB(w_gu[(size_t)(b + 1)], nq[1]), RAD_WTAB(w_gus[(size_t)(b + 1)], nq[1]),
+                    RAD_WTAB(w_gu[(size_t)(b + 2)], nq[2]), RAD_WTAB(w_gus[(size_t)(b + 2)], nq[2]),
+                    RAD_WTAB(w_gu[(size_t)(b + 3)], nq[3]), RAD_WTAB(w_gus[(size_t)(b + 3)], nq[3]),
+                    brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
+                rad_issue(c_, co.op_gu_gated_m1, o_, (int)(sizeof o_ / sizeof *o_), rows);
+            } else {
+                const int64_t n0 = (co.len + 1) / 2, n1 = co.len / 2;
+                const RadOperand o_[] = {
+                    brow_slice(gin_q, r0, rows, g.n_embd),
+                    brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
+                    RAD_WTAB(w_gu[(size_t)(b + 0)], n0), RAD_WTAB(w_gus[(size_t)(b + 0)], n0),
+                    brows(w.sorted, rows * k), coff,
+                    RAD_WTAB(w_gu[(size_t)(b + 1)], n1), RAD_WTAB(w_gus[(size_t)(b + 1)], n1),
+                    brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k) };
+                rad_issue(c_, co.op_gu_gated_m1, o_, (int)(sizeof o_ / sizeof *o_), rows);
+            }
         }
     } else if (use_gu_fused) {
         for (const Cohort& co : cohorts) {

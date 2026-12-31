@@ -2003,6 +2003,16 @@ static const RadConstraint cArLnHadQuantI8[] = {
     C_EQ("world_size", 2),
     C_P2P,
 };
+/* qk_norm_rope's register-layout neox form, the one r2d_qk_norm_rope.hip serves: rotary_dim/2
+ * whole 32-channel slices, head_dim whole slices up to 1024. A caller that names another mode, or
+ * states no mode or rotary_dim, does not match and keeps libgeneric's row. Up to 1024 rows: above
+ * that libgeneric's workgroup a row is the faster (Gemma 4's shape, V620: 87 vs 86 us at 1024,
+ * 152 vs 161 at 2048, 275 vs 317 at 4096), so prefill keeps it. */
+static const RadConstraint cQkNormRopeNeox[] = {
+    C_LE("M", 1024),
+    C_IN("mode", "neox"), C_GE("rotary_dim", 64), C_DIV("rotary_dim", 64),
+    C_DIV("head_dim", 32), C_LE("head_dim", 1024),
+};
 static const RadConstraint cQkNormRopeGate[] = {
     C_IN("q_dtype", "bf16"), C_LE("head_dim", 256), C_DIV("head_dim", 32),
 };
@@ -2518,6 +2528,12 @@ static const RadConstraint cArMhcPcn4[] = {
 static const RadConstraint cArMhcPcn3[] = {
     C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
     C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 3), C_P2P,
+    C_EQ("wire", 0),
+};
+/* Eight ranks: the exact wire only. */
+static const RadConstraint cArMhcPcn8[] = {
+    C_GE("M", 1),  C_LE("M", 96), C_DIV("n", 16), C_GE("n", 16), C_LE("n", 16384),
+    C_GE("hc", 2), C_LE("hc", 8), C_IN("dtype", "bf16"), C_EQ("world_size", 8), C_P2P,
     C_EQ("wire", 0),
 };
 static const RadConstraint cArMhcPcn4Ti8[] = {
@@ -6960,7 +6976,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 
 { "gated_quant_fp8", "gated_quant_fp8", "quant",
   "an elementwise gated product and the fp8 activation quantiser in one pass; `act` silu is "
-  "down_proj's input and sigmoid is a gated o_proj's",
+  "down_proj's input, sigmoid is a gated o_proj's, and gelu_tanh is a GeGLU down_proj's (Gemma)",
   "n a multiple of 4; the gated operand is [M][2n], gate then up; no reduction across the row, so "
   "no barrier; group 128; strides in elements",
   "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes "
@@ -7438,6 +7454,17 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   nullptr, nullptr, nullptr,
   r2d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r2d_fuse_ar_mhc_post_collapse_rmsnorm },
 
+{ "ar_mhc_post_collapse_rmsnorm_8rank", "ar_mhc_post_collapse_rmsnorm", "norm",
+  "eight-rank P2P all-reduce of x fused with mhc_post -> mhc_collapse -> rmsnorm",
+  "exactly 8 ranks, all peer-accessible; exact wire; M 1..96, n divisible by 16 "
+  "(up to 16384), hc 2..8; cudagraph-safe",
+  "bf16 all-reduce in fp32 ascending rank order, exact mhc_post + mhc_collapse + rmsnorm",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cArMhcPcn8), ROW(tArQ84), nullptr,
+  r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_collapse_rmsnorm,
+  nullptr, nullptr, nullptr,
+  r2d_shape_ar_mhc_post_collapse_rmsnorm, nullptr, r2d_fuse_ar_mhc_post_collapse_rmsnorm },
+
 { "ar_mhc_post_collapse_rmsnorm_4rank_ti8", "ar_mhc_post_collapse_rmsnorm", "norm",
   "four-rank P2P ti8 two-shot all-reduce of x fused with mhc_post -> mhc_collapse -> rmsnorm",
   "exactly 4 ranks, all peer-accessible; wire 6 (ti8); M 1..32, n >= 128 divisible by 32 "
@@ -7478,6 +7505,19 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   ROW(cArMhcPcn4Ti8), ROW(tArQ84), nullptr,
   r2d_rad_ar_mhc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_mhc_post_4rank,
   nullptr, nullptr, nullptr, r2d_shape_mhc_post },
+
+{ "qk_norm_rope_neox_bf16", "qk_norm_rope", "attn",
+  "per-head RMS norm of q and k (and v at unit gain with v_norm), then NeoX rotary on q and k, in "
+  "place: libgeneric's qk_norm_rope_bf16 register form with one wave per (row, head)",
+  "mode neox; rotary_dim a multiple of 64 (its half whole 32-channel slices) and <= head_dim; "
+  "head_dim a multiple of 32 up to 1024; up to 1024 rows (prefill heights keep libgeneric's); any "
+  "row pitch; chained at M <= 64",
+  "bf16 qkv, bf16 or f32 gains, i32 or f32 positions, f32 arithmetic, the norm rounded to bf16 "
+  "before the rotation; the same bytes as libgeneric's row",
+  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cQkNormRopeNeox), NOTUNE,
+  nullptr, nullptr, r2d_rad_qk_norm_rope, nullptr, nullptr, nullptr,
+  nullptr },
 
 { "qk_norm_rope_gate", "qk_norm_rope_gate", "attn",
   "the gated-attention QKV preamble in one pass: split [q|gate] per head, QK RMS norm over the "
@@ -8354,6 +8394,8 @@ extern "C" int rad_kernel_chain(int i) {
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
     static const char* const kChainedR2d[] = {
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        /* Gemma 4's sliding-layer prologue (r2d_qk_norm_rope.hip, one kernel, r4dchain form) */
+        "qk_norm_rope_neox_bf16",
         "had_quant_act_i8g", "moe_gather_bf16",
         /* Hy4.1-flash decode chain (all implement r4dchain wait/done): */
         "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
