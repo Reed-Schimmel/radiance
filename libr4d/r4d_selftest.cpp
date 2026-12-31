@@ -6193,6 +6193,72 @@ static void kv_store_i4r_case(const Plugin& pl) {
                bad ? fmt("%lld bytes differ, first at %lld", (long long)bad, (long long)first)
                    : std::string());
         }
+        if (streamed) {
+            ok(fmt("%s advertises shared writer support", name).c_str(),
+               (r->capabilities & RAD_KERNEL_CAP_SHARED_KV_WRITER) != 0, "");
+            /* Shared-mirror contract (TP4 SDSA: head_dim=256, n_head_kv=1, block_size=1):
+             * rank 0 writes host mirror and resident ring; rank 1 writes resident ring only and
+             * leaves every sentinel byte of host untouched; misbound rank or world is rejected. */
+            const int64_t hd = 256, kvh = 1, bs = 1, nb = 4, rowb = rad_kvr_row_bytes(hd, bits);
+            const std::vector<int32_t> slots = { 0, 1, -1, 3 };
+            const std::vector<int32_t> res = { -1, 2, -1, 0 };
+            const int64_t T_tok = (int64_t)slots.size();
+            const size_t cbytes = (size_t)(nb * rowb);
+            StLcg32 rng(0x9e3779b9u + (uint32_t)bits);
+            std::vector<uint16_t> hk((size_t)(T_tok * hd)), hv((size_t)(T_tok * hd));
+            for (size_t i = 0; i < hk.size(); ++i) {
+                hk[i] = h_to_bf16(rng.next_sym(2.0f));
+                hv[i] = h_to_bf16(rng.next_sym(20.0f));
+            }
+            std::vector<uint8_t> want_ring(cbytes, 0x7f), want_mirror(cbytes, 0x7f);
+            for (int64_t t = 0; t < T_tok; ++t) {
+                const int32_t sl = slots[(size_t)t];
+                if (sl < 0 || sl >= nb) continue;
+                uint8_t row[RAD_KV_I4R_MAX_HD * 3 / 2 + 4];
+                float x[RAD_KV_I4R_MAX_HD];
+                for (int64_t d = 0; d < hd; ++d) x[d] = h_bf16(hk[(size_t)(t * hd + d)]);
+                rad_kvr_put(row, (int)hd, bits, 0, x);
+                for (int64_t d = 0; d < hd; ++d) x[d] = h_bf16(hv[(size_t)(t * hd + d)]);
+                rad_kvr_put(row, (int)hd, bits, 1, x);
+                std::memcpy(&want_mirror[(size_t)sl * (size_t)rowb], row, (size_t)rowb);
+                if (res[(size_t)sl] >= 0)
+                    std::memcpy(&want_ring[(size_t)res[(size_t)sl] * (size_t)rowb], row, (size_t)rowb);
+            }
+            void* d_k = dput(hk), *d_v = dput(hv), *d_sm = dput(slots);
+            void* d_c = dalloc(cbytes), *d_h = dalloc(cbytes), *d_r = dput(res);
+            if (!d_k || !d_v || !d_sm || !d_c || !d_h || !d_r) {
+                ok(fmt("%s shared mirror alloc", name).c_str(), false, "hipMalloc failed");
+                return;
+            }
+            std::vector<RadTensor> ts = {
+                T(d_k, RAD_BF16, { T_tok, hd }), T(d_v, RAD_BF16, { T_tok, hd }),
+                T(d_sm, RAD_I32, { T_tok }), T(d_c, cdt, { nb, kvh, bs, rowb }),
+                T(d_r, RAD_I32, { nb }), T(d_h, RAD_U8, { nb, rowb }) };
+            for (int rank : { 0, 1 }) {
+                st_memset(d_c, 0x7f, cbytes);
+                st_memset(d_h, 0x7f, cbytes);
+                std::vector<RadParam> ps = { PI("M", T_tok), PI("head_dim", hd), PI("n_head_kv", kvh),
+                    PI("block_size", bs), PS("kv_dtype", rad_dtype_name(cdt)), PI("mirror_rank", rank) };
+                RadArgs ad{};
+                ad.t = ts.data(); ad.n_t = (int)ts.size();
+                ad.p = ps.data(); ad.n_p = (int)ps.size();
+                ad.rank = 1 - rank; ad.world_size = 4;
+                const int rc_wrong_rank = r->launch(&ad, nullptr);
+                ad.rank = rank; ad.world_size = 2;
+                const int rc_wrong_world = r->launch(&ad, nullptr);
+                ad.rank = rank; ad.world_size = 4;
+                const int rc = r->launch(&ad, nullptr);
+                st_stream_sync(nullptr);
+                std::vector<uint8_t> ring(cbytes), mirror(cbytes), untouched(cbytes, 0x7f);
+                st_memcpy(ring.data(), d_c, cbytes, hipMemcpyDeviceToHost);
+                st_memcpy(mirror.data(), d_h, cbytes, hipMemcpyDeviceToHost);
+                const bool pass = rc_wrong_rank == RAD_E_SHAPE && rc_wrong_world == RAD_E_SHAPE &&
+                                  rc == RAD_OK && ring == want_ring &&
+                                  mirror == (rank == 0 ? want_mirror : untouched);
+                ok(fmt("%s shared mirror rank %d", name, rank).c_str(), pass,
+                   fmt("rc=%d wrong_rank=%d wrong_world=%d", rc, rc_wrong_rank, rc_wrong_world));
+            }
+        }
     }
 }
 
@@ -32745,11 +32811,10 @@ static void kv_resolve_case(const Plugin& pl) {
             { { 3, 2 }, { 3, 2 }, { 3, 2 } });
     }
 
-    /* The deployment's own block: 2 KiB across 32 lanes is 128 vectors, one full four-wide group per
-     * thread with nothing left over, and 2064 bytes is that group plus one vector of tail. Both are
-     * the copy phase 6 exists for -- four loads in flight -- and both are compared against libref's
-     * memcpy byte for byte, including the slot's last byte. */
-    for (int64_t bb : { 2048, 2064 }) {
+    /* The deployment's own blocks: 260 B (i4r bs=1) and 388 B (i6r bs=1) exercise the 4-byte
+     * pipelined copy path; 2048 B and 2064 B exercise the 16-byte four-wide path and its tail.
+     * Every block is compared against libref's memcpy byte for byte, including its last byte. */
+    for (int64_t bb : { 260, 388, 2048, 2064 }) {
         State c; seed(c, 2, 8, 4, 4, bb);
         put(c, 0, 0); put(c, 3, 3);
         c.res = { 0, -1, -1, 3, -1, -1, -1, -1 };
@@ -42804,16 +42869,23 @@ static void mqa_attn_sparse_h256_case(const Plugin& pl, const char* row_name, in
         const auto got = dget<uint16_t>(d_o, ho.size());
         bool match = orc == RAD_OK && drc == RAD_OK && sy == 0;
         float max_err = 0.0f;
-        /* H=16 FP8-DS runs split-E4M3 FP8 WMMA (r4d_mqa_sparse_fp8w.h), adding ~0.002 rounding floor. */
-        const float abs_tol = (fp8 && H == 16) ? 4e-3f : rbits ? 3e-3f : 2e-3f;
+        double se = 0.0, sr = 0.0;
+        /* H=16 FP8-DS runs split-E4M3 FP8 WMMA (r4d_mqa_sparse_fp8w.h), adding ~0.002 rounding floor.
+         * Rotated i4r/i6r runs wmma_f16 (FP16 P/K/V/Q) vs libref's FP32/BF16-P reference, so single
+         * elements can differ by 1 BF16 ULP (~0.0078) while overall rel_l2 stays well below 4e-3. */
+        const float abs_tol = (fp8 && H == 16) ? 4e-3f : rbits ? 8e-3f : 2e-3f;
         for (size_t i = 0; i < got.size(); ++i) {
             const float want = h_bf16(ho[i]), act = h_bf16(got[i]);
             const float err = std::fabs(act - want);
             max_err = std::max(max_err, err);
+            se += (double)err * (double)err;
+            sr += (double)want * (double)want;
             match = match && std::isfinite(act) && err <= abs_tol + 0.015f * std::fabs(want);
         }
+        const double rel_l2 = std::sqrt(se / std::max(sr, 1e-30));
+        if (rbits) match = match && rel_l2 < 4e-3;
         ok(fmt("%s M=%lld heads=%lld max_err=%.4g", row_name, (long long)M, (long long)H, max_err).c_str(),
-           match, fmt("orc=%d drc=%d sy=%d", orc, drc, sy));
+           match, fmt("orc=%d drc=%d sy=%d rel_l2=%.2e", orc, drc, sy, rel_l2));
 
         /* Fused (o_q, o_scale) epilogue at both group 128 and IQ8R group 256, checked against
          * standalone had_quant_act_i8g over the kernel's own bf16 output. */

@@ -1955,7 +1955,21 @@ TEST(tp4_mirror_requires_explicit_replica_metadata_and_a_capable_writer_on_every
     info.capabilities = RAD_KERNEL_CAP_SHARED_KV_WRITER;
     KernelRow row{};
     row.info = &info;
-    for (bool sdsa : {false, true}) {
+    struct Case {
+        bool sdsa;
+        uint32_t dtype;
+        int64_t head_dim;
+        int64_t row_bytes;
+        const char* kvd;
+    };
+    const Case cases[] = {
+        { false, RAD_I8,  256, 2064, "i8" },
+        { true,  RAD_U8,  264,  528, "fp8_ds" },
+        { true,  RAD_I6R, 256,  388, "i6r" },
+        { true,  RAD_I4R, 256,  260, "i4r" },
+    };
+    for (const auto& c : cases) {
+        const bool sdsa = c.sdsa;
         Program programs[4];
         std::vector<const Program*> ranks;
         for (int r = 0; r < 4; ++r) {
@@ -1963,18 +1977,18 @@ TEST(tp4_mirror_requires_explicit_replica_metadata_and_a_capable_writer_on_every
             p.kv_groups = hybrid_groups(false);
             auto& g = p.kv_groups[G_FULL];
             g.name = sdsa ? "kv_sdsa_core" : "kv_attn";
-            g.decl.dtype = sdsa ? RAD_U8 : RAD_I8;
-            g.decl.head_dim = sdsa ? 264 : 256;
+            g.decl.dtype = c.dtype;
+            g.decl.head_dim = c.head_dim;
             g.decl.n_head_kv = 1;
             g.block_size = sdsa ? 1 : 4;
-            g.bytes_per_block = (int64_t)g.layers.size() * (sdsa ? 528 : 2064);
+            g.bytes_per_block = (int64_t)g.layers.size() * c.row_bytes;
             g.replicated = sdsa;
             g.head_off = r / 2;
             g.n_head_all = 2;
             p.ops = stream_program(g, 513).ops;
             p.ops.back().base.set_i("head_dim", 256);
             p.ops.back().base.set_i("n_head_kv", 1);
-            p.ops.back().base.set_s("kv_dtype", sdsa ? "fp8_ds" : "i8");
+            p.ops.back().base.set_s("kv_dtype", c.kvd);
             p.ops.back().bands.front().dom[RAD_DOMAIN_DEVICE].row = &row;
             ranks.push_back(&p);
         }
@@ -1996,6 +2010,11 @@ TEST(tp4_mirror_requires_explicit_replica_metadata_and_a_capable_writer_on_every
         CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
         last.replicated = sdsa;
         last.head_off = 1;
+        if (sdsa) {
+            last.decl.dtype = (c.dtype == RAD_I6R) ? RAD_I4R : RAD_I6R;
+            CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
+            last.decl.dtype = c.dtype;
+        }
         programs[3].ops.back().base.set_i("block_size", 16);
         CHECK_EQ(kvstream_replica_owners(ranks, G_FULL, true, &owners), RAD_E_INVAL);
         programs[3].ops.back().base.set_i("block_size", last.block_size);

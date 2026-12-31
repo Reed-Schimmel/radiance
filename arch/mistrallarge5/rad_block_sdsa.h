@@ -533,9 +533,10 @@ struct Sdsa {
                                  "or Flash's eight\n");
             return RAD_E_UNSUPPORTED;
         }
-        if (w.shared && (!stream_core || !cfg.fp8_kv)) {
-            std::fprintf(stderr, "mistrallarge5: shared mirrors require a streamed FP8-DS "
-                                 "core on all layers, including MTP\n");
+        const bool shared_core_ok = cfg.fp8_kv || cfg.kv_bits == 4 || cfg.kv_bits == 6;
+        if (w.shared && (!stream_core || !shared_core_ok)) {
+            std::fprintf(stderr, "mistrallarge5: shared mirrors require a streamed FP8-DS, i6r, "
+                                 "or i4r core on all layers, including MTP\n");
             return RAD_E_UNSUPPORTED;
         }
         core_bs = stream_core ? kCoreBlockStream : kKvBlock;
@@ -572,7 +573,7 @@ struct Sdsa {
                 op_kv_store_stream = rw(b, RAD_OP(b, "kv_store_streamed",
                     RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
                                RAD_INT("n_head_kv", 1), RAD_INT("block_size", core_bs),
-                               RAD_STR("kv_dtype", "fp8_ds"), RAD_INT("mirror_rank", g.rank)),
+                               RAD_STR("kv_dtype", core_kv_dtype), RAD_INT("mirror_rank", g.rank)),
                     RAD_NOWEIGHTS), { w.qkv }, {});
                 op_after = barrier();
                 if (!op_marker || !op_before || !op_after) return RAD_E_INVAL;

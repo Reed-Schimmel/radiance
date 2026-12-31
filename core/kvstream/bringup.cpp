@@ -164,6 +164,12 @@ int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t gr
     const bool sdsa = base.name == "kv_sdsa_core";
     const bool qsa  = base.name == "kv_attn";
     if ((!sdsa && !qsa) || base.layers.empty()) return RAD_E_INVAL;
+    const bool sdsa_i6r = sdsa && base.decl.dtype == RAD_I6R;
+    const bool sdsa_i4r = sdsa && base.decl.dtype == RAD_I4R;
+    const int64_t sdsa_row = sdsa_i6r ? 388 : sdsa_i4r ? 260 : 528;
+    const char* const sdsa_kvd = sdsa_i6r ? "i6r" : sdsa_i4r ? "i4r" : "fp8_ds";
+    const int64_t sdsa_hd = (sdsa_i4r || sdsa_i6r) ? 256 : 264;
+    const uint32_t sdsa_dt = sdsa_i6r ? RAD_I6R : sdsa_i4r ? RAD_I4R : RAD_U8;
     for (int r = 0; r < 4; ++r) {
         const auto& p = *ranks[(size_t)r];
         if ((size_t)group >= p.kv_groups.size()) return RAD_E_INVAL;
@@ -171,9 +177,9 @@ int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t gr
         // Equal byte counts alone say nothing about whether two shards encode the same heads.
         if (g.zero || g.name != base.name || g.layers != base.layers || g.dense_read ||
             g.decl.kind != RAD_KV_FULL || g.decl.n_head_kv != 1 ||
-            g.bytes_per_block != (int64_t)g.layers.size() * (sdsa ? 528 : 2064) ||
-            (sdsa && (!g.replicated || g.block_size != 1 || g.decl.dtype != RAD_U8 ||
-                      g.decl.head_dim != 264)) ||
+            g.bytes_per_block != (int64_t)g.layers.size() * (sdsa ? sdsa_row : 2064) ||
+            (sdsa && (!g.replicated || g.block_size != 1 || g.decl.dtype != sdsa_dt ||
+                      g.decl.head_dim != sdsa_hd)) ||
             (qsa && (g.n_head_all != 2 || g.head_off != r / 2 || g.block_size != 4 ||
                      g.decl.dtype != RAD_I8 || g.decl.head_dim != 256))) {
             RAD_ERR("kv streaming: rank %d has an incompatible shared mirror layout", r);
@@ -189,7 +195,7 @@ int kvstream_replica_owners(const std::vector<const Program*>& ranks, int32_t gr
                 !op.base.get_i("head_dim", &dim) || dim != 256 ||
                 !op.base.get_i("n_head_kv", &heads) || heads != 1 ||
                 !op.base.get_i("block_size", &bs) || bs != g.block_size ||
-                !dtype || std::strcmp(dtype, sdsa ? "fp8_ds" : "i8") != 0) {
+                !dtype || std::strcmp(dtype, sdsa ? sdsa_kvd : "i8") != 0) {
                 RAD_ERR("kv streaming: inconsistent shared mirror declarations on rank %d", r);
                 return RAD_E_INVAL;
             }

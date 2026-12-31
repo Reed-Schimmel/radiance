@@ -173,7 +173,7 @@ __device__ __forceinline__ void kv_store_i4r_body(
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
     int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,
     uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
-    uint32_t k_ld, uint32_t v_ld, float nrm, int rot) {
+    uint32_t k_ld, uint32_t v_ld, float nrm, int rot, int mirror_rank) {
     constexpr int VPL = HD / 32;
     const uint32_t t = blockIdx.x, h = blockIdx.y;
     const int lane = (int)(threadIdx.x & 31u), half = (int)(threadIdx.x >> 5);
@@ -192,9 +192,13 @@ __device__ __forceinline__ void kv_store_i4r_body(
         const size_t o = ((size_t)h * block_size + off) * row;
         const int32_t sl = r4d_kv_stream_claim(res, slot_block, blk, slots, res[blk],
                                            r4d_kv_stream_first(slot, t, s, off));
-        r4d_i4r::store_head<HD, BITS>(x, lane, half, nrm, rot_h, host + (size_t)blk * brow + o,
-                                      (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * brow + o
-                                                                        : nullptr);
+        uint8_t* const mdst = (mirror_rank <= 0) ? (host + (size_t)blk * brow + o) : nullptr;
+        uint8_t* const cdst = (sl >= 0 && (uint32_t)sl < slots) ? (kv + (size_t)sl * brow + o)
+                                                                : nullptr;
+        if (mdst || cdst) {
+            r4d_i4r::store_head<HD, BITS>(x, lane, half, nrm, rot_h, mdst, cdst);
+            if (mirror_rank == 0) __threadfence_system();
+        }
     } else {
         r4d_i4r::store_head<HD, BITS>(x, lane, half, nrm, rot_h,
                                       kv + (((size_t)blk * kv_heads + h) * block_size + off) * row,
@@ -206,9 +210,9 @@ __device__ __forceinline__ void kv_store_i4r_body(
     const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,                                  \
     int32_t* __restrict__ res, uint8_t* __restrict__ host, int32_t* __restrict__ slot_block,     \
     uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,                     \
-    uint32_t k_ld, uint32_t v_ld, float nrm, int rot
+    uint32_t k_ld, uint32_t v_ld, float nrm, int rot, int mirror_rank
 #define R4D_KVR_ARGS k, v, slot, kv, res, host, slot_block, kv_heads, block_size, blocks, slots, \
-                     k_ld, v_ld, nrm, rot
+                     k_ld, v_ld, nrm, rot, mirror_rank
 template <int HD, int BITS, int STREAMED>
 __global__ __launch_bounds__(64) void kv_store_i4r_kernel(R4D_KVR_PARAMS) {
     kv_store_i4r_body<HD, BITS, STREAMED>(R4D_KVR_ARGS);
@@ -1067,6 +1071,12 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
         if (r4d_numel(res) < blocks) return R4D_NO(RAD_E_SHAPE);
         if (sb && r4d_numel(sb) < slots) return R4D_NO(RAD_E_SHAPE);
     }
+    const long long mirror_rank = streamed ? r4d_geti_or(a, "mirror_rank", -1) : -1;
+    if (mirror_rank < -1 || mirror_rank > 3) return R4D_NO(RAD_E_SHAPE);
+    if (mirror_rank >= 0 &&
+        (a->rank != mirror_rank || a->world_size != 4 || g.head_dim != 256 ||
+         g.kv_heads != 1 || g.block_size != 1))
+        return R4D_NO(RAD_E_SHAPE);
     const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
     const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
     /* The host's 1 / sqrtf(head_dim), so the device multiplies by the same f32 (rad_kv_i4r_norm). */
@@ -1081,7 +1091,7 @@ static int kv_store_i4r_launch(const RadArgs* a, RadStream stream, bool streamed
              (int32_t*)(res ? r4d_addr(res) : 0), (uint8_t*)(host ? r4d_addr(host) : 0),         \
              (int32_t*)(sb ? r4d_addr(sb) : 0),                                                  \
              (uint32_t)g.kv_heads, (uint32_t)g.block_size, (uint32_t)blocks, (uint32_t)slots,    \
-             (uint32_t)k_ld, (uint32_t)v_ld, nrm, rad_kv_i4r_rot_mask())
+             (uint32_t)k_ld, (uint32_t)v_ld, nrm, rad_kv_i4r_rot_mask(), (int)mirror_rank)
 #define R4D_KVR_HD(HD)                                                                           \
     (streamed ? R4D_KVR_E(kv_store_i4r_kernel, HD, 1)                                            \
               : chain ? R4D_KVR_E(r4dchain_kv_store_i4r, HD, 0) : R4D_KVR_E(kv_store_i4r_kernel, HD, 0))

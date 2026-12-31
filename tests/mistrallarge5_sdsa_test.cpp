@@ -948,6 +948,42 @@ TEST(nemo_tp4_publishes_fp8_before_resolve_and_cache_only_return) {
     }
 }
 
+TEST(nemo_tp4_shared_mirror_supports_i6r_and_i4r) {
+    for (int bits : { 6, 4 }) {
+        const char* kvd = bits == 6 ? "i6r" : "i4r";
+        Tp4Options options(false, true);
+        Geom g = sdsa_geom(false, 4, 2, 2048, 262144);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 262144;
+        Sdsa::Config cfg{};
+        cfg.kv_bits = bits;
+        auto x = build(g, false, cfg);
+        REQUIRE(x);
+        const auto& st = find_op(x->b, "kv_store_streamed");
+        CHECK_EQ(pint(st, "mirror_rank"), 2);
+        CHECK(pstr(st, "kv_dtype") == kvd);
+        CHECK(pstr(find_op(x->b, "mqa_attn_sparse"), "kv_dtype") == kvd);
+        StreamRig rig;
+        rig.size_for(find_op(x->b, "kv_resolve"), 13);
+        auto k = kit(x->b, {}, { 16 }, 3000);
+        std::vector<std::vector<int32_t>> tables;
+        set_group_pitches(*x, k.get(), tables);
+        k->kv[x->caches.core - 1].stream = &rig.st;
+        RadCtx c;
+        c.b = &x->b;
+        c.batch = &k->b;
+        x->in.issue(&c, k->b.n_tok);
+        x->blk[0].step(&c, &k->b);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(x->b, &c);
+        const auto ops = issued_ops(x->b, c);
+        const auto it = std::find(ops.begin(), ops.end(), "kv_store_streamed");
+        REQUIRE(it != ops.begin() && it != ops.end() && it + 1 != ops.end());
+        CHECK(*(it - 1) == "all_gather");
+        CHECK(*(it + 1) == "all_gather");
+    }
+}
+
 TEST(nemo_tp4_resident_core_has_sixteen_token_pages_with_a_sharded_index) {
     Tp4Options options(true, false);
     for (bool fp8 : { false, true }) {

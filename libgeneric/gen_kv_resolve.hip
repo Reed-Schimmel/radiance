@@ -608,6 +608,35 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             if (h1) dst[i + 32] = a1;
             if (h2) dst[i + 64] = a2;
         }
+    } else if (bbytes >= 4 && bbytes % 4 == 0 &&
+               (((uintptr_t)host | (uintptr_t)cache) & 3u) == 0u) {
+        const int vec = bbytes / 4;
+        for (int k = tid >> 5; k < placed; k += kThreads / 32) {
+            const uint32_t* __restrict__ const src =
+                (const uint32_t*)host + (size_t)miss_block[k] * vec;
+            uint32_t* __restrict__ const dst = (uint32_t*)cache + (size_t)miss_slot[k] * vec;
+            int i = lane;
+            for (; i + 96 < vec; i += 128) {
+                const uint32_t a = src[i], b = src[i + 32], c = src[i + 64], d = src[i + 96];
+                dst[i] = a;
+                dst[i + 32] = b;
+                dst[i + 64] = c;
+                dst[i + 96] = d;
+            }
+            /* Pipelined remainder (at most 3 dwords per lane since i + 96 >= vec): covers
+             * 4-byte-aligned rotated KV rows (i4r bs=1: 260 B -> vec=65, i6r bs=1: 388 B ->
+             * vec=97) in one pipelined PCIe read round-trip instead of serial 1-byte loads. */
+            const bool h0 = i < vec;
+            const bool h1 = i + 32 < vec;
+            const bool h2 = i + 64 < vec;
+            uint32_t a0 = 0, a1 = 0, a2 = 0;
+            if (h0) a0 = src[i];
+            if (h1) a1 = src[i + 32];
+            if (h2) a2 = src[i + 64];
+            if (h0) dst[i] = a0;
+            if (h1) dst[i + 32] = a1;
+            if (h2) dst[i + 64] = a2;
+        }
     } else {
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
             const uint8_t* src = host + (size_t)miss_block[k] * bbytes;

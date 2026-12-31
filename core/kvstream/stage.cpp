@@ -122,16 +122,17 @@ bool warm_enabled(const Ctx* c) {
 bool warm_prune(Ctx* c, const KVPoolBinding& kb, const RadKVGroupBatch& g, int64_t tokens,
                 int64_t blocks, int64_t layers) {
     const RadKVStream& k = *g.stream;
-    if (g.block_size != 1 || k.block_bytes != 528 || !g.slot_mapping || !kb.base ||
+    const int64_t bb = k.block_bytes;
+    if (g.block_size != 1 || (bb != 528 && bb != 388 && bb != 260) || !g.slot_mapping || !kb.base ||
         !k.host || !k.res || !k.slot_block || !k.slot_state || !k.ctl ||
         blocks <= 0 || blocks > INT32_MAX || k.slots <= 0 || k.slots >= blocks ||
         layers <= 0 || layers > INT32_MAX / k.slots || tokens <= 0 || tokens > INT32_MAX / layers ||
-        k.host_layer_stride != blocks * 528 || k.host_bytes % k.host_layer_stride ||
-        kb.ring.layer_stride != k.slots * 528 || kb.ring.bytes != layers * k.slots * 528 ||
+        k.host_layer_stride != blocks * bb || k.host_bytes % k.host_layer_stride ||
+        kb.ring.layer_stride != k.slots * bb || kb.ring.bytes != layers * k.slots * bb ||
         kb.stage.bytes != k.host_layer_stride || kb.stage_runs.empty()) return false;
     const auto& ranges = kb.has_copy_runs ? kb.copy_runs : kb.stage_runs; // as in stage_src()
     for (const KVStageRun& r : ranges)
-        if (r.off < 0 || r.off % 528 || r.bytes <= 0 || r.bytes % 528 ||
+        if (r.off < 0 || r.off % bb || r.bytes <= 0 || r.bytes % bb ||
             r.off > kb.stage.bytes - r.bytes) return false;
 
     const WarmKV a{k.res, k.slot_block, k.slot_state, g.slot_mapping, (uint32_t)blocks,
@@ -150,7 +151,7 @@ bool warm_prune(Ctx* c, const KVPoolBinding& kb, const RadKVGroupBatch& g, int64
 #endif
     };
     for (const KVStageRun& r : ranges)
-        if (!drop(WarmOp::Copy, (uint32_t)(r.off / 528), (uint32_t)(r.bytes / 528))) return false;
+        if (!drop(WarmOp::Copy, (uint32_t)(r.off / bb), (uint32_t)(r.bytes / bb))) return false;
     return drop(WarmOp::Store, 0, a.tokens) && drop(WarmOp::Owner, 0, a.layers * a.tokens);
 }
 
@@ -369,7 +370,9 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
         }
         if (kb->depth == 0 && warm_enabled(c))
             st.warm_group = (!kb->stage_dirty && cov == 0 && b->phase == RAD_PHASE_DECODE &&
-                             bb == 528 && b->kv[i].block_size == 1) ? gi_warm : -1;
+                             (bb == 528 || bb == 388 || bb == 260) && b->kv[i].block_size == 1)
+                                ? gi_warm
+                                : -1;
         /* The history one layer can read, up to the longest sequence's end, for the report. */
         if (kb->stage.bytes > 0 && b->kv[i].block_size > 0 && b->kv[i].stream->block_bytes > 0) {
             const int64_t reach = b->max_ctx_len + b->max_q_len;

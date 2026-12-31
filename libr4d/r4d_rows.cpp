@@ -3827,13 +3827,13 @@ ROW_DEV_NOTUNE("kv_store_streamed_i4r", "kv_store_streamed", "attn",
     D_21,
     "cache exactly [slots, kv_heads, block_size, head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128 or 256; a negative slot stores nothing",
     "bf16 k / v, rotated-int4 mirror and ring (kv_store_i4r's bytes), i32 slot mapping and residency map",
-    R4D_PRIO_ONLY, cKvStoreI4r, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
+    R4D_PRIO_ONLY, cKvStoreI4r, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_SHARED_KV_WRITER),
 
 ROW_DEV_NOTUNE("kv_store_streamed_i6r", "kv_store_streamed", "attn",
     D_21,
     "cache exactly [slots, kv_heads, block_size, 1.5*head_dim+4], mirror [blocks, the same row pitch]; head_dim 64, 128 or 256; a negative slot stores nothing",
     "bf16 k / v, rotated-int6 mirror and ring (kv_store_i6r's bytes), i32 slot mapping and residency map",
-    R4D_PRIO_ONLY, cKvStoreI6r, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr),
+    R4D_PRIO_ONLY, cKvStoreI6r, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, RAD_KERNEL_CAP_SHARED_KV_WRITER),
 
 /* The same store into the reference FP8 row. Both destinations are opaque U8; quantize once and
  * write the host mirror always, then the ring slot when the residency map names one. */
