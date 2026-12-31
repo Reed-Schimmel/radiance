@@ -221,8 +221,12 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
             CHECK_EQ(count_ops(b, "wres_read"), 12);
             /* At TP2 or TP4 on a plain BF16 trunk, GDP + SDSA + Dense fuse their all-reduce into
-             * ar_wres_write (7), while MoE's unsharded BF16 fc2 keeps wres_write (2) with u2. */
-            const int want_ar_wres = (world == 2 || world == 4) ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0;
+             * ar_wres_write (7). At TP4, MoE also fuses its partial shared output + replicated
+             * BF16 fc2 (u2_replicated_) into ar_wres_write (9 total); at TP2 MoE keeps wres_write
+             * (2) with u2. */
+            const int want_ar_wres = (world == 4)
+                ? (s9.n_gdp + s9.n_sdsa + s9.n_dense + s9.n_moe)
+                : ((world == 2) ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0);
             const int want_wres = 9 - want_ar_wres;
             CHECK_EQ(count_ops(b, "wres_write"), want_wres);
             CHECK_EQ(count_ops(b, "ar_wres_write"), want_ar_wres);
@@ -249,10 +253,12 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             }
             REQUIRE(up != 0);
             CHECK_EQ(b.bufs[(size_t)up - 1].d.shape[1], (int64_t)12288 / world);
-            /* All-reduces at world > 1: embedding + 2 per MoE (latent + shared), plus GDP + SDSA +
-             * dense when not fused into ar_wres_write. */
+            /* All-reduces at world > 1: embedding + 2 per MoE (latent + shared; at TP4 shared is
+             * fused into ar_wres_write so 1 per MoE), plus GDP + SDSA + dense when not fused into
+             * ar_wres_write. */
             const int want_ar = world > 1
-                ? 1 + 2 * s9.n_moe + ((world == 2 || world == 4) ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
+                ? 1 + (world == 4 ? 1 : 2) * s9.n_moe +
+                      ((world == 2 || world == 4) ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
                 : 0;
             CHECK_EQ(count_ops(b, "all_reduce"), want_ar);
             auto trunk = kit(b, { 1, 1 }, { 8 });
@@ -1233,7 +1239,7 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
             CHECK_EQ(m.mtp.eh.op_q, (rad_op)0);
             CHECK(m.mtp.op_hn_q != 0);
             CHECK(m.mtp_sdsa.op_cu_iota != 0 && m.mtp_sdsa.op_pos_sub != 0);
-            if (world == 2) {
+            if (world == 2 || world == 4) {
                 CHECK(m.mtp.op_en_ar_q != 0);
                 CHECK_EQ(m.mtp.op_embed_ar, (rad_op)0);
                 CHECK(m.mtp.fuse_sdsa_ar && m.mtp.op_ar_ffn != 0);
@@ -1259,7 +1265,7 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
             const auto is_r2 = issued_ops(b, *v1[2]);
             CHECK_EQ(count_issued(is_h4, "iota"), 1);
             CHECK_EQ(count_issued(is_h4, "sub_i32"), 1);
-            if (world == 2) {
+            if (world == 2 || world == 4) {
                 CHECK_EQ(count_issued(is_r2, "all_reduce"), 0);
                 CHECK_EQ(count_issued(is_r2, "ar_rmsnorm"), 1);
                 CHECK_EQ(count_issued(is_r2, "ar_rmsnorm_had_quant_i8g"), 2);
@@ -2097,7 +2103,7 @@ TEST(mistrallarge5_mtp_width_split_widewrite_ar_numel_and_uneven_vocab_span) {
 
 /* TP4 mixed-group trunk with latent=1536 (group-128 fc2 on a group-256 trunk, matching Flash):
  * 1536 / 4 = 384 is divisible by 128 so fc2 must be column-sharded, fusing shared + routed AR
- * into ar_wres_write (zero standalone op_shared_ar) while keeping dual_lane off at TP4. */
+ * into ar_wres_write (zero standalone op_shared_ar) with TP4 op_ar_ln + op_arw + dual_lane on. */
 TEST(mistrallarge5_tp4_shards_group128_fc2) {
     Chonk f;
     f.kv.set("moe.expert_hidden_dim", "1024");
@@ -2131,12 +2137,12 @@ TEST(mistrallarge5_tp4_shards_group128_fc2) {
             CHECK_EQ(lay.moe.fc2.a_col_off, (int64_t)rank * 384);
             CHECK_EQ(lay.moe.op_shared_ar, (rad_op)0);
             CHECK(lay.moe.needs_reduce());
-            CHECK_EQ(lay.moe.op_ar_ln, (rad_op)0);
-            CHECK_EQ(lay.ffn_junc.op_arw, (rad_op)0);
+            CHECK(lay.moe.op_ar_ln != 0);
+            CHECK(lay.ffn_junc.op_arw != 0);
             ++n_moe_checked;
         }
         CHECK_EQ(n_moe_checked, 2);
-        CHECK(!m.dual_lane);
+        CHECK(m.dual_lane);
     }
 }
 

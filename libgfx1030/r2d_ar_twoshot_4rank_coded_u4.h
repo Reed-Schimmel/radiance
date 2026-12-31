@@ -1374,7 +1374,7 @@ __global__ __launch_bounds__(512) void coded4_coarse_reduce2_kernel(
   if (cA >= cE) return;
 
   const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
-  const int4* my_u2  = u2_4 ? (u2_4 + (size_t)sh.off[rank] * kLpg) : nullptr;
+  const int4* my_u2  = (u2_4 && !wres.u2_rep) ? (u2_4 + (size_t)sh.off[rank] * kLpg) : nullptr;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
 
   typename std::conditional<WRES && NS3, R2dArWresCoeff3,

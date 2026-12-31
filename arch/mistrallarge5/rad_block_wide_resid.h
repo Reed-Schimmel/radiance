@@ -105,7 +105,9 @@ struct WideRead {
         out_act = out;
         op_read = op_fused = 0;
         const bool i8_only = out.q8_fed && out.q8_rot && out.cq() && out.cs() &&
-                             (out.cg() == 128 || out.cg() == 256) && (g.n_embd % out.cg()) == 0;
+                             (out.cg() == 128 || out.cg() == 256) && (g.n_embd % out.cg()) == 0 &&
+                             (rad_op_declared(b, "wres_read_had_quant_i8g") ||
+                              rad_op_declared(b, "ar_wres_write_read_had_quant_i8g"));
         if (!WideResid::config_ok(c) || !name || !src.logit || !src.gain || !S || !rd ||
             (!out.x && !i8_only))
             return RAD_E_INVAL;
@@ -451,7 +453,8 @@ struct WideJunction {
     int declare_local_wr(RadBuilder* b, const Geom& g, const WideResid::Config& c,
                          int64_t max_m = 32) {
         op_local_wr = 0;
-        if (!op_arw || !w || !r[0] || !rad_op_declared(b, "wres_write_read_had_quant_i8g"))
+        if (!op_arw || !w || !r[0] || !w->u2_replicated ||
+            !rad_op_declared(b, "wres_write_read_had_quant_i8g"))
             return RAD_OK;
         const int64_t hi = std::min<int64_t>(g.max_tok, max_m);
         RadParam ps[8];
@@ -617,8 +620,11 @@ struct WideReadout {
     }
     void step_to(RadCtx* c, int64_t T, rad_buf dst) const {
         RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
-        const rad_op nop = (op_norm_to && dst == out_to) ? op_norm_to : op_norm;
-        RAD_ISSUE_N(c, nop, T, brows(rd, T), RAD_W(gain), brows(dst, T));
+        if (!op_norm_to || dst != out_to) {
+            RAD_ISSUE_N(c, op_norm, T, brows(rd, T), RAD_W(gain), brows(out, T));
+            return;
+        }
+        RAD_ISSUE_N(c, op_norm_to, T, brows(rd, T), RAD_W(gain), brows(out_to, T));
     }
 };
 

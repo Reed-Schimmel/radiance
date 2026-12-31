@@ -8410,7 +8410,7 @@ extern "C" int rad_kernel_chain(int i) {
     static const char* const kChainedHostTwins[] = {
         "ar_mhc_post_3rank_host", "ar_hc_write_host", "ar_gather_hc_write_host",
         "ar_hc_write_3rank_host", "ar_gather_hc_write_3rank_host",
-        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_g256_host", "ar_rmsnorm_post_had_quant_i8g_4rank_host",
+        "ar_hc_write_4rank_host", "ar_gather_hc_write_4rank_host", "ar_rmsnorm_ihc_junction_4rank_host", "ar_rmsnorm_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_host", "ar_rmsnorm_had_quant_i8g_4rank_g256_host", "ar_gather_rmsnorm_had_quant_i8g_4rank_host", "ar_gather_rmsnorm_had_quant_i8g_4rank_g256_host", "ar_rmsnorm_post_had_quant_i8g_4rank_host", "ar_wres_write_read_had_quant_i8g_4rank_host",
     };
     for (const char* p : kChainedHostTwins)
         if (std::strcmp(k->name, p) == 0) return 2;
