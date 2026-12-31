@@ -55,6 +55,7 @@
 #include "r2d_ds41_walk.h"   /* R2D_DS41_WALK_SLOT: the DSpark walk's key slot */
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -63,6 +64,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cerrno>
 #include <cstdarg>
@@ -49065,56 +49067,290 @@ static std::string signame(int sig) {
     return std::string(n) + " (" + std::to_string(sig) + ")";
 }
 
-static void run_isolated(const Plugin& pl, const char* exe, const char* plugin) {
+static bool is_multi_gpu_row(int (*coll_fn)(int), int k, const std::string& name) {
+    if (coll_fn && coll_fn(k) > 0) return true;
+    if (name == "dspark_walk_step_f32") return true;
+    if (name.rfind("ar_", 0) == 0) return true;
+    if (name.rfind("all_reduce", 0) == 0) return true;
+    if (name.rfind("all_gather", 0) == 0) return true;
+    if (name.rfind("reduce_scatter", 0) == 0) return true;
+    if (name.rfind("hc_wread", 0) == 0) return true;
+    return false;
+}
+
+static std::vector<std::string> split_env_tokens(const char* s) {
+    std::vector<std::string> out;
+    if (!s || !*s) return out;
+    const char* p = s;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ',') ++p;
+        const char* end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        if (end > start) out.emplace_back(start, (size_t)(end - start));
+    }
+    return out;
+}
+
+static std::vector<std::string> build_child_env(const std::vector<std::string>& base_env,
+                                                const std::string& hip_dev_token) {
+    std::vector<std::string> env = base_env;
+    if (!hip_dev_token.empty()) {
+        env.push_back("HIP_VISIBLE_DEVICES=" + hip_dev_token);
+    }
+    env.push_back("R2D_SELFTEST_CHILD=1");
+    return env;
+}
+
+static std::vector<char*> to_envp(std::vector<std::string>& env) {
+    std::vector<char*> envp;
+    envp.reserve(env.size() + 1);
+    for (std::string& s : env) envp.push_back(const_cast<char*>(s.c_str()));
+    envp.push_back(nullptr);
+    return envp;
+}
+
+static void record_child_result(const char* name, int st) {
+    if (WIFSIGNALED(st)) {
+        ok(name, false, std::string("child died: ") + signame(WTERMSIG(st)));
+        return;
+    }
+    if (!WIFEXITED(st)) {
+        ok(name, false, "child did not exit normally");
+        return;
+    }
+    switch (WEXITSTATUS(st)) {
+        case CH_OK:   break;                       /* the child printed its ok line */
+        case CH_FAIL: ++g_fail; break;             /* and its FAIL line, with detail  */
+        case CH_SKIP: ++g_skip; break;
+        default:
+            ok(name, false, "child exit " + std::to_string(WEXITSTATUS(st)));
+    }
+}
+
+static bool spawn_case(const char* exe, const char* plugin, const std::string& name,
+                       char* const* envp, std::string* captured_out, int* out_st,
+                       std::string* err_msg) {
+    char* const argv[] = { const_cast<char*>(exe), const_cast<char*>(plugin),
+                           const_cast<char*>("--case"), const_cast<char*>(name.c_str()),
+                           nullptr };
+    pid_t pid = 0;
+    if (!captured_out) {
+        /* posix_spawn, not fork: the HIP runtime's threads are up, and only exec resets them. */
+        if (posix_spawn(&pid, exe, nullptr, nullptr, argv, envp) != 0) {
+            if (err_msg) *err_msg = "posix_spawn failed";
+            return false;
+        }
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0) {
+            if (errno != EINTR) {
+                if (err_msg) *err_msg = "waitpid failed";
+                return false;
+            }
+        }
+        if (out_st) *out_st = st;
+        return true;
+    }
+
+    int pfd[2] = { -1, -1 };
+    /* O_CLOEXEC prevents sibling worker threads' posix_spawn calls from inheriting pfd[1]
+     * and deadlocking EOF. dup2 clears O_CLOEXEC on STDOUT_FILENO/STDERR_FILENO in this child. */
+    if (pipe2(pfd, O_CLOEXEC) != 0) {
+        if (err_msg) *err_msg = "pipe2 failed";
+        return false;
+    }
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        if (err_msg) *err_msg = "posix_spawn_file_actions_init failed";
+        return false;
+    }
+    posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, pfd[1], STDERR_FILENO);
+
+    const int sp_rc = posix_spawn(&pid, exe, &actions, nullptr, argv, envp);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pfd[1]);
+    if (sp_rc != 0) {
+        close(pfd[0]);
+        if (err_msg) *err_msg = "posix_spawn failed";
+        return false;
+    }
+
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = read(pfd[0], buf, sizeof(buf));
+        if (n > 0) {
+            captured_out->append(buf, (size_t)n);
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    close(pfd[0]);
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0) {
+        if (errno != EINTR) {
+            if (err_msg) *err_msg = "waitpid failed";
+            return false;
+        }
+    }
+    if (out_st) *out_st = st;
+    return true;
+}
+
+static void run_isolated(const Plugin& pl, const char* exe, const char* plugin,
+                         int jobs, const char* filter) {
+    /* Snapshot parent environment once before any worker threads start (avoids racing on environ). */
+    const char* parent_hip_env = nullptr;
+    std::vector<std::string> base_env_no_hip;
+    std::vector<std::string> base_env_keep_hip;
+    for (char** ep = environ; ep && *ep; ++ep) {
+        const std::string entry(*ep);
+        if (entry.rfind("R2D_SELFTEST_CHILD=", 0) == 0) continue;
+        if (entry.rfind("HIP_VISIBLE_DEVICES=", 0) == 0) {
+            parent_hip_env = *ep + 20;
+            base_env_keep_hip.push_back(entry);
+            continue;
+        }
+        base_env_no_hip.push_back(entry);
+        base_env_keep_hip.push_back(entry);
+    }
+    const std::vector<std::string> parent_dev_tokens = split_env_tokens(parent_hip_env);
+
     /* The device inventory is printed once, by the parent (an integrated part can appear beside
      * the discrete cards). */
+    std::vector<std::string> dev_tokens;
     int nd = 0;
     if (hipGetDeviceCount(&nd) == hipSuccess) {
         for (int d = 0; d < nd; ++d) {
             hipDeviceProp_t p;
-            if (hipGetDeviceProperties(&p, d) == hipSuccess)
+            if (hipGetDeviceProperties(&p, d) == hipSuccess) {
                 std::printf("  device %d: %s\n", d, p.gcnArchName);
+                if (st_r2d_arch(p.gcnArchName)) {
+                    if ((size_t)d < parent_dev_tokens.size()) {
+                        dev_tokens.push_back(parent_dev_tokens[(size_t)d]);
+                    } else {
+                        dev_tokens.push_back(std::to_string(d));
+                    }
+                }
+            }
         }
     }
 
-    std::printf("\ndevice smoke tests (one child process per row)\n");
-    std::fflush(stdout);
-    setenv("R2D_SELFTEST_CHILD", "1", 1);   /* so the per-hook notes are printed once */
-
+    auto coll_fn = (int (*)(int))dlsym(pl.h, "rad_kernel_collective");
+    std::vector<std::string> single_rows;
+    std::vector<std::string> multi_rows;
     for (int k = 0; k < pl.kernel_count(); ++k) {
         const std::string name = pl.kernel_at(k)->name;
-        char* const argv[] = { const_cast<char*>(exe), const_cast<char*>(plugin),
-                               const_cast<char*>("--case"), const_cast<char*>(name.c_str()),
-                               nullptr };
-        pid_t pid = 0;
-        /* posix_spawn, not fork: the HIP runtime's threads are up, and only exec resets them. */
-        if (posix_spawn(&pid, exe, nullptr, nullptr, argv, environ) != 0) {
-            ok(name.c_str(), false, "posix_spawn failed");
-            continue;
-        }
-        int st = 0;
-        if (waitpid(pid, &st, 0) < 0) { ok(name.c_str(), false, "waitpid failed"); continue; }
-        std::fflush(stdout);
+        if (filter && *filter && name.find(filter) == std::string::npos) continue;
+        if (is_multi_gpu_row(coll_fn, k, name)) multi_rows.push_back(name);
+        else single_rows.push_back(name);
+    }
 
-        if (WIFSIGNALED(st)) {
-            ok(name.c_str(), false, std::string("child died: ") + signame(WTERMSIG(st)));
-            continue;
-        }
-        if (!WIFEXITED(st)) { ok(name.c_str(), false, "child did not exit normally"); continue; }
-        switch (WEXITSTATUS(st)) {
-            case CH_OK:   break;                       /* the child printed its ok line */
-            case CH_FAIL: ++g_fail; break;             /* and its FAIL line, with detail  */
-            case CH_SKIP: ++g_skip; break;
-            default:
-                ok(name.c_str(), false,
-                   "child exit " + std::to_string(WEXITSTATUS(st)));
+    int eff_jobs = (jobs > 0) ? jobs : std::max(1, (int)dev_tokens.size());
+    if (!single_rows.empty() && eff_jobs > (int)single_rows.size())
+        eff_jobs = (int)single_rows.size();
+    if (eff_jobs < 1) eff_jobs = 1;
+
+    std::printf("\ndevice smoke tests (%zu single-GPU row(s), %d worker(s); %zu multi-GPU row(s) sequential%s%s)\n",
+                single_rows.size(), eff_jobs, multi_rows.size(),
+                filter && *filter ? ", filter=" : "",
+                filter && *filter ? filter : "");
+    std::fflush(stdout);
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<std::string> parent_child_env = build_child_env(base_env_keep_hip, "");
+    std::vector<char*> parent_child_envp = to_envp(parent_child_env);
+
+    if (!single_rows.empty()) {
+        if (eff_jobs <= 1) {
+            for (const std::string& name : single_rows) {
+                int st = 0;
+                std::string err;
+                if (!spawn_case(exe, plugin, name, parent_child_envp.data(), nullptr, &st, &err)) {
+                    ok(name.c_str(), false, err);
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::fflush(stdout);
+                record_child_result(name.c_str(), st);
+                std::fflush(stdout);
+            }
+        } else {
+            /* Pre-build per-worker environments before launching threads. */
+            std::vector<std::vector<std::string>> worker_envs((size_t)eff_jobs);
+            std::vector<std::vector<char*>> worker_envps((size_t)eff_jobs);
+            for (int w = 0; w < eff_jobs; ++w) {
+                const std::string tok = dev_tokens.empty()
+                    ? std::string()
+                    : dev_tokens[(size_t)w % dev_tokens.size()];
+                worker_envs[(size_t)w] = tok.empty()
+                    ? build_child_env(base_env_keep_hip, "")
+                    : build_child_env(base_env_no_hip, tok);
+                worker_envps[(size_t)w] = to_envp(worker_envs[(size_t)w]);
+            }
+
+            std::atomic<size_t> next{0};
+            std::mutex out_mtx;
+            std::vector<std::thread> threads;
+            threads.reserve((size_t)eff_jobs);
+            for (int w = 0; w < eff_jobs; ++w) {
+                char* const* envp = worker_envps[(size_t)w].data();
+                threads.emplace_back([&, envp]() {
+                    for (;;) {
+                        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= single_rows.size()) break;
+                        const std::string& name = single_rows[idx];
+                        std::string captured;
+                        int st = 0;
+                        std::string err;
+                        const bool spawned = spawn_case(exe, plugin, name, envp, &captured, &st, &err);
+                        std::lock_guard<std::mutex> lk(out_mtx);
+                        if (!captured.empty()) std::fwrite(captured.data(), 1, captured.size(), stdout);
+                        if (!spawned) ok(name.c_str(), false, err);
+                        else record_child_result(name.c_str(), st);
+                        std::fflush(stdout);
+                    }
+                });
+            }
+            for (std::thread& th : threads) th.join();
         }
     }
+
+    if (!multi_rows.empty()) {
+        std::printf("\nmulti-GPU / collective smoke tests (sequential, %zu row(s))\n",
+                    multi_rows.size());
+        std::fflush(stdout);
+        for (const std::string& name : multi_rows) {
+            int st = 0;
+            std::string err;
+            if (!spawn_case(exe, plugin, name, parent_child_envp.data(), nullptr, &st, &err)) {
+                ok(name.c_str(), false, err);
+                std::fflush(stdout);
+                continue;
+            }
+            std::fflush(stdout);
+            record_child_result(name.c_str(), st);
+            std::fflush(stdout);
+        }
+    }
+
+    const double elapsed_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("\nisolated device tests completed in %.2fs\n", elapsed_s);
+    std::fflush(stdout);
 }
 
 #else   /* !RAD_HAVE_HIP */
 static void device_phase(const Plugin&) { skip("device phase", "built without HIP"); }
-static void run_isolated(const Plugin&, const char*, const char*) {
+static void run_isolated(const Plugin&, const char*, const char*, int, const char*) {
     skip("device phase", "built without HIP");
 }
 #endif
@@ -49200,10 +49436,12 @@ static void phys8_regression(const Plugin& pl) {
 /* ------------------------------------------------------------------ main */
 
 static void usage(void) {
-    std::printf("usage: r2d_selftest <plugin.so> [--case <row>]\n"
+    std::printf("usage: r2d_selftest <plugin.so> [--case <row>] [-j <N>] [--filter <substr>]\n"
                 "       r2d_selftest <plugin.so> --real <file> <woff> <soff> <N> <K>\n"
                 "  no --case: the catalogue, the static checks, then one child process per row\n"
                 "  --case:    that row's smoke test alone, in this process -- the reproducer\n"
+                "  -j, --jobs <N>: parallel workers for single-GPU rows (0 = auto GPU count, 1 = sequential)\n"
+                "  --filter <substr>: run only rows whose name contains <substr>\n"
                 "  --mrcheck [types]:  gemm_nt_ggml / logits_gemm_ggml's decode band in the\n"
                 "             multi-row form against the stock path byte for byte, M=1..48.\n"
                 "  --mr-shapes prefix,...:  with --mrcheck / --perfmr, filter shape names by prefix.\n"
@@ -49358,6 +49596,8 @@ int main(int argc, char** argv) {
     if (st_one_card() && !std::getenv("GPU_MAX_HW_QUEUES")) setenv("GPU_MAX_HW_QUEUES", "16", 0);
     const char* path = nullptr;
     const char* real_file = nullptr;
+    int jobs = 0;
+    const char* filter = nullptr;
     long long real_woff = 0, real_soff = 0, real_n = 0, real_k = 0;
     long long perf_n = 0, perf_k = 0, perf_m = 0;
     int64_t i8n_m = 0, i8n_g = 128;
@@ -49746,6 +49986,13 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--case")) {
             if (i + 1 >= argc) { usage(); return 2; }
             g_case = argv[++i];
+        } else if (!std::strcmp(argv[i], "-j") || !std::strcmp(argv[i], "--jobs")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            jobs = (int)std::strtol(argv[++i], nullptr, 0);
+            if (jobs < 0) { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--filter")) {
+            if (i + 1 >= argc) { usage(); return 2; }
+            filter = argv[++i];
         } else if (!std::strcmp(argv[i], "-h") || !std::strcmp(argv[i], "--help")) {
             usage();
             return 0;
@@ -50154,7 +50401,7 @@ int main(int argc, char** argv) {
         return g_fail;
     }
     self[n] = '\0';
-    run_isolated(pl, self, path);
+    run_isolated(pl, self, path, jobs, filter);
 
     std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
     return g_fail;
