@@ -117,29 +117,7 @@ static const RadConstraint cHcCastTgateAdd[] = {
     C_IN("dtype", "bf16"),
 };
 
-/* ---- Mistral 5 / NemoChonk (r2d_nemochonk.hip) ---------------------------------------------- */
-static const RadConstraint cNcWideRes[] = {
-    C_GE("M", 1), C_GE("n", 1), C_GE("streams", 1), C_LE("streams", 8), C_IN("dtype", "bf16 f32"),
-};
-static const RadConstraint cNcClampedRelu2[] = {
-    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16 f32"),
-};
-static const RadConstraint cNcGdpConv[] = {
-    C_GE("M", 1), C_GE("channels", 1), C_GE("width", 2), C_LE("width", 16), C_GE("seqs", 1),
-    C_IN("dtype", "bf16 f32"),
-};
-static const RadConstraint cNcGdpRec[] = {
-    C_GE("M", 1), C_GE("n_heads", 1), C_GE("k_dim", 1), C_LE("k_dim", 128),
-    C_GE("v_dim", 1), C_LE("v_dim", 64), C_GE("num_householder", 1), C_LE("num_householder", 8),
-    C_GE("seqs", 1), C_IN("dtype", "bf16 f32"),
-};
-static const RadConstraint cNcGdpGnorm[] = {
-    C_GE("M", 1), C_GE("n_heads", 1), C_GE("head_dim", 1), C_LE("head_dim", 256),
-    C_IN("dtype", "bf16 f32"),
-};
-static const RadConstraint cNcQuantFp8Pow2[] = {
-    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16 f32"),
-};
+/* ---- Mistral 5 / mistrallarge5 SDSA Lightning Indexer (r2d_sdsa.hip) ------------------------ */
 static const RadConstraint cNcDsaIdxStore[] = {
     C_GE("M", 1), C_GE("n", 4), C_DIV("n", 4), C_GE("block_size", 1),
 };
@@ -149,11 +127,6 @@ static const RadConstraint cNcDsaScore[] = {
 };
 static const RadConstraint cNcDsaSelect[] = {
     C_GE("M", 1), C_GE("topk", 1), C_GE("window", 0), C_GE("block_size", 1), C_GE("seqs", 1),
-};
-static const RadConstraint cNcSparseMqa[] = {
-    C_GE("M", 1), C_GE("n_head", 1), C_GE("head_dim", 1), C_LE("head_dim", 512),
-    C_GE("max_sel", 1), C_GE("block_size", 1),
-    C_IN("dtype", "bf16 f32"), C_IN("kv_dtype", "bf16 fp8_e4m3"),
 };
 
 /* ---- attention ------------------------------------------------------------------------------
@@ -7943,71 +7916,7 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
 #include "r2d_ds41_walk.inc"
 #undef R2D_DS41_ROWS
 
-/* ------------------------------------------------------------------- Mistral 5 / NemoChonk */
-{ "wide_res_init_bf16", "wide_res_init", "norm",
-  "broadcast [M, n] embeddings into S FP32 wide residual streams [M, S*n]",
-  "any M, n >= 1, streams 1..8",
-  "bf16/f32 in, f32/bf16 out",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcWideRes), NOTUNE,
-  nullptr, nullptr, r2d_rad_wide_res_init },
-
-{ "wide_res_read_rmsnorm_bf16", "wide_res_read_rmsnorm", "norm",
-  "sigmoid-weighted sum of S FP32 wide residual streams followed by RMSNorm",
-  "any M, n >= 1, streams 1..8",
-  "f32 streams, f32 read_logit, f32/bf16 norm_w, bf16/f32 out",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcWideRes), NOTUNE,
-  nullptr, nullptr, r2d_rad_wide_res_read_rmsnorm },
-
-{ "wide_res_write_bf16", "wide_res_write", "norm",
-  "in-place wide residual update R[s] = (1 - max_forget*sigmoid(-ret[s]))*R[s] + 2*sigmoid(wl[s])*u",
-  "any M, n >= 1, streams 1..8",
-  "f32 streams inout, bf16/f32 u, f32 write/ret logits",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcWideRes), NOTUNE,
-  nullptr, nullptr, r2d_rad_wide_res_write },
-
-{ "clamped_relu2_bf16", "clamped_relu2", "elem",
-  "y = (max(0, C * tanh(x / C)))^2",
-  "any M, n >= 1",
-  "bf16/f32 in and out, fp32 arithmetic",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcClampedRelu2), NOTUNE,
-  nullptr, nullptr, r2d_rad_clamped_relu2 },
-
-{ "gdp_conv_step_bf16", "gdp_conv_step", "gdn",
-  "NemoChonk GDP causal depthwise conv1d (width 2..16, no bias) + SiLU with rolling per-seq state",
-  "any M, channels >= 1, width 2..16, varlen cu_seqlens",
-  "bf16/f32 x, weight, state inout, y out; i32 cu/slots/pos",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcGdpConv), NOTUNE,
-  nullptr, nullptr, r2d_rad_gdp_conv_step },
-
-{ "gdp_recurrence_bf16", "gdp_recurrence", "gdn",
-  "register-resident wave32 N_H-step Householder Gated DeltaProduct recurrence (FP32 state)",
-  "k_dim <= 128, v_dim <= 64, num_householder 1..8, varlen cu_seqlens",
-  "bf16/f32 q/k/v/a/b/o, f32 A_log/dt_bias/state, i32 cu/slots/pos",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcGdpRec), NOTUNE,
-  nullptr, nullptr, r2d_rad_gdp_recurrence },
-
-{ "gdp_rmsnorm_gated_bf16", "gdp_rmsnorm_gated", "gdn",
-  "Mamba2-order gated RMSNorm: y = RMSNorm(o * SiLU(z), eps) * w per head",
-  "head_dim <= 256, one wave32 per (token, head)",
-  "bf16/f32 o/z/w/y, fp32 arithmetic",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcGdpGnorm), NOTUNE,
-  nullptr, nullptr, r2d_rad_gdp_rmsnorm_gated },
-
-{ "quant_fp8_pow2_bf16", "quant_fp8_pow2", "quant",
-  "per-row E4M3 quantization with upward power-of-two F32 scale (no WHT)",
-  "any M, n >= 1, one wave32 per row",
-  "bf16/f32 in, fp8_e4m3 codes + f32 scale out",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcQuantFp8Pow2), NOTUNE,
-  nullptr, nullptr, r2d_rad_quant_fp8_pow2 },
-
+/* ------------------------------------------------------------------- Mistral 5 SDSA indexer */
 { "dsa_index_store_fp8", "dsa_index_store", "attn",
   "scatter token-level FP8 indexer keys and F32 scales into paged U8 cache",
   "n % 4 == 0, block_size >= 1",
@@ -8032,13 +7941,6 @@ R2D_ROT_QK_ROWS(i6r, I6r, "6")
   ROW(cNcDsaSelect), NOTUNE,
   nullptr, nullptr, r2d_rad_dsa_token_select, r2d_rad_dsa_token_select_scratch },
 
-{ "sparse_mqa_attn_bf16", "sparse_mqa_attn", "attn",
-  "wave32 online-softmax NoPE Sparse MQA (n_kv_heads=1) over selected physical slots",
-  "head_dim <= 512, max_sel >= 1, block_size >= 1, BF16 or FP8 E4M3 paged KV cache",
-  "bf16/f32 q/out, bf16/fp8_e4m3 paged kv, i32 slots/len, fp32 softmax",
-  RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
-  ROW(cNcSparseMqa), NOTUNE,
-  nullptr, nullptr, r2d_rad_sparse_mqa_attn, r2d_rad_sparse_mqa_attn_scratch },
 #define R2D_HY4_ROWS
 #include "r2d_hy4_ops.inc"
 #undef R2D_HY4_ROWS

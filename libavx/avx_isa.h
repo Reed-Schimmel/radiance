@@ -82,9 +82,6 @@ int         avx_par_force(int threads);
     X(vha_postmix)          X(vha_postmix_partial)  X(vha_postmix_finish)                        \
     X(hca_compress)         X(hca_attn)                                                           \
     X(dsa_index_store)      X(dsa_token_score)      X(dsa_token_select)     X(mla_attn_sparse)    \
-    X(clamped_relu2)        X(gdp_conv_step)        X(gdp_recurrence)       X(gdp_rmsnorm_gated)  \
-    X(quant_fp8_pow2)       X(sparse_mqa_attn)                                                    \
-    X(wide_res_init)        X(wide_res_read_rmsnorm) X(wide_res_write)                            \
     X(dsa_quant)            X(kv_store_fp8ds)       X(mqa_attn_sparse)                            \
     X(swiglu_clamped)       X(ssd_update)                                                         \
     X(swiglu_step)          X(swiglu_oss)           X(moe_bias_add)                               \

@@ -1168,21 +1168,11 @@ int     r2d_fuse_ar_mhc_post_collapse_rmsnorm (const RadParam*, int, uint64_t, i
 #include "r2d_ds41_ggml.h"
 #include "r2d_ds41_walk.h"
 
-/* Mistral 5 / NemoChonk wave32 kernels (r2d_nemochonk.hip). */
-int r2d_rad_wide_res_init        (const RadArgs*, RadStream);
-int r2d_rad_wide_res_read_rmsnorm(const RadArgs*, RadStream);
-int r2d_rad_wide_res_write       (const RadArgs*, RadStream);
-int r2d_rad_clamped_relu2        (const RadArgs*, RadStream);
-int r2d_rad_gdp_conv_step        (const RadArgs*, RadStream);
-int r2d_rad_gdp_recurrence       (const RadArgs*, RadStream);
-int r2d_rad_gdp_rmsnorm_gated    (const RadArgs*, RadStream);
-int r2d_rad_quant_fp8_pow2       (const RadArgs*, RadStream);
+/* Mistral 5 / mistrallarge5 SDSA Lightning Indexer wave32 kernels (r2d_sdsa.hip). */
 int r2d_rad_dsa_index_store      (const RadArgs*, RadStream);
 int r2d_rad_dsa_token_score      (const RadArgs*, RadStream);
 int r2d_rad_dsa_token_select     (const RadArgs*, RadStream);
 int64_t r2d_rad_dsa_token_select_scratch(const RadArgs*);
-int r2d_rad_sparse_mqa_attn      (const RadArgs*, RadStream);
-int64_t r2d_rad_sparse_mqa_attn_scratch(const RadArgs*);
 /* Hy4 / Hy4.1-flash ops ported from libr4d */
 int     r2d_rad_engram_norm               (const RadArgs*, RadStream);
 int     r2d_rad_engram_gate               (const RadArgs*, RadStream);
