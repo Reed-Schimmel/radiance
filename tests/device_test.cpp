@@ -195,6 +195,71 @@ TEST(idle_card_reclaims_queues_and_reloads_kernel_code) {
     }
 }
 
+TEST(high_priority_stream_reuses_normal_reserve_queue) {
+    if (rad::device_is_host() || std::strcmp(rad::device_backend_name(), "aql") != 0)
+        SKIP("requires AQL hardware queues");
+    REQUIRE_EQ(rad_dev_set(0), RAD_OK);
+    REQUIRE(rad::dev_trim_idle(0));
+    int open = -1, idle = -1;
+    rad::dev_stream_counts(0, &open, &idle);
+    CHECK_EQ(open, 0);
+    CHECK_EQ(idle, 0);
+
+    /* Pre-open 4 normal reserve queues (matching Fleet::reopen_queues with queue-reserve: 4). */
+    RadStream res[4] = {};
+    for (int i = 0; i < 4; ++i) REQUIRE_EQ(rad_stream_create(&res[i], 0), RAD_OK);
+    for (int i = 0; i < 4; ++i) rad_stream_destroy(res[i]);
+    rad::dev_stream_counts(0, &open, &idle);
+    CHECK_EQ(open, 4);
+    CHECK_EQ(idle, 4);
+
+    /* mover (normal), lane0 (normal), and lane1 (high priority) must all reuse from the 4
+     * reserve queues instead of opening a 5th hardware queue. */
+    RadStream mover = nullptr, lane0 = nullptr, lane1 = nullptr;
+    REQUIRE_EQ(rad_stream_create(&mover, 0), RAD_OK);
+    REQUIRE_EQ(rad_stream_create(&lane0, 0), RAD_OK);
+    REQUIRE_EQ(rad_stream_create(&lane1, 1), RAD_OK);
+    rad::dev_stream_counts(0, &open, &idle);
+    CHECK_EQ(open, 4);
+    CHECK_EQ(idle, 1);
+
+    DevBuf<unsigned> d(sizeof(unsigned), RAD_MEM_DEVICE);
+    REQUIRE(d);
+    unsigned val = 42u, got = 0u;
+    CHECK_OK(rad_memcpy_async(d, &val, sizeof(val), lane0));
+    CHECK_OK(rad_stream_sync(lane0));
+    CHECK_OK(rad_memcpy_async(&got, d, sizeof(got), lane1));
+    CHECK_OK(rad_stream_sync(lane1));
+    CHECK_EQ(got, 42u);
+
+    rad_stream_destroy(lane1);
+    rad_stream_destroy(lane0);
+    rad_stream_destroy(mover);
+    rad::dev_stream_counts(0, &open, &idle);
+    CHECK_EQ(open, 4);
+    CHECK_EQ(idle, 4);
+
+    CHECK_EQ(rad::dev_stream_trim(0, 2), 2);
+    rad::dev_stream_counts(0, &open, &idle);
+    CHECK_EQ(open, 2);
+    CHECK_EQ(idle, 2);
+
+    REQUIRE_EQ(rad_stream_create(&lane0, 0), RAD_OK);
+    REQUIRE_EQ(rad_stream_create(&lane1, 1), RAD_OK);
+    rad::dev_stream_counts(0, &open, &idle);
+    CHECK_EQ(open, 2);
+    CHECK_EQ(idle, 0);
+    CHECK_OK(rad_stream_sync(lane0));
+    CHECK_OK(rad_stream_sync(lane1));
+    rad_stream_destroy(lane1);
+    rad_stream_destroy(lane0);
+
+    REQUIRE(rad::dev_trim_idle(0));
+    rad::dev_stream_counts(0, &open, &idle);
+    CHECK_EQ(open, 0);
+    CHECK_EQ(idle, 0);
+}
+
 /* A chained kernel reads behind its wait what the launch in front of it wrote, a value all its
  * lanes share included. The compiler loads such a value through the scalar data cache, which no
  * fence it emits empties: only the packet processor's acquire did, when the kernel was launched,
