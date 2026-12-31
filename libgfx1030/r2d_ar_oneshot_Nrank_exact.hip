@@ -468,7 +468,8 @@ static void ar_wide_launch(const long* peer_scratch, const long* peer_flags, lon
   }
 
   // Checked against the allocations: scratch backs 2*WS slots of the stride, flags one word per
-  // (block, source rank), seq a handshake and a parity word per block of capacity (r2d_ar_seq.h).
+  // (block, source rank) (16 words when all ranks share one flag plane), seq a handshake and a
+  // parity word per block of capacity (r2d_ar_seq.h).
   const long slot_bytes = 2L * WS * (long)slot_stride16 * 16;
   const bool shared_mb = (peer_flags[0] == my_flags);
   const long flag_bytes = (long)nb * WS * (shared_mb ? 16L : 1L) * (long)sizeof(unsigned int);

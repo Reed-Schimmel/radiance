@@ -6348,7 +6348,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 { "wres_write_read_had_quant_i8g_local", "wres_write_read_had_quant_i8g", "quant",
   "local fused wide-residual write + 1/2-port read + RMSNorm + FWHT128 + per-group int8 quant",
   "n % 128 == 0, n <= 4096, group 128, streams 1..8, bf16",
-  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; within 1 ULP of post-AR wres write+read",
+  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; bf16 norm within 1 ULP of post-AR wres write+read (int8 +/-1 at ties)",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cWresWriteReadHadQuantI8g), NOTUNE,
   nullptr, nullptr, r2d_rad_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr,
@@ -6356,7 +6356,7 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
 { "wres_write_read_had_quant_i8g_local_g256", "wres_write_read_had_quant_i8g", "quant",
   "local wide-residual write + 1- or 2-port read + RMSNorm + FWHT128 + group-256 int8 quant",
   "n % 256 == 0, n <= 4096, group 256, streams 1..8, bf16",
-  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; within 1 ULP of post-AR wres write+read",
+  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; bf16 norm within 1 ULP of post-AR wres write+read (int8 +/-1 at ties)",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cWresWriteReadHadQuantI8g256), NOTUNE,
   nullptr, nullptr, r2d_rad_wres_write_read_had_quant_i8g, nullptr, nullptr, nullptr,
@@ -7336,8 +7336,8 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "ar_wres_write_4rank + wres_read_had_quant_i8g[_dual] at prefill",
   "exactly 4 ranks, all peer-accessible; exact wire; n a multiple of group (128/256); streams 1..8; "
   "bf16 streams and branch inputs; cudagraph-safe",
-  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; bit-identical to ar_wres_write + "
-  "wres_read_had_quant_i8g[_dual]",
+  "bf16 in, int8 + f32 scale (+ optional bf16 norm) out; bf16 norm within 1 ULP of ar_wres_write + "
+  "wres_read_had_quant_i8g[_dual] (int8 +/-1 at ties)",
   RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cArWresWriteReadHadQuantI8g4), ROW(tAr), nullptr,
   r2d_rad_ar_hc_wide_init, r2d_rad_ar_fini, r2d_rad_ar_wres_write_read_had_quant_i8g_4rank,

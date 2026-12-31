@@ -2818,7 +2818,7 @@ extern "C" int r2d_wres_write_read_had_quant_i8g(
     if (args->ns < 1 || args->ns > R2D_ARWRES_MAX) return -2;
     const size_t sh_bytes = (size_t)ports * (size_t)args->n * sizeof(uint16_t);
     if (sh_bytes > 32768u) return -2;
-    const int thr = (args->n >= 3072) ? 512 : 256;
+    const int thr = (args->n > 2048) ? 512 : 256;
     if ((args->n >> 3) > thr) return -2;
     const bool wide = (group == 2 * (int)kGroup);
     const bool wf32 = args->wf32 != 0;
