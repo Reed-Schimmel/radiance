@@ -303,15 +303,11 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         return check(why);
     }
 
-    /* Pixtral (Mistral3 / Ministral3 and NemoChonk) has a compound match predicate. */
-    const bool pixtral_mistral3 =
-        !std::strcmp(mt, "mistral3") &&
+    /* Pixtral (Mistral3 / Ministral3) has a compound match predicate. */
+    if (!std::strcmp(mt, "mistral3") &&
         !std::strcmp(rad_meta_gets(&m, "text_config.model_type", ""), "ministral3") &&
         !std::strcmp(vmt, "pixtral") &&
-        !meta_bool(m, "is_causal", true) && !meta_bool(m, "text_config.is_causal", true);
-    const bool pixtral_nemochonk =
-        !std::strcmp(vmt, "pixtral") && rad_meta_geti(&m, "vision_encoder.hidden_size", 0) > 0;
-    if (pixtral_mistral3 || pixtral_nemochonk) {
+        !meta_bool(m, "is_causal", true) && !meta_bool(m, "text_config.is_causal", true)) {
         family = Family::Pixtral;
         patch = (int32_t)rad_meta_geti(&m, "vision_config.patch_size", 0);
         merge = (int32_t)rad_meta_geti(&m, "spatial_merge_size", 0);

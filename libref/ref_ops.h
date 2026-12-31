@@ -518,17 +518,6 @@ REF_OP_DECL(ref_cfg_zero_euler);
 REF_OP_DECL(ref_wres_read);
 REF_OP_DECL(ref_wres_write);
 
-/* Mistral 5 / NemoChonk ops */
-REF_OP_DECL(ref_clamped_relu2);
-REF_OP_DECL(ref_gdp_conv_step);
-REF_OP_DECL(ref_gdp_recurrence);
-REF_OP_DECL(ref_gdp_rmsnorm_gated);
-REF_OP_DECL(ref_quant_fp8_pow2);
-REF_OP_DECL(ref_sparse_mqa_attn);
-REF_OP_DECL(ref_wide_res_init);
-REF_OP_DECL(ref_wide_res_read_rmsnorm);
-REF_OP_DECL(ref_wide_res_write);
-
 #undef REF_OP_DECL
 
 }  /* extern "C" */
