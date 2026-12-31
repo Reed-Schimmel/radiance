@@ -4712,6 +4712,75 @@ TEST(mqa_attn_sparse_fused_had_quant_i8g_matches_standalone) {
     }
 }
 
+/* mqa_attn_sparse over rotated i4r / i6r caches: matches explicit rad_kvr_get dequantisation
+ * into a float32/bf16 cache (same rotation mask), zeros empty rows, and produces identical
+ * fused (o_q, o_scale) outputs as standalone had_quant_act_i8g. */
+TEST(mqa_attn_sparse_rotated_i4r_and_i6r_match_explicit_dequant_and_fused_quant) {
+    const int64_t M = 3, H = 2, D = 256, bs = 4, pages = 2, slots_n = pages * bs, S = 5;
+    const float scale = 0.0625f;
+    T q(RAD_BF16, {M, H, D});
+    for (int64_t i = 0; i < M * H * D; ++i)
+        q.set(i, ((float)((i * 13 + 7) % 37) - 18.0f) * 0.04f);
+    T slots(RAD_I32, {M, S}), len(RAD_I32, {M});
+    slots.n({ 0, 2, -1, 5, 7,   1, 3, 99, 4, 6,   0, 1, 2, 3, 4 });
+    len.n({ 5, 4, 0 });
+
+    for (const int bits : { 4, 6 }) {
+        const uint32_t kdt = bits == 6 ? RAD_I6R : RAD_I4R;
+        const char* kvd = bits == 6 ? "i6r" : "i4r";
+        const int64_t row = rad_kvr_row_bytes(D, bits);
+        T kv_rot(kdt, {pages, 1, bs, row});
+        T kv_ref(RAD_F32, {pages, 1, bs, 2 * D});
+        float kf[256], vf[256], kd[256], vd[256];
+        for (int64_t s = 0; s < slots_n; ++s) {
+            for (int64_t d = 0; d < D; ++d) {
+                kf[d] = ((float)(((s * 2 * D + d) * 19 + 3) % 41) - 20.0f) * 0.05f;
+                vf[d] = ((float)(((s * 2 * D + D + d) * 23 + 11) % 41) - 20.0f) * 0.05f;
+            }
+            uint8_t* rp = kv_rot.mem.data() + s * row;
+            rad_kvr_put(rp, (int)D, bits, 0, kf);
+            rad_kvr_put(rp, (int)D, bits, 1, vf);
+            rad_kvr_get(rp, (int)D, bits, 0, kd);
+            rad_kvr_get(rp, (int)D, bits, 1, vd);
+            for (int64_t d = 0; d < D; ++d) {
+                kv_ref.set(s * 2 * D + d, kd[d]);
+                kv_ref.set(s * 2 * D + D + d, vd[d]);
+            }
+        }
+        T out_rot(RAD_BF16, {M, H * D}), out_exp(RAD_BF16, {M, H * D});
+        A ar, ae;
+        ar.t(q).t(kv_rot).t(slots).t(len).t(out_rot).i("M", M).i("heads", H).i("head_dim", D)
+          .i("block_size", bs).d("scale", scale).s("dtype", "bf16").s("kv_dtype", kvd);
+        ae.t(q).t(kv_ref).t(slots).t(len).t(out_exp).i("M", M).i("heads", H).i("head_dim", D)
+          .i("block_size", bs).d("scale", scale).s("dtype", "bf16").s("kv_dtype", "f32");
+        REQUIRE_EQ(run("mqa_attn_sparse", ar), RAD_OK);
+        REQUIRE_EQ(run("mqa_attn_sparse", ae), RAD_OK);
+        for (int64_t i = 0; i < M * H * D; ++i)
+            CHECK_NEAR(out_rot.at(i), out_exp.at(i), 2e-3f + 0.01f * std::fabs(out_exp.at(i)));
+        /* Row 2 has len = 0 -> exact zero. */
+        for (int64_t i = 2 * H * D; i < 3 * H * D; ++i)
+            CHECK_EQ(out_rot.at(i), 0.0f);
+
+        for (int64_t grp : { int64_t(128), int64_t(256) }) {
+            const int64_t ngrp = (H * D) / grp;
+            T rq(RAD_I8, {M, H * D}), rs(RAD_F32, {M, ngrp});
+            A aq;
+            aq.t(out_rot).t(rq).t(rs).i("M", M).i("n", H * D).i("group", grp).s("dtype", "bf16");
+            REQUIRE_EQ(run("had_quant_act_i8g", aq), RAD_OK);
+
+            T out_f(RAD_BF16, {M, H * D}), fq(RAD_I8, {M, H * D}), fs(RAD_F32, {M, ngrp});
+            A af;
+            af.t(q).t(kv_rot).t(slots).t(len).t(out_f).t(fq).t(fs)
+              .i("M", M).i("heads", H).i("head_dim", D).i("block_size", bs)
+              .d("scale", scale).s("dtype", "bf16").s("kv_dtype", kvd);
+            REQUIRE_EQ(run("mqa_attn_sparse", af), RAD_OK);
+            CHECK(std::memcmp(out_rot.mem.data(), out_f.mem.data(), out_rot.mem.size()) == 0);
+            CHECK(std::memcmp(rq.mem.data(), fq.mem.data(), rq.mem.size()) == 0);
+            CHECK(std::memcmp(rs.mem.data(), fs.mem.data(), rs.mem.size()) == 0);
+        }
+    }
+}
+
 namespace {
 
 /* tests/gen/mk_sdsa_golden.py's sdsa_val: element i of a buffer from a 32-bit hash, uniform in

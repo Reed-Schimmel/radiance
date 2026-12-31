@@ -986,6 +986,146 @@ TEST(mistrallarge5_mtp_head_keeps_its_bf16_cache_beside_an_fp8_trunk) {
     }
 }
 
+/* Rotated i6r (388 B) and i4r (260 B) SDSA core KV cache: resident and 1-token streamed, Nano and
+ * Flash 422B geometries, MTP sharing under auto/on vs BF16 isolation under mtp-fp8-kv=off, and
+ * RAD_NEMO_DISTRIBUTED=1 compatibility on Flash 422B TP4. */
+TEST(mistrallarge5_supports_rotated_i6r_and_i4r_kv_cache) {
+    auto group_bs = [](RadBuilder& b, const char* sub, uint32_t dt) -> int64_t {
+        for (size_t i = 0; i < b.kv_groups.size(); ++i)
+            if (b.kv_groups[i].name.find(sub) != std::string::npos &&
+                b.kv_groups[i].d.dtype == dt)
+                return rad_kv_block_size(&b, (rad_kvgroup)(i + 1));
+        return -1;
+    };
+
+    for (const uint32_t kdt : { (uint32_t)RAD_I6R, (uint32_t)RAD_I4R }) {
+        const char* kname = kdt == RAD_I6R ? "i6r" : "i4r";
+        const int want_bits = kdt == RAD_I6R ? 6 : 4;
+
+        /* 1. Nano + MTP under default auto (even with mtp.dsa.fp8_kv_cache=0): MTP shares the
+         *    trunk's rotated core group, both resident and streamed. */
+        for (const bool streamed : { false, true }) {
+            Chonk f;
+            f.kv.set("dsa.fp8_kv_cache", "1");
+            f.kv.set("mtp.dsa.fp8_kv_cache", "0");
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(0, 1);
+            ctx.max_spec = 3;
+            ctx.kv_dtype = (int)kdt;
+            if (streamed) {
+                ctx.kv_resident_blocks = 4096;
+                ctx.kv_host_tokens = 8192;
+            }
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[0];
+            CHECK(!m.sdsa_cfg.fp8_kv);
+            CHECK_EQ(m.sdsa_cfg.kv_bits, want_bits);
+            CHECK(!m.mtp_sdsa_cfg.fp8_kv);
+            CHECK_EQ(m.mtp_sdsa_cfg.kv_bits, want_bits);
+            CHECK(m.mtp_sdsa_cfg.stream_ok);
+            CHECK_EQ(count_ops(b, "kv_store_fp8ds"), 0);
+            CHECK_EQ(count_ops(b, "kv_store"), 2);
+            CHECK_EQ(count_ops(b, "kv_store_streamed"), streamed ? 2 : 0);
+            CHECK_EQ(m.g.kv_stream_layers, streamed ? 2 : 0);
+            int core = 0, core_rot = 0, index = 0;
+            for (const RecKV& k : b.kv_groups) {
+                if (k.name.find("kv_sdsa_core") != std::string::npos) {
+                    ++core;
+                    if (k.d.dtype == kdt) {
+                        ++core_rot;
+                        CHECK_EQ(k.d.head_dim, (int64_t)256);
+                    }
+                }
+                index += k.name.find("kv_sdsa_index") != std::string::npos;
+            }
+            CHECK_EQ(core, 1);
+            CHECK_EQ(core_rot, 1);
+            CHECK_EQ(index, 1);
+            CHECK_EQ(group_bs(b, "kv_sdsa_core", kdt), streamed ? 1 : 16);
+            for (const RecOp& o : b.ops) {
+                if (o.op == "kv_store" || o.op == "kv_store_streamed" || o.op == "mqa_attn_sparse")
+                    CHECK_EQ(pstr(&o, "kv_dtype"), std::string(kname));
+            }
+            if (!streamed) {
+                auto ver = kit(b, {}, std::vector<int>(2, 4), 24);
+                auto his = history_pass(b, *ver);
+                auto r2 = round_pass(b, 2, 2);
+                auto v = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() }, 0, 1);
+                CHECK_PASSES(b, v);
+            }
+        }
+
+        /* 2. -o mtp-fp8-kv=off forces MTP into its own BF16 core group (stream_ok = false,
+         *    16-token pages) while the trunk keeps rotated i6r / i4r and streams cleanly. */
+        {
+            Chonk f;
+            f.kv.set("dsa.fp8_kv_cache", "1");
+            RadParam opt{};
+            opt.key = "mtp-fp8-kv";
+            opt.kind = RAD_P_STR;
+            opt.sval = "off";
+            f.kv.m.options = &opt;
+            f.kv.m.n_options = 1;
+            RadBuilder b;
+            native_encs(b);
+            RadBuildCtx ctx = build_ctx(0, 1);
+            ctx.max_spec = 3;
+            ctx.kv_dtype = (int)kdt;
+            ctx.kv_resident_blocks = 4096;
+            ctx.kv_host_tokens = 8192;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[0];
+            CHECK_EQ(m.sdsa_cfg.kv_bits, want_bits);
+            CHECK_EQ(m.mtp_sdsa_cfg.kv_bits, 0);
+            CHECK(!m.mtp_sdsa_cfg.fp8_kv);
+            CHECK(!m.mtp_sdsa_cfg.stream_ok);
+            CHECK_EQ(m.g.kv_stream_layers, 1);
+            CHECK_EQ(count_ops(b, "kv_store_streamed"), 1);
+            CHECK_EQ(group_bs(b, "kv_sdsa_core", kdt), 1);
+            CHECK_EQ(group_bs(b, "kv_sdsa_core", RAD_BF16), 16);
+        }
+    }
+
+    /* 3. Flash 422B TP4 geometry with RAD_I6R + RAD_NEMO_DISTRIBUTED=1 at 262144 ctx. */
+    {
+        Chonk c;
+        c.kv.m.n_embd = 5632;
+        c.kv.m.n_head = 32;
+        c.kv.m.n_ff   = 22528;
+        c.kv.set("dsa.n_heads", "8");
+        c.kv.set("gdp.n_qk_heads", "40");
+        c.kv.set("gdp.n_v_heads", "40");
+        c.kv.set("gdp.decay.lower_bound", "-20.0");
+        c.kv.set("moe.expert_hidden_dim", "7168");
+        c.kv.set("moe.expert_latent_dim", "1536");
+        c.kv.set("moe.router_bias_space", "logit");
+        c.kv.set("mtp.dsa.n_heads", "8");
+        c.kv.set("mtp.shortcut_moe", "0");
+        const char* prev = std::getenv("RAD_NEMO_DISTRIBUTED");
+        std::string saved = prev ? prev : "";
+        setenv("RAD_NEMO_DISTRIBUTED", "1", 1);
+        RadBuilder b;
+        native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 4);
+        ctx.max_ctx = 262144;
+        ctx.max_tok = 256;
+        ctx.max_spec = 3;
+        ctx.kv_dtype = RAD_I6R;
+        const int rc = mistrallarge5::declare(&b, c.meta(), &ctx);
+        if (prev) setenv("RAD_NEMO_DISTRIBUTED", saved.c_str(), 1);
+        else      unsetenv("RAD_NEMO_DISTRIBUTED");
+        REQUIRE_EQ(rc, RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        CHECK_EQ(m.sdsa_cfg.kv_bits, 6);
+        int dist_trunk = 0;
+        for (const auto& lay : m.layers)
+            if (lay.bl.mixer == '*') dist_trunk += lay.sdsa.w.distributed ? 1 : 0;
+        CHECK_EQ(dist_trunk, m.s.n_sdsa);
+        CHECK(m.mtp_sdsa.w.distributed);
+    }
+}
+
 /* The head's part of the graph is the same at a sizing declare's smaller max_tok: the ops it
  * adds, by kind and parameter (ranges aside), at 4096 and at 256 rows. */
 TEST(mistrallarge5_mtp_head_is_the_same_at_sizing_declares) {

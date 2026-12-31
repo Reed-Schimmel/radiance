@@ -105,6 +105,9 @@ struct Sdsa {
     struct Config {
         /* The 528-byte FP8 core row (§5.1) instead of bf16 [K | V]. */
         bool fp8_kv = false;
+        /* Rotated low-bit core KV row (abi/rad_kv_i4r.h): 6 for RAD_I6R (388 B), 4 for RAD_I4R
+         * (260 B), 0 for bf16 or fp8_kv. Mutually exclusive with fp8_kv. */
+        int kv_bits = 0;
         /* Issue the all-reduce of wo's output here (world > 1). Off when the caller folds the
          * reduction into its residual update. */
         bool reduce_out = true;
@@ -115,7 +118,8 @@ struct Sdsa {
         /* Indexer head count (dsa.n_heads: 4 on Nano, 8 on Flash). */
         int64_t idx_heads = kIdxHeads;
         /* Allow KV streaming on this group when g.kv_resident > 0; false keeps an unstreamed
-         * BF16 MTP sibling on 16-token pages while the trunk FP8 group streams at 1-token pages. */
+         * BF16 MTP sibling on 16-token pages while a compressed trunk group streams at 1-token
+         * pages. */
         bool stream_ok = true;
     };
 
@@ -222,7 +226,7 @@ struct Sdsa {
         const bool nano = g.n_embd == kEmbd && heads_all == kHeads;
         return g.world == 4 && g.rank >= 0 && g.rank < 4 && g.wire_exact &&
                g.kv_resident <= 0 && nano &&
-               g.max_ctx == 262144 && g.max_tok >= kPrefillRows && fp8_kv_default(g);
+               g.max_ctx == 262144 && g.max_tok >= kPrefillRows && compressed_kv_default(g);
     }
     static int64_t plane_rows(const Geom& g) {
         const int64_t c = ((g.max_ctx + kKvBlock - 1) / kKvBlock) * kKvBlock;
@@ -246,6 +250,18 @@ struct Sdsa {
     }
     static bool fp8_kv_default(const Geom& g) {
         return g.kv_dtype && (!std::strcmp(g.kv_dtype, "fp8_e4m3") || !std::strcmp(g.kv_dtype, "fp8_ds"));
+    }
+    static int rot_kv_bits_default(const Geom& g) {
+        if (!g.kv_dtype) return 0;
+        if (!std::strcmp(g.kv_dtype, "i6r")) return 6;
+        if (!std::strcmp(g.kv_dtype, "i4r")) return 4;
+        return 0;
+    }
+    static bool compressed_kv_default(const Geom& g) {
+        return fp8_kv_default(g) || rot_kv_bits_default(g) != 0;
+    }
+    static bool same_core_fmt(const Config& a, const Config& b) {
+        return a.fp8_kv == b.fp8_kv && a.kv_bits == b.kv_bits;
     }
     /* Prefer canonical single-scoped `nm.f("%s.weight", stem)` (v2.11.0+ containers and
      * rad-convert). Fall back to the v2.10.1 doubled-scope name (`mtp.mtp.blk.*`) when only that
@@ -401,8 +417,16 @@ struct Sdsa {
         cfg = config;
         /* The wire's distributed flag comes from the trunk's KV dtype; a BF16 sibling
          * (e.g. Nano's MTP under mtp_kv_bf16) must not enter distributed even when
-         * the trunk's FP8 wire did. */
-        if (!cfg.fp8_kv) w.distributed = false;
+         * the trunk's compressed wire did. Distributed scoring only reads the FP8 indexer
+         * cache, so it works with fp8_kv as well as rotated i6r / i4r core caches. */
+        if (!cfg.fp8_kv && !cfg.kv_bits) w.distributed = false;
+        if ((cfg.fp8_kv && cfg.kv_bits) ||
+            (cfg.kv_bits != 0 && cfg.kv_bits != 4 && cfg.kv_bits != 6))
+            return RAD_E_INVAL;
+        const char* core_kv_dtype = cfg.kv_bits == 6 ? "i6r"
+                                  : cfg.kv_bits == 4 ? "i4r"
+                                  : cfg.fp8_kv       ? "fp8_ds"
+                                                     : "bf16";
         idx_heads = cfg.idx_heads;
         const int64_t heads_all = g.n_head_all > 0 ? g.n_head_all : kHeads;
         const int64_t hdim = g.head_dim > 0 ? g.head_dim : kHeadDim;
@@ -478,7 +502,10 @@ struct Sdsa {
             RadKVGroupDecl d{};
             d.kind = RAD_KV_FULL;
             d.n_head_kv = 1;
-            if (cfg.fp8_kv) {
+            if (cfg.kv_bits) {
+                d.dtype = cfg.kv_bits == 6 ? RAD_I6R : RAD_I4R;
+                d.head_dim = kHeadDim;         /* rotated int4/int6 [K | V], 260 B / 388 B row */
+            } else if (cfg.fp8_kv) {
                 d.dtype = RAD_U8;
                 d.head_dim = kFp8Row / 2;      /* 528 B row = 2 * 264 U8 */
             } else {
@@ -521,13 +548,14 @@ struct Sdsa {
             : rw(b, RAD_OP(b, "kv_store",
                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", kHeadDim),
                                       RAD_INT("n_head_kv", 1), RAD_INT("block_size", core_bs),
-                                      RAD_STR("kv_dtype", "bf16")),
+                                      RAD_STR("kv_dtype", core_kv_dtype)),
                            RAD_NOWEIGHTS),
                  { w.qkv }, {});
         if (!op_kv_store || rad_kv_block_size(b, out_caches->core) != core_bs) return RAD_E_INVAL;
         /* The streamed store and the resolve (rad_block_ernie_dsa.h is the precedent). The
-         * store's row format follows the cache: BF16 writes [K | V], while FP8-DS writes the exact
-         * 528-byte row consumed by mqa_attn_sparse_h256_fp8ds. The resolve's sel_pitch is the
+         * store's row format follows the cache: BF16 writes [K | V], FP8-DS writes the 528-byte
+         * row consumed by mqa_attn_sparse_h256_fp8ds, and i4r/i6r write the rotated 260/388-byte
+         * row consumed by mqa_attn_sparse_h256_i4r / _i6r. The resolve's sel_pitch is the
          * selection row pitch kTopk: with one-token pages a selected token's block IS its slot, so
          * the resolve rewrites each entry as `ring_slot * 1 + 0`. */
         if (stream_core) {
@@ -553,7 +581,7 @@ struct Sdsa {
                                                          RAD_INT("head_dim", kHeadDim),
                                                          RAD_INT("n_head_kv", 1),
                                                          RAD_INT("block_size", core_bs),
-                                                         RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
+                                                         RAD_STR("kv_dtype", core_kv_dtype)),
                                               RAD_NOWEIGHTS),
                                     { w.qkv }, {});
             if (!op_kv_store_stream) return RAD_E_INVAL;
@@ -847,7 +875,7 @@ struct Sdsa {
                                           RAD_INT("head_dim", kHeadDim),
                                           RAD_INT("block_size", core_bs), RAD_F64("scale", kScale),
                                           RAD_STR("dtype", "bf16"),
-                                          RAD_STR("kv_dtype", cfg.fp8_kv ? "fp8_ds" : "bf16")),
+                                          RAD_STR("kv_dtype", core_kv_dtype)),
                                RAD_NOWEIGHTS),
                      { w.qkv, w.slots, w.length }, { w.attn.x });
         if (!op_attn) return RAD_E_INVAL;

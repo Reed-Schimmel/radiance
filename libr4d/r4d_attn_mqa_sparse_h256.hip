@@ -2,8 +2,11 @@
  * (libref/ref_sdsa.cpp, nemochonk-ref/spec/attention.md §3, §5.1, §7).
  *
  * Every query row r attends, in each of its heads, to the slots slots[r, 0 .. length[r]) of a
- * cache with one K/V head: bf16 [K 256 | V 256] (kv_store at n_head_kv 1) or the 528-byte FP8 row
- * of kv_store_fp8ds (`kv_dtype` fp8_ds). No positions; a negative or out-of-range slot is skipped
+ * cache with one K/V head: bf16 [K 256 | V 256] (kv_store at n_head_kv 1), the 528-byte FP8 row
+ * of kv_store_fp8ds (`kv_dtype` fp8_ds), or the rotated 260-byte / 388-byte rows of kv_store_i4r /
+ * kv_store_i6r (`kv_dtype` i4r / i6r, abi/rad_kv_i4r.h; RDNA4 rotated-KV MQA design adapted from
+ * bernardolsp/rx-9070-xt-local-ai under MIT-0 OR Apache-2.0, upgraded to r4d_dt16.h packed f16
+ * midrise decode and deferred V unpack). No positions; a negative or out-of-range slot is skipped
  * and a row with no live slot is zero.
  *
  * Layout. One workgroup (4 waves, 128 threads) takes a row, a group of up to 16 heads and a chunk
@@ -42,11 +45,14 @@
  * scratch. The scratch hook sizes the partials; a launch handed too little runs unsplit.
  */
 #include "r4d_common.h"
+#include "r4d_dt16.h"
+#include "r4d_kv_i4r.h"
 #include "r4d_q8.h"
 #include "r4d_args.h"
 #include "r4d_chain.h"
 #include "r4d_plugin.h"
 #include "r4d_emit.h"
+#include "rad_kv_i4r.h"
 
 #include <hip/hip_runtime.h>
 
@@ -81,6 +87,7 @@ typedef unsigned int u32x2_t __attribute__((ext_vector_type(2)));
 typedef __attribute__((address_space(1))) const r4d_u32x4* g_cu32x4;
 typedef __attribute__((address_space(1)))       r4d_u32x4* g_u32x4;
 typedef __attribute__((address_space(1)))       u32x2_t*   g_u32x2;
+typedef __attribute__((address_space(1))) const uint32_t*  g_cu32;
 typedef __attribute__((address_space(1)))       uint32_t*  g_u32;
 typedef __attribute__((address_space(1))) const v4f_t*     g_cf32x4;
 typedef __attribute__((address_space(1)))       v4f_t*     g_f32x4;
@@ -113,6 +120,7 @@ struct Meta {
     float sscale;                            /* scale * log2(e) */
     int  align_flags;                        /* b0: q 16B, b1: out 16B, b2: part 16B, b3: flat kv,
                                               * b4: sl_c == 1, b5: flat kv with 32-bit byte off */
+    int  rot;                                /* RAD_KV_I4R_ROT_K / _V mask (0 for bf16 / fp8_ds) */
 };
 static_assert(sizeof(Meta) <= RAD_CHAIN_KARG_OFF, "Meta overlaps chain record");
 
@@ -126,15 +134,124 @@ __device__ __forceinline__ MetaKarg* meta_karg() {
 }
 
 union alignas(16) KvTileBf16 {
-    unsigned char k[16 * (kD * 2)];          /* 8192 B: 16 keys x 512 B bf16, 16B-swizzled by k & 7 */
+    unsigned char k[16 * (kD * 2)];          /* 8192 B: 16 keys x 512 B bf16/f16, 16B-swizzled by k & 7 */
     unsigned char vt[16 * kVtGrpBf16];       /* 8448 B: 16 dim-groups x (16 x 32 B + 16 B pad) */
     uint16_t      out[16 * kD];              /* 8192 B: unsplit epilogue bf16 staging for FWHT-128 */
+    v4f_t         rot[kWaves * 2 * 2 * 32];  /* 8192 B: cross-wave WHT-256 staging (2 frags/pass) */
 };
 
 static_assert(sizeof(KvTileBf16) == 8448, "unexpected bf16 KV LDS union size");
 
 __device__ __forceinline__ v8f_t wmma_bf16(v8s_t a, v8s_t b, v8f_t c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+__device__ __forceinline__ v8f_t wmma_f16(v8s_t a, v8s_t b, v8f_t c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+        __builtin_bit_cast(v8hf, a), __builtin_bit_cast(v8hf, b), c);
+}
+__device__ __forceinline__ uint32_t f16x2_exact(float a, float b) {
+    return DT16<1>::pk(a, b);
+}
+__device__ __forceinline__ uint32_t f16x2_clamped(float a, float b) {
+    if (a == a) a = fminf(fmaxf(a, -65504.0f), 65504.0f);
+    if (b == b) b = fminf(fmaxf(b, -65504.0f), 65504.0f);
+    return f16x2_exact(a, b);
+}
+
+/* Immediate sign-word select so rotated KV transforms emit zero .rodata/scalar loads (safe behind
+ * r4d_chain_wait_vec() in the split-KV merge kernel). */
+__device__ __forceinline__ uint32_t ksigns_word(int idx) {
+    switch (idx) {
+    case 0: return r4d_i4r::kSigns[0];
+    case 1: return r4d_i4r::kSigns[1];
+    case 2: return r4d_i4r::kSigns[2];
+    case 3: return r4d_i4r::kSigns[3];
+    case 4: return r4d_i4r::kSigns[4];
+    case 5: return r4d_i4r::kSigns[5];
+    case 6: return r4d_i4r::kSigns[6];
+    default: return r4d_i4r::kSigns[7];
+    }
+}
+__device__ __forceinline__ uint32_t ksigns_bits(int e0, int n) {
+    const uint32_t w = ksigns_word(e0 >> 5) >> (e0 & 31);
+    return n >= 32 ? w : (w & ((1u << n) - 1u));
+}
+__device__ __forceinline__ void flip_v8f(v8f_t& v, uint32_t bits) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        v[j] = __uint_as_float(__float_as_uint(v[j]) ^ (((bits >> j) & 1u) << 31));
+}
+
+/* Signed Walsh-Hadamard transform R = H D / 16 (Inverse=false) or R^T = D H / 16 (Inverse=true)
+ * over the 4-wave WMMA tile layout where (wave sl, lane) holds dims sl*64 + c*16 + hh*8 + 0..7
+ * for head n = lane & 15. Uses s_rot (8192 B inside s_kv) with 0 bank conflicts. */
+template <bool Inverse>
+__device__ __forceinline__ void rot_frag_tile(v8f_t (&v)[kDW / 16], int sl, int lane, int hh,
+                                              v4f_t* s_rot) {
+    if constexpr (!Inverse) {
+#pragma unroll
+        for (int c = 0; c < kDW / 16; ++c)
+            flip_v8f(v[c], ksigns_bits(sl * kDW + c * 16 + hh * 8, 8));
+    }
+    /* Strides 1, 2, 4 (in-lane), 8 (hh = lane ^ 16), 16 & 32 (across c = 0..3). */
+    r4d_fwht_tile<kDW / 16>(v, lane);
+    /* Strides 64 & 128 across waves sl = 0..3, two fragments (8192 B) per pass. */
+    constexpr float kNrm = 0.0625f; /* 1 / sqrt(256) */
+#pragma unroll
+    for (int cb = 0; cb < kDW / 16; cb += 2) {
+#pragma unroll
+        for (int cs = 0; cs < 2; ++cs) {
+            const int c = cb + cs;
+            s_rot[((sl * 2 + cs) * 2 + 0) * 32 + lane] =
+                (v4f_t){ v[c][0], v[c][1], v[c][2], v[c][3] };
+            s_rot[((sl * 2 + cs) * 2 + 1) * 32 + lane] =
+                (v4f_t){ v[c][4], v[c][5], v[c][6], v[c][7] };
+        }
+        lds_barrier();
+#pragma unroll
+        for (int cs = 0; cs < 2; ++cs) {
+            const int c = cb + cs;
+            v4f_t r4[2];
+#pragma unroll
+            for (int h4 = 0; h4 < 2; ++h4) {
+                const v4f_t x0 = s_rot[((0 * 2 + cs) * 2 + h4) * 32 + lane];
+                const v4f_t x1 = s_rot[((1 * 2 + cs) * 2 + h4) * 32 + lane];
+                const v4f_t x2 = s_rot[((2 * 2 + cs) * 2 + h4) * 32 + lane];
+                const v4f_t x3 = s_rot[((3 * 2 + cs) * 2 + h4) * 32 + lane];
+                const v4f_t a0 = (sl & 1) ? (x0 - x1) : (x0 + x1);
+                const v4f_t a2 = (sl & 1) ? (x2 - x3) : (x2 + x3);
+                r4[h4] = ((sl & 2) ? (a0 - a2) : (a0 + a2)) * kNrm;
+            }
+            v[c] = (v8f_t){ r4[0][0], r4[0][1], r4[0][2], r4[0][3],
+                            r4[1][0], r4[1][1], r4[1][2], r4[1][3] };
+        }
+        lds_barrier();
+    }
+    if constexpr (Inverse) {
+#pragma unroll
+        for (int c = 0; c < kDW / 16; ++c)
+            flip_v8f(v[c], ksigns_bits(sl * kDW + c * 16 + hh * 8, 8));
+    }
+}
+
+/* Inverse signed WHT-256 on one wave's merge output: lane holds dims lane*4..+3 (acc0) and
+ * 128 + lane*4..+3 (acc1). Zero LDS, zero scalar loads. */
+__device__ __forceinline__ void unrot_merge8(v4f_t& acc0, v4f_t& acc1, int lane) {
+    float v0[4] = { acc0[0], acc0[1], acc0[2], acc0[3] };
+    float v1[4] = { acc1[0], acc1[1], acc1[2], acc1[3] };
+    r4d_fwht_wave<128>(v0, lane);
+    r4d_fwht_wave<128>(v1, lane);
+    constexpr float kNrm = 0.0625f; /* 1 / sqrt(256) */
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float a = v0[j], b = v1[j];
+        v0[j] = (a + b) * kNrm;
+        v1[j] = (a - b) * kNrm;
+    }
+    r4d_i4r::flip<4>(v0, ksigns_bits(lane * 4, 4));
+    r4d_i4r::flip<4>(v1, ksigns_bits(128 + lane * 4, 4));
+    acc0 = (v4f_t){ v0[0], v0[1], v0[2], v0[3] };
+    acc1 = (v4f_t){ v1[0], v1[1], v1[2], v1[3] };
 }
 
 /* Eight E4M3 codes (a little-endian dword pair) as eight bf16 in a WMMA fragment. Every finite
@@ -216,6 +333,44 @@ __device__ __forceinline__ void load_q(const uint16_t* q, long q_r, long q_h, in
         for (int c = 0; c < kDW / 16; ++c)
 #pragma unroll
             for (int e = 0; e < 8; ++e) qf[c][e] = (short)qp[c * kStep + e];
+    }
+}
+
+/* Load Q^T into qf and, for rotated caches (BITS != 0), rotate by R = H D / 16 when
+ * (rot & RAD_KV_I4R_ROT_K) and always convert bf16 -> fp16 for wmma_f16 (including under
+ * RADIANCE_KV_I4R_ROTATE=none). */
+template <int BITS>
+__device__ __forceinline__ void load_q_rot(const uint16_t* q, long q_r, long q_h, int align_flags,
+                                           int r, int head, int sl, int lane, int hh, bool hv,
+                                           int rot, v4f_t* s_rot, v8s_t (&qf)[kDW / 16]) {
+    load_q<false>(q, q_r, q_h, align_flags, r, head, sl, hh, hv, qf);
+    if constexpr (BITS == 0) return;
+    v8f_t qv[kDW / 16];
+#pragma unroll
+    for (int c = 0; c < kDW / 16; ++c) {
+        const r4d_u32x4 qw = __builtin_bit_cast(r4d_u32x4, qf[c]);
+        qv[c] = (v8f_t){
+            bf16w_lo(qw[0]), bf16w_hi(qw[0]), bf16w_lo(qw[1]), bf16w_hi(qw[1]),
+            bf16w_lo(qw[2]), bf16w_hi(qw[2]), bf16w_lo(qw[3]), bf16w_hi(qw[3]),
+        };
+    }
+    if (rot & RAD_KV_I4R_ROT_K)
+        rot_frag_tile<false>(qv, sl, lane, hh, s_rot);
+    if (!hv) {
+#pragma unroll
+        for (int c = 0; c < kDW / 16; ++c)
+            qf[c] = (v8s_t){ 0, 0, 0, 0, 0, 0, 0, 0 };
+        return;
+    }
+#pragma unroll
+    for (int c = 0; c < kDW / 16; ++c) {
+        const r4d_u32x4 hw = {
+            f16x2_clamped(qv[c][0], qv[c][1]),
+            f16x2_clamped(qv[c][2], qv[c][3]),
+            f16x2_clamped(qv[c][4], qv[c][5]),
+            f16x2_clamped(qv[c][6], qv[c][7]),
+        };
+        qf[c] = __builtin_bit_cast(v8s_t, hw);
     }
 }
 
@@ -902,9 +1057,9 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
     store_output(r, sp, hg, n, head, sl, lane, hh, hv, o, m, lt, (uint16_t*)s_k);
 }
 
-/* ====================================================================== bf16 path (KT = 16) */
+/* ====================================================================== bf16 / i4r / i6r path (KT = 16) */
 
-template <bool H8>
+template <int BITS, bool H8>
 __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
     /* Total LDS: 8448 (s_kv) + (2048 or 4096) (s_x) + 16 (s_ok) = 10512 B (H8) or 12560 B (H16). */
     __shared__ KvTileBf16 s_kv;
@@ -912,7 +1067,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
     __shared__ __align__(8)  uint32_t s_ok[kWaves]; /* wave sl's 4-bit valid mask */
 
     static_assert(sizeof(s_kv) + sizeof(s_x) + sizeof(s_ok) <= 12800,
-                  "bf16 LDS budget exceeded 10 WGs/WGP target");
+                  "bf16/rotkv LDS budget exceeded 10 WGs/WGP target");
 
     const int tid = (int)threadIdx.x, lane = tid & 31;
     const int sl = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -923,7 +1078,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
     const uint8_t* kv;
     const int32_t* srow;
     long kv_p, kv_t, sl_c;
-    int  heads, bs, max_slots, align_flags, k0, k1, nkt;
+    int  heads, bs, max_slots, align_flags, rot, k0, k1, nkt;
     float sscale;
     bool hv;
     v8s_t qf[kDW / 16];
@@ -939,6 +1094,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         const int total = max(0, k1 - k0);
         nkt = (total + 15) / 16;
         align_flags = M->align_flags;
+        rot = M->rot;
         if (nkt == 0 && M->part) {
             if (hv && sl == 0 && hh == 0) {
                 float* pp = M->part + (((long)r * heads + head) * M->splits + sp) * kPart;
@@ -947,7 +1103,9 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
             }
             return;
         }
-        if (nkt > 0) load_q<false>(M->q, M->q_r, M->q_h, align_flags, r, head, sl, hh, hv, qf);
+        if (nkt > 0)
+            load_q_rot<BITS>(M->q, M->q_r, M->q_h, align_flags, r, head, sl, lane, hh, hv, rot,
+                             s_kv.rot, qf);
         kv = M->kv;
         kv_p = M->kv_p;
         kv_t = M->kv_t;
@@ -966,8 +1124,12 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
     float m = -__builtin_inff(), l = 0.0f;
 
     /* Each wave fetches 4 keys (sl * 4 + 0..3): all 4 K loads are issued before all 4 V loads so
-     * V stays in flight across K staging and QK WMMA under FIFO VMEM completion. */
-    r4d_u32x4 raw_k[4], raw_v[4];
+     * V stays in flight across K staging and QK WMMA under FIFO VMEM completion. For rotated
+     * i4r/i6r rows, compact packed dwords (and scales) stay live across QK/softmax and V is
+     * unpacked via rq_x8_to_f16x4w_mr<BITS> right before s_kv.vt staging. */
+    r4d_u32x4 raw_k[BITS == 0 ? 4 : 1], raw_v[BITS == 0 ? 4 : 1];
+    uint32_t  r_klo[BITS != 0 ? 4 : 1], r_vlo[BITS != 0 ? 4 : 1], r_sc[BITS != 0 ? 4 : 1];
+    uint32_t  r_khi[BITS == 6 ? 4 : 1], r_vhi[BITS == 6 ? 4 : 1];
     uint32_t ok_bits = 0u;
     int32_t s_lane = -1;
 
@@ -989,59 +1151,164 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
 
     auto fetch_kv = [&]() __attribute__((always_inline)) {
         ok_bits = 0u;
-        if (align_flags & 32) {
-            uint32_t off[4];
-            const uint32_t kv_t32 = (uint32_t)kv_t;
-            const uint32_t max_sl = (uint32_t)max_slots;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const uint32_t s = (uint32_t)__builtin_amdgcn_readlane(s_lane, j);
-                off[j] = s * kv_t32;
-                if (s < max_sl) ok_bits |= (1u << j);
-            }
-            if (ok_bits == 0xfu) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) raw_k[j] = *(g_cu32x4)((kv + (size_t)off[j]) + lane * 16);
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    raw_v[j] = *(g_cu32x4)((kv + (size_t)off[j]) + kD * 2 + lane * 16);
-            } else {
+        if constexpr (BITS == 0) {
+            if (align_flags & 32) {
+                uint32_t off[4];
+                const uint32_t kv_t32 = (uint32_t)kv_t;
+                const uint32_t max_sl = (uint32_t)max_slots;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    if ((ok_bits >> j) & 1u) raw_k[j] = *(g_cu32x4)((kv + (size_t)off[j]) + lane * 16);
-                    else                     raw_k[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
+                    const uint32_t s = (uint32_t)__builtin_amdgcn_readlane(s_lane, j);
+                    off[j] = s * kv_t32;
+                    if (s < max_sl) ok_bits |= (1u << j);
                 }
+                if (ok_bits == 0xfu) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) raw_k[j] = *(g_cu32x4)((kv + (size_t)off[j]) + lane * 16);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        raw_v[j] = *(g_cu32x4)((kv + (size_t)off[j]) + kD * 2 + lane * 16);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if ((ok_bits >> j) & 1u) raw_k[j] = *(g_cu32x4)((kv + (size_t)off[j]) + lane * 16);
+                        else                     raw_k[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if ((ok_bits >> j) & 1u)
+                            raw_v[j] = *(g_cu32x4)((kv + (size_t)off[j]) + kD * 2 + lane * 16);
+                        else
+                            raw_v[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
+                    }
+                }
+            } else {
+                const uint8_t* rp[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    if ((ok_bits >> j) & 1u)
-                        raw_v[j] = *(g_cu32x4)((kv + (size_t)off[j]) + kD * 2 + lane * 16);
-                    else
-                        raw_v[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
+                    const int s = __builtin_amdgcn_readlane(s_lane, j);
+                    rp[j] = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, s);
+                    if (rp[j]) ok_bits |= (1u << j);
+                }
+                if (ok_bits == 0xfu) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) raw_k[j] = *(g_cu32x4)(rp[j] + lane * 16);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) raw_v[j] = *(g_cu32x4)(rp[j] + kD * 2 + lane * 16);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (rp[j]) raw_k[j] = *(g_cu32x4)(rp[j] + lane * 16);
+                        else       raw_k[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (rp[j]) raw_v[j] = *(g_cu32x4)(rp[j] + kD * 2 + lane * 16);
+                        else       raw_v[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
+                    }
                 }
             }
         } else {
-            const uint8_t* rp[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int s = __builtin_amdgcn_readlane(s_lane, j);
-                rp[j] = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, s);
-                if (rp[j]) ok_bits |= (1u << j);
-            }
-            if (ok_bits == 0xfu) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) raw_k[j] = *(g_cu32x4)(rp[j] + lane * 16);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) raw_v[j] = *(g_cu32x4)(rp[j] + kD * 2 + lane * 16);
-            } else {
+            constexpr int kLoK = 0;
+            constexpr int kLoV = kD / 2;
+            constexpr int kHiK = kD;
+            constexpr int kHiV = kD + kD / 4;
+            constexpr int kScOff = (BITS == 6) ? (kD * 3 / 2) : kD;
+            const int lo_off = lane * 4;
+            const int hi_off = (lane >> 1) * 4;
+            if (align_flags & 32) {
+                uint32_t off[4];
+                const uint32_t kv_t32 = (uint32_t)kv_t;
+                const uint32_t max_sl = (uint32_t)max_slots;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    if (rp[j]) raw_k[j] = *(g_cu32x4)(rp[j] + lane * 16);
-                    else       raw_k[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
+                    const uint32_t s = (uint32_t)__builtin_amdgcn_readlane(s_lane, j);
+                    off[j] = s * kv_t32;
+                    if (s < max_sl) ok_bits |= (1u << j);
                 }
+                if (ok_bits == 0xfu) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t* p = kv + (size_t)off[j];
+                        r_klo[j] = *(g_cu32)(p + kLoK + lo_off);
+                        if constexpr (BITS == 6) r_khi[j] = *(g_cu32)(p + kHiK + hi_off);
+                        r_sc[j]  = *(g_cu32)(p + kScOff);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint8_t* p = kv + (size_t)off[j];
+                        r_vlo[j] = *(g_cu32)(p + kLoV + lo_off);
+                        if constexpr (BITS == 6) r_vhi[j] = *(g_cu32)(p + kHiV + hi_off);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if ((ok_bits >> j) & 1u) {
+                            const uint8_t* p = kv + (size_t)off[j];
+                            r_klo[j] = *(g_cu32)(p + kLoK + lo_off);
+                            if constexpr (BITS == 6) r_khi[j] = *(g_cu32)(p + kHiK + hi_off);
+                            r_sc[j]  = *(g_cu32)(p + kScOff);
+                        } else {
+                            r_klo[j] = 0u;
+                            if constexpr (BITS == 6) r_khi[j] = 0u;
+                            r_sc[j]  = 0u;
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if ((ok_bits >> j) & 1u) {
+                            const uint8_t* p = kv + (size_t)off[j];
+                            r_vlo[j] = *(g_cu32)(p + kLoV + lo_off);
+                            if constexpr (BITS == 6) r_vhi[j] = *(g_cu32)(p + kHiV + hi_off);
+                        } else {
+                            r_vlo[j] = 0u;
+                            if constexpr (BITS == 6) r_vhi[j] = 0u;
+                        }
+                    }
+                }
+            } else {
+                const uint8_t* rp[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    if (rp[j]) raw_v[j] = *(g_cu32x4)(rp[j] + kD * 2 + lane * 16);
-                    else       raw_v[j] = (r4d_u32x4){ 0u, 0u, 0u, 0u };
+                    const int s = __builtin_amdgcn_readlane(s_lane, j);
+                    rp[j] = slot_to_row(kv, kv_p, kv_t, bs, max_slots, align_flags, s);
+                    if (rp[j]) ok_bits |= (1u << j);
+                }
+                if (ok_bits == 0xfu) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        r_klo[j] = *(g_cu32)(rp[j] + kLoK + lo_off);
+                        if constexpr (BITS == 6) r_khi[j] = *(g_cu32)(rp[j] + kHiK + hi_off);
+                        r_sc[j]  = *(g_cu32)(rp[j] + kScOff);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        r_vlo[j] = *(g_cu32)(rp[j] + kLoV + lo_off);
+                        if constexpr (BITS == 6) r_vhi[j] = *(g_cu32)(rp[j] + kHiV + hi_off);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (rp[j]) {
+                            r_klo[j] = *(g_cu32)(rp[j] + kLoK + lo_off);
+                            if constexpr (BITS == 6) r_khi[j] = *(g_cu32)(rp[j] + kHiK + hi_off);
+                            r_sc[j]  = *(g_cu32)(rp[j] + kScOff);
+                        } else {
+                            r_klo[j] = 0u;
+                            if constexpr (BITS == 6) r_khi[j] = 0u;
+                            r_sc[j]  = 0u;
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        if (rp[j]) {
+                            r_vlo[j] = *(g_cu32)(rp[j] + kLoV + lo_off);
+                            if constexpr (BITS == 6) r_vhi[j] = *(g_cu32)(rp[j] + kHiV + hi_off);
+                        } else {
+                            r_vlo[j] = 0u;
+                            if constexpr (BITS == 6) r_vhi[j] = 0u;
+                        }
+                    }
                 }
             }
         }
@@ -1058,7 +1325,18 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int k = sl * 4 + j;
-            *(r4d_u32x4*)(s_kv.k + k * (kD * 2) + (lane ^ (k & 7)) * 16) = raw_k[j];
+            if constexpr (BITS == 0) {
+                *(r4d_u32x4*)(s_kv.k + k * (kD * 2) + (lane ^ (k & 7)) * 16) = raw_k[j];
+            } else {
+                uint32_t w4[4];
+                const uint32_t ks = r_sc[j] & 0xFFFFu;
+                const uint32_t ks2 = ks | (ks << 16);
+                uint32_t kh = 0u;
+                if constexpr (BITS == 6) kh = r_khi[j];
+                rq_x8_to_f16x4w_mr<BITS>(r_klo[j], kh, lane & 1, ks2, w4);
+                *(r4d_u32x4*)(s_kv.k + k * (kD * 2) + (lane ^ (k & 7)) * 16) =
+                    (r4d_u32x4){ w4[0], w4[1], w4[2], w4[3] };
+            }
         }
         lds_barrier();                           /* s_kv.k and s_ok ready */
         if (kt + 1 < nkt) fetch_slots(kt + 1);   /* overlap next tile's slot loads with QK */
@@ -1075,8 +1353,12 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         }
         sched_barrier();
 #pragma unroll
-        for (int c = 0; c < kDW / 16; ++c)
-            sacc = wmma_bf16(__builtin_bit_cast(v8s_t, rk[c]), qf[c], sacc);
+        for (int c = 0; c < kDW / 16; ++c) {
+            if constexpr (BITS != 0)
+                sacc = wmma_f16(__builtin_bit_cast(v8s_t, rk[c]), qf[c], sacc);
+            else
+                sacc = wmma_bf16(__builtin_bit_cast(v8s_t, rk[c]), qf[c], sacc);
+        }
         if constexpr (H8) {
             /* Keep all QK WMMAs convergent under full EXEC=0xffffffff (see fp8_ds H8 comment). */
             asm volatile("" : "+v"(sacc));
@@ -1093,6 +1375,21 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
 
         /* Stage V^T into s_kv.vt and launch next tile's KV loads before reducing s_x. */
         {
+            r4d_u32x4 vt_v[4];
+            if constexpr (BITS == 0) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) vt_v[j] = raw_v[j];
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t w4[4];
+                    const uint32_t vs2 = (r_sc[j] >> 16) | (r_sc[j] & 0xFFFF0000u);
+                    uint32_t vh = 0u;
+                    if constexpr (BITS == 6) vh = r_vhi[j];
+                    rq_x8_to_f16x4w_mr<BITS>(r_vlo[j], vh, lane & 1, vs2, w4);
+                    vt_v[j] = (r4d_u32x4){ w4[0], w4[1], w4[2], w4[3] };
+                }
+            }
             const int g = lane >> 1;
             const int r0 = (lane & 1) * 8;
             const int hh_w = sl >> 1, sh_w = sl & 1;
@@ -1102,10 +1399,10 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
                 const int dr = r0 + 2 * q;
                 const int sw_hh = hh_w ^ ((dr >> 2) & 1);
                 const int col_off = sw_hh * 16 + sh_w * 8;
-                const unsigned lo0 = __builtin_amdgcn_perm(raw_v[1][q], raw_v[0][q], 0x05040100u);
-                const unsigned hi0 = __builtin_amdgcn_perm(raw_v[3][q], raw_v[2][q], 0x05040100u);
-                const unsigned lo1 = __builtin_amdgcn_perm(raw_v[1][q], raw_v[0][q], 0x07060302u);
-                const unsigned hi1 = __builtin_amdgcn_perm(raw_v[3][q], raw_v[2][q], 0x07060302u);
+                const unsigned lo0 = __builtin_amdgcn_perm(vt_v[1][q], vt_v[0][q], 0x05040100u);
+                const unsigned hi0 = __builtin_amdgcn_perm(vt_v[3][q], vt_v[2][q], 0x05040100u);
+                const unsigned lo1 = __builtin_amdgcn_perm(vt_v[1][q], vt_v[0][q], 0x07060302u);
+                const unsigned hi1 = __builtin_amdgcn_perm(vt_v[3][q], vt_v[2][q], 0x07060302u);
                 *(u32x2_t*)(dst_g + (dr + 0) * 32 + col_off) = (u32x2_t){ lo0, hi0 };
                 *(u32x2_t*)(dst_g + (dr + 1) * 32 + col_off) = (u32x2_t){ lo1, hi1 };
             }
@@ -1157,8 +1454,8 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
             const float p3 = ex2(sv[3] - mn_safe);
             const float ps_me = (p0 + p1) + (p2 + p3);
             ps = ps_me + r4d_xor_lane<8>(ps_me);
-            const uint32_t pf_me0 = bf16x2_rne(p0, p1);
-            const uint32_t pf_me1 = bf16x2_rne(p2, p3);
+            const uint32_t pf_me0 = (BITS != 0) ? f16x2_exact(p0, p1) : bf16x2_rne(p0, p1);
+            const uint32_t pf_me1 = (BITS != 0) ? f16x2_exact(p2, p3) : bf16x2_rne(p2, p3);
             pf_w = (r4d_u32x4){
                 pf_me0, pf_me1,
                 r4d_xor_lane_u32<8>(pf_me0), r4d_xor_lane_u32<8>(pf_me1),
@@ -1202,7 +1499,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
                 const float pb = ex2(sv[e + 1] - mn_safe);
                 ps0 += pa;
                 ps1 += pb;
-                pf_w[e >> 1] = bf16x2_rne(pa, pb);
+                pf_w[e >> 1] = (BITS != 0) ? f16x2_exact(pa, pb) : bf16x2_rne(pa, pb);
             }
             ps = ps0 + ps1;
         }
@@ -1230,23 +1527,36 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
             rv[c] = *(const r4d_u32x4*)(v_base + c * kVtGrpBf16);
         sched_barrier();
 #pragma unroll
-        for (int c = 0; c < kDW / 16; ++c)
-            o[c] = wmma_bf16(__builtin_bit_cast(v8s_t, rv[c]), pf, o[c]);
+        for (int c = 0; c < kDW / 16; ++c) {
+            if constexpr (BITS != 0)
+                o[c] = wmma_f16(__builtin_bit_cast(v8s_t, rv[c]), pf, o[c]);
+            else
+                o[c] = wmma_bf16(__builtin_bit_cast(v8s_t, rv[c]), pf, o[c]);
+        }
     }
 
     const float lt = l + swap16(l);
+    if constexpr (BITS != 0) {
+        MetaKarg* M = meta_karg();
+        if (!M->part && (rot & RAD_KV_I4R_ROT_V)) {
+            lds_barrier();                       /* last PV done reading s_kv.vt */
+            rot_frag_tile<true>(o, sl, lane, hh, s_kv.rot);
+        }
+    }
     store_output(r, sp, hg, n, head, sl, lane, hh, hv, o, m, lt, s_kv.out);
 }
 
-template <bool FP8, bool H8, class CH>
+template <int MODE, bool H8, class CH>
 __global__ __launch_bounds__(kThreads) R4D_WAVES(H8 ? 6 : 5)
 void mqa_sparse_h256_kernel(Meta M) {
     /* mqa_karg() reloads Meta fields from a copied kernarg base register after the wait, so
      * keep r4d_chain_wait() here to satisfy chain_scalar_audit. */
     if (CH::on) r4d_chain_wait();
     (void)M;
-    if constexpr (FP8) mqa_sparse_h256_fp8_body<H8>();
-    else               mqa_sparse_h256_bf16_body<H8>();
+    if constexpr (MODE == 1)      mqa_sparse_h256_fp8_body<H8>();
+    else if constexpr (MODE == 2) mqa_sparse_h256_bf16_body<4, H8>();
+    else if constexpr (MODE == 3) mqa_sparse_h256_bf16_body<6, H8>();
+    else                          mqa_sparse_h256_bf16_body<0, H8>();
     if (CH::on) r4d_chain_done();
 }
 
@@ -1355,11 +1665,14 @@ __device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
     }
 
     const float inv = den > 0.0f ? 1.0f / den : 0.0f;
+    acc0 *= inv;
+    acc1 *= inv;
+    if (M.rot & RAD_KV_I4R_ROT_V) unrot_merge8(acc0, acc1, lane);
     uint16_t* op = M.out + (long)r * M.o_r + (long)head * M.o_h;
-    const uint32_t pk0a = bf16x2_rne(acc0[0] * inv, acc0[1] * inv);
-    const uint32_t pk0b = bf16x2_rne(acc0[2] * inv, acc0[3] * inv);
-    const uint32_t pk1a = bf16x2_rne(acc1[0] * inv, acc1[1] * inv);
-    const uint32_t pk1b = bf16x2_rne(acc1[2] * inv, acc1[3] * inv);
+    const uint32_t pk0a = bf16x2_rne(acc0[0], acc0[1]);
+    const uint32_t pk0b = bf16x2_rne(acc0[2], acc0[3]);
+    const uint32_t pk1a = bf16x2_rne(acc1[0], acc1[1]);
+    const uint32_t pk1b = bf16x2_rne(acc1[2], acc1[3]);
     if (M.align_flags & 2) {
         *(g_u32x2)(op + lane * 4)       = (u32x2_t){ pk0a, pk0b };
         *(g_u32x2)(op + 128 + lane * 4) = (u32x2_t){ pk1a, pk1b };
@@ -1417,11 +1730,11 @@ int split_chunk(long max_sel) {
     return (int)std::max<long>(c, kMinChunk);
 }
 
-template <bool FP8, bool H8>
+template <int MODE, bool H8>
 int emit_mqa_main(RadStream s, bool chain_main, dim3 grid, Meta m) {
     return chain_main
-        ? R4D_EMIT(s, (mqa_sparse_h256_kernel<FP8, H8, r4dchain>),     grid, dim3(kThreads), 0, m)
-        : R4D_EMIT(s, (mqa_sparse_h256_kernel<FP8, H8, R4dUnchained>), grid, dim3(kThreads), 0, m);
+        ? R4D_EMIT(s, (mqa_sparse_h256_kernel<MODE, H8, r4dchain>),     grid, dim3(kThreads), 0, m)
+        : R4D_EMIT(s, (mqa_sparse_h256_kernel<MODE, H8, R4dUnchained>), grid, dim3(kThreads), 0, m);
 }
 
 } /* namespace */
@@ -1459,12 +1772,17 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     const char* dt   = r4d_gets(a, "dtype");
 
     bool fp8 = false;
+    int rbits = 0;
     if (kvd && *kvd) {
         if (!std::strcmp(kvd, "fp8_ds")) fp8 = true;
+        else if (!std::strcmp(kvd, "i4r")) rbits = 4;
+        else if (!std::strcmp(kvd, "i6r")) rbits = 6;
         else if (std::strcmp(kvd, "bf16")) return R4D_NO(RAD_E_UNSUPPORTED);
     }
     if (dt && *dt && std::strcmp(dt, "bf16")) return R4D_NO(RAD_E_UNSUPPORTED);
-    if (q->dtype != RAD_BF16 || out->dtype != RAD_BF16 || kv->dtype != (fp8 ? RAD_U8 : RAD_BF16) ||
+    const uint32_t want_kv_dt =
+        fp8 ? RAD_U8 : rbits == 4 ? RAD_I4R : rbits == 6 ? RAD_I6R : RAD_BF16;
+    if (q->dtype != RAD_BF16 || out->dtype != RAD_BF16 || kv->dtype != want_kv_dt ||
         slots->dtype != RAD_I32 || len->dtype != RAD_I32)
         return R4D_NO(RAD_E_DTYPE);
     if (M < 1 || M > 65535 || heads < 1 || heads > 64 || D != kD || bs < 1) return R4D_NO(RAD_E_SHAPE);
@@ -1521,7 +1839,9 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         }
         if (((uintptr_t)oq->data & 3) || (oq_r & 3)) return R4D_NO(RAD_E_UNSUPPORTED);
     }
-    const long row = fp8 ? 2 * kD + 4 * (2 * kD / 128) : 2 * kD;
+    const long row = rbits ? (long)rad_kvr_row_bytes(kD, rbits)
+                   : fp8   ? 2 * kD + 4 * (2 * kD / 128)
+                           : 2 * kD;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2] || (long)kv->shape[0] * bs > INT_MAX)
@@ -1531,8 +1851,9 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         slots->stride[0] < slots->shape[1] * slots->stride[1])
         return R4D_NO(RAD_E_SHAPE);
     if (len->rank != 1 || len->shape[0] < M || len->stride[0] < 1) return R4D_NO(RAD_E_SHAPE);
-    /* Key rows are read 16 bytes at a time (bf16 K/V halves or fp8 K/V + float4 scales). */
-    const long eb = fp8 ? 1 : 2, al = 16;
+    /* bf16 and fp8_ds read 16 bytes at a time; rotated i4r/i6r rows (260 B / 388 B) read dwords. */
+    const long eb = (fp8 || rbits) ? 1 : 2;
+    const long al = rbits ? 4 : 16;
     if (((uintptr_t)kv->data % al) || (kv->stride[0] * eb) % al || (kv->stride[2] * eb) % al)
         return R4D_NO(RAD_E_UNSUPPORTED);
 
@@ -1582,6 +1903,7 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         (flat_kv ? 8 : 0) |
         ((m.sl_c == 1) ? 16 : 0) |
         (kv_off32 ? 32 : 0);
+    m.rot = rbits ? rad_kv_i4r_rot_mask() : 0;
 
     const long hg = (heads + 15) / 16;
     const uint32_t gx = r4d_cliff_rows((uint32_t)M, (uint32_t)((long)m.splits * hg), kWaves);
@@ -1589,10 +1911,16 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     const bool chain_req = r4d_geti_or(a, "chain", 0) != 0 && M <= 32;
     const bool h8 = heads <= 8;
     const int rc = fp8
-        ? (h8 ? emit_mqa_main<true,  true>(s, chain_req, grid, m)
-              : emit_mqa_main<true,  false>(s, chain_req, grid, m))
-        : (h8 ? emit_mqa_main<false, true>(s, chain_req, grid, m)
-              : emit_mqa_main<false, false>(s, chain_req, grid, m));
+        ? (h8 ? emit_mqa_main<1, true>(s, chain_req, grid, m)
+              : emit_mqa_main<1, false>(s, chain_req, grid, m))
+        : rbits == 4
+        ? (h8 ? emit_mqa_main<2, true>(s, chain_req, grid, m)
+              : emit_mqa_main<2, false>(s, chain_req, grid, m))
+        : rbits == 6
+        ? (h8 ? emit_mqa_main<3, true>(s, chain_req, grid, m)
+              : emit_mqa_main<3, false>(s, chain_req, grid, m))
+        : (h8 ? emit_mqa_main<0, true>(s, chain_req, grid, m)
+              : emit_mqa_main<0, false>(s, chain_req, grid, m));
     if (rc != RAD_OK || !m.part) return rc;
     const uint32_t mgx = r4d_cliff_rows((uint32_t)M, (uint32_t)heads, 1u);
     const dim3 mgrid(mgx, (unsigned)heads);

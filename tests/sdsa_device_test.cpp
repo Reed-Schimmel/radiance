@@ -15,6 +15,7 @@
  * libref.so; exits 77 when the card is not the library's. */
 #include "rad_abi.h"
 #include "rad_internal.h"
+#include "rad_kv_i4r.h"
 #include "rad_plugin.h"
 #include "device_test_util.h"
 #include "plugin_loader.h"
@@ -326,25 +327,42 @@ struct MqaCase {
     float q_amp = 1.0f;
     int64_t check_rows = 0;      /* 0: all; else the first and last check_rows rows */
     bool no_scratch = false;
+    int rbits = 0;               /* 4: i4r, 6: i6r, 0: bf16 or fp8_ds */
 };
 
 void mqa_case(const KernelPlugin& r4d, const KernelPlugin& ref, const MqaCase& c, bool perf) {
-    const char* rname = c.fp8 ? "mqa_attn_sparse_h256_fp8ds" : "mqa_attn_sparse_h256_bf16";
+    const char* rname = c.rbits == 6 ? "mqa_attn_sparse_h256_i6r"
+                      : c.rbits == 4 ? "mqa_attn_sparse_h256_i4r"
+                      : c.fp8        ? "mqa_attn_sparse_h256_fp8ds"
+                                     : "mqa_attn_sparse_h256_bf16";
+    const char* kvd = c.rbits == 6 ? "i6r" : c.rbits == 4 ? "i4r" : c.fp8 ? "fp8_ds" : "bf16";
+    const uint32_t kdt = c.rbits == 6 ? RAD_I6R : c.rbits == 4 ? RAD_I4R : c.fp8 ? RAD_U8 : RAD_BF16;
     const RadKernelInfo* g = r4d.row(rname);
     const RadKernelInfo* o = ref.row("ref_mqa_attn_sparse");
     const RadKernelInfo* st = ref.row("ref_kv_store_fp8ds");
-    if (!g || !o || !st) { report(fmt("mqa_attn_sparse %s", c.tag), false, "row missing"); return; }
+    if (!g || !o || (c.fp8 && !st)) { report(fmt("mqa_attn_sparse %s", c.tag), false, "row missing"); return; }
     const int64_t T = c.T, H = c.heads, pitch = H * D + 2 * D;
     const int64_t pages = (c.ctx + BS - 1) / BS + 2, slots_n = pages * BS;
-    const int64_t row = c.fp8 ? 528 : 2 * D;
+    const int64_t row = c.rbits ? rad_kvr_row_bytes(D, c.rbits) : c.fp8 ? 528 : 2 * D;
     const int64_t sel_w = TOPK + 3;    /* the slot row's pitch, wider than the list */
 
-    /* the cache: bf16 [K | V] rows, or kv_store_fp8ds's rows of random K and V */
+    /* the cache: bf16 [K | V], kv_store_fp8ds's 528 B row, or rotated i4r/i6r rows */
     std::vector<uint8_t> hkv;
     {
         std::vector<uint16_t> kv((size_t)(slots_n * 2 * D));
         for (auto& v : kv) v = rad_f32_to_bf16(nrm());
-        if (!c.fp8) {
+        if (c.rbits) {
+            hkv.assign((size_t)(slots_n * row), 0);
+            float kf[256], vf[256];
+            for (int64_t s = 0; s < slots_n; ++s) {
+                for (int64_t d = 0; d < D; ++d) {
+                    kf[d] = rad_bf16_to_f32(kv[(size_t)(s * 2 * D + d)]);
+                    vf[d] = rad_bf16_to_f32(kv[(size_t)(s * 2 * D + D + d)]);
+                }
+                rad_kvr_put(hkv.data() + s * row, (int)D, c.rbits, 0, kf);
+                rad_kvr_put(hkv.data() + s * row, (int)D, c.rbits, 1, vf);
+            }
+        } else if (!c.fp8) {
             hkv = bytes(kv);
         } else {
             hkv.assign((size_t)(slots_n * row), 0);
@@ -384,8 +402,7 @@ void mqa_case(const KernelPlugin& r4d, const KernelPlugin& ref, const MqaCase& c
                     int64_t rows) {
         return std::vector<RadTensor>{
             tensor(qp + r0 * pitch * 2, RAD_BF16, { rows, H, D }, { pitch, D, 1 }),
-            c.fp8 ? tensor(kp, RAD_U8, { pages, 1, BS, row })
-                  : tensor(kp, RAD_BF16, { pages, 1, BS, row }),
+            tensor(kp, kdt, { pages, 1, BS, row }),
             tensor(sp + r0 * sel_w * 4, RAD_I32, { rows, TOPK }, { sel_w, 1 }),
             tensor(lp + r0 * 4, RAD_I32, { rows }),
             tensor(op + r0 * H * D * 2, RAD_BF16, { rows, H * D }) };
@@ -393,7 +410,7 @@ void mqa_case(const KernelPlugin& r4d, const KernelPlugin& ref, const MqaCase& c
     auto params = [&](int64_t rows) {
         return std::vector<RadParam>{ pint("M", rows), pint("heads", H), pint("head_dim", D),
                                       pint("block_size", BS), pf64("scale", 0.0625),
-                                      pstr("dtype", "bf16"), pstr("kv_dtype", c.fp8 ? "fp8_ds" : "bf16") };
+                                      pstr("dtype", "bf16"), pstr("kv_dtype", kvd) };
     };
     /* libref on the checked rows, on the host */
     std::vector<std::pair<int64_t, int64_t>> spans;
@@ -440,7 +457,7 @@ void mqa_case(const KernelPlugin& r4d, const KernelPlugin& ref, const MqaCase& c
     if (scratch) (void)hipFree(scratch);
     const bool ok = grc == RAD_OK && unwritten == 0 && bad == 0 && rl2 < 4e-3 && sr > 0;
     report(fmt("mqa_attn_sparse %s (%s, T=%lld, heads=%lld, scratch %lld B)", c.tag,
-               c.fp8 ? "fp8_ds" : "bf16", (long long)T, (long long)H, (long long)sb),
+               kvd, (long long)T, (long long)H, (long long)sb),
            ok, fmt("grc=%d rel_l2 %.2e max_abs %.2e bad %zu/%zu unwritten %zu%s", grc, rl2, worst,
                    bad, n_cmp, unwritten, extra.c_str()));
 }
@@ -654,16 +671,38 @@ void embed_attn_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t h
 /* The optional o_q / o_scale: `out` unchanged by them, and the codes and scales those of
  * had_quant_act_i8g over `out`, at one scale per 128 and per 256 columns. libref's
  * mqa_attn_sparse has no such output, so its quantiser runs over the card's own `out`. */
-void mqa_quant_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, int64_t H, int64_t group) {
-    const RadKernelInfo* g = r4d.row("mqa_attn_sparse_h256_bf16");
+void mqa_quant_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T, int64_t H, int64_t group,
+                    int rbits = 0) {
+    const char* rname = rbits == 6 ? "mqa_attn_sparse_h256_i6r"
+                      : rbits == 4 ? "mqa_attn_sparse_h256_i4r"
+                                   : "mqa_attn_sparse_h256_bf16";
+    const char* kvd = rbits == 6 ? "i6r" : rbits == 4 ? "i4r" : "bf16";
+    const uint32_t kdt = rbits == 6 ? RAD_I6R : rbits == 4 ? RAD_I4R : RAD_BF16;
+    const RadKernelInfo* g = r4d.row(rname);
     const RadKernelInfo* o = ref.row("ref_had_quant_act_i8g");
-    const std::string tag = fmt("mqa_attn_sparse o_q/o_scale T=%lld heads=%lld group=%lld", (long long)T,
-                                (long long)H, (long long)group);
+    const std::string tag = fmt("mqa_attn_sparse o_q/o_scale (%s) T=%lld heads=%lld group=%lld", kvd,
+                                (long long)T, (long long)H, (long long)group);
     if (!g || !o) { report(tag, false, "row missing"); return; }
     const int64_t n = H * D, ng = n / group, ctx = 3000, pages = (ctx + BS - 1) / BS, slots_n = pages * BS;
+    const int64_t row = rbits ? rad_kvr_row_bytes(D, rbits) : 2 * D;
     std::vector<uint16_t> kv((size_t)(slots_n * 2 * D)), q((size_t)(T * n));
     for (auto& v : kv) v = rad_f32_to_bf16(nrm());
     for (auto& v : q) v = rad_f32_to_bf16(nrm() * 2.0f);
+    std::vector<uint8_t> hkv;
+    if (rbits) {
+        hkv.assign((size_t)(slots_n * row), 0);
+        float kf[256], vf[256];
+        for (int64_t s = 0; s < slots_n; ++s) {
+            for (int64_t d = 0; d < D; ++d) {
+                kf[d] = rad_bf16_to_f32(kv[(size_t)(s * 2 * D + d)]);
+                vf[d] = rad_bf16_to_f32(kv[(size_t)(s * 2 * D + D + d)]);
+            }
+            rad_kvr_put(hkv.data() + s * row, (int)D, rbits, 0, kf);
+            rad_kvr_put(hkv.data() + s * row, (int)D, rbits, 1, vf);
+        }
+    } else {
+        hkv = bytes(kv);
+    }
     std::vector<int32_t> len((size_t)T), slots((size_t)(T * TOPK), -1);
     for (int64_t r = 0; r < T; ++r) {
         len[(size_t)r] = r % 5 == 3 ? 0 : (int32_t)(TOPK - 37 * (r % 7));    /* a row of no slots too */
@@ -672,17 +711,17 @@ void mqa_quant_case(const KernelPlugin& r4d, const KernelPlugin& ref, int64_t T,
     }
     const std::vector<uint8_t> ho((size_t)(T * n * 2), 0xa5), hc((size_t)(T * n), 0x5a),
         hs((size_t)(T * ng * 4), 0xff);
-    Dbuf dq(bytes(q)), dkv(bytes(kv)), dsl(bytes(slots)), dln(bytes(len)), dplain(ho), dout(ho),
+    Dbuf dq(bytes(q)), dkv(hkv), dsl(bytes(slots)), dln(bytes(len)), dplain(ho), dout(ho),
         dcode(hc), dsc(hs);
     auto tens = [&](uint8_t* op) {
         return std::vector<RadTensor>{ tensor(dq.p, RAD_BF16, { T, H, D }),
-                                       tensor(dkv.p, RAD_BF16, { pages, 1, BS, 2 * D }),
+                                       tensor(dkv.p, kdt, { pages, 1, BS, row }),
                                        tensor(dsl.p, RAD_I32, { T, TOPK }), tensor(dln.p, RAD_I32, { T }),
                                        tensor(op, RAD_BF16, { T, n }) };
     };
     const std::vector<RadParam> ps = { pint("M", T), pint("heads", H), pint("head_dim", D),
                                        pint("block_size", BS), pf64("scale", 0.0625),
-                                       pstr("dtype", "bf16"), pstr("kv_dtype", "bf16") };
+                                       pstr("dtype", "bf16"), pstr("kv_dtype", kvd) };
     auto fused = tens(dout.p);
     fused.push_back(tensor(dcode.p, RAD_I8, { T, n }));
     fused.push_back(tensor(dsc.p, RAD_F32, { T, ng }));
@@ -1140,12 +1179,27 @@ int main(int argc, char** argv) {
         { "prefill 512 rows at 2048 slots", 512, 16, 20000, true, {}, 1.0f, 64 },
         { "prefill 2048 rows at 2048 slots", 2048, 16, 40000, false, {}, 1.0f, 32 },
         { "prefill 2048 rows at 2048 slots", 2048, 16, 40000, true, {}, 1.0f, 32 },
+        { "decode Flash TP4 (8 heads), 2048 slots", 1, 8, 8000, false, {}, 1.0f, 0, false, 6 },
+        { "decode Flash TP2 (16 heads), 2048 slots", 1, 16, 8000, false, {}, 1.0f, 0, false, 6 },
+        { "decode x4 ragged incl. 0 (8 heads)", 4, 8, 3000, false, { 2048, 0, 1, 777 }, 1.0f, 0, false, 6 },
+        { "17 rows wide split (8 heads)", 17, 8, 4000, false, { 2048, 100, 1, 2047 }, 1.0f, 0, false, 6 },
+        { "65 rows unsplit (8 heads)", 65, 8, 4000, false, { 2048, 1000, 3, 2047 }, 1.0f, 0, false, 6 },
+        { "M=4 no scratch unsplit (16 heads)", 4, 16, 3000, false, {}, 1.0f, 0, true, 6 },
+        { "prefill 512 rows at 2048 slots (8 heads)", 512, 8, 20000, false, {}, 1.0f, 64, false, 6 },
+        { "prefill 512 rows at 2048 slots (16 heads)", 512, 16, 20000, false, {}, 1.0f, 64, false, 6 },
+        { "decode Flash TP4 (8 heads), 2048 slots", 1, 8, 8000, false, {}, 1.0f, 0, false, 4 },
+        { "decode x4 ragged incl. 0 (16 heads)", 4, 16, 3000, false, { 15, 2048, 17, 0 }, 1.0f, 0, false, 4 },
+        { "65 rows unsplit (8 heads)", 65, 8, 4000, false, { 2048, 1000, 3, 2047 }, 1.0f, 0, false, 4 },
     };
     for (const auto& c : cases) mqa_case(r4d, ref, c, perf);
     mqa_identity_case(r4d);
     mqa_quant_case(r4d, ref, 1, 16, 128);
     mqa_quant_case(r4d, ref, 6, 8, 256);
     mqa_quant_case(r4d, ref, 65, 16, 256);
+    mqa_quant_case(r4d, ref, 1, 8, 256, 6);
+    mqa_quant_case(r4d, ref, 6, 16, 128, 6);
+    mqa_quant_case(r4d, ref, 65, 8, 256, 6);
+    mqa_quant_case(r4d, ref, 6, 8, 256, 4);
     relu2_quant_case(r4d, ref, 1, 4096, 1, -1, false);
     relu2_quant_case(r4d, ref, 37, 4096, 1, 20, true);
     relu2_quant_case(r4d, ref, 300, 96, 0, -1, true);
