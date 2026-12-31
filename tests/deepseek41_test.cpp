@@ -2338,7 +2338,8 @@ TEST(glm_router_row_split_joins_selected_rows_in_rank_order) {
                 const auto& issued = run.ctx.issues;
                 const int64_t count = std::max<int64_t>(0, std::min(pitch, (int64_t)n - next));
                 REQUIRE(count > 0);
-                REQUIRE_EQ(issued.size(), count < pitch ? 8u : 6u);
+                const bool packed = r.gather_pack && (pitch * 6 * 4) % 16 == 0;
+                REQUIRE_EQ(issued.size(), (count < pitch ? 2u : 0u) + (packed ? 5u : 6u));
                 size_t pos = 0;
                 if (count < pitch) {
                     CHECK_EQ(issued[pos].op, r.zero_ids);
@@ -2352,14 +2353,21 @@ TEST(glm_router_row_split_joins_selected_rows_in_rank_order) {
                 CHECK_EQ(issued[pos].opd[0].rows, count);
                 CHECK_EQ(issued[pos + 1].op, r.op_select);
                 CHECK_EQ(issued[pos + 1].n, count);
-                CHECK_EQ(issued[pos + 2].op, r.gather_ids);
-                CHECK_EQ(issued[pos + 2].n, pitch * 6);
-                CHECK_EQ(issued[pos + 3].op, r.gather_weights);
-                CHECK_EQ(issued[pos + 3].n, pitch * 6);
-                CHECK_EQ(issued[pos + 4].op, r.copy_ids);
-                CHECK_EQ(issued[pos + 4].n, (int64_t)n);
-                CHECK_EQ(issued[pos + 5].op, r.copy_weights);
-                CHECK_EQ(issued[pos + 5].n, (int64_t)n);
+                if (packed) {
+                    CHECK_EQ(issued[pos + 2].op, r.gather_pack);
+                    CHECK_EQ(issued[pos + 2].n, pitch * 6 * 4);
+                    pos += 3;
+                } else {
+                    CHECK_EQ(issued[pos + 2].op, r.gather_ids);
+                    CHECK_EQ(issued[pos + 2].n, pitch * 6);
+                    CHECK_EQ(issued[pos + 3].op, r.gather_weights);
+                    CHECK_EQ(issued[pos + 3].n, pitch * 6);
+                    pos += 4;
+                }
+                CHECK_EQ(issued[pos].op, r.copy_ids);
+                CHECK_EQ(issued[pos].n, (int64_t)n);
+                CHECK_EQ(issued[pos + 1].op, r.copy_weights);
+                CHECK_EQ(issued[pos + 1].n, (int64_t)n);
                 next += count;
             }
             CHECK_EQ(next, (int64_t)n);
@@ -2370,7 +2378,8 @@ TEST(glm_router_row_split_joins_selected_rows_in_rank_order) {
         RouteRun run(0, 8192, 4);
         REQUIRE_EQ(run.rc, RAD_OK);
         run.router.step(&run.ctx, 0, 512);
-        for (const auto& is : run.ctx.issues) CHECK(is.op != run.router.gather_ids);
+        for (const auto& is : run.ctx.issues)
+            CHECK(is.op != run.router.gather_ids && is.op != run.router.gather_pack);
     }
     {
         RouteRun run(0, 8192, 4);

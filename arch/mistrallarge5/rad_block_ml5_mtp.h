@@ -87,6 +87,7 @@ struct Ml5Mtp {
     int     layer = 72;
     int64_t E = 3072;
     bool    q2 = false, fuse_sdsa_ar = false, fuse_sdsa_ar_q = false;
+    bool    u2_replicated = false;
     /* The routed arm's input is written ahead of the attention (declare_route / step_route). */
     bool    headstart = false;
     rad_buf hidden = 0, embedding = 0, eh_part = 0, x0 = 0, r1 = 0, tmp = 0, out = 0, branch2 = 0;
@@ -110,10 +111,11 @@ struct Ml5Mtp {
      * (with rotated int8 quantisation on an IQ8R trunk, or plain bf16 ar_rmsnorm on a bf16 trunk)
      * at two ranks on the exact wire. */
     static bool can_fuse_sdsa_ar(RadBuilder* b, const Geom& g, const ActQ& act) {
-        if (g.world != 2 || !g.wire_exact || (g.n_embd & 7) != 0) return false;
+        if ((g.world != 2 && g.world != 4) || !g.wire_exact || (g.n_embd & 7) != 0) return false;
         if (act.q8_fed && act.q8_rot && act.cq() && act.cs() && (g.n_embd % act.cg()) == 0)
-            return rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
-        if (!act.cq() && !act.cs())
+            return (g.world == 2 || g.max_seqs <= 64) &&
+                   rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
+        if (g.world == 2 && !act.cq() && !act.cs())
             return rad_op_declared(b, "ar_rmsnorm") != 0;
         return false;
     }
@@ -217,17 +219,22 @@ struct Ml5Mtp {
             return op_embed_ar != 0;
         };
         if (fuse_in_q8) {
-            if (g.world == 2 && rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0) {
-                op_en_ar_q = rw(b, RAD_OP(b, "ar_rmsnorm_had_quant_i8g",
-                                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                                     RAD_F64("eps", g.eps),
-                                                     RAD_INT("group", concat.cg()),
-                                                     RAD_INT("world_size", g.world),
-                                                     RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
-                                          RAD_WEIGHTS(en)),
-                                { embedding }, { concat.q8, concat.s8, embedding });
-                if (!op_en_ar_q) return RAD_E_INVAL;
-            } else {
+            if ((g.world == 2 || g.world == 4) && g.wire_exact &&
+                rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0) {
+                const rad_op en_ar_try = RAD_OP_OPT(
+                    b, "ar_rmsnorm_had_quant_i8g",
+                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                               RAD_F64("eps", g.eps),
+                               RAD_INT("group", concat.cg()),
+                               RAD_INT("world_size", g.world),
+                               RAD_INT("wire", 0),
+                               RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
+                    RAD_WEIGHTS(en));
+                if (en_ar_try)
+                    op_en_ar_q = rw(b, en_ar_try,
+                                    { embedding }, { concat.q8, concat.s8, embedding });
+            }
+            if (!op_en_ar_q) {
                 if (g.world > 1 && !decl_embed_ar()) return RAD_E_INVAL;
                 op_en_q = rw(b, RAD_OP(b, "rmsnorm_had_quant_i8g",
                                        RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
@@ -339,6 +346,7 @@ struct Ml5Mtp {
                                                     RAD_F64("eps", g.eps),
                                                     RAD_INT("group", w.act.cg()),
                                                     RAD_INT("world_size", g.world),
+                                                    RAD_INT("wire", 0),
                                                     RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
                                          RAD_WEIGHTS(fn)),
                                { w.branch, tmp, x0, r1 },
@@ -383,7 +391,8 @@ struct Ml5Mtp {
      * `w.branch` + `moe_branch2` when `fuse_moe_ar` is true): the final combine/reduce/add/norm,
      * the output kept as the next round's hidden, the logits (or 2-bit draft head + rerank +
      * coupling), and the drafter's declaration. */
-    int declare_head(RadBuilder* b, bool fuse_moe_ar = false, rad_buf moe_branch2 = 0) {
+    int declare_head(RadBuilder* b, bool fuse_moe_ar = false, rad_buf moe_branch2 = 0,
+                     bool moe_u2_replicated = false) {
         if (w.calib) {
             RadDrafterDecl dd{};
             dd.name = "mtp";
@@ -394,19 +403,36 @@ struct Ml5Mtp {
         }
         const int64_t T = g.max_tok;
         branch2 = moe_branch2;
+        u2_replicated = moe_u2_replicated && (branch2 != 0);
         op_moe_combine = op_ar_head = op_final = op_norm = op_final_norm = 0;
         if (fuse_moe_ar) {
-            if (branch2) {
-                op_moe_combine = add(b, T, w.branch, branch2, w.branch);
+            if (u2_replicated) {
+                op_moe_combine = add(b, T, r1, w.branch, r1);
                 if (!op_moe_combine) return RAD_E_INVAL;
+                if (fuse_sdsa_ar) {
+                    RAD_ARCH_TRY(rad_op_reads(b, op_moe_combine, RAD_BUFS(x0)));
+                    RAD_ARCH_TRY(rad_op_writes(b, op_moe_combine, RAD_BUFS(x0)));
+                }
+                op_ar_head = rw(b, RAD_OP(b, "ar_rmsnorm",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                     RAD_F64("eps", g.eps),
+                                                     RAD_INT("world_size", g.world),
+                                                     RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
+                                          RAD_WEIGHTS(norm)),
+                                { branch2, r1 }, { branch2, r1, hidden });
+            } else {
+                if (branch2) {
+                    op_moe_combine = add(b, T, w.branch, branch2, w.branch);
+                    if (!op_moe_combine) return RAD_E_INVAL;
+                }
+                op_ar_head = rw(b, RAD_OP(b, "ar_rmsnorm",
+                                          RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                                                     RAD_F64("eps", g.eps),
+                                                     RAD_INT("world_size", g.world),
+                                                     RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
+                                          RAD_WEIGHTS(norm)),
+                                { w.branch, r1 }, { w.branch, r1, hidden });
             }
-            op_ar_head = rw(b, RAD_OP(b, "ar_rmsnorm",
-                                      RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                                 RAD_F64("eps", g.eps),
-                                                 RAD_INT("world_size", g.world),
-                                                 RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
-                                      RAD_WEIGHTS(norm)),
-                            { w.branch, r1 }, { w.branch, r1, hidden });
             if (!op_ar_head) return RAD_E_INVAL;
             if (fuse_sdsa_ar) {
                 RAD_ARCH_TRY(rad_op_reads(b, op_ar_head, RAD_BUFS(x0)));
@@ -600,6 +626,34 @@ struct Ml5Mtp {
         }
         attn_nq.step(c, T, an, x0, w.act);
     }
+    void step_attn_nq(RadCtx* c, int64_t T) const { attn_nq.step(c, T, an, x0, w.act); }
+    /* Dual-lane input overlap: op_hn_q (lane 1) runs beside op_embed + op_en_ar_q (lane 0).
+     * Requires op_hn_q && op_en_ar_q && !images.op. Caller handles attn_nq when skip_attn_nq. */
+    void step_inputs_ov(RadCtx* c, const RadBatch* batch, bool skip_attn_nq) const {
+        const int64_t T = batch->n_tok;
+        const int64_t s_cols = E / concat.cg();
+        if (batch->draft_pass < 0 && batch->n_out > 0)
+            RAD_ISSUE_N(c, op_prev, batch->n_out, RAD_B(w.final_hidden),
+                        praw(batch->out_ids, RAD_I32, batch->n_out), brows(hidden, batch->n_out));
+        rad_lane_join(c, 0, 1);
+        rad_lane(c, 1);
+        RAD_ISSUE_N(c, op_hn_q, T, brows(hidden, T), RAD_NONE, RAD_W(hn),
+                    bcol(concat.q8, E, E, T), bcol(concat.s8, s_cols, s_cols, T), RAD_NONE);
+        rad_lane(c, 0);
+        RAD_ISSUE_N(c, op_embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(w.token),
+                    brows(embedding, T));
+        RAD_ISSUE_N(c, op_en_ar_q, T, brows(embedding, T), RAD_NONE, RAD_W(en),
+                    bcol(concat.q8, 0, E, T), bcol(concat.s8, 0, s_cols, T), RAD_NONE);
+        rad_lane_join(c, 1, 0);
+        if (op_eh_ag) {
+            const int64_t eh_n = E / g.world;
+            eh.step(c, concat, eh_part, T);
+            RAD_ISSUE_N(c, op_eh_ag, T * eh_n, brows(eh_part, T), brows(x0, T));
+        } else {
+            eh.step(c, concat, x0, T);
+        }
+        if (!skip_attn_nq) attn_nq.step(c, T, an, x0, w.act);
+    }
     /* declare_route's part of a pass that runs the head (one that has proposal rows). */
     void step_route(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok, L = head_rows(batch);
@@ -663,27 +717,74 @@ struct Ml5Mtp {
         ffn_nq.step(c, L, fn, r1, w.act);
         if (w.shortcut_moe && !headstart) route_nq.step(c, L, sn, tmp, w.route);
     }
-    void step_head(RadCtx* c, const RadBatch* batch) const {
+    /* Split join helpers for dual-lane overlap when fuse_sdsa_ar && w.shortcut_moe && !headstart. */
+    void step_join_route_only(RadCtx* c, const RadBatch* batch, bool pruned) const {
+        const int64_t T = batch->n_tok;
+        const int64_t L = pruned ? batch->n_draft_out : head_rows(batch, w.calib);
+        if (!pruned && join_uses_x0(batch)) {
+            route_nq.step(c, L, sn, x0, w.route);
+        } else {
+            const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
+            RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(r1, L));
+            route_nq.step(c, L, sn, r1, w.route);
+        }
+    }
+    void step_join_ar_ffn_only(RadCtx* c, const RadBatch* batch, bool pruned) const {
+        const int64_t T = batch->n_tok;
+        const int64_t L = pruned ? batch->n_draft_out : head_rows(batch, w.calib);
+        if (!pruned && join_uses_x0(batch)) {
+            issue_ar_ffn(c, L, w.branch, x0);
+        } else if (pruned) {
+            issue_ar_ffn(c, L, w.branch, r1);
+        } else {
+            const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
+            RAD_ISSUE_N(c, op_sel_b, L, brows(w.branch, T), ids, brows(tmp, L));
+            issue_ar_ffn(c, L, tmp, r1);
+        }
+    }
+    void step_head_combine(RadCtx* c, const RadBatch* batch) const {
+        if (w.calib || !u2_replicated || !op_moe_combine) return;
+        const int64_t L = head_rows(batch, w.calib);
+        const rad_buf res = join_uses_x0(batch) ? x0 : r1;
+        RAD_ISSUE_N(c, op_moe_combine, L, brows(res, L), brows(w.branch, L), brows(res, L));
+    }
+    void step_head(RadCtx* c, const RadBatch* batch, bool skip_combine = false) const {
         if (w.calib) return;
         const int64_t L = head_rows(batch, w.calib);
         const rad_buf res = join_uses_x0(batch) ? x0 : r1;
-        if (op_moe_combine)
-            RAD_ISSUE_N(c, op_moe_combine, L, brows(w.branch, L), brows(branch2, L),
-                        brows(w.branch, L));
-        if (op_ar_head) {
-            RAD_ISSUE_N(c, op_ar_head, L, brows(w.branch, L), brows(res, L), RAD_W(norm),
-                        brows(hidden, L));
-        } else if (op_final_norm) {
-            RAD_ISSUE_N(c, op_final_norm, L, brows(res, L), brows(w.branch, L), RAD_W(norm),
-                        brows(hidden, L));
+        if (u2_replicated) {
+            if (!skip_combine && op_moe_combine)
+                RAD_ISSUE_N(c, op_moe_combine, L, brows(res, L), brows(w.branch, L),
+                            brows(res, L));
+            if (op_ar_head) {
+                RAD_ISSUE_N(c, op_ar_head, L, brows(branch2, L), brows(res, L), RAD_W(norm),
+                            brows(hidden, L));
+            } else if (op_final_norm) {
+                RAD_ISSUE_N(c, op_final_norm, L, brows(res, L), brows(w.branch, L), RAD_W(norm),
+                            brows(hidden, L));
+            } else {
+                RAD_ISSUE_N(c, op_final, L, brows(w.branch, L), brows(res, L), brows(tmp, L));
+                RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(hidden, L));
+            }
         } else {
-            RAD_ISSUE_N(c, op_final, L, brows(w.branch, L), brows(res, L), brows(tmp, L));
-            RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(hidden, L));
+            if (op_moe_combine)
+                RAD_ISSUE_N(c, op_moe_combine, L, brows(w.branch, L), brows(branch2, L),
+                            brows(w.branch, L));
+            if (op_ar_head) {
+                RAD_ISSUE_N(c, op_ar_head, L, brows(w.branch, L), brows(res, L), RAD_W(norm),
+                            brows(hidden, L));
+            } else if (op_final_norm) {
+                RAD_ISSUE_N(c, op_final_norm, L, brows(res, L), brows(w.branch, L), RAD_W(norm),
+                            brows(hidden, L));
+            } else {
+                RAD_ISSUE_N(c, op_final, L, brows(w.branch, L), brows(res, L), brows(tmp, L));
+                RAD_ISSUE_N(c, op_norm, L, brows(tmp, L), RAD_W(norm), brows(hidden, L));
+            }
         }
         if (q2) {
             const bool sl = sl_head != 0;
             dhead.step_logits(c, L, hidden, w.dq, w.ds, w.dsum, sl ? sl_logits : w.dlog,
-                               sl ? sl_head : 0);
+                              sl ? sl_head : 0);
             dhead.step_topk_rerank_merge(c, L, hidden, sl ? sl_logits : w.dlog, w.didx, w.dval,
                                          w.dpair, w.dgath, w.head);
             if (op_couple[0]) {

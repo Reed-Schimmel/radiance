@@ -73,6 +73,11 @@ __device__ __forceinline__ unsigned long long router_wave_max(unsigned long long
     return b;
 }
 
+/* Fast sigmoid for ranking (~1-2 ULP via v_exp_f32 + v_rcp_f32; +inf/-inf saturate cleanly to 0/1; output weights below use exact expf). */
+__device__ __forceinline__ float router_fast_sigmoid(float x) {
+    return __builtin_amdgcn_rcpf(1.0f + exp2f(-x * 1.44269504088896340736f));
+}
+
 /* One row in one wave, from any grid. A lane below `k` returns its slot's expert as written to
  * `ids`, which is also the row's return value so a fused caller can hand the slot straight to the
  * sort. Holds only 32-bit rank keys (`key_hi[OWN]`, halving VGPRs vs 64-bit keys): iterating
@@ -89,7 +94,7 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         const int e = lane + 32 * i, s = e < ne ? e : 0;
         const float x = logits[(long)r * lp + s];
         const float b = bias ? bias[(long)s * bp] : 0.0f;
-        const float rank = (logit_bias ? x : (1.0f / (1.0f + expf(-x)))) + b;
+        const float rank = (logit_bias ? x : router_fast_sigmoid(x)) + b;
         key_hi[i] = e < ne ? router_rank_hi(rank) : 0u;
     }
     unsigned long long mine = 0ull;
@@ -145,7 +150,7 @@ __device__ __forceinline__ int router_sigmoid_row_par8(
         const int e = base_e + lane + 32 * i, s = e < ne ? e : 0;
         const float x = logits[(long)r * lp + s];
         const float b = bias ? bias[(long)s * bp] : 0.0f;
-        const float rank = (logit_bias ? x : (1.0f / (1.0f + expf(-x)))) + b;
+        const float rank = (logit_bias ? x : router_fast_sigmoid(x)) + b;
         key_hi[i] = e < ne ? router_rank_hi(rank) : 0u;
     }
     unsigned long long mine = 0ull;

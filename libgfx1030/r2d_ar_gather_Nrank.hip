@@ -307,7 +307,7 @@ static void ar_gather_wide_launch(const long* peer_scratch, const long* peer_fla
   }
 
   hipStream_t st = (hipStream_t)stream_i;
-  if (chain) r2d_ar_aql_next_fence(st, kR2dArFenceAcqSys);
+  if (chain) r2d_ar_aql_next_fence(st, kR2dArFenceAgent);
   (chain ? r2d_r4dchain_ar_gather_wide<WS> : r2d_ar_gather_wide_kernel<WS>)<<<nb, nt, 0, st>>>(
       (const int4*)inp, peers, (const int4*)my_scratch, (int4*)out, (unsigned int*)my_flags,
       (unsigned int*)seq_ctrs, n16, (int)slot_stride16, (int)rank, row16, dp16, sp16, (int)drain,

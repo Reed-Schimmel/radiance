@@ -582,7 +582,9 @@ int     r2d_rad_hc_token_gate_eval(const RadArgs*, RadStream);
 int     r2d_rad_hc_token_gate_pid(const RadArgs*, RadStream);
 int     r2d_rad_hc_token_gate_add(const RadArgs*, RadStream);
 int     r2d_rad_hc_cast_tgate_add(const RadArgs*, RadStream);
+int64_t r2d_rad_moe_mxfp4_scratch(const RadArgs*);
 int r2d_rad_moe_mxfp4(const RadArgs*, RadStream);
+int r2d_rad_moe_mxfp4_relu2_fp8(const RadArgs*, RadStream);
 int r2d_rad_layout_moe_mxfp4(const RadParam*, int, int, const RadEncoding*, const int*,
                             const RadTensor*, int, RadLayout*);
 int     r2d_rad_mtp_enter      (const RadArgs*, RadStream);
@@ -631,6 +633,8 @@ int  r2d_rad_ar_ln_had_quant_i8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
+int  r2d_rad_ar_rmsnorm_4rank(const RadArgs*, RadStream);
+int  r2d_rad_ar_gather_rmsnorm_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_rmsnorm_post_had_quant_i8g_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write(const RadArgs*, RadStream);
 /* ar_hc_write at three and four ranks, exact wire only, on an instance of the wide family keyed by
@@ -639,6 +643,8 @@ int  r2d_rad_ar_hc_wide_init(const RadParam*, int, int rank, int world, void** o
 int  r2d_rad_ar_hc_write_3rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_hc_write_4rank(const RadArgs*, RadStream);
 int  r2d_rad_ar_wres_write_4rank(const RadArgs*, RadStream);
+int  r2d_rad_ar_wres_write_read_had_quant_i8g_4rank(const RadArgs*, RadStream);
+int  r2d_rad_wres_write_read_had_quant_i8g(const RadArgs*, RadStream);
 int  r2d_rad_ar_gather_hc_write(const RadArgs*, RadStream);
 int64_t r2d_rad_ar_gather_hc_write_scratch(const RadArgs*);
 /* ar_gather_hc_write at three and four ranks, exact wire only, on an instance from the same init. */
@@ -786,6 +792,10 @@ int r2d_rad_gemm_i8a8h_gated_init(const RadParam*, int, int rank, int world, voi
 void r2d_rad_gemm_i8a8h_gated_fini(void*);
 int r2d_rad_gemm_i8a8h_gated_m16(const RadArgs*, RadStream);
 int64_t r2d_rad_gemm_i8a8h_gated_m16_scratch(const RadArgs*);
+int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs*, RadStream);
+int64_t r2d_rad_gemm_i8a8_quant_fp8_scratch(const RadArgs*);
+int r2d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs*, RadStream);
+int64_t r2d_rad_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs*);
 int r2d_rad_logits_gemm_i8(const RadArgs*, RadStream);
 int r2d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
 /* `logits_gemm_vocab`: the head as width classes of the vocabulary's rows (r2d_logits_vocab.hip). */
@@ -1012,6 +1022,7 @@ int r2d_shape_cast           (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_rmsnorm        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_enter       (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_moe_mxfp4(const RadParam*, int, int, RadOpdDesc*);
+int r2d_shape_moe_mxfp4_relu2_fp8(const RadParam*, int, int, RadOpdDesc*);
 int r2d_shape_mtp_enter      (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_read        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_hc_write_read  (const RadParam*, int, int operand, RadOpdDesc*);
@@ -1057,6 +1068,9 @@ int r2d_shape_ar_reduce_scatter    (const RadParam*, int, int operand, RadOpdDes
 int r2d_shape_ar_ln_had_quant_i8   (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_quant_fp8 (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_had_quant_i8g (const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_ar_gather_rmsnorm_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_ar_wres_write_read_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_wres_write_read_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_rmsnorm_post_had_quant_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_hc_write          (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_ar_gather_hc_write   (const RadParam*, int, int operand, RadOpdDesc*);
@@ -1065,6 +1079,8 @@ int r2d_shape_gemm_nt        (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q      (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q_bias (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_gemm_nt_q_gated(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_gemm_nt_q_quant_fp8(const RadParam*, int, int operand, RadOpdDesc*);
+int r2d_shape_gemm_nt_q_relu2_had_i8g(const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_row_topk       (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_router_topk    (const RadParam*, int, int operand, RadOpdDesc*);
 int r2d_shape_router_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
@@ -1164,6 +1180,7 @@ int r2d_rad_quant_fp8_pow2       (const RadArgs*, RadStream);
 int r2d_rad_dsa_index_store      (const RadArgs*, RadStream);
 int r2d_rad_dsa_token_score      (const RadArgs*, RadStream);
 int r2d_rad_dsa_token_select     (const RadArgs*, RadStream);
+int64_t r2d_rad_dsa_token_select_scratch(const RadArgs*);
 int r2d_rad_sparse_mqa_attn      (const RadArgs*, RadStream);
 int64_t r2d_rad_sparse_mqa_attn_scratch(const RadArgs*);
 /* Hy4 / Hy4.1-flash ops ported from libr4d */
