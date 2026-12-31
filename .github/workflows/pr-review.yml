@@ -104,3 +104,4 @@ jobs:
           incremental: 'true'
           resolve_outdated: 'true'
           effort: medium
+          stream_progress: 'true'
