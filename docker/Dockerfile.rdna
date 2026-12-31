@@ -13,8 +13,10 @@
 ARG BASE_IMAGE=ghcr.io/opengfx1030/rocm-base:10.2.0@sha256:23638388adb06e0fd2ab078e6d9d9bb6df0b1bf5c131ab18bb8d1b37d34839c2
 ARG FFMPEG_VERSION=9.1
 ARG FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
-ARG DAV1D_VERSION=1.5.1
-ARG DAV1D_SHA256=401813f1f89fa8fd4295805aa5284d9aed9bc7fc1fdbe554af4292f64cbabe21
+ARG DAV1D_VERSION=1.6.0
+ARG DAV1D_SHA256=bf6e056c1260cd0de03bacc41a49c738809750c7c3544ec2629070dc512562b7
+ARG OPENH264_VERSION=2.7.0
+ARG OPENH264_SHA256=5178775c8b440073e70920e97d195efff721c0e56d0a78cc82c919e95d54924d
 
 # ----------------------------------------------------------------------------------------- ffmpeg
 FROM docker.io/ubuntu:22.04 AS ffmpeg
@@ -22,11 +24,13 @@ ARG FFMPEG_VERSION
 ARG FFMPEG_SHA256
 ARG DAV1D_VERSION
 ARG DAV1D_SHA256
+ARG OPENH264_VERSION
+ARG OPENH264_SHA256
 ARG JOBS=
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       build-essential meson ninja-build nasm pkg-config ca-certificates curl xz-utils zlib1g-dev \
-      libwebp-dev libopenh264-dev \
+      libwebp-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /tmp
 RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
@@ -39,36 +43,51 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
       -Denable_tools=false -Denable_tests=false -Denable_examples=false \
  && ninja -C "dav1d-${DAV1D_VERSION}/build" -j"${JOBS:-$(nproc)}" \
  && ninja -C "dav1d-${DAV1D_VERSION}/build" install \
+ && curl -fsSL "https://github.com/cisco/openh264/archive/refs/tags/v${OPENH264_VERSION}.tar.gz" -o openh264.tar.gz \
+ && echo "${OPENH264_SHA256}  openh264.tar.gz" | sha256sum -c - \
+ && tar -xzf openh264.tar.gz \
+ && meson setup "openh264-${OPENH264_VERSION}/build" "openh264-${OPENH264_VERSION}" \
+      --prefix=/tmp/openh264 --libdir=lib --buildtype=release \
+      -Ddefault_library=static -Db_staticpic=true -Dtests=disabled \
+ && ninja -C "openh264-${OPENH264_VERSION}/build" -j"${JOBS:-$(nproc)}" \
+ && ninja -C "openh264-${OPENH264_VERSION}/build" install \
  && curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o ffmpeg.tar.xz \
  && echo "${FFMPEG_SHA256}  ffmpeg.tar.xz" | sha256sum -c - \
  && tar -xJf ffmpeg.tar.xz && cd "ffmpeg-${FFMPEG_VERSION}" \
- && PKG_CONFIG_PATH=/tmp/dav1d/lib/pkgconfig ./configure --prefix=/opt/ffmpeg \
+ && PKG_CONFIG_PATH=/tmp/dav1d/lib/pkgconfig:/tmp/openh264/lib/pkgconfig ./configure --prefix=/opt/ffmpeg \
       --enable-shared --disable-static --disable-debug \
       --disable-programs --disable-doc --disable-network --disable-autodetect --disable-everything \
       --disable-avdevice --disable-avfilter --enable-swresample \
       --enable-zlib --enable-libdav1d --enable-libwebp \
-      --enable-demuxer=mov,matroska,avi,mpegts,flv,ogg,gif,apng,image2pipe,image_png_pipe,image_jpeg_pipe,image_jpegls_pipe,image_jpegxl_pipe,image_webp_pipe,image_bmp_pipe,image_tiff_pipe,image_qoi_pipe,image_pgm_pipe,image_ppm_pipe,image_pbm_pipe,image_pam_pipe,image_gif_pipe,wav,w64,mp3,flac,aac,aiff \
-      --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg1video,mpeg2video,mjpeg,jpegls,png,apng,gif,webp,bmp,tiff,qoi,pgm,ppm,pbm,pam,pgmyuv,theora,vp3,flv,h263,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_alaw,pcm_mulaw,mp3float,mp2float,flac,vorbis,opus,aac \
+      --enable-demuxer=mov,matroska,avi,mpegts,ogg,gif,apng,image2pipe,image_png_pipe,image_jpeg_pipe,image_jpegls_pipe,image_jpegxl_pipe,image_webp_pipe,image_bmp_pipe,image_tiff_pipe,image_qoi_pipe,image_pgm_pipe,image_ppm_pipe,image_pbm_pipe,image_pam_pipe,image_gif_pipe,wav,w64,mp3,flac,aac,aiff \
+      --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg1video,mpeg2video,mjpeg,jpegls,png,apng,gif,webp,bmp,tiff,qoi,pgm,ppm,pbm,pam,pgmyuv,theora,vp3,h263,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_alaw,pcm_mulaw,mp3float,mp2float,flac,vorbis,opus,aac \
       --enable-encoder=png,mjpeg,libwebp,libopenh264,aac --enable-muxer=mp4 --enable-libopenh264 \
       --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,png,gif,bmp,webp,vp3,qoi,pnm,h263,jpegxl,mpegaudio,flac,aac,vorbis,opus \
+      --extra-libs="-lstdc++ -lm" \
  && make -j"${JOBS:-$(nproc)}" \
  && make install \
  && mkdir -p /opt/ffmpeg/share/doc/ffmpeg \
- && cp LICENSE.md COPYING.LGPLv2.1 "../dav1d-${DAV1D_VERSION}/COPYING" /opt/ffmpeg/share/doc/ffmpeg/ \
+ && cp LICENSE.md COPYING.LGPLv2.1 \
+      "../dav1d-${DAV1D_VERSION}/COPYING" \
+      "../openh264-${OPENH264_VERSION}/LICENSE" \
+      /opt/ffmpeg/share/doc/ffmpeg/ \
  && mv /opt/ffmpeg/share/doc/ffmpeg/COPYING /opt/ffmpeg/share/doc/ffmpeg/dav1d-COPYING \
+ && mv /opt/ffmpeg/share/doc/ffmpeg/LICENSE /opt/ffmpeg/share/doc/ffmpeg/openh264-LICENSE \
  && sed -n 's/^#define FFMPEG_CONFIGURATION "\(.*\)"$/\1/p' config.h \
       > /opt/ffmpeg/share/doc/ffmpeg/CONFIGURATION \
- && printf '%s\n%s\n' \
+ && printf '%s\n%s\n%s\n' \
       "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz, sha256 ${FFMPEG_SHA256}" \
       "https://downloads.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.xz, sha256 ${DAV1D_SHA256}" \
+      "https://github.com/cisco/openh264/archive/refs/tags/v${OPENH264_VERSION}.tar.gz, sha256 ${OPENH264_SHA256}" \
       > /opt/ffmpeg/share/doc/ffmpeg/SOURCE
 
 # ------------------------------------------------------------------------------------------ build
 FROM ${BASE_IMAGE} AS build
 
 RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      cmake ninja-build pkg-config gawk libwebp7 libopenh264-6 busybox-static \
+      cmake ninja-build pkg-config gawk libwebp7 busybox-static \
       libopenblas-dev ccache \
  && rm -rf /var/lib/apt/lists/*
 
