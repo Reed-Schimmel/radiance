@@ -2765,9 +2765,8 @@ void usage() {
         "                     well as query length, which covers the block table, the KV split\n"
         "                     and the window.\n"
         "      --world N --rank R  with -m: declare as rank R of an N-way tensor-parallel\n"
-        "                     engine (default 1 and 0). Collectives need peer ranks, so this\n"
-        "                     is for --graph: a card family's coverage of a TP graph it has\n"
-        "                     too few cards to serve\n"
+        "                     engine (default 1 and 0). Collectives are skipped without peer\n"
+        "                     ranks, so non-collective TP-sharded ops can be checked/benched.\n"
         "      --graph FILE   with -m: write the declared graph (what --debug-graph prints)\n"
         "                     to FILE and stop, checking nothing\n"
         "      --home DIR     $RADIANCE_HOME\n"
@@ -3146,11 +3145,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "rad-kbench: --rank %d is not below --world %d\n", tp_rank, tp_world);
         return 2;
     }
-    if (tp_world > 1 && graph_path.empty()) {
-        std::fprintf(stderr, "rad-kbench: --world > 1 declares a rank whose collectives have no "
-                             "peers; use it with --graph\n");
-        return 2;
-    }
     ctx.rank = tp_rank; ctx.world_size = tp_world; ctx.max_tok = max_tok;
     RadArchProbe probe{};
     (void)rad_tools_probe(plugins, meta, &probe);
@@ -3200,12 +3194,11 @@ int main(int argc, char** argv) {
         return RAD_OK;
     };
 
-    /* --graph launches nothing, so it initialises nothing: a collective's init() rendezvouses
-     * with peers a lone rank does not have (it would wait out the timeout on a GPU, and fail at
-     * once without one). */
+    /* --graph launches nothing, and --world > 1 skips collectives because a lone rank has no
+     * peers (a collective's init() would rendezvous and hang/fail). */
     Program prog;
     if (rad_tools_declare(plugins, meta, ctx, &prog, also, nullptr, rad_container_sources(f),
-                          /*instances=*/graph_path.empty()) < 0) return 1;
+                          /*instances=*/graph_path.empty() && tp_world == 1) < 0) return 1;
     load_t.stop();
 
     if (!graph_path.empty()) {
@@ -3360,6 +3353,15 @@ int main(int argc, char** argv) {
             for (int dom = 0; dom < RAD_N_DOMAINS; ++dom) {
                 const Resolved& r = o.bands[b].dom[dom];
                 if (!r || !r.row || !r.row->info || !r.row->info->launch) continue;
+                /* Skip collective ops when declaring a lone TP rank (--world > 1): they need peer
+                 * ranks to rendezvous and cannot run in isolation. */
+                if (tp_world > 1 && (r.row->collective || o.op == "all_reduce" ||
+                                     o.op == "all_gather" || o.op == "all_gather_pack" ||
+                                     o.op.rfind("ar_", 0) == 0)) {
+                    skipped_ops[o.op + "  (collective skipped at --world > 1: no peer ranks)"]++;
+                    ++st.skipped;
+                    continue;
+                }
                 /* Checking ref against itself proves nothing and costs a lot at 151K vocab, so a
                  * point the reference resolved is visited only to record it. */
                 const bool record_only = r.row->plugin == ref_name;
@@ -3575,7 +3577,9 @@ int main(int argc, char** argv) {
                             break;
                         }
                         kf_operand_enc(*wi, &kop[k]);
-                        const RadFileEntry* e = recording ? nullptr : f.find(wi->source);
+                        const RadFileEntry* e = (recording || tp_world > 1)
+                                                    ? nullptr
+                                                    : f.find(wi->source);
                         std::vector<std::vector<uint8_t>> pl;
                         if (!e) {
                             kf_draw_planes(kop[k], kf_weight_seed(kop[k], k), &pl);

@@ -151,7 +151,7 @@ struct GdpQ {
     LinearQ    in{}, out{};
     QuantAct   q_o{};
     rad_weight w_ab = 0, w_conv = 0, w_a_log = 0, w_dt_bias = 0, w_gain = 0;
-    rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_chunk = 0;
+    rad_op     op_ab = 0, op_conv = 0, op_update = 0, op_update_ab = 0, op_chunk = 0;
     rad_op     op_gate = 0, op_norm = 0, op_gain = 0, op_gate_fused = 0, op_ar = 0;
     /* Set before declare when the caller reduces `w.out` itself (a fused residual write). */
     bool       own_reduce = true;
@@ -161,6 +161,18 @@ struct GdpQ {
     bool       fuse_ab = false;
     /* Set at declare when Mamba-2 gated RMSNorm + FWHT128 int8 quant also fuses into gdp_update. */
     bool       fuse_gate = false;
+    /* Set before declare() to replicate w_ab across ranks (sequence-parallel prefill). */
+    bool       ab_all = false;
+    bool       ab_replicated() const { return ab_all && g.world > 1 && cfg.n_head_all > cfg.n_head; }
+    bool       update_reads_ab() const { return op_update_ab != 0 || (!fuse_gate && !fuse_ab); }
+    int64_t    ab_width() const {
+        return ab_replicated() ? cfg.n_head_all * (1 + cfg.householder) : cfg.ab_dim();
+    }
+    int64_t    ab_a0() const { return ab_replicated() ? (int64_t)g.rank * cfg.n_head : 0; }
+    int64_t    ab_b0() const {
+        return ab_replicated() ? cfg.n_head_all + (int64_t)g.rank * cfg.n_head * cfg.householder
+                               : cfg.n_head;
+    }
 
     /* The transient buffers of Wire at this geometry, `w.h` and `w.out` excepted (the caller's).
      * `i8`/`g8` as ActQ::declare_qs takes them for the out projection's input. */
@@ -168,7 +180,7 @@ struct GdpQ {
                        bool i8 = false, int64_t g8 = RAD_SCALE_GROUP) {
         const int64_t T = g.max_tok;
         w->in   = decl_b(b, nm.f("gdp_in"),   RAD_BF16, { T, c.in_dim() });
-        w->ab   = decl_b(b, nm.f("gdp_ab"),   RAD_BF16, { T, c.ab_dim() });
+        if (!w->ab) w->ab = decl_b(b, nm.f("gdp_ab"), RAD_BF16, { T, c.ab_dim() });
         w->qkv  = decl_b(b, nm.f("gdp_qkv"),  RAD_BF16, { T, c.conv_dim() });
         w->core = decl_b(b, nm.f("gdp_core"), RAD_BF16, { T, c.z_dim() });
         w->o.x  = decl_b(b, nm.f("gdp_o"),    RAD_BF16, { T, c.z_dim() });
@@ -179,7 +191,8 @@ struct GdpQ {
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
                  rad_kvgroup state, rad_kvgroup conv, const Wire& wire, const Src& s);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    void step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp) const;
+    void step(RadCtx* c, const RadBatch* batch, bool ab_done = false) const;
 };
 
 inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Config& c, int l,
@@ -205,7 +218,7 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     const auto grp = grp_layer(l);
     const int64_t H = cfg.n_head, n = cfg.householder;
     const int64_t qd = cfg.q_dim(), kd = cfg.k_dim(), vd = cfg.v_dim(), zd = cfg.z_dim();
-    const int64_t conv_dim = cfg.conv_dim(), ab_dim = cfg.ab_dim();
+    const int64_t conv_dim = cfg.conv_dim(), ab_dim = ab_width();
     RAD_ARCH_TRY(rad_bind_layer_kv(b, l, state));
     RAD_ARCH_TRY(rad_bind_layer_kv(b, l, conv));
 
@@ -220,9 +233,13 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     RAD_ARCH_TRY(map_copy(b, gn_n, s.o_norm));
 
     /* [a | b]: one decay row a head, then `householder` beta rows a head (head-major, §2). The
-     * two-part split gives a rank its heads' rows of each. */
-    w_ab = decl_w(b, ab_n, RAD_BF16, { ab_dim, g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_ROW,
-                  grp, 0, { H, n * H });
+     * two-part split gives a rank its heads' rows of each; replicated when ab_replicated(). */
+    const bool rep_ab = ab_replicated();
+    w_ab = rep_ab
+               ? decl_w(b, ab_n, RAD_BF16, { ab_dim, g.n_embd }, RAD_ACCESS_PER_TOKEN,
+                        RAD_SHARD_NONE, grp)
+               : decl_w(b, ab_n, RAD_BF16, { ab_dim, g.n_embd }, RAD_ACCESS_PER_TOKEN,
+                        RAD_SHARD_ROW, grp, 0, { H, n * H });
     /* The taps shard with their channels, [q|k|v] in three parts. */
     w_conv = decl_w(b, cv_n, RAD_BF16, { conv_dim, cfg.conv_width }, RAD_ACCESS_PER_TOKEN,
                     RAD_SHARD_ROW, grp, 0, { qd, kd, vd });
@@ -276,21 +293,42 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
               (!g.dtype || !std::strcmp(g.dtype, "bf16"));
     fuse_gate = fuse_ab && op_gate_fused != 0 && (H % 2 == 0);
     const bool has_lb = std::isfinite(cfg.lower_bound);
-    const RadParam pu_gate[] = {
-        RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H), RAD_INT("head_k", cfg.head_k),
-        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n), RAD_F64("scale", scale),
-        RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-        RAD_STR("state_form", sf), RAD_F64("norm_eps", cfg.norm_eps),
-        RAD_F64("lower_bound", cfg.lower_bound)
-    };
-    const int pu_gate_n = (int)(sizeof pu_gate / sizeof pu_gate[0]) - (has_lb ? 0 : 1);
-    const RadParam pu[] = {
-        RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H), RAD_INT("head_k", cfg.head_k),
-        RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n), RAD_F64("scale", scale),
-        RAD_F64("l2_eps", cfg.l2_eps), RAD_STR("mode", "verify"), RAD_STR("dtype", "bf16"),
-        RAD_STR("state_form", sf), RAD_F64("lower_bound", cfg.lower_bound)
-    };
-    const int pu_n = (int)(sizeof pu / sizeof pu[0]) - (has_lb ? 0 : 1);
+    RadParam pu_gate[14];
+    int pu_gate_n = 0;
+    pu_gate[pu_gate_n++] = RAD_RANGE("M", 1, g.max_tok);
+    pu_gate[pu_gate_n++] = RAD_INT("heads", H);
+    pu_gate[pu_gate_n++] = RAD_INT("head_k", cfg.head_k);
+    pu_gate[pu_gate_n++] = RAD_INT("head_v", cfg.head_v);
+    pu_gate[pu_gate_n++] = RAD_INT("householder", n);
+    pu_gate[pu_gate_n++] = RAD_F64("scale", scale);
+    pu_gate[pu_gate_n++] = RAD_F64("l2_eps", cfg.l2_eps);
+    pu_gate[pu_gate_n++] = RAD_STR("mode", "verify");
+    pu_gate[pu_gate_n++] = RAD_STR("dtype", "bf16");
+    pu_gate[pu_gate_n++] = RAD_STR("state_form", sf);
+    pu_gate[pu_gate_n++] = RAD_F64("norm_eps", cfg.norm_eps);
+    if (rep_ab) {
+        pu_gate[pu_gate_n++] = RAD_INT("ab_row_a0", ab_a0());
+        pu_gate[pu_gate_n++] = RAD_INT("ab_row_b0", ab_b0());
+    }
+    if (has_lb) pu_gate[pu_gate_n++] = RAD_F64("lower_bound", cfg.lower_bound);
+
+    RadParam pu[13];
+    int pu_n = 0;
+    pu[pu_n++] = RAD_RANGE("M", 1, g.max_tok);
+    pu[pu_n++] = RAD_INT("heads", H);
+    pu[pu_n++] = RAD_INT("head_k", cfg.head_k);
+    pu[pu_n++] = RAD_INT("head_v", cfg.head_v);
+    pu[pu_n++] = RAD_INT("householder", n);
+    pu[pu_n++] = RAD_F64("scale", scale);
+    pu[pu_n++] = RAD_F64("l2_eps", cfg.l2_eps);
+    pu[pu_n++] = RAD_STR("mode", "verify");
+    pu[pu_n++] = RAD_STR("dtype", "bf16");
+    pu[pu_n++] = RAD_STR("state_form", sf);
+    if (rep_ab) {
+        pu[pu_n++] = RAD_INT("ab_row_a0", ab_a0());
+        pu[pu_n++] = RAD_INT("ab_row_b0", ab_b0());
+    }
+    if (has_lb) pu[pu_n++] = RAD_F64("lower_bound", cfg.lower_bound);
     const RadParam pc[] = {
         RAD_RANGE("M", 1, g.max_tok), RAD_INT("heads", H), RAD_INT("head_k", cfg.head_k),
         RAD_INT("head_v", cfg.head_v), RAD_INT("householder", n), RAD_INT("chunk", cfg.chunk),
@@ -315,6 +353,24 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     } else {
         op_update = rw(b, rad_decl_op(b, "gdp_update", pu, pu_n, w_decay, 2),
                        { w.qkv, w.ab }, { w.core });
+    }
+    if (ab_all && (fuse_gate || fuse_ab)) {
+        RadParam pu_ab[11];
+        int pu_ab_n = 0;
+        pu_ab[pu_ab_n++] = RAD_RANGE("M", 1, g.max_tok);
+        pu_ab[pu_ab_n++] = RAD_INT("heads", H);
+        pu_ab[pu_ab_n++] = RAD_INT("head_k", cfg.head_k);
+        pu_ab[pu_ab_n++] = RAD_INT("head_v", cfg.head_v);
+        pu_ab[pu_ab_n++] = RAD_INT("householder", n);
+        pu_ab[pu_ab_n++] = RAD_F64("scale", scale);
+        pu_ab[pu_ab_n++] = RAD_F64("l2_eps", cfg.l2_eps);
+        pu_ab[pu_ab_n++] = RAD_STR("mode", "verify");
+        pu_ab[pu_ab_n++] = RAD_STR("dtype", "bf16");
+        pu_ab[pu_ab_n++] = RAD_STR("state_form", sf);
+        if (has_lb) pu_ab[pu_ab_n++] = RAD_F64("lower_bound", cfg.lower_bound);
+        const rad_weight w_conv_only[3] = { w_a_log, w_dt_bias, w_conv };
+        op_update_ab = rw(b, rad_decl_op_optional(b, "gdp_update", pu_ab, pu_ab_n, w_conv_only, 3),
+                          { w.in, w.ab }, { w.core });
     }
     op_chunk = rw(b, rad_decl_op(b, "gdp_chunk", pc, pc_n, w_decay, 2),
                   { w.qkv, w.ab }, { w.core });
@@ -350,7 +406,11 @@ inline int GdpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     return RAD_OK;
 }
 
-inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
+inline void GdpQ::step_ab_sp(RadCtx* c, rad_buf x_sp, rad_buf ab_sp, int64_t sp) const {
+    RAD_ISSUE_N(c, op_ab, sp, brows(x_sp, sp), RAD_W(w_ab), brows(ab_sp, sp));
+}
+
+inline void GdpQ::step(RadCtx* c, const RadBatch* batch, bool ab_done) const {
     const RadKVGroupBatch *st = kv_batch(batch, kv_state), *cv = kv_batch(batch, kv_conv);
     if (!st || !cv || !st->state_index || !cv->state_index) {
         rad_step_fail(c, "mistrallarge5 GDP requires recurrent and convolution state indices");
@@ -368,8 +428,9 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
-    if (!fuse_ab || D < S)
+    if (!ab_done && (!fuse_ab || D < S))
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
+    const bool use_update_ab = ab_done && (fuse_gate || fuse_ab) && op_update_ab != 0;
     for (int verify = 1; verify >= 0; --verify) {
         const int64_t seq0 = verify ? 0 : D, seqs = verify ? D : S - D, rows = verify ? DT : T;
         if (!seqs) continue;
@@ -378,7 +439,15 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
         const RadOperand accepted = verify ? praw(batch->num_accepted, RAD_I32, seqs) : RAD_NONE;
         const RadOperand cidx = praw(cv->state_index + seq0, RAD_I32, seqs);
         const RadOperand idx = praw2(st->state_index + seq0 * pitch, RAD_I32, seqs, pitch);
-        if (verify && fuse_gate) {
+        if (verify && use_update_ab) {
+            const RadOperand a = bcol(w.ab, ab_a0(), H, rows),
+                             bb = bcol(w.ab, ab_b0(), H * cfg.householder, rows);
+            const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
+                             v = bcol(w.in, qd + kd, vd, rows);
+            RAD_ISSUE_N(c, op_update_ab, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                        kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows),
+                        RAD_W(w_conv), kv_cache(kv_conv, layer), cidx);
+        } else if (verify && fuse_gate) {
             const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
                              v = bcol(w.in, qd + kd, vd, rows), z = bcol(w.in, conv_dim, zd, rows);
             RAD_ISSUE_N(c, op_update, rows, q, k, v, RAD_NONE, RAD_NONE, RAD_W(w_a_log),
@@ -394,14 +463,16 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
                         brows(w.core, rows), RAD_W(w_conv), kv_cache(kv_conv, layer), cidx,
                         brows(w.h.x, rows), RAD_W(w_ab));
         } else if (verify && fuse_conv) {
-            const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
+            const RadOperand a = bcol(w.ab, ab_a0(), H, rows),
+                             bb = bcol(w.ab, ab_b0(), H * cfg.householder, rows);
             const RadOperand q = bcol(w.in, 0, qd, rows), k = bcol(w.in, qd, kd, rows),
                              v = bcol(w.in, qd + kd, vd, rows);
             RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows),
                         RAD_W(w_conv), kv_cache(kv_conv, layer), cidx);
         } else {
-            const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
+            const RadOperand a = bcol(w.ab, ab_a0(), H, rows),
+                             bb = bcol(w.ab, ab_b0(), H * cfg.householder, rows);
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
                         kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, accepted,
                         brows(w.qkv, rows));
@@ -416,7 +487,7 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
         }
     }
     if (op_gate_fused) {
-        if (fuse_gate && DT > 0) {
+        if (fuse_gate && !use_update_ab && DT > 0) {
             if (T > DT) {
                 const int64_t n_pre = T - DT;
                 RAD_ISSUE_N(c, op_gate_fused, n_pre,

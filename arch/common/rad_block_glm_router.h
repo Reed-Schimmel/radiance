@@ -46,7 +46,7 @@ struct GlmRouter {
      * the GEMM tile-aligned and guarantees 16-byte gather alignment (8 * 4B = 32B) for any top_k. */
     static constexpr int64_t kRowSplitMin = 1024;
     rad_buf row_ids = 0, row_weights = 0;
-    rad_op zero_ids = 0, zero_weights = 0, gather_ids = 0, gather_weights = 0;
+    rad_op zero_ids = 0, zero_weights = 0, gather_ids = 0, gather_weights = 0, gather_pack = 0;
     rad_op copy_ids = 0, copy_weights = 0;
 
     static int64_t row_pitch(int64_t n, int64_t world) {
@@ -78,6 +78,18 @@ struct GlmRouter {
         zero_weights = zero(w.weights, "f32");
         gather_ids = gather(w.ids, row_ids);
         gather_weights = gather(w.weights, row_weights);
+        gather_pack = 0;
+        if (g.world == 4 && rad_op_declared(b, "all_gather_pack")) {
+            gather_pack = rw(b, RAD_OP_OPT(b, "all_gather_pack",
+                                RAD_PARAMS(RAD_INT("world_size", 4),
+                                           RAD_RANGE("numel", c.top_k * 4, pitch * c.top_k * 4),
+                                           RAD_STR("dtype", "bf16"),
+                                           RAD_INT("n_seg", 2),
+                                           RAD_INT("n0", c.top_k), RAD_STR("d0", "i32"),
+                                           RAD_INT("n1", c.top_k), RAD_STR("d1", "f32")),
+                                nullptr, 0),
+                             { w.ids, w.weights }, { row_ids, row_weights });
+        }
         copy_ids = cast_op(b, n, c.top_k, "i32", "i32", row_ids, w.ids);
         copy_weights = cast_op(b, n, c.top_k, "f32", "f32", row_weights, w.weights);
         return zero_ids && zero_weights && gather_ids && gather_weights && copy_ids && copy_weights
@@ -100,10 +112,16 @@ struct GlmRouter {
                         RAD_W(projection), brows(w.logits, count));
             select(ctx, count);
         }
-        RAD_ISSUE_N(ctx, gather_ids, pitch * c.top_k, brows(w.ids, pitch),
-                    brows(row_ids, g.world * pitch));
-        RAD_ISSUE_N(ctx, gather_weights, pitch * c.top_k, brows(w.weights, pitch),
-                    brows(row_weights, g.world * pitch));
+        if (gather_pack && (pitch * c.top_k * 4) % 16 == 0) {
+            RAD_ISSUE_N(ctx, gather_pack, pitch * c.top_k * 4,
+                        brows(w.ids, pitch), brows(row_ids, g.world * pitch),
+                        brows(w.weights, pitch), brows(row_weights, g.world * pitch));
+        } else {
+            RAD_ISSUE_N(ctx, gather_ids, pitch * c.top_k, brows(w.ids, pitch),
+                        brows(row_ids, g.world * pitch));
+            RAD_ISSUE_N(ctx, gather_weights, pitch * c.top_k, brows(w.weights, pitch),
+                        brows(row_weights, g.world * pitch));
+        }
         RAD_ISSUE_N(ctx, copy_ids, rows, brows(row_ids, rows), brows(w.ids, rows));
         RAD_ISSUE_N(ctx, copy_weights, rows, brows(row_weights, rows), brows(w.weights, rows));
         return true;

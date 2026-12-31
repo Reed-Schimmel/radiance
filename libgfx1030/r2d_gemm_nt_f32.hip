@@ -122,6 +122,109 @@ __global__ void __launch_bounds__(128) gemm_nt_f32_decode_kernel(const uint16_t*
     if constexpr (CH::on) r2d_chain_done();
 }
 
+/* High-throughput prefill tiled kernel for bf16 weights (M >= 32, N >= 32, K % 8 == 0, 16B aligned):
+ * 32x32 output tile, BK=128, 512 threads (16 waves = 4x4 of 8x8 outputs), 16 KiB bf16 LDS.
+ * Targets 2 WGs/CU (VGPR <= 128, SCR = 0) while preserving exact k = lane, lane+32, ... fmaf
+ * order and DPP r2d_wave_sum (byte-identical to reference). */
+__global__ void __launch_bounds__(512, 2)
+gemm_nt_f32_tiled32_bf16_kernel(const uint16_t* __restrict__ x,
+                                const uint16_t* __restrict__ w,
+                                float* __restrict__ y,
+                                int M, int N, int K,
+                                long ldx, long ldw, long ldy) {
+    __shared__ __align__(16) uint16_t sx[2][32][128];
+    __shared__ __align__(16) uint16_t sw[2][32][128];
+
+    const int tid  = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int m0   = (int)blockIdx.y * 32;
+    const int n0   = (int)blockIdx.x * 32;
+    const int wm   = (wave >> 2) * 8;
+    const int wn   = (wave & 3) * 8;
+    const int lr   = tid >> 4;         /* 0..31 */
+    const int lc   = (tid & 15) << 3;  /* 0, 8, ..., 120 */
+    const bool x_in = (m0 + lr) < M;
+    const bool w_in = (n0 + lr) < N;
+    const uint16_t* xr = x + (long)(m0 + lr) * ldx;
+    const uint16_t* wr = w + (long)(n0 + lr) * ldw;
+
+    float acc[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+
+    const int n_full = K / 128;
+    if (n_full > 0) {
+        if (x_in) *(uint4*)&sx[0][lr][lc] = *(const uint4*)(xr + lc);
+        if (w_in) *(uint4*)&sw[0][lr][lc] = *(const uint4*)(wr + lc);
+        __syncthreads();
+    }
+    int buf = 0;
+    for (int kt = 0; kt < n_full; ++kt) {
+        const int nxt = buf ^ 1;
+        const bool has_nxt = (kt + 1 < n_full);
+        uint4 rx{}, rw{};
+        if (has_nxt) {
+            const int kn = (kt + 1) * 128 + lc;
+            if (x_in) rx = *(const uint4*)(xr + kn);
+            if (w_in) rw = *(const uint4*)(wr + kn);
+        }
+        #pragma unroll 1
+        for (int step = 0; step < 4; ++step) {
+            const int koff = step * 32 + lane;
+            float xv[8], wv[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) xv[i] = bf16_to_f32(sx[buf][wm + i][koff]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = bf16_to_f32(sw[buf][wn + j][koff]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+        }
+        if (has_nxt) {
+            if (x_in) *(uint4*)&sx[nxt][lr][lc] = rx;
+            if (w_in) *(uint4*)&sw[nxt][lr][lc] = rw;
+            __syncthreads();
+            buf = nxt;
+        }
+    }
+    const int k0 = n_full * 128;
+    if (k0 < K) {
+        const int tbuf = buf ^ 1;
+        if (x_in && k0 + lc < K) *(uint4*)&sx[tbuf][lr][lc] = *(const uint4*)(xr + k0 + lc);
+        if (w_in && k0 + lc < K) *(uint4*)&sw[tbuf][lr][lc] = *(const uint4*)(wr + k0 + lc);
+        __syncthreads();
+        for (int step = 0; step < 4; ++step) {
+            const int koff = step * 32 + lane;
+            if (k0 + koff < K) {
+                float xv[8], wv[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) xv[i] = bf16_to_f32(sx[tbuf][wm + i][koff]);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) wv[j] = bf16_to_f32(sw[tbuf][wn + j][koff]);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = m0 + wm + i;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c = n0 + wn + j;
+            const float v = r2d_wave_sum(acc[i][j]);
+            if (lane == 0 && r < M && c < N) y[(long)r * ldy + c] = v;
+        }
+    }
+}
+
 /* Prefill tiled kernel (M > 8, N >= 8): 16x16 output tile across 8 waves (256 threads), BK=64.
  * Each wave owns 4x8 outputs (VGPR <= 96, 8 KiB LDS -> max occupancy, PRIV=0), exact
  * k = lane, lane+32, ... fmaf order, and DPP r2d_wave_sum (zero ds_bpermute_b32). */
@@ -334,6 +437,13 @@ extern "C" int r2d_rad_gemm_nt_f32(const RadArgs* a, RadStream stream) {
         }
 #undef R2D_GNF32_DEC
         if (rc != RAD_OK) return rc;
+    } else if (w_bf16 && M >= 32 && N >= 32 && K <= 0x7fffffffll && (K & 7) == 0 &&
+               (((uintptr_t)r2d_p(X) & 15u) == 0) && (((uintptr_t)r2d_p(W) & 15u) == 0) &&
+               ((ldx & 7) == 0) && ((ldw & 7) == 0)) {
+        dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32));
+        hipLaunchKernelGGL(gemm_nt_f32_tiled32_bf16_kernel, grid, 512, 0,
+            (hipStream_t)stream, (const uint16_t*)r2d_p(X), (const uint16_t*)r2d_p(W),
+            (float*)r2d_p(Y), (int)M, (int)N, (int)K, ldx, ldw, ldy);
     } else if (M > 8 && N >= 8 && K <= 0x7fffffffll) {
         dim3 grid((unsigned)((N + 15) / 16), (unsigned)((M + 15) / 16));
         const bool aligned = ((((uintptr_t)r2d_p(X) & 7u) == 0) && ((ldx & 3) == 0)) &&

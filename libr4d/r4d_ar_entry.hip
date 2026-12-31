@@ -201,6 +201,7 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     if ((wl->dtype != RAD_F32 && wl->dtype != RAD_BF16) ||
         (rl->dtype != RAD_F32 && rl->dtype != RAD_BF16))
         return RAD_E_DTYPE;
+    if (r4d_geti_or(a, "u2_rep", 0) != 0) return RAD_E_UNSUPPORTED;
     const long long n = r4d_geti_or(a, "n", 0), ns = r4d_geti_or(a, "streams", 0);
     const double mf = r4d_getf(a, "max_forget", -1.0);
     if (n <= 0 || (n & 63) || ns < 1 || ns > 8 || !(mf >= 0.0 && mf <= 1.0)) return RAD_E_SHAPE;
@@ -275,6 +276,7 @@ extern "C" int r4d_rad_ar_wres_write(const RadArgs* a, RadStream s) {
     if ((wl->dtype != RAD_F32 && wl->dtype != RAD_BF16) ||
         (rl->dtype != RAD_F32 && rl->dtype != RAD_BF16))
         return RAD_E_DTYPE;
+    if (r4d_geti_or(a, "u2_rep", 0) != 0) return RAD_E_UNSUPPORTED;
     const long long n = r4d_geti_or(a, "n", 0), ns = r4d_geti_or(a, "streams", 0);
     const double mf = r4d_getf(a, "max_forget", -1.0);
     if (n <= 0 || (n & 7) || ns < 1 || ns > 8 || !(mf >= 0.0 && mf <= 1.0)) return RAD_E_SHAPE;

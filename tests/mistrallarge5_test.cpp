@@ -221,8 +221,12 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
             CHECK_EQ(count_ops(b, "wres_read"), 12);
             /* At TP2 or TP4 on a plain BF16 trunk, GDP + SDSA + Dense fuse their all-reduce into
-             * ar_wres_write (7), while MoE's unsharded BF16 fc2 keeps wres_write (2) with u2. */
-            const int want_ar_wres = (world == 2 || world == 4) ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0;
+             * ar_wres_write (7). At TP4, MoE also fuses its partial shared output + replicated
+             * BF16 fc2 (u2_replicated_) into ar_wres_write (9 total); at TP2 MoE keeps wres_write
+             * (2) with u2. */
+            const int want_ar_wres = (world == 4)
+                ? (s9.n_gdp + s9.n_sdsa + s9.n_dense + s9.n_moe)
+                : ((world == 2) ? s9.n_gdp + s9.n_sdsa + s9.n_dense : 0);
             const int want_wres = 9 - want_ar_wres;
             CHECK_EQ(count_ops(b, "wres_write"), want_wres);
             CHECK_EQ(count_ops(b, "ar_wres_write"), want_ar_wres);
@@ -249,10 +253,12 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
             }
             REQUIRE(up != 0);
             CHECK_EQ(b.bufs[(size_t)up - 1].d.shape[1], (int64_t)12288 / world);
-            /* All-reduces at world > 1: embedding + 2 per MoE (latent + shared), plus GDP + SDSA +
-             * dense when not fused into ar_wres_write. */
+            /* All-reduces at world > 1: embedding + 2 per MoE (latent + shared; at TP4 shared is
+             * fused into ar_wres_write so 1 per MoE), plus GDP + SDSA + dense when not fused into
+             * ar_wres_write. */
             const int want_ar = world > 1
-                ? 1 + 2 * s9.n_moe + ((world == 2 || world == 4) ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
+                ? 1 + (world == 4 ? 1 : 2) * s9.n_moe +
+                      ((world == 2 || world == 4) ? 0 : s9.n_gdp + s9.n_sdsa + s9.n_dense)
                 : 0;
             CHECK_EQ(count_ops(b, "all_reduce"), want_ar);
             auto trunk = kit(b, { 1, 1 }, { 8 });
@@ -1233,7 +1239,7 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
             CHECK_EQ(m.mtp.eh.op_q, (rad_op)0);
             CHECK(m.mtp.op_hn_q != 0);
             CHECK(m.mtp_sdsa.op_cu_iota != 0 && m.mtp_sdsa.op_pos_sub != 0);
-            if (world == 2) {
+            if (world == 2 || world == 4) {
                 CHECK(m.mtp.op_en_ar_q != 0);
                 CHECK_EQ(m.mtp.op_embed_ar, (rad_op)0);
                 CHECK(m.mtp.fuse_sdsa_ar && m.mtp.op_ar_ffn != 0);
@@ -1259,7 +1265,7 @@ TEST(mistrallarge5_mtp_fusions_and_multiseq_pruning) {
             const auto is_r2 = issued_ops(b, *v1[2]);
             CHECK_EQ(count_issued(is_h4, "iota"), 1);
             CHECK_EQ(count_issued(is_h4, "sub_i32"), 1);
-            if (world == 2) {
+            if (world == 2 || world == 4) {
                 CHECK_EQ(count_issued(is_r2, "all_reduce"), 0);
                 CHECK_EQ(count_issued(is_r2, "ar_rmsnorm"), 1);
                 CHECK_EQ(count_issued(is_r2, "ar_rmsnorm_had_quant_i8g"), 2);
@@ -2097,7 +2103,7 @@ TEST(mistrallarge5_mtp_width_split_widewrite_ar_numel_and_uneven_vocab_span) {
 
 /* TP4 mixed-group trunk with latent=1536 (group-128 fc2 on a group-256 trunk, matching Flash):
  * 1536 / 4 = 384 is divisible by 128 so fc2 must be column-sharded, fusing shared + routed AR
- * into ar_wres_write (zero standalone op_shared_ar) while keeping dual_lane off at TP4. */
+ * into ar_wres_write (zero standalone op_shared_ar) with TP4 op_ar_ln + op_arw + dual_lane on. */
 TEST(mistrallarge5_tp4_shards_group128_fc2) {
     Chonk f;
     f.kv.set("moe.expert_hidden_dim", "1024");
@@ -2131,12 +2137,59 @@ TEST(mistrallarge5_tp4_shards_group128_fc2) {
             CHECK_EQ(lay.moe.fc2.a_col_off, (int64_t)rank * 384);
             CHECK_EQ(lay.moe.op_shared_ar, (rad_op)0);
             CHECK(lay.moe.needs_reduce());
-            CHECK_EQ(lay.moe.op_ar_ln, (rad_op)0);
-            CHECK_EQ(lay.ffn_junc.op_arw, (rad_op)0);
+            CHECK(lay.moe.op_ar_ln != 0);
+            CHECK(lay.ffn_junc.op_arw != 0);
             ++n_moe_checked;
         }
         CHECK_EQ(n_moe_checked, 2);
-        CHECK(!m.dual_lane);
+        CHECK(m.dual_lane);
+    }
+}
+
+/* TP4 sequence-parallel (sp_on) stays active on mixed decode + prefill batches (D > 0, T >= 256)
+ * by routing decode rows through op_update_ab (reading precomputed w.ab instead of m.act.x) and
+ * running gdp_gate_norm_had_quant_i8g across all T rows into w.o.cq/cs. */
+TEST(mistrallarge5_tp4_sp_runs_on_mixed_decode_prefill_batch) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "1024");
+    /* Keep Nano's latent=768 (group-128 fc2 -> 768/4=192 indivisible by 128 -> u2_replicated=true),
+     * matching the live TP4 sequence-parallel deployment. */
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding i8_128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_128.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    for (int max_spec : { 0, 3 }) {
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            b.encs = {
+                { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx },
+                { "attn_idx_wkw", rad_enc_plain(RAD_BF16) }, { "mtp.", rad_enc_plain(RAD_BF16) },
+                { "gdp_out", i8_128 }, { "ffn_latent_out", i8_128 },
+                { "gdp_in", iq8r }, { "attn_qkv", iq8r }, { "attn_output", iq8r },
+                { "attn_idx_wq_b", iq8r }, { "ffn_up", iq8r }, { "ffn_down", iq8r },
+                { "ffn_latent_in", iq8r }, { "ffn_up_shexp", iq8r }, { "ffn_down_shexp", iq8r },
+                { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },
+                { "", rad_enc_plain(RAD_BF16) },
+            };
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            ctx.max_tok = 288;
+            ctx.max_spec = max_spec;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[rank];
+            CHECK(m.sp_wres_ok);
+            CHECK(m.sp_mixed_ok);
+            auto mix = kit(b, max_spec > 0 ? std::vector<int>{ 2, 2 } : std::vector<int>{ 1, 1 },
+                           { 256 });
+            auto v = run_passes(b, mistrallarge5::step, { mix.get() }, rank, 4);
+            CHECK_PASSES(b, v);
+            const auto ops = issued_ops(b, *v[0]);
+            CHECK(count_issued(ops, "ar_reduce_scatter") > 0);
+            CHECK(count_issued(ops, "all_gather_pack") > 0);
+            CHECK(count_issued(ops, "gdp_update") > 0);
+            CHECK(count_issued(ops, "gdp_gate_norm_had_quant_i8g") > 0);
+        }
     }
 }
 
