@@ -2146,4 +2146,51 @@ TEST(mistrallarge5_tp4_shards_group128_fc2) {
     }
 }
 
+/* TP4 sequence-parallel (sp_on) stays active on mixed decode + prefill batches (D > 0, T >= 256)
+ * by routing decode rows through op_update_ab (reading precomputed w.ab instead of m.act.x) and
+ * running gdp_gate_norm_had_quant_i8g across all T rows into w.o.cq/cs. */
+TEST(mistrallarge5_tp4_sp_runs_on_mixed_decode_prefill_batch) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "1024");
+    /* Keep Nano's latent=768 (group-128 fc2 -> 768/4=192 indivisible by 128 -> u2_replicated=true),
+     * matching the live TP4 sequence-parallel deployment. */
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding i8_128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_128.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    for (int max_spec : { 0, 3 }) {
+        for (int rank = 0; rank < 4; ++rank) {
+            RadBuilder b;
+            b.encs = {
+                { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx },
+                { "attn_idx_wkw", rad_enc_plain(RAD_BF16) }, { "mtp.", rad_enc_plain(RAD_BF16) },
+                { "gdp_out", i8_128 }, { "ffn_latent_out", i8_128 },
+                { "gdp_in", iq8r }, { "attn_qkv", iq8r }, { "attn_output", iq8r },
+                { "attn_idx_wq_b", iq8r }, { "ffn_up", iq8r }, { "ffn_down", iq8r },
+                { "ffn_latent_in", iq8r }, { "ffn_up_shexp", iq8r }, { "ffn_down_shexp", iq8r },
+                { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },
+                { "", rad_enc_plain(RAD_BF16) },
+            };
+            RadBuildCtx ctx = build_ctx(rank, 4);
+            ctx.max_tok = 288;
+            ctx.max_spec = max_spec;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            const auto& m = *mistrallarge5::models[rank];
+            CHECK(m.sp_wres_ok);
+            CHECK(m.sp_mixed_ok);
+            auto mix = kit(b, max_spec > 0 ? std::vector<int>{ 2, 2 } : std::vector<int>{ 1, 1 },
+                           { 256 });
+            auto v = run_passes(b, mistrallarge5::step, { mix.get() }, rank, 4);
+            CHECK_PASSES(b, v);
+            const auto ops = issued_ops(b, *v[0]);
+            CHECK(count_issued(ops, "ar_reduce_scatter") > 0);
+            CHECK(count_issued(ops, "all_gather_pack") > 0);
+            CHECK(count_issued(ops, "gdp_update") > 0);
+            CHECK(count_issued(ops, "gdp_gate_norm_had_quant_i8g") > 0);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

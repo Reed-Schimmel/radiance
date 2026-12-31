@@ -463,6 +463,7 @@ struct Model {
     bool    trunk_i8 = false;
     bool    dual_lane = false;
     bool    sp_wres_ok = false;
+    bool    sp_mixed_ok = false;
     int64_t sp_ab_dim = 0;
     /* One rank: every shortcut block issues its routed arm's first half before its mixer
      * (NemoChonkMoe::step_route), declared in that order. */
@@ -1778,6 +1779,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    nm.ckpt("norm.weight"), m.S, m.rd, m.final_hidden));
     if (m.sp_wres_ok && m.readout.declare_to(b, g, m.sp_act.x) != RAD_OK)
         m.sp_wres_ok = false;
+    m.sp_mixed_ok = m.sp_wres_ok;
+    if (m.sp_mixed_ok) {
+        for (const Layer& lay : m.layers) {
+            if (lay.bl.mixer == 'M' && !lay.gdp.update_reads_ab()) {
+                m.sp_mixed_ok = false;
+                break;
+            }
+        }
+    }
     m.gather = rw(b,
                   RAD_OP(b, "gather_rows",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", g.n_embd),
@@ -1973,7 +1983,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     batch_split(batch, &D, &DT);
     const int64_t sp = ((T + 31) / 32) * 8;
     const int64_t T4 = 4 * sp;
-    const bool sp_on = m.sp_wres_ok && D == 0 && T >= 256 && T4 <= m.g.max_tok;
+    const bool sp_on = m.sp_wres_ok && (D == 0 || m.sp_mixed_ok) && T >= 256 && T4 <= m.g.max_tok;
     const int64_t ng = E / m.trunk_g8;
     if (sp_on) m.enter.step_slice(c, m.embd, (int64_t)m.g.rank * sp, sp, E, m.S);
     else       m.enter.step(c, m.embd, m.S, T);
