@@ -862,7 +862,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * the stock plugins (27B with DFlash2, Gemma 4 31B with MTP, tp 2): the same step times either way,
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
-std::vector<Stream*>      g_spare[kMaxDevices][2];
+std::vector<Stream*>      g_spare[kMaxDevices];
 std::atomic<uint32_t>     g_queue_seq[kMaxDevices];
 
 /* The queue an id names, or null once it is destroyed. The slot's id is stored before its queue
@@ -2341,19 +2341,15 @@ int a_stream_create(RadStream* out, int high_priority) {
         {
             const uint8_t want_pipe = high_priority ? 1u : 0u;
             std::lock_guard<std::mutex> lk(g_spare_mu);
-            auto pick_pipe = [&](std::vector<Stream*>& v) -> Stream* {
-                if (v.empty()) return nullptr;
+            auto& v = g_spare[ord];
+            if (!v.empty()) {
                 size_t pick = 0;
                 for (size_t i = 0; i < v.size(); ++i) {
                     if (v[i]->pipe_hint == want_pipe) { pick = i; break; }
                 }
-                Stream* s = v[pick];
+                r = v[pick];
                 v.erase(v.begin() + (long)pick);
-                return s;
-            };
-            auto& v = g_spare[ord][high_priority ? 1 : 0];
-            r = pick_pipe(v);
-            if (!r && high_priority) {
+            } else if (high_priority) {
                 int n_open = 0;
                 {
                     std::lock_guard<std::mutex> ls(G().streams_mu);
@@ -2362,7 +2358,6 @@ int a_stream_create(RadStream* out, int high_priority) {
                 if (rad::dev_downgrade_high_priority(n_open, d.hws_queue_cap, hp_env)) {
                     high_priority = 0;
                     downgraded_open = n_open;
-                    r = pick_pipe(g_spare[ord][0]);
                 }
             }
         }
@@ -2578,8 +2573,7 @@ void a_stream_destroy(RadStream rs) {
         g_queue_by_id[s->id % kMaxQueues].store(nullptr, std::memory_order_release);
         tape_reap();
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        s->in_spare.store(true, std::memory_order_release);
-        g_spare[s->ord][s->high ? 1 : 0].push_back(s);
+        g_spare[s->ord].push_back(s);
         return;
     }
     if (s->fault.load(std::memory_order_acquire) != 0 ||
@@ -2598,7 +2592,7 @@ void a_stream_counts(int ord, int* open, int* idle) {
             for (const Stream* s : G().streams) n += s->ord == ord;
         }
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        k = (int)(g_spare[ord][0].size() + g_spare[ord][1].size());
+        k = (int)g_spare[ord].size();
     }
     if (open) *open = n;
     if (idle) *idle = k;
@@ -2637,29 +2631,30 @@ int a_stream_trim(int ord, int keep) {
                     return 0;
             }
         }
-        left = g_spare[ord][0].size() + g_spare[ord][1].size();
+        left = g_spare[ord].size();
+        auto& v = g_spare[ord];
         size_t parity_cnt[2] = { 0, 0 };
-        for (int hi = 0; hi < 2; ++hi)
-            for (const Stream* s : g_spare[ord][hi]) ++parity_cnt[s->pipe_hint & 1u];
+        for (const Stream* s : v) ++parity_cnt[s->pipe_hint & 1u];
         const bool keep_both_pipes = keep >= 2 && parity_cnt[0] > 0 && parity_cnt[1] > 0;
-        for (int hi = 1; hi >= 0; --hi) {
-            auto& v = g_spare[ord][hi];
-            for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
-                Stream* cand = v[i - 1];
-                if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
-                const uint8_t p = cand->pipe_hint & 1u;
-                if (keep_both_pipes && parity_cnt[p] <= 1) continue;
-                go.push_back(cand);
-                v.erase(v.begin() + (long)(i - 1));
-                --parity_cnt[p];
-                --left;
-            }
+        for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
+            Stream* cand = v[i - 1];
+            if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            const uint8_t p = cand->pipe_hint & 1u;
+            if (keep_both_pipes && parity_cnt[p] <= 1) continue;
+            go.push_back(cand);
+            v.erase(v.begin() + (long)(i - 1));
+            --parity_cnt[p];
+            --left;
         }
     }
     for (Stream* s : go) stream_close(s);
-    /* When no compute streams remain on an idle card (e.g. after TTL unload), also tear down
-     * idle KFD SDMA queues so the kernel driver can runtime-suspend the GPU. */
-    if (keep <= 0 && !any_live && left == 0) dma_trim(ord);
+    /* When no compute streams remain on an idle card (e.g. after TTL unload), reset creation-order
+     * pipe parity and tear down idle KFD SDMA queues so the kernel driver can runtime-suspend the
+     * GPU. */
+    if (keep <= 0 && !any_live && left == 0) {
+        g_queue_seq[ord].store(0, std::memory_order_relaxed);
+        dma_trim(ord);
+    }
     return (int)go.size();
 }
 
@@ -7018,7 +7013,7 @@ hipError_t hipMemset(void* dst, int value, size_t bytes) {
     bool has_spare = false;
     if (dev < kMaxDevices) {
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        has_spare = !g_spare[dev][0].empty() || !g_spare[dev][1].empty();
+        has_spare = !g_spare[dev].empty();
     }
     if (!has_spare) {
         Stream* live = nullptr;
