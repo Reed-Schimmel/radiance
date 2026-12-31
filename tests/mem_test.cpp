@@ -9810,6 +9810,122 @@ TEST(prefix_file_off_lock_save_pins_slots_and_load_hardening) {
     }
 }
 
+TEST(prefix_file_large_async_roundtrip_and_checksum) {
+    const std::string path = radtest::tmp_path("rad_pcs_async_" + std::to_string(::getpid()));
+    constexpr int64_t kSlotBytes = 256 * 1024; /* 256 KiB */
+    constexpr int64_t kEntries   = 24;         /* 6 MiB > 4 MiB kAsyncThreshold */
+    constexpr int64_t kBlock     = 16;
+
+    std::vector<uint8_t> src_pool((size_t)(kEntries * kSlotBytes));
+    for (size_t i = 0; i < src_pool.size(); ++i) src_pool[i] = (uint8_t)((i * 131 + 17) & 0xff);
+
+    std::vector<uint8_t> ck_pool;
+    PrefixCache::SaveSnapshot snap;
+    Fixture ck_src;
+    CHECK_OK(ck_src.build(/*with_linear=*/true, /*ckpt_slots=*/2));
+    const int64_t ck_bytes = ck_src.ck.slot_bytes();
+    REQUIRE(ck_bytes > 0);
+    ck_pool.resize((size_t)ck_bytes);
+    for (size_t i = 0; i < ck_pool.size(); ++i) ck_pool[i] = (uint8_t)((i * 73 + 91) & 0xff);
+
+    snap.id = "id-async; slot " + std::to_string(kSlotBytes) +
+              ", snapshot " + std::to_string(ck_bytes) + ", block " + std::to_string(kBlock);
+    snap.block_size = kBlock;
+    snap.slot_bytes = kSlotBytes;
+    snap.ck_bytes = ck_bytes;
+    snap.ents.reserve((size_t)kEntries);
+    for (int64_t i = 0; i < kEntries; ++i) {
+        PrefixCache::SaveSnapshot::Ent e;
+        e.key = bh((uint64_t)(5000 + i));
+        e.age_ns = (uint64_t)(kEntries - i) * 1000000ull;
+        e.depth = i;
+        e.n_children = 1;
+        e.tokens.assign((size_t)kBlock, (int32_t)(100 + i));
+        e.data = src_pool.data() + (size_t)(i * kSlotBytes);
+        snap.ents.push_back(std::move(e));
+    }
+    {
+        PrefixCache::SaveSnapshot::Ck c;
+        c.prefix = snap.ents[0].key;
+        c.session = (1ull << 63) | 1ull;
+        c.pos = kBlock;
+        c.age_ns = 12345ull;
+        c.data = ck_pool.data();
+        snap.cks.push_back(c);
+    }
+    {
+        PrefixCache::SaveSnapshot::Row r;
+        r.id = (1ull << 63) | 1ull;
+        r.n_tokens = kEntries * kBlock;
+        r.label = "async-unaligned-tail-xyz";
+        for (const auto& e : snap.ents) r.chain.push_back(e.key);
+        snap.rows.push_back(std::move(r));
+    }
+
+    PrefixCache::FileStats wst;
+    CHECK_OK(PrefixCache::write_save(path, snap, &wst));
+    CHECK_EQ(wst.entries, kEntries);
+    CHECK_EQ(wst.snapshots, 1ll);
+    CHECK_EQ(wst.sessions, 1ll);
+    struct stat sb{};
+    CHECK_EQ(::stat(path.c_str(), &sb), 0);
+    CHECK_EQ((int64_t)sb.st_size, wst.bytes);
+    CHECK(sb.st_size > (6 << 20));
+    CHECK((sb.st_size % 4096) != 0); /* verify unaligned tail truncation */
+
+    auto make_reader = [&](Fixture& f, IdleTiers& t) {
+        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/2));
+        CHECK_OK(t.configure(tier_config(kEntries * kSlotBytes, kSlotBytes)));
+        f.pc.set_tiers(&t);
+    };
+
+    /* Valid async roundtrip: verify exact byte content and reported byte count. */
+    {
+        Fixture rf;
+        IdleTiers rt;
+        make_reader(rf, rt);
+        PrefixCache::FileStats lst;
+        CHECK_OK(rf.pc.load(path, "id-async", rf.ck.mem_arena(), &lst));
+        CHECK_EQ(lst.bytes, (int64_t)sb.st_size);
+        CHECK_EQ(lst.entries, kEntries);
+        CHECK_EQ(lst.snapshots, 1ll);
+        CHECK_EQ(lst.sessions, 1ll);
+        for (int32_t s = 0; s < kEntries; ++s) {
+            const uint8_t* got = static_cast<const uint8_t*>(rt.arena().at(s));
+            REQUIRE(got != nullptr);
+            CHECK_EQ(std::memcmp(got, src_pool.data() + (size_t)s * (size_t)kSlotBytes,
+                                 (size_t)kSlotBytes), 0);
+        }
+        const uint8_t* got_ck = static_cast<const uint8_t*>(rf.ck.at(0));
+        REQUIRE(got_ck != nullptr);
+        CHECK_EQ(std::memcmp(got_ck, ck_pool.data(), (size_t)ck_bytes), 0);
+    }
+
+    /* Flip 1 byte near the end: load must reject with RAD_E_FORMAT cleanly. */
+    CHECK_OK(PrefixCache::write_save(path, snap, &wst));
+    {
+        FILE* f = std::fopen(path.c_str(), "r+b");
+        REQUIRE(f != nullptr);
+        uint8_t b = 0;
+        const long flip_off = (long)sb.st_size - 17;
+        CHECK_EQ(std::fseek(f, flip_off, SEEK_SET), 0);
+        CHECK_EQ(std::fread(&b, 1, 1, f), 1u);
+        b ^= 0x01;
+        CHECK_EQ(std::fseek(f, flip_off, SEEK_SET), 0);
+        CHECK_EQ(std::fwrite(&b, 1, 1, f), 1u);
+        CHECK_EQ(std::fclose(f), 0);
+    }
+    {
+        Fixture rf;
+        IdleTiers rt;
+        make_reader(rf, rt);
+        PrefixCache::FileStats lst;
+        CHECK_EQ(rf.pc.load(path, "id-async", rf.ck.mem_arena(), &lst), RAD_E_FORMAT);
+        CHECK_EQ(rt.arena().used_slots(), 0ll);
+        CHECK_EQ(rf.ck.used_slots(), 0ll);
+    }
+}
+
 TEST(sweep_dead_gives_up_a_conversation_its_lost_end_left_unusable) {
     TierFixture x(/*with_linear=*/true, /*ckpt_slots=*/8);
     x.f.pc.set_policy(std::make_unique<KeepAll>());
