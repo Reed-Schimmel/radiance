@@ -43,6 +43,7 @@
 #include "r2d_args.h"
 #include "r2d_common.h"
 #include "r2d_mxfp4.h"
+#include "r2d_moe_sort.h"
 #include "r2d_q8.h"
 #include "r2d_wmma.h"
 
@@ -1459,6 +1460,8 @@ void mx_moe_prefill_idot4_v9d_bm64_bn128_bk64_kernel(
     __shared__ float sh_sb[2][2][BN];
     __shared__ int   sh_ar[BM];
     __shared__ int   sh_expert, sh_rs, sh_re;
+    /* Wave totals for the 256-expert/pass parallel expert-tile scan. */
+    __shared__ int   sh_tile_wt[8];
 
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
@@ -1489,43 +1492,45 @@ void mx_moe_prefill_idot4_v9d_bm64_bn128_bk64_kernel(
     const int first_live = max(0, min(off[0], live));
     if (live <= first_live) return;
 
-    if (tid < 32) {
-        int found_e = -1, found_rs = 0, found_re = 0;
-        int base_tile = 0;
-        const int bx = (int)blockIdx.x;
-        for (int eb = 0; eb < m.experts; eb += 32) {
-            const int ei = eb + lane;
-            int nt = 0, es = 0, ee = 0;
-            if (ei < m.experts) {
-                es = max(0, off[ei]);
-                ee = min(off[ei + 1], live);
-                const int cnt = ee - es;
-                if (cnt > 0) nt = (cnt + BM - 1) / BM;
-            }
-            int inc = nt;
+    /* Map the compact active-expert tile index to (expert, row range) with a
+     * parallel 256-expert/pass scan and early exit once the target tile is hit. */
+    if (tid == 0) {
+        sh_expert = -1;
+        sh_rs = 0;
+        sh_re = 0;
+    }
+    int carry = 0;
+    const int bx = (int)blockIdx.x;
+    for (int base = 0; base < m.experts; base += 256) {
+        const int ei = base + tid;
+        int es = 0, ee = 0, nt = 0;
+        if (ei < m.experts) {
+            es = max(0, off[ei]);
+            ee = min(off[ei + 1], live);
+            const int cnt = ee - es;
+            if (cnt > 0) nt = (cnt + BM - 1) / BM;
+        }
+        const int inc = r2d_moesort::wave_incl_scan_i32(nt, lane);
+        if (lane == 31) sh_tile_wt[wave] = inc;
+        lds_barrier();
+        int below = 0, tot = 0;
 #pragma unroll
-            for (int d = 1; d < 32; d <<= 1) {
-                const int up = __shfl_up(inc, d, 32);
-                if (lane >= d) inc += up;
-            }
-            const int start = base_tile + inc - nt;
-            const int end_t = base_tile + inc;
-            if (nt > 0 && bx >= start && bx < end_t) {
-                found_e  = ei;
-                found_rs = es + (bx - start) * BM;
-                found_re = min(ee, found_rs + BM);
-            }
-            base_tile += __shfl(inc, 31, 32);
-            if (__any(found_e >= 0) || base_tile > bx) break;
+        for (int w = 0; w < 8; ++w) {
+            const int v = sh_tile_wt[w];
+            below += w < wave ? v : 0;
+            tot += v;
         }
-        const bool any_hit = __any(found_e >= 0);
-        if (found_e >= 0) {
-            sh_expert = found_e;
-            sh_rs     = found_rs;
-            sh_re     = found_re;
-        } else if (!any_hit && lane == 0) {
-            sh_expert = -1;
+        if (ei < m.experts && nt > 0) {
+            const int tile0 = carry + below + inc - nt;
+            if (bx >= tile0 && bx < tile0 + nt) {
+                sh_expert = ei;
+                sh_rs = es + (bx - tile0) * BM;
+                sh_re = min(ee, sh_rs + BM);
+            }
         }
+        carry += tot;
+        if (carry > bx) break;
+        lds_barrier();
     }
     lds_barrier();
 
