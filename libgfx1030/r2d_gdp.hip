@@ -4376,7 +4376,8 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
     const float el = __builtin_bit_cast(
         float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, sm.u2.p1.egl)));
 
-    // --------------------------------------------------- Phase 1A: R = K @ H^T, X = V - egr * R
+    // --------------------------------------------------- Phase 1: merge K@H^T and Q@H^T (reuse H LDS)
+    float qh[2][4] = {};
     {
       uint2 pv[2];
       if (ks == 0) {
@@ -4396,6 +4397,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
         }
       }
 
+      const bool q_live = (row0 < kMaxQ && row0 < nq);
       float acc[2][4] = {};
 #pragma unroll
       for (int k0 = ks * 4; k0 < GKD; k0 += 32) {
@@ -4413,6 +4415,22 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
             acc[r][c] = __builtin_fmaf(kv.w, hv[c].w, acc[r][c]);
           }
         }
+        if (q_live) {
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            const int qi = row0 + r;
+            if (qi < nq) {
+              const float4 qv = gdp_unpack_bf16x4(*(const uint2*)&sm.u2.p1.qr[qi][k0]);
+#pragma unroll
+              for (int c = 0; c < 4; ++c) {
+                qh[r][c] = __builtin_fmaf(qv.x, hv[c].x, qh[r][c]);
+                qh[r][c] = __builtin_fmaf(qv.y, hv[c].y, qh[r][c]);
+                qh[r][c] = __builtin_fmaf(qv.z, hv[c].z, qh[r][c]);
+                qh[r][c] = __builtin_fmaf(qv.w, hv[c].w, qh[r][c]);
+              }
+            }
+          }
+        }
         __builtin_amdgcn_sched_barrier(0);
       }
 #pragma unroll
@@ -4420,6 +4438,11 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
 #pragma unroll
         for (int c = 0; c < 4; ++c)
           acc[r][c] = gdp_sum8_shfl(acc[r][c]);
+#pragma unroll
+      for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          qh[r][c] = gdp_sum8_shfl(qh[r][c]);
 
       if (ks == 0) {
 #pragma unroll
@@ -4439,48 +4462,14 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
             sm.x[3][ri] = 0.f;
           }
         }
-      }
-    }
-
-    // --------------------------------------------------- Phase 1B: Qh = eq * (Q @ H^T)
-    float qh[2][4] = {};
-    {
-      const bool q_live = (row0 < kMaxQ && row0 < nq);
-      if (q_live) {
-#pragma unroll
-        for (int k0 = ks * 4; k0 < GKD; k0 += 32) {
-          float4 hv[4];
-#pragma unroll
-          for (int c = 0; c < 4; ++c) hv[c] = *(const float4*)&sm.u2.p1.h[c][k0];
+        if (q_live) {
 #pragma unroll
           for (int r = 0; r < 2; ++r) {
             const int qi = row0 + r;
-            if (qi < nq) {
-              const float4 qv = gdp_unpack_bf16x4(*(const uint2*)&sm.u2.p1.qr[qi][k0]);
+            const float eq_i = (qi < nq) ? sm.u2.p1.egq[qi] : 0.f;
 #pragma unroll
-              for (int c = 0; c < 4; ++c) {
-                qh[r][c] = __builtin_fmaf(qv.x, hv[c].x, qh[r][c]);
-                qh[r][c] = __builtin_fmaf(qv.y, hv[c].y, qh[r][c]);
-                qh[r][c] = __builtin_fmaf(qv.z, hv[c].z, qh[r][c]);
-                qh[r][c] = __builtin_fmaf(qv.w, hv[c].w, qh[r][c]);
-              }
-            }
+            for (int c = 0; c < 4; ++c) qh[r][c] *= eq_i;
           }
-          __builtin_amdgcn_sched_barrier(0);
-        }
-      }
-#pragma unroll
-      for (int r = 0; r < 2; ++r)
-#pragma unroll
-        for (int c = 0; c < 4; ++c)
-          qh[r][c] = gdp_sum8_shfl(qh[r][c]);
-      if (ks == 0 && q_live) {
-#pragma unroll
-        for (int r = 0; r < 2; ++r) {
-          const int qi = row0 + r;
-          const float eq_i = (qi < nq) ? sm.u2.p1.egq[qi] : 0.f;
-#pragma unroll
-          for (int c = 0; c < 4; ++c) qh[r][c] *= eq_i;
         }
       }
     }
@@ -4747,7 +4736,8 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v8_256_kernel(GdpArgs g,
     const float el = __builtin_bit_cast(
         float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, sm.u2.p1.egl)));
 
-    // --------------------------------------------------- Phase 1A: R = K @ H^T, X = V - egr * R
+    // --------------------------------------------------- Phase 1: merge K@H^T and Q@H^T (reuse H LDS)
+    float qh[4][4] = {};
     {
       uint2 pv[4];
       if (ks == 0) {
@@ -4767,6 +4757,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v8_256_kernel(GdpArgs g,
         }
       }
 
+      const bool q_live = (row0 < kMaxQ && row0 < nq);
       float acc[4][4] = {};
 #pragma unroll
       for (int k0 = ks * 4; k0 < GKD; k0 += 32) {
@@ -4784,44 +4775,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v8_256_kernel(GdpArgs g,
             acc[r][c] = __builtin_fmaf(kv.w, hv[c].w, acc[r][c]);
           }
         }
-      }
-#pragma unroll
-      for (int r = 0; r < 4; ++r)
-#pragma unroll
-        for (int c = 0; c < 4; ++c)
-          acc[r][c] = gdp_sum8_shfl(acc[r][c]);
-
-      if (ks == 0) {
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-          const int ri = row0 + r;
-          if (ri < Lc) {
-            const float egr_i = sm.u2.p1.egr[ri];
-            const float4 vf = gdp_unpack_bf16x4(pv[r]);
-            sm.x[col0 + 0][ri] = __builtin_fmaf(-egr_i, acc[r][0], vf.x);
-            sm.x[col0 + 1][ri] = __builtin_fmaf(-egr_i, acc[r][1], vf.y);
-            sm.x[col0 + 2][ri] = __builtin_fmaf(-egr_i, acc[r][2], vf.z);
-            sm.x[col0 + 3][ri] = __builtin_fmaf(-egr_i, acc[r][3], vf.w);
-          } else {
-            sm.x[col0 + 0][ri] = 0.f;
-            sm.x[col0 + 1][ri] = 0.f;
-            sm.x[col0 + 2][ri] = 0.f;
-            sm.x[col0 + 3][ri] = 0.f;
-          }
-        }
-      }
-    }
-
-    // --------------------------------------------------- Phase 1B: Qh = eq * (Q @ H^T) (held in regs)
-    float qh[4][4] = {};
-    {
-      const bool q_live = (row0 < kMaxQ && row0 < nq);
-      if (q_live) {
-#pragma unroll
-        for (int k0 = ks * 4; k0 < GKD; k0 += 32) {
-          float4 hv[4];
-#pragma unroll
-          for (int c = 0; c < 4; ++c) hv[c] = *(const float4*)&sm.h[col0 + c][k0];
+        if (q_live) {
 #pragma unroll
           for (int r = 0; r < 4; ++r) {
             const int qi = row0 + r;
@@ -4842,14 +4796,39 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v8_256_kernel(GdpArgs g,
       for (int r = 0; r < 4; ++r)
 #pragma unroll
         for (int c = 0; c < 4; ++c)
+          acc[r][c] = gdp_sum8_shfl(acc[r][c]);
+#pragma unroll
+      for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
           qh[r][c] = gdp_sum8_shfl(qh[r][c]);
-      if (ks == 0 && q_live) {
+
+      if (ks == 0) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-          const int qi = row0 + r;
-          const float eq_i = (qi < nq) ? sm.u2.p1.egq[qi] : 0.f;
+          const int ri = row0 + r;
+          if (ri < Lc) {
+            const float egr_i = sm.u2.p1.egr[ri];
+            const float4 vf = gdp_unpack_bf16x4(pv[r]);
+            sm.x[col0 + 0][ri] = __builtin_fmaf(-egr_i, acc[r][0], vf.x);
+            sm.x[col0 + 1][ri] = __builtin_fmaf(-egr_i, acc[r][1], vf.y);
+            sm.x[col0 + 2][ri] = __builtin_fmaf(-egr_i, acc[r][2], vf.z);
+            sm.x[col0 + 3][ri] = __builtin_fmaf(-egr_i, acc[r][3], vf.w);
+          } else {
+            sm.x[col0 + 0][ri] = 0.f;
+            sm.x[col0 + 1][ri] = 0.f;
+            sm.x[col0 + 2][ri] = 0.f;
+            sm.x[col0 + 3][ri] = 0.f;
+          }
+        }
+        if (q_live) {
 #pragma unroll
-          for (int c = 0; c < 4; ++c) qh[r][c] *= eq_i;
+          for (int r = 0; r < 4; ++r) {
+            const int qi = row0 + r;
+            const float eq_i = (qi < nq) ? sm.u2.p1.egq[qi] : 0.f;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) qh[r][c] *= eq_i;
+          }
         }
       }
     }
