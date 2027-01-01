@@ -1495,10 +1495,10 @@ void mx_prequant_e4m3_to_i8_g32_kernel(
         amax = fmaxf(amax, r2d_xor_lane<1>(amax));
         const float inv_q = (amax > 0.f) ? (127.f * __builtin_amdgcn_rcpf(amax)) : 0.f;
         const uint4 qo = make_uint4(
-            mx_pack_i8x4_rcp(af0, af1, af2, af3, inv_q),
-            mx_pack_i8x4_rcp(af4, af5, af6, af7, inv_q),
-            mx_pack_i8x4_rcp(af8, af9, af10, af11, inv_q),
-            mx_pack_i8x4_rcp(af12, af13, af14, af15, inv_q));
+            mx_pack_i8x4_rcp(af0, af2, af4, af6, inv_q),
+            mx_pack_i8x4_rcp(af1, af3, af5, af7, inv_q),
+            mx_pack_i8x4_rcp(af8, af10, af12, af14, inv_q),
+            mx_pack_i8x4_rcp(af9, af11, af13, af15, inv_q));
         *reinterpret_cast<uint4*>(q_row + off) = qo;
         if (half == 0) {
             const float ac = as_row[(AG == 32) ? g32 : (g32 >> 2)];
@@ -1509,22 +1509,20 @@ void mx_prequant_e4m3_to_i8_g32_kernel(
 
 /* Sprint 2 v9d: zero-mul 8-nibble E2M1 -> 2x i8x4 unpack using v_perm_b32 for sign mask. */
 __device__ __forceinline__ void mx_e2m1_u32_to_i8x8(uint32_t w, uint32_t& out0, uint32_t& out1) {
-    const uint32_t e = w & 0x0f0f0f0fu;
-    const uint32_t o = (w >> 4) & 0x0f0f0f0fu;
-    const uint32_t se = e & 0x07070707u;
+    const uint32_t se = w & 0x07070707u;
     const uint32_t pe = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, se);
     const uint32_t ne = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, se);
-    const uint32_t ge = __builtin_amdgcn_perm(0u, 0x0000ff00u, (e >> 3) & 0x01010101u);
+    const uint32_t ge = __builtin_amdgcn_perm(0u, 0x0000ff00u, (w >> 3) & 0x01010101u);
     const uint32_t ve = (pe & ~ge) | (ne & ge);
 
-    const uint32_t so = o & 0x07070707u;
+    const uint32_t so = (w >> 4) & 0x07070707u;
     const uint32_t po = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, so);
     const uint32_t no = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, so);
-    const uint32_t go = __builtin_amdgcn_perm(0u, 0x0000ff00u, (o >> 3) & 0x01010101u);
+    const uint32_t go = __builtin_amdgcn_perm(0u, 0x0000ff00u, (w >> 7) & 0x01010101u);
     const uint32_t vo = (po & ~go) | (no & go);
 
-    out0 = __builtin_amdgcn_perm(vo, ve, 0x05010400u);
-    out1 = __builtin_amdgcn_perm(vo, ve, 0x07030602u);
+    out0 = ve;
+    out1 = vo;
 }
 
 /* Sprint 2 v9d: BM=64, BN=128, BK=64 prequant INT8 v_dot4c kernel.
