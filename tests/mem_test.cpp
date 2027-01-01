@@ -1590,6 +1590,51 @@ TEST(kv_stream_group_picks_a_wired_full_group_not_merely_the_widest) {
     g[2].dense_read = true;
     check_pick(stream_program(g[2], 513), -1);
     g[2].dense_read = false;
+
+    /* Compressed SDSA trunk (fp8_ds / i6r / i4r at block_size=1) beside a wider unstreamed BF16
+     * MTP sibling (block_size=16, e.g. mtp-kv-fp8=off): kv_stream_group and kvstream_configure
+     * must select the wired trunk group, never the unstreamed BF16 sibling. */
+    struct SdsaCase { uint32_t dt; int64_t hd; int64_t row_b; const char* kvd; };
+    const SdsaCase sdsa_cases[] = {
+        { RAD_U8,  264, 528, "fp8_ds" },
+        { RAD_I6R, 256, 388, "i6r"    },
+        { RAD_I4R, 256, 260, "i4r"    },
+    };
+    for (const auto& sc : sdsa_cases) {
+        std::vector<KVGroupInfo> sg = { null_group() };
+        const std::vector<int32_t> trunk_layers = { 5, 11, 17, 23, 29, 35, 41, 47 };
+        KVGroupInfo trunk = paged_group("kv_sdsa_core", RAD_KV_FULL, 1, 1, trunk_layers);
+        trunk.decl.dtype = sc.dt;
+        trunk.decl.head_dim = sc.hd;
+        trunk.bytes_per_block = (int64_t)trunk_layers.size() * sc.row_b;
+        KVGroupInfo mtp = paged_group("mtp.kv_sdsa_core", RAD_KV_FULL, 1, 16, { 72 });
+        mtp.decl.dtype = RAD_BF16;
+        mtp.decl.head_dim = 256;
+        mtp.bytes_per_block = 16 * 2 * 256 * 2; /* 16384 B > trunk's 1-token block */
+        sg.push_back(trunk);
+        sg.push_back(mtp);
+
+        Program prog = stream_program(sg[1], 2048);
+        prog.kv_groups = sg;
+        prog.ops.back().base.set_i("head_dim", 256);
+        prog.ops.back().base.set_i("n_head_kv", 1);
+        prog.ops.back().base.set_s("kv_dtype", sc.kvd);
+        CHECK_EQ(kv_stream_group(sg, &prog), 1);
+
+        Fixture f;
+        f.cfg.checkpoint_slots = 0;
+        f.cfg.max_ctx = 131072;
+        f.cfg.max_seqs = 4;
+        f.cfg.kv_resident = 65536;
+        f.cfg.kv_host_tokens = 262144;
+        CHECK_OK(f.kv.plan_groups(sg, f.cfg));
+        CHECK_EQ(kv_stream_group(f.kv, &prog), 1);
+        KVStreamSetup setup{};
+        CHECK_OK(kvstream_configure(f.cfg, 131072, sg, prog, &setup));
+        CHECK_EQ(setup.group_name, std::string("kv_sdsa_core"));
+        CHECK_EQ(setup.block_size, (int64_t)1);
+        CHECK(setup.ring_blocks > 0);
+    }
 }
 
 /* A windowed group is capped at its window on both ranks, and the cap shifts the freed bytes to

@@ -1071,10 +1071,11 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     }
     RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, w, l));
 
-    /* A cache group holds one row format: when the MTP head keeps bf16 beside an fp8 trunk, it
-     * gets its own core group while continuing to share the FP8 indexer cache group. */
+    /* A cache group holds one row format: when the MTP head keeps bf16 beside a compressed
+     * (fp8, i6r or i4r) trunk, it gets its own core group while continuing to share the FP8
+     * indexer cache group. */
     Sdsa::Caches* hc = &m.sdsa_caches;
-    if (m.mtp_sdsa_cfg.fp8_kv != m.sdsa_cfg.fp8_kv) {
+    if (!Sdsa::same_core_fmt(m.mtp_sdsa_cfg, m.sdsa_cfg)) {
         m.mtp_caches = Sdsa::Caches{};
         m.mtp_caches.index = m.sdsa_caches.index;
         hc = &m.mtp_caches;
@@ -1188,44 +1189,45 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.gdp_cfg = s.gdp;
     m.gdp_cfg.n_head = s.gdp.n_head_all / world;
     m.moe_shape = s.moe;
-    const uint32_t kv_dt = rad_kv_cache_dtype(ctx, RAD_BF16);
-    if (kv_dt != RAD_BF16 && kv_dt != RAD_F8E4M3) {
-        fprintf(stderr, "radiance: mistrallarge5: kv-cache-dtype '%s' is not supported; use bf16 or fp8\n",
+    const uint32_t kv_dt = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+    if (kv_dt != RAD_BF16 && kv_dt != RAD_F8E4M3 && kv_dt != RAD_I4R && kv_dt != RAD_I6R) {
+        fprintf(stderr, "radiance: mistrallarge5: kv-cache-dtype '%s' is not supported; "
+                        "use bf16, fp8, i6r or i4r\n",
                 rad_dtype_name(kv_dt));
         return RAD_E_UNSUPPORTED;
     }
-    g.kv_dtype = kv_dt == RAD_F8E4M3 ? "fp8_e4m3" : "bf16";
+    g.kv_dtype = rad_dtype_name(kv_dt);
     m.sdsa_cfg.fp8_kv = Sdsa::fp8_kv_default(g);
+    m.sdsa_cfg.kv_bits = Sdsa::rot_kv_bits_default(g);
     m.sdsa_cfg.idx_heads = s.idx_heads;
     m.mtp_sdsa_cfg = m.sdsa_cfg;
     m.mtp_sdsa_cfg.idx_heads = rad_meta_geti(meta, "mtp.dsa.n_heads", s.idx_heads);
-    /* mtp-kv-fp8 decides whether the head follows the trunk's FP8 core. The container says the head
-     * was served with BF16 (mtp.dsa.fp8_kv_cache 0) and auto keeps that; on overrides it, because
-     * the trunk's coupled traversal verifies every draft against its own FP8 cache, so a draft's
-     * FP8 KV cannot change an output and the head may as well share kv_sdsa_core (one row format
-     * per group) instead of spending a second, unstreamed BF16 one. With a BF16 trunk on changes
-     * nothing: the head already inherits BF16. */
+    /* mtp-kv-fp8 decides whether the head follows the trunk's compressed core (FP8 / i6r / i4r).
+     * Under auto, an FP8 trunk honours mtp.dsa.fp8_kv_cache=0 (keeping MTP in BF16), while rotated
+     * i6r / i4r shares the trunk's core group by default; on shares the trunk core group, off
+     * forces BF16. When the trunk is compressed and MTP stays BF16, keep the unstreamed BF16 MTP
+     * group on 16-token pages (stream_ok = false) and size kv_stream_layers to the trunk's layer
+     * count so kv_resolve scratch is sized for the streamed trunk core group. */
     const char* mtp_kv_opt =
         rad_param_gets(meta->options, meta->n_options, "mtp-kv-fp8", "auto");
-    if (!std::strcmp(mtp_kv_opt, "off"))
+    if (!std::strcmp(mtp_kv_opt, "off")) {
         m.mtp_sdsa_cfg.fp8_kv = false;
-    else if (s.mtp_kv_bf16 && std::strcmp(mtp_kv_opt, "on") != 0)
+        m.mtp_sdsa_cfg.kv_bits = 0;
+    } else if (std::strcmp(mtp_kv_opt, "on") != 0 && s.mtp_kv_bf16 && m.sdsa_cfg.kv_bits == 0) {
         m.mtp_sdsa_cfg.fp8_kv = false;
-    /* The streamed core group's free-ring ceiling (Geom::kv_stream_layers, core/kvstream/plan.h's
-     * kv_resolve_declare): the layers bound to the core the engine will choose. A bf16 core is
-     * wider than the 528-byte FP8 core, so MTP joins the trunk count only when it shares it; when
-     * the trunk is FP8 and the head forces BF16, that head's separate group is the wider one. */
-    if (g.kv_resident > 0) {
-        if (m.want_mtp && m.sdsa_cfg.fp8_kv && !m.mtp_sdsa_cfg.fp8_kv)
-            g.kv_stream_layers = 1;
-        else
-            g.kv_stream_layers = s.n_sdsa + (m.want_mtp && m.mtp_sdsa_cfg.fp8_kv ==
-                                                               m.sdsa_cfg.fp8_kv ? 1 : 0);
     }
-    if (s.fp8_kv && !m.sdsa_cfg.fp8_kv && ctx->rank == 0 && !ctx->shape_probe)
+    const bool trunk_compressed = m.sdsa_cfg.fp8_kv || m.sdsa_cfg.kv_bits != 0;
+    const bool mtp_compressed = m.mtp_sdsa_cfg.fp8_kv || m.mtp_sdsa_cfg.kv_bits != 0;
+    m.mtp_sdsa_cfg.stream_ok = !(trunk_compressed && !mtp_compressed);
+    if (g.kv_resident > 0) {
+        g.kv_stream_layers = s.n_sdsa +
+            (m.want_mtp && Sdsa::same_core_fmt(m.mtp_sdsa_cfg, m.sdsa_cfg) ? 1 : 0);
+    }
+    if (s.fp8_kv && !trunk_compressed && ctx->rank == 0 && !ctx->shape_probe)
         fprintf(stderr, "radiance: mistrallarge5: checkpoint specifies dsa.fp8_kv_cache=1; "
-                        "serving with --kv-cache-dtype bf16 (pass --kv-cache-dtype fp8 for the "
-                        "528-byte native cache)\n");
+                        "serving with --kv-cache-dtype %s (pass --kv-cache-dtype fp8 for the "
+                        "528-byte native cache, or i6r for the 388-byte rotated cache)\n",
+                g.kv_dtype);
     if (s.n_moe || m.want_mtp) {
         RAD_ARCH_TRY(NemoChonkMoe::expert_window(s.moe, world, ctx->rank, &m.moe_cfg,
                                                  ctx->expert_split));
@@ -2259,10 +2261,9 @@ static const RadOptionSpec kOptions[] = {
       "TP expert sharding: experts keeps whole experts per rank (default, best prefill), "
       "width slices every expert across ranks (faster Flash decode)" },
     { "mtp-kv-fp8", RAD_OPT_ENUM, "auto", kMtpKvFp8, 3,
-      "FP8 KV cache for the MTP draft head when the trunk uses --kv-cache-dtype fp8: auto follows "
-      "the container (a BF16 head in its own core KV group when mtp.dsa.fp8_kv_cache is 0), on "
-      "forces FP8 (the head shares kv_sdsa_core; the trunk verifies every draft, so outputs are "
-      "unchanged; same as auto with a BF16 trunk), off forces BF16" },
+      "MTP SDSA core KV format when the trunk uses compressed KV (fp8/i6r/i4r): auto follows the "
+      "container for fp8 (BF16 when mtp.dsa.fp8_kv_cache is 0) and shares the trunk for i6r/i4r; "
+      "on forces sharing kv_sdsa_core; off forces BF16" },
     { "drafter", RAD_OPT_ENUM, "auto", kDrafter, 3,
       "which drafter a container holding both runs: auto and dflash2 take DFlash2, mtp the "
       "release's MTP head" },
