@@ -1210,13 +1210,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * count so kv_resolve scratch is sized for the streamed trunk core group. */
     const char* mtp_kv_opt =
         rad_param_gets(meta->options, meta->n_options, "mtp-kv-fp8", "auto");
-    if (!std::strcmp(mtp_kv_opt, "on")) {
-        m.mtp_sdsa_cfg.fp8_kv = m.sdsa_cfg.fp8_kv;
-        m.mtp_sdsa_cfg.kv_bits = m.sdsa_cfg.kv_bits;
-    } else if (!std::strcmp(mtp_kv_opt, "off")) {
+    if (!std::strcmp(mtp_kv_opt, "off")) {
         m.mtp_sdsa_cfg.fp8_kv = false;
         m.mtp_sdsa_cfg.kv_bits = 0;
-    } else if (s.mtp_kv_bf16 && m.sdsa_cfg.kv_bits == 0) {
+    } else if (std::strcmp(mtp_kv_opt, "on") != 0 && s.mtp_kv_bf16 && m.sdsa_cfg.kv_bits == 0) {
         m.mtp_sdsa_cfg.fp8_kv = false;
     }
     const bool trunk_compressed = m.sdsa_cfg.fp8_kv || m.sdsa_cfg.kv_bits != 0;

@@ -580,7 +580,8 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * the loads apart from their stores. */
     const int placed = s_placed;
     const int lane = tid & 31;
-    if (bbytes >= 16 && bbytes % 16 == 0) {
+    if (bbytes >= 16 && bbytes % 16 == 0 &&
+        (((uintptr_t)host | (uintptr_t)cache) & 15u) == 0u) {
         const int vec = bbytes / 16;
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
             const kv_v16* __restrict__ const src =

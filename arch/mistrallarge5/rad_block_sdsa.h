@@ -194,9 +194,6 @@ struct Sdsa {
         if (!std::strcmp(g.kv_dtype, "i4r")) return 4;
         return 0;
     }
-    static bool compressed_kv_default(const Geom& g) {
-        return fp8_kv_default(g) || rot_kv_bits_default(g) != 0;
-    }
     static bool same_core_fmt(const Config& a, const Config& b) {
         return a.fp8_kv == b.fp8_kv && a.kv_bits == b.kv_bits;
     }

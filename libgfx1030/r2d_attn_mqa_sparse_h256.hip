@@ -164,8 +164,8 @@ __device__ __forceinline__ v8f_t wmma_to_gfx12(v8f_t d_r2d) {
     return r2d_gfx12::r2d_to_gfx12(d_r2d);
 }
 
-/* Immediate sign-word select so rotated KV transforms emit zero .rodata/scalar loads (safe behind
- * r2d_chain_wait / r2d_chain_wait_vec()). */
+/* Immediate sign-word select intended to avoid .rodata/scalar loads behind r2d_chain_wait /
+ * r2d_chain_wait_vec() (verified by tests/chain_scalar_audit.py on gfx1030). */
 __device__ __forceinline__ uint32_t ksigns_word(int idx) {
     switch (idx) {
     case 0: return r2d_i4r::kSigns[0];
@@ -1493,7 +1493,7 @@ __device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
     const float inv = den > 0.0f ? 1.0f / den : 0.0f;
     acc0 *= inv;
     acc1 *= inv;
-    if (M.rot & RAD_KV_I4R_ROT_V) unrot_merge8(acc0, acc1, lane);
+    if (den > 0.0f && (M.rot & RAD_KV_I4R_ROT_V)) unrot_merge8(acc0, acc1, lane);
     uint16_t* op = M.out + (long)r * M.o_r + (long)head * M.o_h;
     const uint32_t pk0a = bf16x2_rne(acc0[0], acc0[1]);
     const uint32_t pk0b = bf16x2_rne(acc0[2], acc0[3]);
@@ -1725,7 +1725,7 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
     const uint32_t kv_t32 = (uint32_t)kv_t;
     const uint32_t max_sl32 = (uint32_t)max_slots;
     const int k_wave0 = k0 + sl * 8;
-    const int n_chunks = (k_wave0 < k1) ? ((k1 - k_wave0 + 31) >> 5) : 0;
+    const int n_chunks = (k_wave0 < k1) ? (int)(((long)(k1 - k_wave0) + 31L) >> 5) : 0;
 
     auto fetch_slots8 = [&](int k_base) -> int32_t {
         if (lane < 8) {
@@ -2096,7 +2096,7 @@ void mqa_sparse_h256_bf16_h4_kernel(Meta M) {
     const uint32_t kv_t32 = (uint32_t)kv_t;
     const uint32_t max_sl32 = (uint32_t)max_slots;
     const int k_wave0 = k0 + sl * 8;
-    const int n_chunks = (k_wave0 < k1) ? ((k1 - k_wave0 + 31) >> 5) : 0;
+    const int n_chunks = (k_wave0 < k1) ? (int)(((long)(k1 - k_wave0) + 31L) >> 5) : 0;
 
     auto fetch_slots8 = [&](int k_base) -> int32_t {
         if (lane < 8) {
@@ -2448,8 +2448,11 @@ void mqa_sparse_h256_i4r_kernel(Meta M) {
                 }
                 sscale_h[lh] = sscale * qi;
 #pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    qh[lh][i] = r2d::pk_f16(qtmp[2 * i + 0] * qsc, qtmp[2 * i + 1] * qsc);
+                for (int i = 0; i < 4; ++i) {
+                    const mqa_f16x2 pq = { (_Float16)(qtmp[2 * i + 0] * qsc),
+                                           (_Float16)(qtmp[2 * i + 1] * qsc) };
+                    qh[lh][i] = __builtin_bit_cast(uint32_t, pq);
+                }
             } else {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) qh[lh][i] = 0u;
@@ -2472,7 +2475,7 @@ void mqa_sparse_h256_i4r_kernel(Meta M) {
     const uint32_t kv_t32 = (uint32_t)kv_t;
     const uint32_t max_sl32 = (uint32_t)max_slots;
     const int k_wave0 = k0 + sl * 8;
-    const int n_chunks = (k_wave0 < k1) ? ((k1 - k_wave0 + 31) >> 5) : 0;
+    const int n_chunks = (k_wave0 < k1) ? (int)(((long)(k1 - k_wave0) + 31L) >> 5) : 0;
 
     auto fetch_slots8 = [&](int k_base) -> int32_t {
         if (lane < 8) {
@@ -2698,7 +2701,7 @@ void mqa_sparse_h256_i4r_kernel(Meta M) {
             const float inv = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
 #pragma unroll
             for (int d = 0; d < 8; ++d) ot[d] *= inv;
-            if (mk->rot & RAD_KV_I4R_ROT_V) mqa_unrot_wave256(ot, lane);
+            if (l_tot > 0.0f && (mk->rot & RAD_KV_I4R_ROT_V)) mqa_unrot_wave256(ot, lane);
             r2d_u32x4 pk;
 #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -2916,12 +2919,12 @@ extern "C" int r2d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     m.chunk = m.max_sel;
     m.splits = 1;
     if (M <= kSplitRowsWide) {
-        const int chunk = split_chunk(m.max_sel) * (M > kSplitRows ? kWideFactor : 1);
-        const int splits = (m.max_sel + chunk - 1) / chunk;
+        const long chunk = (long)split_chunk(m.max_sel) * (M > kSplitRows ? kWideFactor : 1);
+        const long splits = ((long)m.max_sel + chunk - 1L) / chunk;
         const int64_t need = (int64_t)M * heads * splits * kPart * 4;
-        if (splits > 1 && a->scratch && a->scratch_bytes >= need) {
-            m.chunk = chunk;
-            m.splits = splits;
+        if (splits > 1 && chunk <= INT_MAX && a->scratch && a->scratch_bytes >= need) {
+            m.chunk = (int)chunk;
+            m.splits = (int)splits;
             m.part = (float*)a->scratch;
         }
     }
