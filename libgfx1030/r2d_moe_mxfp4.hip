@@ -2408,6 +2408,7 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
     const int wave_m = wave >> 2;
     const int wave_n = wave & 3;
     const bool m_active = (wave_m * 32 < nr);
+    const bool m_hi_active = (wave_m * 32 + 16 < nr);
     const int lm = lane >> 3;
     const int ln = lane & 7;
     const int r_base0 = wave_m * 32 + lm * 4;
@@ -2487,70 +2488,134 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
         if (has_nxt) load_all(kb + 64, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
 
         if (m_active) {
+            if (m_hi_active) {
 #pragma unroll 1
-            for (int g = 0; g < 2; ++g) {
-                int32_t sub_acc[8][8];
-                uint4 a4_0_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base0]);
-                uint4 a4_1_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base1]);
-                uint4 w0v_cur  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][c_base0]);
-                uint4 w1v_cur  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][c_base1]);
+                for (int g = 0; g < 2; ++g) {
+                    int32_t sub_acc[8][8];
+                    uint4 a4_0_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base0]);
+                    uint4 a4_1_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base1]);
+                    uint4 w0v_cur  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][c_base0]);
+                    uint4 w1v_cur  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][c_base1]);
 #pragma unroll
-                for (int k4 = 0; k4 < 8; ++k4) {
-                    uint4 a4_0_nxt, a4_1_nxt, w0v_nxt, w1v_nxt;
-                    if (k4 + 1 < 8) {
-                        a4_0_nxt = *reinterpret_cast<const uint4*>(&sh_a[buf][g][(k4 + 1) * BM + r_base0]);
-                        a4_1_nxt = *reinterpret_cast<const uint4*>(&sh_a[buf][g][(k4 + 1) * BM + r_base1]);
-                        w0v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][(k4 + 1) * BN + c_base0]);
-                        w1v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][(k4 + 1) * BN + c_base1]);
+                    for (int k4 = 0; k4 < 8; ++k4) {
+                        uint4 a4_0_nxt, a4_1_nxt, w0v_nxt, w1v_nxt;
+                        if (k4 + 1 < 8) {
+                            a4_0_nxt = *reinterpret_cast<const uint4*>(&sh_a[buf][g][(k4 + 1) * BM + r_base0]);
+                            a4_1_nxt = *reinterpret_cast<const uint4*>(&sh_a[buf][g][(k4 + 1) * BM + r_base1]);
+                            w0v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][(k4 + 1) * BN + c_base0]);
+                            w1v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][(k4 + 1) * BN + c_base1]);
+                        }
+                        const int av[8] = {(int)a4_0_cur.x, (int)a4_0_cur.y, (int)a4_0_cur.z, (int)a4_0_cur.w,
+                                           (int)a4_1_cur.x, (int)a4_1_cur.y, (int)a4_1_cur.z, (int)a4_1_cur.w};
+                        if (k4 == 0) {
+#pragma unroll
+                            for (int ri = 0; ri < 8; ++ri) {
+                                sub_acc[ri][0] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.x);
+                                sub_acc[ri][1] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.y);
+                                sub_acc[ri][2] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.z);
+                                sub_acc[ri][3] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.w);
+                                sub_acc[ri][4] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.x);
+                                sub_acc[ri][5] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.y);
+                                sub_acc[ri][6] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.z);
+                                sub_acc[ri][7] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.w);
+                            }
+                        } else {
+#pragma unroll
+                            for (int ri = 0; ri < 8; ++ri) {
+                                sub_acc[ri][0] = r2d_sdot4(av[ri], (int)w0v_cur.x, sub_acc[ri][0]);
+                                sub_acc[ri][1] = r2d_sdot4(av[ri], (int)w0v_cur.y, sub_acc[ri][1]);
+                                sub_acc[ri][2] = r2d_sdot4(av[ri], (int)w0v_cur.z, sub_acc[ri][2]);
+                                sub_acc[ri][3] = r2d_sdot4(av[ri], (int)w0v_cur.w, sub_acc[ri][3]);
+                                sub_acc[ri][4] = r2d_sdot4(av[ri], (int)w1v_cur.x, sub_acc[ri][4]);
+                                sub_acc[ri][5] = r2d_sdot4(av[ri], (int)w1v_cur.y, sub_acc[ri][5]);
+                                sub_acc[ri][6] = r2d_sdot4(av[ri], (int)w1v_cur.z, sub_acc[ri][6]);
+                                sub_acc[ri][7] = r2d_sdot4(av[ri], (int)w1v_cur.w, sub_acc[ri][7]);
+                            }
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        if (k4 + 1 < 8) {
+                            a4_0_cur = a4_0_nxt;
+                            a4_1_cur = a4_1_nxt;
+                            w0v_cur  = w0v_nxt;
+                            w1v_cur  = w1v_nxt;
+                        }
                     }
-                    const int av[8] = {(int)a4_0_cur.x, (int)a4_0_cur.y, (int)a4_0_cur.z, (int)a4_0_cur.w,
-                                       (int)a4_1_cur.x, (int)a4_1_cur.y, (int)a4_1_cur.z, (int)a4_1_cur.w};
-                    if (k4 == 0) {
+                    const float act[8] = {
+                        sh_act[buf][g][r_base0 + 0], sh_act[buf][g][r_base0 + 1],
+                        sh_act[buf][g][r_base0 + 2], sh_act[buf][g][r_base0 + 3],
+                        sh_act[buf][g][r_base1 + 0], sh_act[buf][g][r_base1 + 1],
+                        sh_act[buf][g][r_base1 + 2], sh_act[buf][g][r_base1 + 3]};
+#pragma unroll
+                    for (int ci = 0; ci < 4; ++ci) {
+                        const float sb0 = sh_sb[buf][g][c_base0 + ci];
+                        const float sb1 = sh_sb[buf][g][c_base1 + ci];
 #pragma unroll
                         for (int ri = 0; ri < 8; ++ri) {
-                            sub_acc[ri][0] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.x);
-                            sub_acc[ri][1] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.y);
-                            sub_acc[ri][2] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.z);
-                            sub_acc[ri][3] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.w);
-                            sub_acc[ri][4] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.x);
-                            sub_acc[ri][5] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.y);
-                            sub_acc[ri][6] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.z);
-                            sub_acc[ri][7] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.w);
+                            total[ri][ci]     = __builtin_fmaf((float)sub_acc[ri][ci]     * act[ri], sb0, total[ri][ci]);
+                            total[ri][ci + 4] = __builtin_fmaf((float)sub_acc[ri][ci + 4] * act[ri], sb1, total[ri][ci + 4]);
                         }
-                    } else {
-#pragma unroll
-                        for (int ri = 0; ri < 8; ++ri) {
-                            sub_acc[ri][0] = r2d_sdot4(av[ri], (int)w0v_cur.x, sub_acc[ri][0]);
-                            sub_acc[ri][1] = r2d_sdot4(av[ri], (int)w0v_cur.y, sub_acc[ri][1]);
-                            sub_acc[ri][2] = r2d_sdot4(av[ri], (int)w0v_cur.z, sub_acc[ri][2]);
-                            sub_acc[ri][3] = r2d_sdot4(av[ri], (int)w0v_cur.w, sub_acc[ri][3]);
-                            sub_acc[ri][4] = r2d_sdot4(av[ri], (int)w1v_cur.x, sub_acc[ri][4]);
-                            sub_acc[ri][5] = r2d_sdot4(av[ri], (int)w1v_cur.y, sub_acc[ri][5]);
-                            sub_acc[ri][6] = r2d_sdot4(av[ri], (int)w1v_cur.z, sub_acc[ri][6]);
-                            sub_acc[ri][7] = r2d_sdot4(av[ri], (int)w1v_cur.w, sub_acc[ri][7]);
-                        }
-                    }
-                    __builtin_amdgcn_sched_barrier(0);
-                    if (k4 + 1 < 8) {
-                        a4_0_cur = a4_0_nxt;
-                        a4_1_cur = a4_1_nxt;
-                        w0v_cur  = w0v_nxt;
-                        w1v_cur  = w1v_nxt;
                     }
                 }
-                const float act[8] = {
-                    sh_act[buf][g][r_base0 + 0], sh_act[buf][g][r_base0 + 1],
-                    sh_act[buf][g][r_base0 + 2], sh_act[buf][g][r_base0 + 3],
-                    sh_act[buf][g][r_base1 + 0], sh_act[buf][g][r_base1 + 1],
-                    sh_act[buf][g][r_base1 + 2], sh_act[buf][g][r_base1 + 3]};
+            } else {
+#pragma unroll 1
+                for (int g = 0; g < 2; ++g) {
+                    int32_t sub_acc[4][8];
+                    uint4 a4_0_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base0]);
+                    uint4 w0v_cur  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][c_base0]);
+                    uint4 w1v_cur  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][c_base1]);
 #pragma unroll
-                for (int ci = 0; ci < 4; ++ci) {
-                    const float sb0 = sh_sb[buf][g][c_base0 + ci];
-                    const float sb1 = sh_sb[buf][g][c_base1 + ci];
+                    for (int k4 = 0; k4 < 8; ++k4) {
+                        uint4 a4_0_nxt, w0v_nxt, w1v_nxt;
+                        if (k4 + 1 < 8) {
+                            a4_0_nxt = *reinterpret_cast<const uint4*>(&sh_a[buf][g][(k4 + 1) * BM + r_base0]);
+                            w0v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][(k4 + 1) * BN + c_base0]);
+                            w1v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][(k4 + 1) * BN + c_base1]);
+                        }
+                        const int av[4] = {(int)a4_0_cur.x, (int)a4_0_cur.y, (int)a4_0_cur.z, (int)a4_0_cur.w};
+                        if (k4 == 0) {
 #pragma unroll
-                    for (int ri = 0; ri < 8; ++ri) {
-                        total[ri][ci]     = __builtin_fmaf((float)sub_acc[ri][ci]     * act[ri], sb0, total[ri][ci]);
-                        total[ri][ci + 4] = __builtin_fmaf((float)sub_acc[ri][ci + 4] * act[ri], sb1, total[ri][ci + 4]);
+                            for (int ri = 0; ri < 4; ++ri) {
+                                sub_acc[ri][0] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.x);
+                                sub_acc[ri][1] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.y);
+                                sub_acc[ri][2] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.z);
+                                sub_acc[ri][3] = r2d_sdot4_3op_zero(av[ri], (int)w0v_cur.w);
+                                sub_acc[ri][4] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.x);
+                                sub_acc[ri][5] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.y);
+                                sub_acc[ri][6] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.z);
+                                sub_acc[ri][7] = r2d_sdot4_3op_zero(av[ri], (int)w1v_cur.w);
+                            }
+                        } else {
+#pragma unroll
+                            for (int ri = 0; ri < 4; ++ri) {
+                                sub_acc[ri][0] = r2d_sdot4(av[ri], (int)w0v_cur.x, sub_acc[ri][0]);
+                                sub_acc[ri][1] = r2d_sdot4(av[ri], (int)w0v_cur.y, sub_acc[ri][1]);
+                                sub_acc[ri][2] = r2d_sdot4(av[ri], (int)w0v_cur.z, sub_acc[ri][2]);
+                                sub_acc[ri][3] = r2d_sdot4(av[ri], (int)w0v_cur.w, sub_acc[ri][3]);
+                                sub_acc[ri][4] = r2d_sdot4(av[ri], (int)w1v_cur.x, sub_acc[ri][4]);
+                                sub_acc[ri][5] = r2d_sdot4(av[ri], (int)w1v_cur.y, sub_acc[ri][5]);
+                                sub_acc[ri][6] = r2d_sdot4(av[ri], (int)w1v_cur.z, sub_acc[ri][6]);
+                                sub_acc[ri][7] = r2d_sdot4(av[ri], (int)w1v_cur.w, sub_acc[ri][7]);
+                            }
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        if (k4 + 1 < 8) {
+                            a4_0_cur = a4_0_nxt;
+                            w0v_cur  = w0v_nxt;
+                            w1v_cur  = w1v_nxt;
+                        }
+                    }
+                    const float act[4] = {
+                        sh_act[buf][g][r_base0 + 0], sh_act[buf][g][r_base0 + 1],
+                        sh_act[buf][g][r_base0 + 2], sh_act[buf][g][r_base0 + 3]};
+#pragma unroll
+                    for (int ci = 0; ci < 4; ++ci) {
+                        const float sb0 = sh_sb[buf][g][c_base0 + ci];
+                        const float sb1 = sh_sb[buf][g][c_base1 + ci];
+#pragma unroll
+                        for (int ri = 0; ri < 4; ++ri) {
+                            total[ri][ci]     = __builtin_fmaf((float)sub_acc[ri][ci]     * act[ri], sb0, total[ri][ci]);
+                            total[ri][ci + 4] = __builtin_fmaf((float)sub_acc[ri][ci + 4] * act[ri], sb1, total[ri][ci + 4]);
+                        }
                     }
                 }
             }
