@@ -1897,9 +1897,10 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
     void* __restrict__ y_or_q, float* __restrict__ qs, MxMeta m,
     const int4* __restrict__ d_tiles = nullptr, const int* __restrict__ d_ntiles = nullptr) {
     constexpr int BM = 32;
+    constexpr int BM_PAD = BM + 4;
     constexpr int BN = 256;
 
-    __shared__ __attribute__((aligned(16))) uint32_t sh_a[2][8 * BM];
+    __shared__ __attribute__((aligned(16))) uint32_t sh_a[2][8 * BM_PAD];
     __shared__ __attribute__((aligned(16))) uint32_t sh_w[2][8 * BN];
     __shared__ float sh_act[2][BM];
     __shared__ float sh_sb[2][BN];
@@ -2100,10 +2101,10 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
         sh_sb[1][w_row] = cok ? mx_e8m0(s1_cur) : 0.f;
 
         if (tid < 128) {
-            sh_a[a_grp][(a_k4_base + 0) * BM + a_row] = a_cur.x;
-            sh_a[a_grp][(a_k4_base + 1) * BM + a_row] = a_cur.y;
-            sh_a[a_grp][(a_k4_base + 2) * BM + a_row] = a_cur.z;
-            sh_a[a_grp][(a_k4_base + 3) * BM + a_row] = a_cur.w;
+            sh_a[a_grp][(a_k4_base + 0) * BM_PAD + a_row] = a_cur.x;
+            sh_a[a_grp][(a_k4_base + 1) * BM_PAD + a_row] = a_cur.y;
+            sh_a[a_grp][(a_k4_base + 2) * BM_PAD + a_row] = a_cur.z;
+            sh_a[a_grp][(a_k4_base + 3) * BM_PAD + a_row] = a_cur.w;
             if (a_h == 0) sh_act[a_grp][a_row] = ac_cur;
         }
     };
@@ -2139,7 +2140,7 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
                 }
 #pragma unroll
                 for (int k4 = 1; k4 < 8; ++k4) {
-                    const uint4 a4  = *reinterpret_cast<const uint4*>(&sh_a[g][k4 * BM + r_base]);
+                    const uint4 a4  = *reinterpret_cast<const uint4*>(&sh_a[g][k4 * BM_PAD + r_base]);
                     const uint4 w0v = *reinterpret_cast<const uint4*>(&sh_w[g][k4 * BN + c_base0]);
                     const uint4 w1v = *reinterpret_cast<const uint4*>(&sh_w[g][k4 * BN + c_base1]);
                     const int av[4] = {(int)a4.x, (int)a4.y, (int)a4.z, (int)a4.w};
