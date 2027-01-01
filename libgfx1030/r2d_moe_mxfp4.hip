@@ -1907,11 +1907,12 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int n0   = (int)blockIdx.y * BN;
+    const int bx_g = USE_TILEMAP ? (int)blockIdx.y : (int)blockIdx.x;
+    const int n0   = (USE_TILEMAP ? (int)blockIdx.x : (int)blockIdx.y) * BN;
     const int live = max(0, min(off[m.experts], m.T));
 
     if (!m.no_zero_tail) {
-        const int rt0 = (int)blockIdx.x * BM;
+        const int rt0 = bx_g * BM;
         const int rt1 = min(rt0 + BM, m.T);
         if (rt0 < m.T && rt1 > live) {
             const int z0 = max(rt0, live);
@@ -1932,8 +1933,8 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
 
     int e, rs, re;
     if constexpr (USE_TILEMAP) {
-        if ((int)blockIdx.x >= *d_ntiles) return;
-        const int4 td = d_tiles[blockIdx.x];
+        if (bx_g >= *d_ntiles) return;
+        const int4 td = d_tiles[bx_g];
         e = td.x;
         rs = td.y;
         re = td.z;
@@ -2280,11 +2281,12 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int n0   = (int)blockIdx.y * BN;
+    const int bx_g = USE_TILEMAP ? (int)blockIdx.y : (int)blockIdx.x;
+    const int n0   = (USE_TILEMAP ? (int)blockIdx.x : (int)blockIdx.y) * BN;
     const int live = max(0, min(off[m.experts], m.T));
 
     if (!m.no_zero_tail) {
-        const int rt0 = (int)blockIdx.x * BM;
+        const int rt0 = bx_g * BM;
         const int rt1 = min(rt0 + BM, m.T);
         if (rt0 < m.T && rt1 > live) {
             const int z0 = max(rt0, live);
@@ -2305,8 +2307,8 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
 
     int e, rs, re;
     if constexpr (USE_TILEMAP) {
-        if ((int)blockIdx.x >= *d_ntiles) return;
-        const int4 td = d_tiles[blockIdx.x];
+        if (bx_g >= *d_ntiles) return;
+        const int4 td = d_tiles[bx_g];
         e = td.x;
         rs = td.y;
         re = td.z;
@@ -5397,7 +5399,8 @@ int mx_body(const RadArgs* a, RadStream stream) {
                         hipLaunchKernelGGL((mx_prequant_e4m3_to_i8_g32_kernel<128>), dim3(gq), dim3(256), 0, st,
                                            (const uint8_t*)aq->data, (const float*)as->data, a_i8, a_sc,
                                            m.Arows, m.K, m.ar, m.asr);
-                    if ((m.N % 256) == 0 && a->scratch_bytes >= need + mx_tilemap_scratch_bytes(m.T, m.experts)) {
+                    if ((m.N % 256) == 0 && a->scratch_bytes >= need + mx_tilemap_scratch_bytes(m.T, m.experts) &&
+                        ((long)m.T + 63) / 64 + m.experts <= 65535L) {
                         const int64_t t_base = ((int64_t)m.Arows * m.K + 255LL) & ~255LL;
                         const int64_t sc_b = ((int64_t)m.Arows * (m.K / 32) * 4LL + 255LL) & ~255LL;
                         uint8_t* tm = (uint8_t*)a->scratch + t_base + sc_b;
@@ -5408,7 +5411,7 @@ int mx_body(const RadArgs* a, RadStream stream) {
                         hipLaunchKernelGGL((mx_build_single_tiles_kernel<64>), dim3(1), dim3(256), 0, st,
                                            (const int*)off->data, m.experts, m.T, d_t64, d_counts);
                         hipLaunchKernelGGL((mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel<false, true>),
-                                           dim3((unsigned)gx64, (unsigned)gy_h), dim3(256), 0, st,
+                                           dim3((unsigned)gy_h, (unsigned)gx64), dim3(256), 0, st,
                                            a_i8, a_sc, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
                                            (const int*)sorted->data, (const int*)off->data, y->data, nullptr, m,
                                            d_t64, d_counts);
@@ -5663,7 +5666,8 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
                                    (const uint8_t*)aq->data, (const float*)as->data, a_i8, a_sc,
                                    m.Arows, m.K, m.ar, m.asr);
             if ((m.N % 256) == 0 && m.T <= 96L * (long)m.experts &&
-                a->scratch_bytes >= need + mx_tilemap_scratch_bytes(m.T, m.experts)) {
+                a->scratch_bytes >= need + mx_tilemap_scratch_bytes(m.T, m.experts) &&
+                ((long)m.T + 31) / 32 + m.experts <= 65535L) {
                 const int64_t t_base = ((int64_t)m.Arows * m.K + 255LL) & ~255LL;
                 const int64_t sc_b = ((int64_t)m.Arows * (m.K / 32) * 4LL + 255LL) & ~255LL;
                 uint8_t* tm = (uint8_t*)a->scratch + t_base + sc_b;
@@ -5674,7 +5678,7 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
                 hipLaunchKernelGGL((mx_build_single_tiles_kernel<32>), dim3(1), dim3(256), 0, st,
                                    (const int*)off->data, m.experts, m.T, d_t32, d_counts);
                 hipLaunchKernelGGL((mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel<true, true>),
-                                   dim3((unsigned)gx32, (unsigned)gy_h), dim3(256), 0, st,
+                                   dim3((unsigned)gy_h, (unsigned)gx32), dim3(256), 0, st,
                                    a_i8, a_sc, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
                                    (const int*)sorted->data, (const int*)off->data, q->data, (float*)qs->data, m,
                                    d_t32, d_counts);
