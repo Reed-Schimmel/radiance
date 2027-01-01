@@ -2822,6 +2822,15 @@ __global__ __launch_bounds__(THR) void wres_write_read_had_quant_i8g_kernel(R2dA
     if constexpr (CH::on) r2d_chain_done();
 }
 
+extern "C" int r2d_wres_write_read_had_quant_i8g_reg(
+    const uint16_t* u, const uint16_t* u2, const void* wl, const void* rl, uint16_t* st,
+    const void* logit0, const void* w0, uint8_t* q0, float* s0, uint16_t* y0,
+    const void* logit1, const void* w1, uint8_t* q1, float* s1, uint16_t* y1,
+    long rows, long n, int ns, long sld, long uld, long u2ld,
+    long q0ld, long s0ld, long y0ld, long q1ld, long s1ld, long y1ld,
+    int wbf16, long wst, int rbf16, long rst, int l0bf16, long l0st, int l1bf16, long l1st,
+    int wf32, int ports, float mf, float eps, float wadd, long stream);
+
 extern "C" int r2d_wres_write_read_had_quant_i8g(
     const R2dArWresI8gArgs* args, int ports, int group, int chain, long stream) {
     if (!args || !args->u || !args->s_buf) return -1;
@@ -2829,6 +2838,26 @@ extern "C" int r2d_wres_write_read_had_quant_i8g(
     if (group != (int)kGroup && group != 2 * (int)kGroup) return -2;
     if (args->M <= 0 || args->n <= 0 || (args->n % group) != 0) return -2;
     if (args->ns < 1 || args->ns > R2D_ARWRES_MAX) return -2;
+    if (!chain && group == 128 && args->n == 3072 &&
+        (((uintptr_t)args->u & 7u) == 0) && (((uintptr_t)args->s_buf & 7u) == 0) &&
+        (!args->u2 || ((uintptr_t)args->u2 & 7u) == 0) && ((args->sld & 3) == 0)) {
+        const int f_rc = r2d_wres_write_read_had_quant_i8g_reg(
+            (const uint16_t*)args->u, (const uint16_t*)args->u2, args->wl, args->rl, args->s_buf,
+            args->r[0], args->w[0], args->q[0], args->sc[0], args->y[0],
+            ports == 2 ? args->r[1] : nullptr, ports == 2 ? args->w[1] : nullptr,
+            ports == 2 ? args->q[1] : nullptr, ports == 2 ? args->sc[1] : nullptr,
+            ports == 2 ? args->y[1] : nullptr,
+            (long)args->M, (long)args->n, args->ns, (long)args->sld, (long)args->n, (long)args->n,
+            (long)args->qld[0], (long)args->scld[0], (long)args->yld[0],
+            ports == 2 ? (long)args->qld[1] : 0L, ports == 2 ? (long)args->scld[1] : 0L,
+            ports == 2 ? (long)args->yld[1] : 0L,
+            args->wbf16, args->wst, args->rbf16, args->rst,
+            args->pbf16[0], args->rst_p[0], ports == 2 ? args->pbf16[1] : 0,
+            ports == 2 ? args->rst_p[1] : 1L, args->wf32, ports, args->mf, args->eps, args->wadd,
+            stream);
+        if (f_rc == 0) return 0;
+        if (f_rc < 0) return f_rc;
+    }
     const size_t sh_bytes = (size_t)ports * (size_t)args->n * sizeof(uint16_t);
     if (sh_bytes > 32768u) return -2;
     const int thr = (args->n > 2048) ? 512 : 256;

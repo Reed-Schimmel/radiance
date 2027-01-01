@@ -1806,8 +1806,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     (!lay.moe.moe.glm_router.op_project || !lay.moe.moe.glm_router.op_select ||
                      lay.moe.op_shared_ar || lay.moe.op_add || lay.moe.op_trunk_ar))
                     sp_ops_ok = false;
-                if (!lay.mix_junc.op_sp_read && !lay.mix_junc.op_sp_dual) sp_ops_ok = false;
-                if (lay.bl.ffn && !lay.ffn_junc.op_sp_read) sp_ops_ok = false;
+                if (!lay.mix_junc.op_sp_read && !lay.mix_junc.op_sp_dual && !lay.mix_junc.op_sp_wr)
+                    sp_ops_ok = false;
+                if (lay.bl.ffn && !lay.ffn_junc.op_sp_read && !lay.ffn_junc.op_sp_wr)
+                    sp_ops_ok = false;
             }
         }
         m.sp_wres_ok = sp_ops_ok;
