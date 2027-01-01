@@ -4285,6 +4285,7 @@ struct alignas(16) ScanSmemF32V4 {
   unsigned short kr[GCL][132];
   alignas(16) float x[GVS4][68];
   alignas(16) float u[GVS4][68];
+  alignas(16) float qh[kMaxQ][GVS4];
   alignas(16) union {
     struct {
       float h[GVS4][132];
@@ -4377,8 +4378,8 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
         float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, sm.u2.p1.egl)));
 
     // --------------------------------------------------- Phase 1: merge K@H^T and Q@H^T (reuse H LDS)
-    float qh[2][4] = {};
     {
+      float qh[2][4] = {};
       uint2 pv[2];
       if (ks == 0) {
 #pragma unroll
@@ -4399,7 +4400,7 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
 
       const bool q_live = (row0 < kMaxQ && row0 < nq);
       float acc[2][4] = {};
-#pragma unroll
+#pragma unroll 1
       for (int k0 = ks * 4; k0 < GKD; k0 += 32) {
         float4 hv[4];
 #pragma unroll
@@ -4466,9 +4467,11 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
 #pragma unroll
           for (int r = 0; r < 2; ++r) {
             const int qi = row0 + r;
-            const float eq_i = (qi < nq) ? sm.u2.p1.egq[qi] : 0.f;
+            if (qi < nq) {
+              const float eq_i = sm.u2.p1.egq[qi];
 #pragma unroll
-            for (int c = 0; c < 4; ++c) qh[r][c] *= eq_i;
+              for (int c = 0; c < 4; ++c) sm.qh[qi][c] = qh[r][c] * eq_i;
+            }
           }
         }
       }
@@ -4623,10 +4626,10 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
         for (int r = 0; r < 2; ++r) {
           const int qi = row0 + r;
           if (qi < nq) {
-            const float o0 = qh[r][0] + oa[r][0];
-            const float o1 = qh[r][1] + oa[r][1];
-            const float o2 = qh[r][2] + oa[r][2];
-            const float o3 = qh[r][3] + oa[r][3];
+            const float o0 = sm.qh[qi][0] + oa[r][0];
+            const float o1 = sm.qh[qi][1] + oa[r][1];
+            const float o2 = sm.qh[qi][2] + oa[r][2];
+            const float o3 = sm.qh[qi][3] + oa[r][3];
             unsigned short* dst =
                 g.o + (long)(qtok0 + qi) * g.op + (long)h * g.V + sl * GVS4;
             if (g.o_aligned) {
