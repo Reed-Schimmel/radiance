@@ -1453,6 +1453,10 @@ __device__ __forceinline__ void split2_u32(float a, float b, uint32_t& ph, uint3
   ph = bf16_pack_hi(ha, hb);
   pl = bf16_pack_hi(la, lb);
 }
+__device__ __forceinline__ float gdp_round_bf2f(float a) {
+  const float ha = bf16w_hi(bf16_hi_rne(a));
+  return ha + bf16w_hi(bf16_hi_rne(a - ha));
+}
 // Eight floats as a bf16 pair: hi to `h`, lo to `l` (16-byte aligned stores).
 __device__ __forceinline__ void split8(const float* v, unsigned short* h, unsigned short* l) {
   uint32_t h0, h1, h2, h3, l0, l1, l2, l3;
@@ -2280,7 +2284,7 @@ struct alignas(16) PrepSmem {
 };
 static_assert(sizeof(PrepSmem) <= 28672, "PrepSmem exceeds 28 KiB");
 
-template <int HN>
+template <int HN, bool RAW_F32 = false>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) void r2d_gdp_prep_kernel(GdpArgs g, GdpScr sc) {
   __shared__ PrepSmem sm;
   constexpr int kPt0K = (HN == 2) ? 2 : (HN == 3) ? 3 : 4;
@@ -2818,7 +2822,27 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) vo
     const int i = tid >> 2, j0 = (tid & 3) * 16;
     const int blk = i >> 4, r = i & 15;
     const int nw = 16 * (blk + 1);
-    if (j0 < nw && i < Lc) {
+    if constexpr (RAW_F32) {
+      if (j0 < nw && i < Lc) {
+        float* twf = (float*)twb;
+        const float ws = sm.wsc[i];
+#pragma unroll
+        for (int h2 = 0; h2 < 2; ++h2) {
+          const int jj = j0 + h2 * 8;
+          const int lt_idx = LT(i, jj);
+          const float4 t0 = *(const float4*)&sm.u.out.t[lt_idx];
+          const float4 t1 = *(const float4*)&sm.u.out.t[lt_idx + 4];
+          const float4 b0v = *(const float4*)&sm.beta[jj];
+          const float4 b1v = *(const float4*)&sm.beta[jj + 4];
+          *(float4*)(twf + lt_idx) = make_float4(
+              gdp_round_bf2f(ws * t0.x * b0v.x), gdp_round_bf2f(ws * t0.y * b0v.y),
+              gdp_round_bf2f(ws * t0.z * b0v.z), gdp_round_bf2f(ws * t0.w * b0v.w));
+          *(float4*)(twf + lt_idx + 4) = make_float4(
+              gdp_round_bf2f(ws * t1.x * b1v.x), gdp_round_bf2f(ws * t1.y * b1v.y),
+              gdp_round_bf2f(ws * t1.z * b1v.z), gdp_round_bf2f(ws * t1.w * b1v.w));
+        }
+      }
+    } else if (j0 < nw && i < Lc) {
       const float ws = sm.wsc[i];
       unsigned short *dh, *dl;
       if (blk == 0) {
@@ -2892,28 +2916,41 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 12))) vo
         v[0] *= bt0.x; v[1] *= bt0.y; v[2] *= bt0.z; v[3] *= bt0.w;
         v[4] *= bt1.x; v[5] *= bt1.y; v[6] *= bt1.z; v[7] *= bt1.w;
         unsigned short* ptb = sc.pt + ((long)h * sc.T + b0 + c0_div) * 128;
-        unsigned short *dh, *dl;
-        if (qi < 16) {
-          if constexpr (HN == 2) {
-            dh = ptb + qi * 64 + j0;
-            dl = dh + 32;
-          } else if constexpr (HN == 3) {
-            dh = ptb + qi * 96 + j0;
-            dl = dh + 48;
+        if constexpr (RAW_F32) {
+          constexpr int kPt0Stride = kPt0K * 16;
+          float* ptf = (float*)ptb;
+          float* dst = (qi < 16) ? (ptf + qi * kPt0Stride + j0)
+                                 : (ptf + 16 * kPt0Stride + (qi - 16) * 64 + j0);
+          *(float4*)dst = make_float4(
+              gdp_round_bf2f(v[0]), gdp_round_bf2f(v[1]),
+              gdp_round_bf2f(v[2]), gdp_round_bf2f(v[3]));
+          *(float4*)(dst + 4) = make_float4(
+              gdp_round_bf2f(v[4]), gdp_round_bf2f(v[5]),
+              gdp_round_bf2f(v[6]), gdp_round_bf2f(v[7]));
+        } else {
+          unsigned short *dh, *dl;
+          if (qi < 16) {
+            if constexpr (HN == 2) {
+              dh = ptb + qi * 64 + j0;
+              dl = dh + 32;
+            } else if constexpr (HN == 3) {
+              dh = ptb + qi * 96 + j0;
+              dl = dh + 48;
+            } else {
+              dh = ptb + qi * 128 + j0;
+              dl = dh + 64;
+            }
           } else {
-            dh = ptb + qi * 128 + j0;
+            const int ql = qi - 16;
+            if constexpr (HN == 2) {
+              dh = ptb + 1024 + ql * 128 + j0;
+            } else {
+              dh = ptb + 1536 + ql * 128 + j0;
+            }
             dl = dh + 64;
           }
-        } else {
-          const int ql = qi - 16;
-          if constexpr (HN == 2) {
-            dh = ptb + 1024 + ql * 128 + j0;
-          } else {
-            dh = ptb + 1536 + ql * 128 + j0;
-          }
-          dl = dh + 64;
+          split8(v, dh, dl);
         }
-        split8(v, dh, dl);
       }
     }
   }
@@ -4479,46 +4516,16 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
 
     __syncthreads();
 
-    // --------------------------------------------------- Load Tw & Pt as F32
+    // --------------------------------------------------- Load Tw (0-ULP rounded F32)
     {
-      const unsigned short* twb = sc.tw + (srow0 + c0) * 128;
-      for (int idx = tid; idx < 640; idx += 256) {
-        int i_row = 0;
-        const unsigned short *dh = nullptr, *dl = nullptr;
-        if (idx < 64) {
-          const int r = idx >> 2, j0 = (idx & 3) * 4;
-          i_row = r;
-          dh = twb + r * 32 + j0;
-          dl = dh + 16;
-        } else if (idx < 192) {
-          const int u = idx - 64, r = u >> 3, j0 = (u & 7) * 4;
-          i_row = 16 + r;
-          dh = twb + 512 + r * 64 + j0;
-          dl = dh + 32;
-        } else if (idx < 384) {
-          const int u = idx - 192;
-          const int r = (int)(__umulhi((unsigned)u, 0xAAAAAAABu) >> 3);
-          const int j0 = (u - r * 12) * 4;
-          i_row = 32 + r;
-          dh = (j0 < 32) ? (twb + 1536 + r * 32 + j0) : (twb + 2048 + r * 64 + (j0 - 32));
-          dl = twb + 2048 + r * 64 + 16 + j0;
-        } else {
-          const int u = idx - 384, r = u >> 4, j0 = (u & 15) * 4;
-          i_row = 48 + r;
-          dh = twb + 3072 + r * 128 + j0;
-          dl = dh + 64;
-        }
-        float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (i_row < Lc) {
-          const uint2 h4 = *(const uint2*)dh;
-          const uint2 l4 = *(const uint2*)dl;
-          fv.x = gdp_bf2f_pair((uint16_t)h4.x, (uint16_t)l4.x);
-          fv.y = gdp_bf2f_pair((uint16_t)(h4.x >> 16), (uint16_t)(l4.x >> 16));
-          fv.z = gdp_bf2f_pair((uint16_t)h4.y, (uint16_t)l4.y);
-          fv.w = gdp_bf2f_pair((uint16_t)(h4.y >> 16), (uint16_t)(l4.y >> 16));
-        }
-        *(float4*)&sm.u2.p2.tw[idx * 4] = fv;
-      }
+      const float* twf = (const float*)(sc.tw + (srow0 + c0) * 128);
+      const int tw_lim = (Lc <= 16) ? (Lc * 4)
+                       : (Lc <= 32) ? (64 + (Lc - 16) * 8)
+                       : (Lc <= 48) ? (192 + (Lc - 32) * 12)
+                                    : (384 + (Lc - 48) * 16);
+      for (int idx = tid; idx < 640; idx += 256)
+        *(float4*)&sm.u2.p2.tw[idx * 4] = (idx < tw_lim) ? *(const float4*)(twf + idx * 4)
+                                                         : make_float4(0.f, 0.f, 0.f, 0.f);
     }
     __syncthreads();
 
@@ -4561,7 +4568,9 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
       const bool q_live = (row0 < kMaxQ && row0 < nq);
       float oa[2][4] = {};
       if (q_live) {
-        const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
+        const float* ptf = (const float*)(sc.pt + ((long)h * sc.T + qtok0) * 128);
+        constexpr int kPt0K = (HN == 2) ? 2 : (HN == 3) ? 3 : 4;
+        constexpr int kPt0Stride = kPt0K * 16;
 #pragma unroll
         for (int k0 = ks * 4; k0 < GCL; k0 += 32) {
           float4 xv[4];
@@ -4571,38 +4580,11 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
           for (int r = 0; r < 2; ++r) {
             const int qi = row0 + r;
             if (qi < nq) {
-              const unsigned short *dh = nullptr, *dl = nullptr;
-              bool valid = true;
-              if (qi < 16) {
-                if constexpr (HN == 2) {
-                  valid = (k0 < 32);
-                  dh = ptb + qi * 64 + k0;
-                  dl = dh + 32;
-                } else if constexpr (HN == 3) {
-                  valid = (k0 < 48);
-                  dh = ptb + qi * 96 + k0;
-                  dl = dh + 48;
-                } else {
-                  dh = ptb + qi * 128 + k0;
-                  dl = dh + 64;
-                }
-              } else {
-                if constexpr (HN == 2) {
-                  dh = ptb + 1024 + (qi - 16) * 128 + k0;
-                  dl = dh + 64;
-                } else {
-                  dh = ptb + 1536 + (qi - 16) * 128 + k0;
-                  dl = dh + 64;
-                }
-              }
+              const bool valid = (qi < 16) ? (k0 < kPt0Stride) : true;
+              const float* pf = (qi < 16) ? (ptf + qi * kPt0Stride + k0)
+                                          : (ptf + 16 * kPt0Stride + (qi - 16) * 64 + k0);
               if (valid) {
-                const uint2 h4 = *(const uint2*)dh;
-                const uint2 l4 = *(const uint2*)dl;
-                const float4 pv = make_float4(
-                    gdp_bf2f_pair((uint16_t)h4.x, (uint16_t)l4.x),
-                    gdp_bf2f_pair((uint16_t)(h4.x >> 16), (uint16_t)(l4.x >> 16)),
-                    gdp_bf2f_pair((uint16_t)h4.y, (uint16_t)l4.y),
-                    gdp_bf2f_pair((uint16_t)(h4.y >> 16), (uint16_t)(l4.y >> 16)));
+                const float4 pv = *(const float4*)pf;
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                   oa[r][c] = __builtin_fmaf(pv.x, xv[c].x, oa[r][c]);
@@ -4838,84 +4820,30 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v8_256_kernel(GdpArgs g,
 
     __syncthreads();  // u2.p1 is dead; load Tw & Pt as exact F32 into u2.p2.
 
-    // --------------------------------------------------- Load Tw (LT packed) & Pt as F32
+    // --------------------------------------------------- Load Tw & Pt (0-ULP rounded F32)
     {
-      const unsigned short* twb = sc.tw + (srow0 + c0) * 128;
-      for (int idx = tid; idx < 640; idx += 256) {
-        int i_row = 0;
-        const unsigned short *dh = nullptr, *dl = nullptr;
-        if (idx < 64) {
-          const int r = idx >> 2, j0 = (idx & 3) * 4;
-          i_row = r;
-          dh = twb + r * 32 + j0;
-          dl = dh + 16;
-        } else if (idx < 192) {
-          const int u = idx - 64, r = u >> 3, j0 = (u & 7) * 4;
-          i_row = 16 + r;
-          dh = twb + 512 + r * 64 + j0;
-          dl = dh + 32;
-        } else if (idx < 384) {
-          const int u = idx - 192;
-          const int r = (int)(__umulhi((unsigned)u, 0xAAAAAAABu) >> 3);  // u / 12
-          const int j0 = (u - r * 12) * 4;
-          i_row = 32 + r;
-          dh = (j0 < 32) ? (twb + 1536 + r * 32 + j0) : (twb + 2048 + r * 64 + (j0 - 32));
-          dl = twb + 2048 + r * 64 + 16 + j0;
-        } else {
-          const int u = idx - 384, r = u >> 4, j0 = (u & 15) * 4;
-          i_row = 48 + r;
-          dh = twb + 3072 + r * 128 + j0;
-          dl = dh + 64;
-        }
-        float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (i_row < Lc) {
-          const uint2 h4 = *(const uint2*)dh;
-          const uint2 l4 = *(const uint2*)dl;
-          fv.x = gdp_bf2f_pair((uint16_t)h4.x, (uint16_t)l4.x);
-          fv.y = gdp_bf2f_pair((uint16_t)(h4.x >> 16), (uint16_t)(l4.x >> 16));
-          fv.z = gdp_bf2f_pair((uint16_t)h4.y, (uint16_t)l4.y);
-          fv.w = gdp_bf2f_pair((uint16_t)(h4.y >> 16), (uint16_t)(l4.y >> 16));
-        }
-        *(float4*)&sm.u2.p2.tw[idx * 4] = fv;
-      }
+      const float* twf = (const float*)(sc.tw + (srow0 + c0) * 128);
+      const int tw_lim = (Lc <= 16) ? (Lc * 4)
+                       : (Lc <= 32) ? (64 + (Lc - 16) * 8)
+                       : (Lc <= 48) ? (192 + (Lc - 32) * 12)
+                                    : (384 + (Lc - 48) * 16);
+      for (int idx = tid; idx < 640; idx += 256)
+        *(float4*)&sm.u2.p2.tw[idx * 4] = (idx < tw_lim) ? *(const float4*)(twf + idx * 4)
+                                                         : make_float4(0.f, 0.f, 0.f, 0.f);
 
-      const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
+      const float* ptf = (const float*)(sc.pt + ((long)h * sc.T + qtok0) * 128);
+      constexpr int kPt0K = (HN == 2) ? 2 : (HN == 3) ? 3 : 4;
+      constexpr int kPt0Stride = kPt0K * 16;
       for (int idx = tid; idx < kMaxQ * 16; idx += 256) {
         const int qi = idx >> 4;
         const int j0 = (idx & 15) * 4;
         float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
         if (qi < nq) {
-          const unsigned short *dh = nullptr, *dl = nullptr;
-          bool valid = true;
-          if (qi < 16) {
-            if constexpr (HN == 2) {
-              valid = (j0 < 32);
-              dh = ptb + qi * 64 + j0;
-              dl = dh + 32;
-            } else if constexpr (HN == 3) {
-              valid = (j0 < 48);
-              dh = ptb + qi * 96 + j0;
-              dl = dh + 48;
-            } else {
-              dh = ptb + qi * 128 + j0;
-              dl = dh + 64;
-            }
-          } else {
-            if constexpr (HN == 2) {
-              dh = ptb + 1024 + (qi - 16) * 128 + j0;
-              dl = dh + 64;
-            } else {
-              dh = ptb + 1536 + (qi - 16) * 128 + j0;
-              dl = dh + 64;
-            }
-          }
+          const bool valid = (qi < 16) ? (j0 < kPt0Stride) : true;
           if (valid) {
-            const uint2 h4 = *(const uint2*)dh;
-            const uint2 l4 = *(const uint2*)dl;
-            fv.x = gdp_bf2f_pair((uint16_t)h4.x, (uint16_t)l4.x);
-            fv.y = gdp_bf2f_pair((uint16_t)(h4.x >> 16), (uint16_t)(l4.x >> 16));
-            fv.z = gdp_bf2f_pair((uint16_t)h4.y, (uint16_t)l4.y);
-            fv.w = gdp_bf2f_pair((uint16_t)(h4.y >> 16), (uint16_t)(l4.y >> 16));
+            const float* pf = (qi < 16) ? (ptf + qi * kPt0Stride + j0)
+                                        : (ptf + 16 * kPt0Stride + (qi - 16) * 64 + j0);
+            fv = *(const float4*)pf;
           }
         }
         *(float4*)&sm.u2.p2.pt[qi][j0] = fv;
@@ -5357,16 +5285,31 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
       const long long nblk = T * n / GCL + N;            /* >= the blocks of every sequence */
       if (nblk >= (1LL << 31)) return R2D_NO(RAD_E_SHAPE);
       const unsigned nblk_launch = r2d_cliff_rows((unsigned)nblk, (unsigned)H, 8);
-      if (n == 3)
-        hipLaunchKernelGGL((r2d_gdp_prep_kernel<3>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
-                           (hipStream_t)s, g, sc);
-      else if (n == 2)
-        hipLaunchKernelGGL((r2d_gdp_prep_kernel<2>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
-                           (hipStream_t)s, g, sc);
-      else
-        hipLaunchKernelGGL((r2d_gdp_prep_kernel<4>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
-                           (hipStream_t)s, g, sc);
       const long long nh_tot_scan = (long long)N * H;
+      const bool use_f32_scan =
+          ((nh_tot_scan <= 12 && (V % GVS4) == 0) || (nh_tot_scan <= 24 && (V % GVS8) == 0)) &&
+          (n == 2 || n == 3 || n == 4);
+      if (use_f32_scan) {
+        if (n == 3)
+          hipLaunchKernelGGL((r2d_gdp_prep_kernel<3, true>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
+                             (hipStream_t)s, g, sc);
+        else if (n == 2)
+          hipLaunchKernelGGL((r2d_gdp_prep_kernel<2, true>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
+                             (hipStream_t)s, g, sc);
+        else
+          hipLaunchKernelGGL((r2d_gdp_prep_kernel<4, true>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
+                             (hipStream_t)s, g, sc);
+      } else {
+        if (n == 3)
+          hipLaunchKernelGGL((r2d_gdp_prep_kernel<3, false>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
+                             (hipStream_t)s, g, sc);
+        else if (n == 2)
+          hipLaunchKernelGGL((r2d_gdp_prep_kernel<2, false>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
+                             (hipStream_t)s, g, sc);
+        else
+          hipLaunchKernelGGL((r2d_gdp_prep_kernel<4, false>), dim3(nblk_launch, (unsigned)H), dim3(256), 0,
+                             (hipStream_t)s, g, sc);
+      }
       if (nh_tot_scan <= 12 && (V % GVS4) == 0 && (n == 2 || n == 3 || n == 4)) {
         const dim3 grid4((unsigned)H, (unsigned)(V / GVS4), (unsigned)N);
         if (n == 3)
