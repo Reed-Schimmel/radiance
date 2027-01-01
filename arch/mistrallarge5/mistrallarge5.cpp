@@ -2019,13 +2019,15 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (sp_on) m.enter.step_slice(c, m.embd, (int64_t)m.g.rank * sp, sp, E, m.S);
     else       m.enter.step(c, m.embd, m.S, T);
     bool sout_pre_ar = false;
+    bool sp_sout_pre_rs = false;
     for (size_t bi = 0; bi < m.layers.size(); ++bi) {
         const Layer& l = m.layers[bi];
         if (sp_on) {
-            if (l.mix_junc.w) {
+            if (l.mix_junc.w && !sp_sout_pre_rs) {
                 RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(l.mix_junc.w->u, T4),
                             brows(m.sp_y, sp));
             }
+            sp_sout_pre_rs = false;
             l.mix_junc.step_sp_local(c, m.sp_y, m.g.rank, sp, m.sp_act, m.sp_route);
             const bool sp_moe_ov = l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw &&
                                    l.moe.can_overlap() && m.op_ag_moe_sp_ov != 0;
@@ -2151,7 +2153,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
                 rad_lane(c, 0);
                 l.moe.step_shared(c, T);
                 rad_lane_join(c, 1, 0);
-                l.moe.step_routed_finish(c, T);
+                const WideWrite* nxt_w = (bi + 1 < m.layers.size())
+                                             ? m.layers[bi + 1].mix_junc.w
+                                             : m.tail_write;
+                const bool can_pre_rs =
+                    nxt_w && nxt_w->u2_replicated && nxt_w->u == m.moe_wire.sout;
+                if (can_pre_rs) {
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    RAD_ISSUE_N(c, m.op_rs_ov, T4 * E, brows(m.moe_wire.sout, T4),
+                                brows(m.sp_y, sp));
+                    rad_lane(c, 0);
+                    l.moe.step_routed_finish(c, T);
+                    rad_lane_join(c, 1, 0);
+                    sp_sout_pre_rs = true;
+                } else {
+                    l.moe.step_routed_finish(c, T);
+                }
             } else {
                 issue_sp_ffn_junc(false);
                 l.moe.step_routed_sp_experts(c, T);
@@ -2243,7 +2261,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     if (sp_on) {
         if (m.tail_write) {
-            RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(m.tail_write->u, T4), brows(m.sp_y, sp));
+            if (!sp_sout_pre_rs) {
+                RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(m.tail_write->u, T4), brows(m.sp_y, sp));
+            }
             m.tail_write->step_sp(c, m.sp_y, m.g.rank, sp);
         }
         m.readout.step_to(c, sp, m.sp_act.x);
