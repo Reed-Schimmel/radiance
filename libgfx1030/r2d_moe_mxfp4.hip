@@ -2191,10 +2191,10 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
     constexpr int BM = 64;
     constexpr int BN = 256;
 
-    __shared__ __attribute__((aligned(16))) uint32_t sh_a[2][8 * BM];
-    __shared__ __attribute__((aligned(16))) uint32_t sh_w[2][8 * BN];
-    __shared__ float sh_act[2][BM];
-    __shared__ float sh_sb[2][BN];
+    __shared__ __attribute__((aligned(16))) uint32_t sh_a[2][2][8 * BM];
+    __shared__ __attribute__((aligned(16))) uint32_t sh_w[2][2][8 * BN];
+    __shared__ float sh_act[2][2][BM];
+    __shared__ float sh_sb[2][2][BN];
     __shared__ int   sh_ar[BM];
     __shared__ int   sh_expert, sh_rs, sh_re;
     __shared__ int   sh_tile_wt[8];
@@ -2350,7 +2350,7 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
     uint4 w0_cur, w1_cur, a_cur;
     uint16_t sb01_cur;
     float ac_cur;
-    auto store_tile = [&]() __attribute__((always_inline)) {
+    auto store_tile = [&](int buf) __attribute__((always_inline)) {
         const uint8_t s0_cur = (uint8_t)(sb01_cur & 0xffu);
         const uint8_t s1_cur = (uint8_t)(sb01_cur >> 8);
         uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
@@ -2358,60 +2358,61 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
         mx_e2m1_u32_to_i8x8(w0_cur.y, u2, u3);
         mx_e2m1_u32_to_i8x8(w0_cur.z, u4, u5);
         mx_e2m1_u32_to_i8x8(w0_cur.w, u6, u7);
-        sh_w[0][0 * BN + w_row] = u0;
-        sh_w[0][1 * BN + w_row] = u1;
-        sh_w[0][2 * BN + w_row] = u2;
-        sh_w[0][3 * BN + w_row] = u3;
-        sh_w[0][4 * BN + w_row] = u4;
-        sh_w[0][5 * BN + w_row] = u5;
-        sh_w[0][6 * BN + w_row] = u6;
-        sh_w[0][7 * BN + w_row] = u7;
-        sh_sb[0][w_row] = cok ? mx_e8m0(s0_cur) : 0.f;
+        sh_w[buf][0][0 * BN + w_row] = u0;
+        sh_w[buf][0][1 * BN + w_row] = u1;
+        sh_w[buf][0][2 * BN + w_row] = u2;
+        sh_w[buf][0][3 * BN + w_row] = u3;
+        sh_w[buf][0][4 * BN + w_row] = u4;
+        sh_w[buf][0][5 * BN + w_row] = u5;
+        sh_w[buf][0][6 * BN + w_row] = u6;
+        sh_w[buf][0][7 * BN + w_row] = u7;
+        sh_sb[buf][0][w_row] = cok ? mx_e8m0(s0_cur) : 0.f;
 
         mx_e2m1_u32_to_i8x8(w1_cur.x, u0, u1);
         mx_e2m1_u32_to_i8x8(w1_cur.y, u2, u3);
         mx_e2m1_u32_to_i8x8(w1_cur.z, u4, u5);
         mx_e2m1_u32_to_i8x8(w1_cur.w, u6, u7);
-        sh_w[1][0 * BN + w_row] = u0;
-        sh_w[1][1 * BN + w_row] = u1;
-        sh_w[1][2 * BN + w_row] = u2;
-        sh_w[1][3 * BN + w_row] = u3;
-        sh_w[1][4 * BN + w_row] = u4;
-        sh_w[1][5 * BN + w_row] = u5;
-        sh_w[1][6 * BN + w_row] = u6;
-        sh_w[1][7 * BN + w_row] = u7;
-        sh_sb[1][w_row] = cok ? mx_e8m0(s1_cur) : 0.f;
+        sh_w[buf][1][0 * BN + w_row] = u0;
+        sh_w[buf][1][1 * BN + w_row] = u1;
+        sh_w[buf][1][2 * BN + w_row] = u2;
+        sh_w[buf][1][3 * BN + w_row] = u3;
+        sh_w[buf][1][4 * BN + w_row] = u4;
+        sh_w[buf][1][5 * BN + w_row] = u5;
+        sh_w[buf][1][6 * BN + w_row] = u6;
+        sh_w[buf][1][7 * BN + w_row] = u7;
+        sh_sb[buf][1][w_row] = cok ? mx_e8m0(s1_cur) : 0.f;
 
-        sh_a[a_grp][(a_k4_base + 0) * BM + a_row] = a_cur.x;
-        sh_a[a_grp][(a_k4_base + 1) * BM + a_row] = a_cur.y;
-        sh_a[a_grp][(a_k4_base + 2) * BM + a_row] = a_cur.z;
-        sh_a[a_grp][(a_k4_base + 3) * BM + a_row] = a_cur.w;
-        if (a_h == 0) sh_act[a_grp][a_row] = ac_cur;
+        sh_a[buf][a_grp][(a_k4_base + 0) * BM + a_row] = a_cur.x;
+        sh_a[buf][a_grp][(a_k4_base + 1) * BM + a_row] = a_cur.y;
+        sh_a[buf][a_grp][(a_k4_base + 2) * BM + a_row] = a_cur.z;
+        sh_a[buf][a_grp][(a_k4_base + 3) * BM + a_row] = a_cur.w;
+        if (a_h == 0) sh_act[buf][a_grp][a_row] = ac_cur;
     };
 
     load_all(0, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
+    store_tile(0);
+    lds_barrier();
+    int buf = 0;
     for (int kb = 0; kb < kc; kb += 64) {
-        if (kb > 0) lds_barrier();
-        store_tile();
-        lds_barrier();
-        if (kb + 64 < kc) load_all(kb + 64, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
+        const bool has_nxt = (kb + 64 < kc);
+        if (has_nxt) load_all(kb + 64, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
 
         if (m_active) {
 #pragma unroll 1
             for (int g = 0; g < 2; ++g) {
                 int32_t sub_acc[8][8];
-                uint4 a4_0_cur = *reinterpret_cast<const uint4*>(&sh_a[g][r_base0]);
-                uint4 a4_1_cur = *reinterpret_cast<const uint4*>(&sh_a[g][r_base1]);
-                uint4 w0v_cur  = *reinterpret_cast<const uint4*>(&sh_w[g][c_base0]);
-                uint4 w1v_cur  = *reinterpret_cast<const uint4*>(&sh_w[g][c_base1]);
+                uint4 a4_0_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base0]);
+                uint4 a4_1_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base1]);
+                uint4 w0v_cur  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][c_base0]);
+                uint4 w1v_cur  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][c_base1]);
 #pragma unroll
                 for (int k4 = 0; k4 < 8; ++k4) {
                     uint4 a4_0_nxt, a4_1_nxt, w0v_nxt, w1v_nxt;
                     if (k4 + 1 < 8) {
-                        a4_0_nxt = *reinterpret_cast<const uint4*>(&sh_a[g][(k4 + 1) * BM + r_base0]);
-                        a4_1_nxt = *reinterpret_cast<const uint4*>(&sh_a[g][(k4 + 1) * BM + r_base1]);
-                        w0v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[g][(k4 + 1) * BN + c_base0]);
-                        w1v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[g][(k4 + 1) * BN + c_base1]);
+                        a4_0_nxt = *reinterpret_cast<const uint4*>(&sh_a[buf][g][(k4 + 1) * BM + r_base0]);
+                        a4_1_nxt = *reinterpret_cast<const uint4*>(&sh_a[buf][g][(k4 + 1) * BM + r_base1]);
+                        w0v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][(k4 + 1) * BN + c_base0]);
+                        w1v_nxt  = *reinterpret_cast<const uint4*>(&sh_w[buf][g][(k4 + 1) * BN + c_base1]);
                     }
                     const int av[8] = {(int)a4_0_cur.x, (int)a4_0_cur.y, (int)a4_0_cur.z, (int)a4_0_cur.w,
                                        (int)a4_1_cur.x, (int)a4_1_cur.y, (int)a4_1_cur.z, (int)a4_1_cur.w};
@@ -2449,14 +2450,14 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
                     }
                 }
                 const float act[8] = {
-                    sh_act[g][r_base0 + 0], sh_act[g][r_base0 + 1],
-                    sh_act[g][r_base0 + 2], sh_act[g][r_base0 + 3],
-                    sh_act[g][r_base1 + 0], sh_act[g][r_base1 + 1],
-                    sh_act[g][r_base1 + 2], sh_act[g][r_base1 + 3]};
+                    sh_act[buf][g][r_base0 + 0], sh_act[buf][g][r_base0 + 1],
+                    sh_act[buf][g][r_base0 + 2], sh_act[buf][g][r_base0 + 3],
+                    sh_act[buf][g][r_base1 + 0], sh_act[buf][g][r_base1 + 1],
+                    sh_act[buf][g][r_base1 + 2], sh_act[buf][g][r_base1 + 3]};
 #pragma unroll
                 for (int ci = 0; ci < 4; ++ci) {
-                    const float sb0 = sh_sb[g][c_base0 + ci];
-                    const float sb1 = sh_sb[g][c_base1 + ci];
+                    const float sb0 = sh_sb[buf][g][c_base0 + ci];
+                    const float sb1 = sh_sb[buf][g][c_base1 + ci];
 #pragma unroll
                     for (int ri = 0; ri < 8; ++ri) {
                         total[ri][ci]     = __builtin_fmaf((float)sub_acc[ri][ci]     * act[ri], sb0, total[ri][ci]);
@@ -2464,6 +2465,11 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
                     }
                 }
             }
+        }
+        if (has_nxt) {
+            store_tile(buf ^ 1);
+            lds_barrier();
+            buf ^= 1;
         }
     }
 
