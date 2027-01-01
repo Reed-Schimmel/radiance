@@ -360,15 +360,16 @@ __global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemv_scatter_kernel(
  * 8 waves/WG (256 thr, 64 WGs on 72 CUs for ne=512), loads W ONCE and reuses it
  * across all M <= 16 rows with double-buffered W prefetch and exact BF16->FP32 FMA order. */
 template <int OWN, bool INV, class CH = R2dUnchained>
-__global__ __launch_bounds__(16 * kWave) void router_sigmoid_gemm16_scatter_kernel(
+__global__ __launch_bounds__(8 * kWave) void router_sigmoid_gemm16_scatter_kernel(
     const uint16_t* __restrict__ A, const uint16_t* __restrict__ W,
     const float* __restrict__ bias, float* lg, int* __restrict__ ids,
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, int32_t* __restrict__ inv, unsigned int* __restrict__ ctr,
     long lp, long bp, long ip, long wp, RsgGeom g, Protect prot) {
-    constexpr uint32_t kNW = 16u;
+    constexpr uint32_t kNW = 8u;
+    constexpr uint32_t kSmallT16 = 512u; /* M <= 16, top_k <= 32 -> T <= 512 */
     constexpr int BM = 16;
-    __shared__ RsgSmem<kNW, kScatterSmall, false> sm;
+    __shared__ RsgSmem<kNW, kSmallT16, false> sm;
     const uint32_t tid = threadIdx.x, lane = tid & 31u;
     const uint32_t wave = (uint32_t)__builtin_amdgcn_readfirstlane((int)(tid >> 5));
     const int M = (int)g.M, K = (int)g.K, N = (int)g.n_expert;
@@ -401,6 +402,7 @@ __global__ __launch_bounds__(16 * kWave) void router_sigmoid_gemm16_scatter_kern
             if (t + 1 < iters) {
                 wn = (t == 0) ? wpf1 : rsg_ld128(pw, (uint32_t)(t + 1) * (uint32_t)kStepBytes + lane_off);
             }
+            __builtin_amdgcn_sched_barrier(0);
             float wf[8];
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
@@ -418,6 +420,7 @@ __global__ __launch_bounds__(16 * kWave) void router_sigmoid_gemm16_scatter_kern
                 }
                 acc[m] = a;
             }
+            __builtin_amdgcn_sched_barrier(0);
             wc = wn;
         }
 #pragma unroll
@@ -428,7 +431,7 @@ __global__ __launch_bounds__(16 * kWave) void router_sigmoid_gemm16_scatter_kern
         }
     }
 
-    rsg_arrive_and_scatter<OWN, kNW, INV>(
+    rsg_arrive_and_scatter<OWN, kNW, INV, kSmallT16>(
         sm, bias, lg, ids, weights, sorted, off, cnt, inv, ctr, lp, bp, ip, wp, g, prot, tid, wave,
         lane);
     if constexpr (CH::on) r2d_chain_done();
@@ -829,13 +832,13 @@ extern "C" int r2d_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStr
     }
 
     if (M > 8 && M <= 16 && K >= 256 && (K % 256) == 0) {
-        const dim3 grid16((uint32_t)((ne + 15) / 16), 1u);
+        const dim3 grid16((uint32_t)((ne + 7) / 8), 1u);
 #define R2D_RSG16_I(OWN, INV)                                                                      \
     return R2D_EMIT(                                                                               \
         stream,                                                                                    \
         (chain ? router_sigmoid_gemm16_scatter_kernel<OWN, INV, r4dchain>                          \
                : router_sigmoid_gemm16_scatter_kernel<OWN, INV, R2dUnchained>),                    \
-        grid16, dim3(16u * kWave), 0, (const uint16_t*)x->data, (const uint16_t*)w->data,          \
+        grid16, dim3(8u * kWave), 0, (const uint16_t*)x->data, (const uint16_t*)w->data,           \
         bias ? (const float*)bias->data : (const float*)0, (float*)lg->data, (int*)ids->data,      \
         (float*)ew->data, (int32_t*)sorted->data, (int32_t*)off->data, (int32_t*)cnt->data,        \
         inv ? (int32_t*)inv->data : (int32_t*)nullptr, ctr, (long)lg->stride[0], bp,               \
