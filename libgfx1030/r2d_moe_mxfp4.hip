@@ -2994,39 +2994,30 @@ static __device__ __forceinline__ int mx_compact_expert_128(
 static __device__ __forceinline__ int mx_compact_expert_256(
     const int* __restrict__ off, int experts, int live, int target,
     int tid, int wave, int lane, uint16_t sh_wbase[16], int& sh_expert) {
-    const bool hi_half = (experts > 256);
-    const int e0 = tid;
-    const int e1 = tid + 256;
-    const bool act0 = (e0 < experts) && (min(off[e0 + 1], live) > max(0, off[e0]));
-    const bool act1 = hi_half && (e1 < experts) && (min(off[e1 + 1], live) > max(0, off[e1]));
-    const uint32_t bm0 = (uint32_t)__ballot(act0);
-    const uint32_t bm1 = hi_half ? (uint32_t)__ballot(act1) : 0u;
-    if (lane == 0) {
-        sh_wbase[wave] = (uint16_t)__popc(bm0);
-        if (hi_half) sh_wbase[wave + 8] = (uint16_t)__popc(bm1);
-    }
     if (tid == 0) sh_expert = -1;
-    lds_barrier();
+    int carry = 0;
+    for (int base = 0; base < experts; base += 256) {
+        const int ei = base + tid;
+        const bool act = (ei < experts) && (min(off[ei + 1], live) > max(0, off[ei]));
+        const uint32_t bm = (uint32_t)__ballot(act);
+        if (lane == 0) sh_wbase[wave] = (uint16_t)__popc(bm);
+        lds_barrier();
 
-    int p0 = 0, b1 = 0, p1 = 0;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        if (i < wave) p0 += sh_wbase[i];
-        b1 += sh_wbase[i];
-    }
-    int total_act = b1;
-    if (hi_half) {
-        p1 = b1;
+        int p0 = 0, pass_act = 0;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            if (i < wave) p1 += sh_wbase[8 + i];
-            total_act += sh_wbase[8 + i];
+            const int v = sh_wbase[i];
+            if (i < wave) p0 += v;
+            pass_act += v;
         }
-    }
-    if (target < total_act) {
-        const uint32_t mask = (1u << lane) - 1u;
-        if (act0 && (p0 + (int)__popc(bm0 & mask) == target)) sh_expert = e0;
-        if (hi_half && act1 && (p1 + (int)__popc(bm1 & mask) == target)) sh_expert = e1;
+        if (target < carry + pass_act) {
+            const uint32_t mask = (1u << lane) - 1u;
+            if (act && (carry + p0 + (int)__popc(bm & mask) == target)) sh_expert = ei;
+            lds_barrier();
+            return sh_expert;
+        }
+        carry += pass_act;
+        if (base + 256 < experts) lds_barrier();
     }
     lds_barrier();
     return sh_expert;
