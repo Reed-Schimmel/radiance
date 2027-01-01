@@ -1757,9 +1757,23 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
     const int a_col0 = wm * 64 + lm * 4, a_col1 = a_col0 + 32;
     const int w_col0 = wn * 32 + ln * 4, w_col1 = w_col0 + 16;
 
-    for (int kt = 0; kt < nk; ++kt) {
-        const int buf = kt & 1, nxt = buf ^ 1;
-        const bool has_next = (kt + 1 < nk);
+    auto dot_4x4_init = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
+#pragma unroll
+        for (int im = 0; im < 4; ++im)
+#pragma unroll
+            for (int in = 0; in < 4; ++in)
+                tmp[moff + im][noff + in] = r2d_sdot4_3op_zero((int)a[im], (int)w[in]);
+    };
+    auto dot_4x4 = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
+#pragma unroll
+        for (int im = 0; im < 4; ++im)
+#pragma unroll
+            for (int in = 0; in < 4; ++in)
+                tmp[moff + im][noff + in] = r2d_sdot4((int)a[im], (int)w[in], tmp[moff + im][noff + in]);
+    };
+
+    auto run_kt_body = [&](int buf, int nxt, bool is_first, bool is_last, int g, bool has_next, bool load_rs)
+        __attribute__((always_inline)) {
         r2d_u32x4 ra0{}, ra1{}, rw0{}, rw1{};
         float rs = 0.0f;
         if (has_next) {
@@ -1768,32 +1782,14 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
             ra1 = *(i8pf_g4u)ap1;
             rw0 = *(i8pf_g4u)wp0;
             rw1 = *(i8pf_g4u)wp1;
-            if (((kt + 1) % TPG) == 0 && tid < 128) rs = sp[(kt + 1) / TPG];
+            if (load_rs && tid < 128) rs = sp[g + 1];
         }
-        const bool is_last = ((kt % TPG) == TPG - 1);
         i8pf_v2u rws0{}, rws1{};
         if (is_last) {
-            const int g = kt / TPG;
             rws0 = *(i8pf_g2u)(wsp0 + (size_t)g * 16);
             rws1 = *(i8pf_g2u)(wsp1 + (size_t)g * 16);
         }
 
-        auto dot_4x4_init = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
-#pragma unroll
-            for (int im = 0; im < 4; ++im)
-#pragma unroll
-                for (int in = 0; in < 4; ++in)
-                    tmp[moff + im][noff + in] = r2d_sdot4_3op_zero((int)a[im], (int)w[in]);
-        };
-        auto dot_4x4 = [&](const r2d_u32x4& a, const r2d_u32x4& w, int moff, int noff) {
-#pragma unroll
-            for (int im = 0; im < 4; ++im)
-#pragma unroll
-                for (int in = 0; in < 4; ++in)
-                    tmp[moff + im][noff + in] = r2d_sdot4((int)a[im], (int)w[in], tmp[moff + im][noff + in]);
-        };
-
-        const bool is_first = ((kt % TPG) == 0);
         if (is_first) {
             const uint32_t* pa0 = &sA[buf][0][a_col0];
             const uint32_t* pa1 = &sA[buf][0][a_col1];
@@ -1861,7 +1857,6 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
         }
 
         if (is_last) {
-            const int g = kt / TPG;
             float ws[8];
             ws[0] = __uint_as_float(rws0[0] << 16);
             ws[1] = __uint_as_float(rws0[0] & 0xFFFF0000u);
@@ -1892,8 +1887,26 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
             sW[nxt][wk0 + 4][wn0] = rw0[2]; sW[nxt][wk0 + 5][wn0] = rw0[3];
             sW[nxt][wk1 + 0][wn1] = rw1[0]; sW[nxt][wk1 + 1][wn1] = rw1[1];
             sW[nxt][wk1 + 4][wn1] = rw1[2]; sW[nxt][wk1 + 5][wn1] = rw1[3];
-            if (((kt + 1) % TPG) == 0 && tid < 128) sS[((kt + 1) / TPG) & 1][tid] = rs;
+            if (load_rs && tid < 128) sS[(g + 1) & 1][tid] = rs;
             lds_barrier();
+        }
+    };
+
+    if constexpr (TPG == 2) {
+        for (int kt = 0; kt < nk; kt += 2) {
+            const int g = kt >> 1;
+            run_kt_body(0, 1, true,  false, g, true,         false);
+            run_kt_body(1, 0, false, true,  g, kt + 2 < nk,  true);
+        }
+    } else {
+        for (int kt = 0; kt < nk; ++kt) {
+            const int buf = kt & 1, nxt = buf ^ 1;
+            const bool is_first = ((kt % TPG) == 0);
+            const bool is_last = ((kt % TPG) == TPG - 1);
+            const int g = kt / TPG;
+            const bool has_next = (kt + 1 < nk);
+            const bool load_rs = (((kt + 1) % TPG) == 0);
+            run_kt_body(buf, nxt, is_first, is_last, g, has_next, load_rs);
         }
     }
 
