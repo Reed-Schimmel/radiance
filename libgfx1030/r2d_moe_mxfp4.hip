@@ -1444,6 +1444,16 @@ void mx_build_single_tiles_kernel(
     if (tid == 0) counts[0] = carry;
 }
 
+static __device__ __forceinline__ float mx_e4m3_f32_fast(uint32_t b) {
+    const uint32_t s = (b & 0x80u) << 24;
+    const uint32_t a = b & 0x7Fu;
+    const uint32_t norm = (a << 20) + 0x3C000000u;
+    const uint32_t sub = __float_as_uint((float)(int)(b & 7u) * (1.0f / 512.0f));
+    uint32_t mag = (a < 8u) ? sub : norm;
+    if (a == 0x7Fu) mag = 0x7fc00000u;
+    return __uint_as_float(s | mag);
+}
+
 template <int AG>
 __global__ __launch_bounds__(256)
 void mx_prequant_e4m3_to_i8_g32_kernel(
@@ -1451,42 +1461,37 @@ void mx_prequant_e4m3_to_i8_g32_kernel(
     uint8_t* __restrict__ a_i8, float* __restrict__ a_sc,
     int Arows, int K, long ar, long asr) {
     static_assert(AG == 32 || AG == 128, "a_group must be 32 or 128");
-    __shared__ float sh_e4m3_f32[256];
     const int tid = (int)threadIdx.x;
-    sh_e4m3_f32[tid] = mx_e4m3_f32((uint32_t)tid);
-    lds_barrier();
-
     const int r = (int)blockIdx.x * 4 + (tid >> 6);
     if (r >= Arows) return;
     const int sub = tid & 63;
     const int g_lane = sub >> 1;
     const int half = sub & 1;
     const int ng32 = K >> 5;
-    const uint8_t* __restrict__ aq_row = aq + (long)r * ar;
+    mx_gptr_t aq_row = (mx_gptr_t)(aq + (long)r * ar);
     const float* __restrict__ as_row = as + (long)r * asr;
     uint8_t* __restrict__ q_row = a_i8 + (long)r * K;
     float* __restrict__ sc_row = a_sc + (long)r * ng32;
 
     for (int g32 = g_lane; g32 < ng32; g32 += 32) {
         const int off = g32 * 32 + half * 16;
-        uint4 a_cur;
-        __builtin_memcpy(&a_cur, aq_row + off, 16);
-        const float af0  = sh_e4m3_f32[a_cur.x & 255u];
-        const float af1  = sh_e4m3_f32[(a_cur.x >> 8) & 255u];
-        const float af2  = sh_e4m3_f32[(a_cur.x >> 16) & 255u];
-        const float af3  = sh_e4m3_f32[a_cur.x >> 24];
-        const float af4  = sh_e4m3_f32[a_cur.y & 255u];
-        const float af5  = sh_e4m3_f32[(a_cur.y >> 8) & 255u];
-        const float af6  = sh_e4m3_f32[(a_cur.y >> 16) & 255u];
-        const float af7  = sh_e4m3_f32[a_cur.y >> 24];
-        const float af8  = sh_e4m3_f32[a_cur.z & 255u];
-        const float af9  = sh_e4m3_f32[(a_cur.z >> 8) & 255u];
-        const float af10 = sh_e4m3_f32[(a_cur.z >> 16) & 255u];
-        const float af11 = sh_e4m3_f32[a_cur.z >> 24];
-        const float af12 = sh_e4m3_f32[a_cur.w & 255u];
-        const float af13 = sh_e4m3_f32[(a_cur.w >> 8) & 255u];
-        const float af14 = sh_e4m3_f32[(a_cur.w >> 16) & 255u];
-        const float af15 = sh_e4m3_f32[a_cur.w >> 24];
+        const uint4 a_cur = mx_ld_g_u4(aq_row + off);
+        const float af0  = mx_e4m3_f32_fast(a_cur.x & 255u);
+        const float af1  = mx_e4m3_f32_fast((a_cur.x >> 8) & 255u);
+        const float af2  = mx_e4m3_f32_fast((a_cur.x >> 16) & 255u);
+        const float af3  = mx_e4m3_f32_fast(a_cur.x >> 24);
+        const float af4  = mx_e4m3_f32_fast(a_cur.y & 255u);
+        const float af5  = mx_e4m3_f32_fast((a_cur.y >> 8) & 255u);
+        const float af6  = mx_e4m3_f32_fast((a_cur.y >> 16) & 255u);
+        const float af7  = mx_e4m3_f32_fast(a_cur.y >> 24);
+        const float af8  = mx_e4m3_f32_fast(a_cur.z & 255u);
+        const float af9  = mx_e4m3_f32_fast((a_cur.z >> 8) & 255u);
+        const float af10 = mx_e4m3_f32_fast((a_cur.z >> 16) & 255u);
+        const float af11 = mx_e4m3_f32_fast(a_cur.z >> 24);
+        const float af12 = mx_e4m3_f32_fast(a_cur.w & 255u);
+        const float af13 = mx_e4m3_f32_fast((a_cur.w >> 8) & 255u);
+        const float af14 = mx_e4m3_f32_fast((a_cur.w >> 16) & 255u);
+        const float af15 = mx_e4m3_f32_fast(a_cur.w >> 24);
         const float m0 = fmaxf(fmaxf(fmaxf(fabsf(af0), fabsf(af1)), fmaxf(fabsf(af2), fabsf(af3))),
                                fmaxf(fmaxf(fabsf(af4), fabsf(af5)), fmaxf(fabsf(af6), fabsf(af7))));
         const float m1 = fmaxf(fmaxf(fmaxf(fabsf(af8), fabsf(af9)), fmaxf(fabsf(af10), fabsf(af11))),
