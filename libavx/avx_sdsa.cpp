@@ -11,6 +11,7 @@
  */
 #include "avx_vec.h"
 #include "avx_common.h"
+#include "rad_kv_i4r.h"
 
 #include <algorithm>
 #include <cmath>
@@ -201,10 +202,17 @@ AVX_KERNEL(mqa_attn_sparse) {
     if (!is_fdt(q->dtype) || out->dtype != q->dtype) return RAD_E_DTYPE;
     if (slots->dtype != RAD_I32 || len->dtype != RAD_I32) return RAD_E_DTYPE;
     bool fp8 = false;
+    int rbits = 0;
     if (kvd && *kvd) {
         if (!std::strcmp(kvd, "fp8_ds")) {
             if (kv->dtype != RAD_U8) return RAD_E_DTYPE;
             fp8 = true;
+        } else if (!std::strcmp(kvd, "i4r")) {
+            if (kv->dtype != RAD_I4R) return RAD_E_DTYPE;
+            rbits = 4;
+        } else if (!std::strcmp(kvd, "i6r")) {
+            if (kv->dtype != RAD_I6R) return RAD_E_DTYPE;
+            rbits = 6;
         } else if (!std::strcmp(kvd, "bf16")) {
             if (kv->dtype != RAD_BF16) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "f32") || !std::strcmp(kvd, "fp32")) {
@@ -217,7 +225,9 @@ AVX_KERNEL(mqa_attn_sparse) {
     } else if (kv->dtype != q->dtype) {
         return RAD_E_DTYPE;
     }
-    if (M < 1 || heads < 1 || D < 1 || bs < 1 || (fp8 && (D % kFp8Group))) return RAD_E_SHAPE;
+    if (M < 1 || heads < 1 || D < 1 || bs < 1 || (fp8 && (D % kFp8Group)) ||
+        (rbits && !rad_kv_i4r_hd_ok(D)))
+        return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
     int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0, oq_rs = 0, os_rs = 0, qgroup = 0;
     if (!parse_head_mat(q, M, heads, D, &q_rs, &q_hs)) return RAD_E_SHAPE;
@@ -262,7 +272,7 @@ AVX_KERNEL(mqa_attn_sparse) {
         }
     }
     const int64_t groups = 2 * D / kFp8Group;
-    const int64_t row = fp8 ? 2 * D + 4 * groups : 2 * D;
+    const int64_t row = rbits ? rad_kvr_row_bytes(D, rbits) : fp8 ? 2 * D + 4 * groups : 2 * D;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
@@ -273,10 +283,15 @@ AVX_KERNEL(mqa_attn_sparse) {
     if (len->rank != 1 || len->shape[0] < M || len->stride[0] < 1) return RAD_E_SHAPE;
     const int64_t max_slots = kv->shape[0] * bs, max_sel = slots->shape[1];
     const int64_t kv_ps = kv->stride[0], kv_ts = kv->stride[2];
+    const int rmask = rbits ? rad_kv_i4r_rot_mask() : 0;
 
     /* Half `half` (0 = K, 1 = V) of the row at element offset kb, as f32 in `buf` (or in place for
      * an f32 cache). The FP8 row's codes times their group's scale is exact (§5.1). */
     auto half_f32 = [&](int64_t kb, int half, float* buf) -> const float* {
+        if (rbits) {
+            rad_kvr_get_rot((const uint8_t*)kv->data + kb, (int)D, rbits, half, buf);
+            return buf;
+        }
         if (!fp8) return row_f32_in(kv->dtype, byte_at(kv->data, kv->dtype, kb + half * D), buf, D);
         const uint8_t* rp = (const uint8_t*)kv->data + kb;
         row_to_f32(RAD_F8E4M3, rp + half * D, buf, D);
@@ -303,6 +318,7 @@ AVX_KERNEL(mqa_attn_sparse) {
         float* acc = kr + D;
         for (int64_t c = 0; c < D; ++c) acc[c] = 0.0f;
         row_to_f32(q->dtype, byte_at(q->data, q->dtype, r * q_rs + h * q_hs), qv, D);
+        if (rbits && (rmask & RAD_KV_I4R_ROT_K)) rad_kv_i4r_fwd(qv, (int)D);
         std::vector<int64_t> rows;
         std::vector<float> logit;
         rows.reserve((size_t)live);
@@ -329,6 +345,7 @@ AVX_KERNEL(mqa_attn_sparse) {
             }
             const float inv = den == 0.0f ? 0.0f : 1.0f / den;
             for (int64_t c = 0; c < D; ++c) acc[c] *= inv;
+            if (rbits && (rmask & RAD_KV_I4R_ROT_V)) rad_kv_i4r_inv(acc, (int)D);
         }
         row_from_f32(out->dtype, acc, (void*)byte_at(out->data, out->dtype, ob), D);
         if (oq) {

@@ -1092,6 +1092,14 @@ static const RadConstraint cMqaSparseFp8ds[] = {
     C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
     C_EQ("head_dim", 256), C_GE("block_size", 1), C_IN("dtype", "bf16"), C_IN("kv_dtype", "fp8_ds"),
 };
+static const RadConstraint cMqaSparseI4r[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_EQ("head_dim", 256), C_GE("block_size", 1), C_IN("dtype", "bf16"), C_IN("kv_dtype", "i4r"),
+};
+static const RadConstraint cMqaSparseI6r[] = {
+    C_GE("M", 1), C_LE("M", 65535), C_GE("heads", 1), C_LE("heads", 64),
+    C_EQ("head_dim", 256), C_GE("block_size", 1), C_IN("dtype", "bf16"), C_IN("kv_dtype", "i6r"),
+};
 static const RadConstraint cDsaQuantPow2[] = {
     C_GE("M", 1), C_GE("n", 1), C_LE("n", 4096), C_IN("dtype", "bf16"),
 };
@@ -6259,6 +6267,18 @@ R2D_ROT_ATTN_ROWS(8_bs4, 8_bs4, G8Bs4, "8",  i6r, I6r, "6")
   "bf16 q & out, u8 cache, i32 slots & length", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
   ROW(cMqaSparseFp8ds), NOTUNE,
   nullptr, nullptr, r2d_rad_mqa_attn_sparse_h256, r2d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr },
+{ "mqa_attn_sparse_h256_i4r", "mqa_attn_sparse", "attn",
+  "sparse MQA over kv_store_i4r rotated 260-byte rows, Q rotated once and output un-rotated once on f16 dot2",
+  "head_dim=256, heads 1..64, i4r kv (rotated 4-bit midrise + 2 f16 scales)",
+  "bf16 q & out, i4r cache, i32 slots & length", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMqaSparseI4r), NOTUNE,
+  nullptr, nullptr, r2d_rad_mqa_attn_sparse_h256, r2d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr },
+{ "mqa_attn_sparse_h256_i6r", "mqa_attn_sparse", "attn",
+  "sparse MQA over kv_store_i6r rotated 388-byte rows, Q rotated once and output un-rotated once on f16 dot2",
+  "head_dim=256, heads 1..64, i6r kv (rotated 6-bit midrise + 2 f16 scales)",
+  "bf16 q & out, i6r cache, i32 slots & length", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
+  ROW(cMqaSparseI6r), NOTUNE,
+  nullptr, nullptr, r2d_rad_mqa_attn_sparse_h256, r2d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr },
 { "dsa_quant_pow2_e4m3", "dsa_quant", "attn",
   "rows to E4M3 at one power-of-two f32 scale a row", "n 1..4096",
   "bf16 x, fp8_e4m3 codes, f32 scale", RAD_DOMAIN_DEVICE, R2D_PRIO_ONLY,
@@ -8305,7 +8325,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_4rank", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_i8g_4rank_g256", "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g_4rank_g256", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "wres_write_read_had_quant_i8g_local", "wres_write_read_had_quant_i8g_local_g256", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled", "gdp_update_k128_bf16", "mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse_h256_bf16", "kv_store_fp8ds", "dsa_index_store_fp8", "dsa_token_select_f32", "wres_read_had_quant_i8g", "wres_read_bf16", "ar_wres_write_4rank", "rmsnorm_had_quant_i8g"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_4rank", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_i8g_4rank_g256", "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g_4rank_g256", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "wres_write_read_had_quant_i8g_local", "wres_write_read_had_quant_i8g_local_g256", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled", "gdp_update_k128_bf16", "mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_i4r", "mqa_attn_sparse_h256_i6r", "kv_store_fp8ds", "dsa_index_store_fp8", "dsa_token_select_f32", "wres_read_had_quant_i8g", "wres_read_bf16", "ar_wres_write_4rank", "rmsnorm_had_quant_i8g"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
