@@ -1830,9 +1830,7 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
             const uint32_t* pa1 = &sA[buf][kg * 4][a_col1 ^ (kg << 3)];
             const uint32_t* pw0 = &sW[buf][kg * 4][w_col0 ^ ((kg >> 1) << 4)];
             const uint32_t* pw1 = &sW[buf][kg * 4][w_col1 ^ ((kg >> 1) << 4)];
-            const int t0 = (kg == 0 && is_first) ? 2 : 0;
-#pragma unroll 1
-            for (int t = t0; t < 4; t += 2) {
+            auto step_t2 = [&](int t) __attribute__((always_inline)) {
                 const r2d_u32x4 w0_0 = *(const r2d_u32x4*)(pw0 + t * 128);
                 const r2d_u32x4 w1_0 = *(const r2d_u32x4*)(pw1 + t * 128);
                 const r2d_u32x4 w0_1 = *(const r2d_u32x4*)(pw0 + (t + 1) * 128);
@@ -1857,7 +1855,9 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
                     dot_4x4(a1, w0_1, 4, 0);
                     dot_4x4(a1, w1_1, 4, 4);
                 }
-            }
+            };
+            if (!(kg == 0 && is_first)) step_t2(0);
+            step_t2(2);
         }
 
         if (is_last) {
