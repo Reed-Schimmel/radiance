@@ -638,6 +638,37 @@ struct WideJunction {
                     brows(sp_a0.cq(), sp), brows(sp_a0.cs(), sp),
                     sp_a0.x ? brows(sp_a0.x, sp) : RAD_NONE);
     }
+
+    void step_sp_local_slice(RadCtx* c, rad_buf sp_u, int64_t r0, int64_t rows,
+                             int64_t E, int64_t streams, const ActQ& sp_a0) const {
+        const int64_t ng = E / sp_a0.cg();
+        if (op_sp_wr) {
+            RAD_ISSUE_N(c, op_sp_wr, rows,
+                        brow_slice(sp_u, r0, rows, E),
+                        RAD_NONE,
+                        RAD_W(w->wl), RAD_W(w->rl),
+                        brow_slice(r[0]->S, r0, rows, streams * E),
+                        RAD_W(r[0]->logit), RAD_W(r[0]->gain),
+                        brow_slice(sp_a0.cq(), r0, rows, E),
+                        brow_slice(sp_a0.cs(), r0, rows, ng),
+                        sp_a0.x ? brow_slice(sp_a0.x, r0, rows, E) : RAD_NONE,
+                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+            return;
+        }
+        if (w) {
+            RAD_ISSUE_N(c, w->op_sp, rows,
+                        brow_slice(sp_u, r0, rows, E),
+                        RAD_NONE,
+                        RAD_W(w->wl), RAD_W(w->rl),
+                        brow_slice(r[0]->S, r0, rows, streams * E));
+        }
+        RAD_ISSUE_N(c, op_sp_read, rows,
+                    brow_slice(r[0]->S, r0, rows, streams * E),
+                    RAD_W(r[0]->logit), RAD_W(r[0]->gain),
+                    brow_slice(sp_a0.cq(), r0, rows, E),
+                    brow_slice(sp_a0.cs(), r0, rows, ng),
+                    sp_a0.x ? brow_slice(sp_a0.x, r0, rows, E) : RAD_NONE);
+    }
 };
 
 /* The final read port and the model's norm, into the plain bf16 plane the head gathers from. */

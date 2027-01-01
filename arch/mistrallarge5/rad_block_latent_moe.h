@@ -231,6 +231,21 @@ struct NemoChonkRelu2Mlp {
         }
         down.step(c, ff, out, T);
     }
+    void step_slice(RadCtx* c, int64_t T_tot, int64_t r0, int64_t rows) const {
+        if (op_up_relu2_i8g && rows <= up_relu2_rows) {
+            RAD_ISSUE_N(c, op_up_relu2_i8g, rows,
+                        brow_slice(in.cq(), r0, rows, up.K),
+                        brow_slice(in.cs(), r0, rows, up.K / in.cg()),
+                        RAD_W(up.w), RAD_W(up.ws),
+                        brow_slice(ff.cq(), r0, rows, n_ff),
+                        brow_slice(ff.cs(), r0, rows, n_ff / ff.cg()),
+                        RAD_NONE);
+        } else {
+            up.step(c, in, hup, T_tot, r0, rows);
+            act.step(c, hup, T_tot, r0, rows);
+        }
+        down.step(c, ff, out, T_tot, r0, rows);
+    }
 };
 
 /* ================================================================== `-`: the dense FFN */
@@ -300,6 +315,9 @@ struct NemoChonkDense {
         const int64_t T = batch->n_tok;
         mlp.step(c, T);
         if (op_ar) RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+    }
+    void step_slice(RadCtx* c, int64_t T_tot, int64_t r0, int64_t rows) const {
+        mlp.step_slice(c, T_tot, r0, rows);
     }
 };
 
@@ -1084,10 +1102,18 @@ struct NemoChonkMoe {
     }
     void step_sp_route_and_latent(RadCtx* c, const ActQ& sp_route, const ActQ& sp_lat,
                                   rad_buf sp_ids, rad_buf sp_ew, int64_t sp) const {
-        fc1.step(c, sp_route, sp_lat.x, sp);
-        if (lat_q.op)
-            RAD_ISSUE_N(c, lat_q.op, sp, brows(sp_lat.x, sp), brows(sp_lat.q, sp),
-                        brows(sp_lat.s, sp));
+        if (op_fc1_qfp8 && sp <= fc1_qfp8_rows) {
+            RAD_ISSUE_N(c, op_fc1_qfp8, sp,
+                        brows(sp_route.cq(), sp), brows(sp_route.cs(), sp),
+                        RAD_W(fc1.w), RAD_W(fc1.ws),
+                        brows(sp_lat.q, sp), brows(sp_lat.s, sp),
+                        RAD_NONE);
+        } else {
+            fc1.step(c, sp_route, sp_lat.x, sp);
+            if (lat_q.op)
+                RAD_ISSUE_N(c, lat_q.op, sp, brows(sp_lat.x, sp), brows(sp_lat.q, sp),
+                            brows(sp_lat.s, sp));
+        }
         RAD_ISSUE_N(c, moe.glm_router.op_project, sp, brows(sp_route.x, sp),
                     RAD_W(moe.glm_router.projection), brows(moe.glm_router.w.logits, sp));
         RAD_ISSUE_N(c, moe.glm_router.op_select, sp, brows(moe.glm_router.w.logits, sp),

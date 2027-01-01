@@ -2051,14 +2051,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     bool sout_pre_ar = false;
     bool sp_sout_pre_rs = false;
+    bool sp_dense_half0_rs = false;
+    int64_t sp_dense_h0 = 0, sp_dense_h1 = 0;
     for (size_t bi = 0; bi < m.layers.size(); ++bi) {
         const Layer& l = m.layers[bi];
         if (sp_on) {
             if (l.mix_junc.w && !sp_sout_pre_rs) {
-                RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(l.mix_junc.w->u, T4),
-                            brows(m.sp_y, sp));
+                if (sp_dense_half0_rs) {
+                    RAD_ISSUE_N(c, m.op_rs_fast, 4 * sp_dense_h1 * E,
+                                brow_slice(l.mix_junc.w->u, 4 * sp_dense_h0, 4 * sp_dense_h1, E),
+                                brow_slice(m.sp_y, sp_dense_h0, sp_dense_h1, E));
+                } else {
+                    RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(l.mix_junc.w->u, T4),
+                                brows(m.sp_y, sp));
+                }
             }
             sp_sout_pre_rs = false;
+            sp_dense_half0_rs = false;
             l.mix_junc.step_sp_local(c, m.sp_y, m.g.rank, sp, m.sp_act, m.sp_route);
             const bool sp_moe_ov = l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw &&
                                    l.moe.can_overlap() && m.op_ag_moe_sp_ov != 0;
@@ -2110,6 +2119,20 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     rad_lane(c, 0);
                     l.gdp.step(c, batch, /*ab_done=*/true);
                     rad_lane_join(c, 1, 0);
+                } else if (m.dual_lane && m.op_ag_gdp_ov && l.gdp.in.i8 && !l.gdp.in.op_q) {
+                    const int64_t own_r0 = (int64_t)m.g.rank * sp;
+                    const int64_t own_n = std::min<int64_t>(sp, std::max<int64_t>(0, T - own_r0));
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    issue_gdp_ag(m.op_ag_gdp_ov);
+                    rad_lane(c, 0);
+                    if (own_n > 0) l.gdp.step_in_slice(c, m.sp_act, sp, 0, own_n, own_r0);
+                    rad_lane_join(c, 1, 0);
+                    if (own_r0 > 0) l.gdp.step_in_slice(c, m.act, T, 0, std::min(own_r0, T), 0);
+                    if (own_r0 + own_n < T)
+                        l.gdp.step_in_slice(c, m.act, T, own_r0 + own_n, T - (own_r0 + own_n),
+                                            own_r0 + own_n);
+                    l.gdp.step(c, batch, /*ab_done=*/true, /*in_done=*/true);
                 } else {
                     issue_gdp_ag(m.op_ag_gdp);
                     l.gdp.step(c, batch, /*ab_done=*/true);
@@ -2172,6 +2195,53 @@ static void step(RadCtx* c, const RadBatch* batch) {
                             brows(m.sp_act.s8, sp), brows(m.act.s8, T4));
             };
             if (l.bl.ffn == '-') {
+                const int64_t h0 = (sp / 2) & ~7LL;
+                const int64_t h1 = sp - h0;
+                if (m.dual_lane && !l.dense.op_ar && h0 >= 64 && h1 >= 64 &&
+                    l.ffn_junc.w && !l.ffn_junc.w->u2 && !l.ffn_junc.r[1]) {
+                    const int64_t tot0 = (h0 * (E + ng * 4) + 1) / 2;
+                    const int64_t tot1 = (h1 * (E + ng * 4) + 1) / 2;
+                    ActQ sp_ffn_act = m.sp_act;
+                    sp_ffn_act.x = 0;
+                    RAD_ISSUE_N(c, m.op_rs_fast, T4 * E,
+                                brows(l.ffn_junc.w->u, T4), brows(m.sp_y, sp));
+                    l.ffn_junc.step_sp_local_slice(c, m.sp_y, 0, h0, E, m.s.wr.streams, sp_ffn_act);
+                    RAD_ISSUE_N(c, m.op_ag_q8_fast, tot0,
+                                brow_slice(m.sp_act.q8, 0, h0, E),
+                                brow_slice(m.act.q8, 0, 4 * h0, E),
+                                brow_slice(m.sp_act.s8, 0, h0, ng),
+                                brow_slice(m.act.s8, 0, 4 * h0, ng));
+                    rad_lane_join(c, 0, 1);
+                    rad_lane(c, 1);
+                    l.ffn_junc.step_sp_local_slice(c, m.sp_y, h0, h1, E, m.s.wr.streams, sp_ffn_act);
+                    RAD_ISSUE_N(c, m.op_ag_q8_ov, tot1,
+                                brow_slice(m.sp_act.q8, h0, h1, E),
+                                brow_slice(m.act.q8, 4 * h0, 4 * h1, E),
+                                brow_slice(m.sp_act.s8, h0, h1, ng),
+                                brow_slice(m.act.s8, 4 * h0, 4 * h1, ng));
+                    rad_lane(c, 0);
+                    l.dense.step_slice(c, T4, 0, 4 * h0);
+                    rad_lane_join(c, 1, 0);
+                    const WideWrite* nxt_w = (bi + 1 < m.layers.size())
+                                                 ? m.layers[bi + 1].mix_junc.w
+                                                 : m.tail_write;
+                    if (nxt_w && nxt_w->u == l.dense.w.out && !nxt_w->u2) {
+                        rad_lane_join(c, 0, 1);
+                        rad_lane(c, 1);
+                        RAD_ISSUE_N(c, m.op_rs_ov, 4 * h0 * E,
+                                    brow_slice(l.dense.w.out, 0, 4 * h0, E),
+                                    brow_slice(m.sp_y, 0, h0, E));
+                        rad_lane(c, 0);
+                        l.dense.step_slice(c, T4, 4 * h0, 4 * h1);
+                        rad_lane_join(c, 1, 0);
+                        sp_dense_half0_rs = true;
+                        sp_dense_h0 = h0;
+                        sp_dense_h1 = h1;
+                    } else {
+                        l.dense.step_slice(c, T4, 4 * h0, 4 * h1);
+                    }
+                    continue;
+                }
                 issue_sp_ffn_junc(false);
                 l.dense.step(c, batch);
                 continue;
@@ -2299,7 +2369,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (sp_on) {
         if (m.tail_write) {
             if (!sp_sout_pre_rs) {
-                RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(m.tail_write->u, T4), brows(m.sp_y, sp));
+                if (sp_dense_half0_rs) {
+                    RAD_ISSUE_N(c, m.op_rs_fast, 4 * sp_dense_h1 * E,
+                                brow_slice(m.tail_write->u, 4 * sp_dense_h0, 4 * sp_dense_h1, E),
+                                brow_slice(m.sp_y, sp_dense_h0, sp_dense_h1, E));
+                } else {
+                    RAD_ISSUE_N(c, m.op_rs_fast, T4 * E, brows(m.tail_write->u, T4), brows(m.sp_y, sp));
+                }
             }
             m.tail_write->step_sp(c, m.sp_y, m.g.rank, sp);
         }
