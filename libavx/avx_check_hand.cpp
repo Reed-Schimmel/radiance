@@ -5317,6 +5317,32 @@ void mqa_sparse_fp8_cases(std::vector<Hand>& hs) {
      .pi("M", 2).pi("heads", 2).pi("head_dim", 4).pi("block_size", 4)
      .pf("scale", 0.0009765625).ps("dtype", "bf16").ps("kv_dtype", "bf16");
     hs.push_back(std::move(r));
+
+    /* Rotated int4 / int6 caches (abi/rad_kv_i4r.h) over mqa_attn_sparse. */
+    for (int six = 0; six < 2; ++six) {
+        const int64_t CB = six ? D * 3 / 2 : D, ROW = CB + 4;
+        Hand k(six ? "mqa_attn_sparse rotated int6 cache" : "mqa_attn_sparse rotated int4 cache",
+               "mqa_attn_sparse", 2e-5);
+        k.dense(RAD_BF16, { M, H, D }, [](int64_t i) { return (float)((int)(i % 19) - 9) * 0.02f; })
+         .dense(six ? RAD_I6R : RAD_I4R, { pages, 1, bs, ROW },
+                [=](int64_t i) {
+                    const int64_t rw = i / ROW, c = i % ROW;
+                    if (c < CB) return (float)((i * 37 + rw * 11) % 256);
+                    static const int hi4[3] = { 0x2C, 0x2E, 0x2D }, hi6[3] = { 0x24, 0x26, 0x25 };
+                    const int half = (int)((c - CB) / 2);
+                    return (c & 1) ? (float)(six ? hi6 : hi4)[(rw + half) % 3] : 0.0f;
+                })
+         .dense(RAD_I32, { M, max_sel },
+                [](int64_t i) { const int64_t v[] = { 0, 5, 9, -1, 15, 3, 12,
+                                                      7, 7, 2, 14, 1, 99, 6,
+                                                      11, 4, 8, 13, 10, 0, 5 };
+                                return (float)v[i]; })
+         .idx({ 7, 5, 0 })
+         .dense(RAD_BF16, { M, H, D }, [](int64_t) { return 0.0f; }, true)
+         .pi("M", M).pi("heads", H).pi("head_dim", D).pi("block_size", bs)
+         .pf("scale", 0.0625).ps("dtype", "bf16").ps("kv_dtype", six ? "i6r" : "i4r");
+        hs.push_back(std::move(k));
+    }
 }
 
 }  // namespace

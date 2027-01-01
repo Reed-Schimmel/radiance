@@ -759,4 +759,103 @@ TEST(sdsa_streamed_cache_only_pass_writes_mirror_only) {
     CHECK_EQ(idx, 1);
 }
 
+/* Rotated i6r (388 B) and i4r (260 B) streamed SDSA: ring pass, staged pass (host mirror + direct
+ * resident store), and cache-only pass all lint-clean with exact block_bytes and op order. */
+TEST(sdsa_streamed_i6r_and_i4r_ring_staged_and_cache_only) {
+    for (int bits : { 6, 4 }) {
+        const char* kvd = bits == 6 ? "i6r" : "i4r";
+        const uint32_t want_dt = bits == 6 ? (uint32_t)RAD_I6R : (uint32_t)RAD_I4R;
+        Geom g = sdsa_geom(false);
+        g.kv_resident = 4096;
+        g.kv_host_tokens = 8192;
+        Sdsa::Config cfg{};
+        cfg.kv_bits = bits;
+        auto x = build(g, false, cfg);
+        REQUIRE(x);
+        Built& B = *x;
+
+        CHECK_EQ(rad_kv_block_size(&B.b, B.caches.core), 1);
+        CHECK_EQ(B.b.kv_groups[B.caches.core - 1].d.dtype, want_dt);
+        const RecOp* sst = find_op(B.b, "kv_store_streamed");
+        const RecOp* st  = find_op(B.b, "kv_store");
+        const RecOp* res = find_op(B.b, "kv_resolve");
+        const RecOp* att = find_op(B.b, "mqa_attn_sparse");
+        REQUIRE(sst && st && res && att);
+        CHECK(pstr(sst, "kv_dtype") == kvd);
+        CHECK(pstr(st, "kv_dtype") == kvd);
+        CHECK(pstr(att, "kv_dtype") == kvd);
+        CHECK_EQ(pint(res, "block_bytes"), rad_kv_layer_bytes(&B.b, B.caches.core));
+
+        StreamRig rig;
+        rig.size_for(res, 13);
+
+        /* 1. Ring pass: kv_store_streamed -> kv_resolve -> mqa_attn_sparse, no resident kv_store. */
+        {
+            auto k = streamed_kit(B, rig);
+            RadCtx c; c.b = &B.b; c.batch = &k->b;
+            B.in.issue(&c, k->b.n_tok);
+            B.blk[0].step(&c, &k->b);
+            B.blk[1].step(&c, &k->b);
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(B.b, &c);
+            int n_sst = 0, n_st = 0, n_res = 0, n_att = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = B.b.op_of(is.op);
+                if (!o) continue;
+                if (o->op == "kv_store_streamed") ++n_sst;
+                else if (o->op == "kv_store") ++n_st;
+                else if (o->op == "kv_resolve") ++n_res;
+                else if (o->op == "mqa_attn_sparse") ++n_att;
+            }
+            CHECK_EQ(n_sst, 2);
+            CHECK_EQ(n_st, 0);
+            CHECK_EQ(n_res, 2);
+            CHECK_EQ(n_att, 2);
+        }
+
+        /* 2. Staged pass: kv_store_streamed (slot_block=NONE) + kv_store, no kv_resolve. */
+        {
+            auto k = streamed_kit(B, rig);
+            RadCtx c; c.b = &B.b; c.batch = &k->b; c.stage_on = true;
+            B.in.issue(&c, k->b.n_tok);
+            B.blk[0].step(&c, &k->b);
+            B.blk[1].step(&c, &k->b);
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(B.b, &c);
+            int n_sst = 0, n_st = 0, n_res = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = B.b.op_of(is.op);
+                if (!o) continue;
+                if (o->op == "kv_store_streamed") ++n_sst;
+                else if (o->op == "kv_store") ++n_st;
+                else if (o->op == "kv_resolve") ++n_res;
+            }
+            CHECK_EQ(n_sst, 2);
+            CHECK_EQ(n_st, 2);
+            CHECK_EQ(n_res, 0);
+        }
+
+        /* 3. Cache-only pass: kv_store_streamed only (mirror-only). */
+        {
+            auto k = streamed_kit(B, rig);
+            RadCtx c; c.b = &B.b; c.batch = &k->b; c.stage_on = true;
+            B.in.issue(&c, k->b.n_tok);
+            B.blk[0].step_kv_only(&c, &k->b);
+            CHECK(c.step_fail.empty());
+            CHECK_LINT(B.b, &c);
+            int n_sst = 0, n_st = 0, n_res = 0;
+            for (const auto& is : c.issues) {
+                const RecOp* o = B.b.op_of(is.op);
+                if (!o) continue;
+                if (o->op == "kv_store_streamed") ++n_sst;
+                else if (o->op == "kv_store") ++n_st;
+                else if (o->op == "kv_resolve") ++n_res;
+            }
+            CHECK_EQ(n_sst, 1);
+            CHECK_EQ(n_st, 0);
+            CHECK_EQ(n_res, 0);
+        }
+    }
+}
+
 RAD_TEST_MAIN()

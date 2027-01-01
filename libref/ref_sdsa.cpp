@@ -14,6 +14,7 @@
  */
 #include "ref_common.h"
 #include "ref_ops.h"
+#include "rad_kv_i4r.h"
 
 #include <algorithm>
 #include <cmath>
@@ -228,10 +229,17 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
     if (!is_fdt(q->dtype) || out->dtype != q->dtype) return RAD_E_DTYPE;
     if (slots->dtype != RAD_I32 || len->dtype != RAD_I32) return RAD_E_DTYPE;
     bool fp8 = false;
+    int rbits = 0;
     if (kvd && *kvd) {
         if (!std::strcmp(kvd, "fp8_ds")) {
             if (kv->dtype != RAD_U8) return RAD_E_DTYPE;
             fp8 = true;
+        } else if (!std::strcmp(kvd, "i4r")) {
+            if (kv->dtype != RAD_I4R) return RAD_E_DTYPE;
+            rbits = 4;
+        } else if (!std::strcmp(kvd, "i6r")) {
+            if (kv->dtype != RAD_I6R) return RAD_E_DTYPE;
+            rbits = 6;
         } else if (!std::strcmp(kvd, "bf16")) {
             if (kv->dtype != RAD_BF16) return RAD_E_DTYPE;
         } else if (!std::strcmp(kvd, "f32") || !std::strcmp(kvd, "fp32")) {
@@ -244,7 +252,9 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
     } else if (kv->dtype != q->dtype) {
         return RAD_E_DTYPE;
     }
-    if (M < 1 || heads < 1 || D < 1 || bs < 1 || (fp8 && (D % kFp8Group))) return RAD_E_SHAPE;
+    if (M < 1 || heads < 1 || D < 1 || bs < 1 || (fp8 && (D % kFp8Group)) ||
+        (rbits && !rad_kv_i4r_hd_ok(D)))
+        return RAD_E_SHAPE;
     if (!std::isfinite(scale) || scale <= 0.0f) return RAD_E_INVAL;
 
     int64_t q_rs = 0, q_hs = 0, o_rs = 0, o_hs = 0, oq_rs = 0, os_rs = 0, qgroup = 0;
@@ -290,7 +300,7 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
         }
     }
     const int64_t groups = 2 * D / kFp8Group;
-    const int64_t row = fp8 ? 2 * D + 4 * groups : 2 * D;
+    const int64_t row = rbits ? rad_kvr_row_bytes(D, rbits) : fp8 ? 2 * D + 4 * groups : 2 * D;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
@@ -302,6 +312,7 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
 
     const int64_t max_slots = kv->shape[0] * bs, max_sel = slots->shape[1];
     const int64_t kv_ps = kv->stride[0], kv_ts = kv->stride[2];
+    const int rmask = rbits ? rad_kv_i4r_rot_mask() : 0;
 
     /* Element c of a row's K (c < D) or V (c >= D, as D + c'), dequantized: float(code) * scale is
      * exact for a power-of-two scale (§5.1 "Dequant"). */
@@ -322,6 +333,11 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
             const int64_t qb = r * q_rs + h * q_hs, ob = r * o_rs + h * o_hs;
             const int64_t live = std::clamp<int64_t>(ld_int(RAD_I32, len->data, r * len->stride[0]),
                                                      0, max_sel);
+            float qf[RAD_KV_I4R_MAX_HD];
+            if (rbits) {
+                for (int64_t c = 0; c < D; ++c) qf[c] = ldt(q, qb + c);
+                if (rmask & RAD_KV_I4R_ROT_K) rad_kv_i4r_fwd(qf, (int)D);
+            }
             std::vector<int64_t> rows;
             std::vector<float>   logit;
             rows.reserve((size_t)live);
@@ -333,7 +349,14 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
                 if (sl < 0 || sl >= max_slots) continue;
                 const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
                 float dot = 0.0f;
-                for (int64_t c = 0; c < D; ++c) dot += ldt(q, qb + c) * kv_at(kb, c);
+                if (rbits) {
+                    const uint8_t* rp = (const uint8_t*)kv->data + kb;
+                    const float ks = rad_kvr_scale(rp, (int)D, rbits, 0);
+                    for (int64_t c = 0; c < D; ++c)
+                        dot += qf[c] * rad_kvr_level(rad_kvr_code(rp, (int)D, rbits, 0, (int)c), ks);
+                } else {
+                    for (int64_t c = 0; c < D; ++c) dot += ldt(q, qb + c) * kv_at(kb, c);
+                }
                 const float l = dot * scale;
                 mx = std::max(mx, l);
                 rows.push_back(kb);
@@ -350,10 +373,20 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
                                         : ref_exp(logit[i] - mx);
                     den += p;
                     const float pb = round_dt(q->dtype, p);
-                    for (int64_t c = 0; c < D; ++c) acc[c] += pb * kv_at(rows[i], D + c);
+                    if (rbits) {
+                        const uint8_t* rp = (const uint8_t*)kv->data + rows[i];
+                        const float vs = rad_kvr_scale(rp, (int)D, rbits, 1);
+                        for (int64_t c = 0; c < D; ++c)
+                            acc[c] +=
+                                pb * rad_kvr_level(rad_kvr_code(rp, (int)D, rbits, 1, (int)c), vs);
+                    } else {
+                        for (int64_t c = 0; c < D; ++c) acc[c] += pb * kv_at(rows[i], D + c);
+                    }
                 }
                 const float inv = den == 0.0f ? 0.0f : 1.0f / den;
-                for (int64_t c = 0; c < D; ++c) stt(out, ob + c, acc[c] * inv);
+                for (int64_t c = 0; c < D; ++c) acc[c] *= inv;
+                if (rbits && (rmask & RAD_KV_I4R_ROT_V)) rad_kv_i4r_inv(acc, (int)D);
+                for (int64_t c = 0; c < D; ++c) stt(out, ob + c, acc[c]);
             }
             if (oq) {
                 const int64_t ngrp = D / qgroup;
