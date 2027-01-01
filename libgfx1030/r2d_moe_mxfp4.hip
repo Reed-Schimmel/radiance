@@ -5527,7 +5527,7 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
                 hipLaunchKernelGGL((mx_prequant_e4m3_to_i8_g32_kernel<128>), dim3(gq), dim3(256), 0, st,
                                    (const uint8_t*)aq->data, (const float*)as->data, a_i8, a_sc,
                                    m.Arows, m.K, m.ar, m.asr);
-            if ((m.N % 256) == 0 && m.T <= 25600) {
+            if ((m.N % 256) == 0 && m.T <= 96L * (long)m.experts) {
                 const long gx_e = ((long)m.T + 31) / 32 + m.experts;
                 const long gy_e = ((long)m.N + 255) / 256;
                 hipLaunchKernelGGL((mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel<true>),
