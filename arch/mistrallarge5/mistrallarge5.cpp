@@ -475,7 +475,7 @@ struct Model {
     rad_buf sp_sdsa_iqq = 0, sp_sdsa_iqs = 0, sp_sdsa_kw = 0;
     rad_buf sdsa_iqq = 0, sdsa_iqs = 0, sdsa_kw = 0;
     ActQ    sp_act{}, sp_route{}, sp_lat{};
-    rad_op  op_rs_fast = 0, op_rs_ov = 0;
+    rad_op  op_rs_fast = 0, op_rs_ov = 0, op_embed_rs = 0, op_enter_sp = 0;
     rad_op  op_ag_q8_fast = 0, op_ag_q8_ov = 0;
     rad_op  op_ag_gdp = 0, op_ag_gdp_ov = 0, op_ag_sdsa = 0, op_ag_sdsa_ov = 0;
     rad_op  op_ag_moe_sp = 0, op_ag_moe_sp_ov = 0, op_ag_final = 0;
@@ -1371,6 +1371,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.embed_ar = reduce(b, g, m.embd, true);
     if (!m.embed || (g.world > 1 && !m.embed_ar)) return RAD_E_INVAL;
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
+    if (m.sp_wres_ok) {
+        m.op_embed_rs = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
+                                         RAD_PARAMS(RAD_INT("world_size", 4),
+                                                    RAD_RANGE("numel", 256, g.max_tok * g.n_embd),
+                                                    RAD_STR("dtype", "bf16"),
+                                                    RAD_INT("exact", 1),
+                                                    RAD_INT("overlap", 0)),
+                                         RAD_NOWEIGHTS),
+                           { m.embd }, { m.sp_y });
+        if (m.op_embed_rs) {
+            if (s.wr.streams == 1) {
+                m.op_enter_sp = cast_op(b, g.max_tok, g.n_embd, "bf16", "bf16", m.sp_y, m.S);
+            } else {
+                m.op_enter_sp = rw(b, RAD_OP(b, "hc_enter",
+                                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                        RAD_INT("n", g.n_embd),
+                                                        RAD_INT("hc", s.wr.streams),
+                                                        RAD_STR("dtype", "bf16")),
+                                             RAD_NOWEIGHTS),
+                                   { m.sp_y }, { m.S });
+            }
+        }
+    }
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2_taps(b, meta, m));
 
     /* The blocks, each declared in the order step() issues it (the buffer plan reads liveness
@@ -2009,15 +2032,20 @@ static void step(RadCtx* c, const RadBatch* batch) {
     RAD_ISSUE_N(c, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token),
                 brows(m.embd, T));
     m.inject.step(c, batch, T, E);
-    if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
     const int64_t sp = ((T + 31) / 32) * 8;
     const int64_t T4 = 4 * sp;
     const bool sp_on = m.sp_wres_ok && (D == 0 || m.sp_mixed_ok) && T >= 256 && T4 <= m.g.max_tok;
     const int64_t ng = E / m.trunk_g8;
-    if (sp_on) m.enter.step_slice(c, m.embd, (int64_t)m.g.rank * sp, sp, E, m.S);
-    else       m.enter.step(c, m.embd, m.S, T);
+    if (sp_on && m.op_embed_rs && m.op_enter_sp) {
+        RAD_ISSUE_N(c, m.op_embed_rs, T4 * E, brows(m.embd, T4), brows(m.sp_y, sp));
+        RAD_ISSUE_N(c, m.op_enter_sp, sp, brows(m.sp_y, sp), brows(m.S, sp));
+    } else {
+        if (m.embed_ar) RAD_ISSUE_N(c, m.embed_ar, T * E, brows(m.embd, T), RAD_NONE);
+        if (sp_on) m.enter.step_slice(c, m.embd, (int64_t)m.g.rank * sp, sp, E, m.S);
+        else       m.enter.step(c, m.embd, m.S, T);
+    }
     bool sout_pre_ar = false;
     bool sp_sout_pre_rs = false;
     for (size_t bi = 0; bi < m.layers.size(); ++bi) {
