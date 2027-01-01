@@ -2116,7 +2116,7 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
         if (kb + 64 < kc) load_all(kb + 64, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
 
         if (m_active) {
-#pragma unroll 1
+#pragma unroll
             for (int g = 0; g < 2; ++g) {
                 int32_t sub_acc[4][8];
                 {
@@ -2672,6 +2672,7 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
             if (y_al8 && n0 + c_base1 + 4 <= fc) {
 #pragma unroll
                 for (int ri = 0; ri < 8; ++ri) {
+                    if (ri == 4 && !m_hi_active) break;
                     const int r_loc = (ri < 4) ? (r_base0 + ri) : (r_base1 + (ri - 4));
                     const int r = rs + r_loc;
                     if (r >= re) continue;
@@ -2693,6 +2694,7 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
             } else {
 #pragma unroll
                 for (int ri = 0; ri < 8; ++ri) {
+                    if (ri == 4 && !m_hi_active) break;
                     const int r_loc = (ri < 4) ? (r_base0 + ri) : (r_base1 + (ri - 4));
                     const int r = rs + r_loc;
                     if (r >= re) continue;
