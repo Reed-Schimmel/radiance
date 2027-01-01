@@ -72,6 +72,26 @@ __device__ __forceinline__ const uint8_t* mx_entry(const void* base, long step, 
     return step ? (const uint8_t*)base + (long)e * step : ((const uint8_t* const*)base)[e];
 }
 
+typedef __attribute__((address_space(1))) const uint8_t* mx_gptr_t;
+__device__ __forceinline__ mx_gptr_t mx_entry_g(const void* base, long step, int e) {
+    const uint8_t* p = step ? (const uint8_t*)base + (long)e * step
+                            : ((const uint8_t* const*)base)[e];
+    return (mx_gptr_t)p;
+}
+static __device__ __forceinline__ uint4 mx_ld_g_u4(mx_gptr_t p) {
+    typedef uint32_t mx_u32x4 __attribute__((ext_vector_type(4)));
+    typedef __attribute__((address_space(1))) const mx_u32x4* mx_gu4;
+    const mx_u32x4 v = *(mx_gu4)p;
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+static __device__ __forceinline__ uint16_t mx_ld_g_u16(mx_gptr_t p) {
+    typedef __attribute__((address_space(1))) const uint16_t* mx_gu16;
+    return *(mx_gu16)p;
+}
+static __device__ __forceinline__ uint8_t mx_ld_g_u8(mx_gptr_t p) {
+    return *p;
+}
+
 /* One e2m1 code and its block's exponent shift as an exact bf16 bit pattern: value (2+m) * 2^(E-2)
  * with E = mag>>1 and m = mag&1, times 2^ediff. Zero keeps its sign and stays zero. */
 __device__ __forceinline__ unsigned mx_e2m1_bf16(unsigned code, int ediff) {
@@ -1558,8 +1578,8 @@ void mx_moe_prefill_idot4_v9d_bm64_bn128_bk64_kernel(
     const int ng32 = m.K >> 5;
     const int fy  = m.N / m.parts;
     const int fc  = m.n[cls] / m.parts;
-    const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
-    const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
+    mx_gptr_t wbase = mx_entry_g(cls ? w1 : w0, m.wstep[cls], e >> 1);
+    mx_gptr_t sbase = mx_entry_g(cls ? s1 : s0, m.sstep[cls], e >> 1);
 
     const int w_row = tid & 127;
     const int w_grp = tid >> 7;
@@ -1568,8 +1588,8 @@ void mx_moe_prefill_idot4_v9d_bm64_bn128_bk64_kernel(
     const int part = cin ? (nw / fy) : 0, wth = cin ? (nw % fy) : 0;
     const bool cok = cin && (wth < fc);
     const int wn = cok ? (part * fc + wth) : 0;
-    const uint8_t* wptr = wbase + (long)wn * m.wrow[cls] + w_grp * 16;
-    const uint8_t* sptr = sbase + (long)wn * m.srow[cls] + w_grp;
+    mx_gptr_t wptr = wbase + (long)wn * m.wrow[cls] + w_grp * 16;
+    mx_gptr_t sptr = sbase + (long)wn * m.srow[cls] + w_grp;
 
     const int a_row = tid >> 2;
     const int a_sub = tid & 3;
@@ -1580,7 +1600,7 @@ void mx_moe_prefill_idot4_v9d_bm64_bn128_bk64_kernel(
 
     lds_barrier();
     const int ar_a = sh_ar[a_row];
-    const uint8_t* ap_a = (ar_a >= 0) ? (a_i8 + (long)ar_a * m.K + a_koff) : nullptr;
+    mx_gptr_t ap_a = (ar_a >= 0) ? (mx_gptr_t)(a_i8 + (long)ar_a * m.K + a_koff) : nullptr;
     const float*   sp_a = (a_h == 0 && ar_a >= 0) ? (a_sc + (long)ar_a * ng32 + a_grp) : nullptr;
 
     const int wave_m = wave >> 1;
@@ -1602,11 +1622,11 @@ void mx_moe_prefill_idot4_v9d_bm64_bn128_bk64_kernel(
         wv = make_uint4(0u, 0u, 0u, 0u);
         sb = 0x7fu;
         if (cok) {
-            __builtin_memcpy(&wv, wptr + (kb >> 1), 16);
-            sb = sptr[kb >> 5];
+            wv = mx_ld_g_u4(wptr + (kb >> 1));
+            sb = mx_ld_g_u8(sptr + (kb >> 5));
         }
         av = make_uint4(0u, 0u, 0u, 0u);
-        if (ap_a) __builtin_memcpy(&av, ap_a + kb, 16);
+        if (ap_a) av = mx_ld_g_u4(ap_a + kb);
         ac = sp_a ? sp_a[kb >> 5] : 0.f;
     };
 
@@ -1909,8 +1929,8 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
     const int ng32 = m.K >> 5;
     const int fy  = m.N / m.parts;
     const int fc  = m.n[cls] / m.parts;
-    const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
-    const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
+    mx_gptr_t wbase = mx_entry_g(cls ? w1 : w0, m.wstep[cls], e >> 1);
+    mx_gptr_t sbase = mx_entry_g(cls ? s1 : s0, m.sstep[cls], e >> 1);
 
     const int w_row = tid;
     const int nw = n0 + w_row;
@@ -1918,8 +1938,8 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
     const int part = cin ? (nw / fy) : 0, wth = cin ? (nw % fy) : 0;
     const bool cok = cin && (wth < fc);
     const int wn = cok ? (part * fc + wth) : 0;
-    const uint8_t* wptr = wbase + (long)wn * m.wrow[cls];
-    const uint8_t* sptr = sbase + (long)wn * m.srow[cls];
+    mx_gptr_t wptr = wbase + (long)wn * m.wrow[cls];
+    mx_gptr_t sptr = sbase + (long)wn * m.srow[cls];
 
     const int a_row = tid >> 2;
     const int a_sub = tid & 3;
@@ -1930,7 +1950,7 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
 
     lds_barrier();
     const int ar_a = (tid < 128) ? sh_ar[a_row] : -1;
-    const uint8_t* ap_a = (ar_a >= 0) ? (a_i8 + (long)ar_a * m.K + a_koff) : nullptr;
+    mx_gptr_t ap_a = (ar_a >= 0) ? (mx_gptr_t)(a_i8 + (long)ar_a * m.K + a_koff) : nullptr;
     const float*   sp_a = (tid < 128 && a_h == 0 && ar_a >= 0) ? (a_sc + (long)ar_a * ng32 + a_grp) : nullptr;
 
     const int wave_m = wave >> 2;
@@ -1948,27 +1968,27 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
 #pragma unroll
         for (int ci = 0; ci < 8; ++ci) total[ri][ci] = 0.f;
 
-    auto load_all = [&](int kb, uint4& w0v, uint4& w1v, uint8_t& sb0, uint8_t& sb1,
+    auto load_all = [&](int kb, uint4& w0v, uint4& w1v, uint16_t& sb01,
                         uint4& av, float& ac) __attribute__((always_inline)) {
         w0v = make_uint4(0u, 0u, 0u, 0u);
         w1v = make_uint4(0u, 0u, 0u, 0u);
-        sb0 = 0x7fu;
-        sb1 = 0x7fu;
+        sb01 = 0x7f7fu;
         if (cok) {
-            __builtin_memcpy(&w0v, wptr + (kb >> 1), 16);
-            __builtin_memcpy(&w1v, wptr + (kb >> 1) + 16, 16);
-            sb0 = sptr[kb >> 5];
-            sb1 = sptr[(kb >> 5) + 1];
+            w0v = mx_ld_g_u4(wptr + (kb >> 1));
+            w1v = mx_ld_g_u4(wptr + (kb >> 1) + 16);
+            sb01 = mx_ld_g_u16(sptr + (kb >> 5));
         }
         av = make_uint4(0u, 0u, 0u, 0u);
-        if (ap_a) __builtin_memcpy(&av, ap_a + kb, 16);
+        if (ap_a) av = mx_ld_g_u4(ap_a + kb);
         ac = sp_a ? sp_a[kb >> 5] : 0.f;
     };
 
     uint4 w0_cur, w1_cur, a_cur;
-    uint8_t s0_cur, s1_cur;
+    uint16_t sb01_cur;
     float ac_cur;
     auto store_tile = [&]() __attribute__((always_inline)) {
+        const uint8_t s0_cur = (uint8_t)(sb01_cur & 0xffu);
+        const uint8_t s1_cur = (uint8_t)(sb01_cur >> 8);
         uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
         mx_e2m1_u32_to_i8x8(w0_cur.x, u0, u1);
         mx_e2m1_u32_to_i8x8(w0_cur.y, u2, u3);
@@ -2007,12 +2027,12 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
         }
     };
 
-    load_all(0, w0_cur, w1_cur, s0_cur, s1_cur, a_cur, ac_cur);
+    load_all(0, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
     for (int kb = 0; kb < kc; kb += 64) {
         if (kb > 0) lds_barrier();
         store_tile();
         lds_barrier();
-        if (kb + 64 < kc) load_all(kb + 64, w0_cur, w1_cur, s0_cur, s1_cur, a_cur, ac_cur);
+        if (kb + 64 < kc) load_all(kb + 64, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
 
         if (m_active) {
 #pragma unroll 1
@@ -2272,8 +2292,8 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
     const int ng32 = m.K >> 5;
     const int fy  = m.N / m.parts;
     const int fc  = m.n[cls] / m.parts;
-    const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
-    const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
+    mx_gptr_t wbase = mx_entry_g(cls ? w1 : w0, m.wstep[cls], e >> 1);
+    mx_gptr_t sbase = mx_entry_g(cls ? s1 : s0, m.sstep[cls], e >> 1);
 
     const int w_row = tid;
     const int nw = n0 + w_row;
@@ -2281,8 +2301,8 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
     const int part = cin ? (nw / fy) : 0, wth = cin ? (nw % fy) : 0;
     const bool cok = cin && (wth < fc);
     const int wn = cok ? (part * fc + wth) : 0;
-    const uint8_t* wptr = wbase + (long)wn * m.wrow[cls];
-    const uint8_t* sptr = sbase + (long)wn * m.srow[cls];
+    mx_gptr_t wptr = wbase + (long)wn * m.wrow[cls];
+    mx_gptr_t sptr = sbase + (long)wn * m.srow[cls];
 
     const int a_row = tid >> 2;
     const int a_sub = tid & 3;
@@ -2293,7 +2313,7 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
 
     lds_barrier();
     const int ar_a = sh_ar[a_row];
-    const uint8_t* ap_a = (ar_a >= 0) ? (a_i8 + (long)ar_a * m.K + a_koff) : nullptr;
+    mx_gptr_t ap_a = (ar_a >= 0) ? (mx_gptr_t)(a_i8 + (long)ar_a * m.K + a_koff) : nullptr;
     const float*   sp_a = (a_h == 0 && ar_a >= 0) ? (a_sc + (long)ar_a * ng32 + a_grp) : nullptr;
 
     const int wave_m = wave >> 2;
@@ -2312,27 +2332,27 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
 #pragma unroll
         for (int ci = 0; ci < 8; ++ci) total[ri][ci] = 0.f;
 
-    auto load_all = [&](int kb, uint4& w0v, uint4& w1v, uint8_t& sb0, uint8_t& sb1,
+    auto load_all = [&](int kb, uint4& w0v, uint4& w1v, uint16_t& sb01,
                         uint4& av, float& ac) __attribute__((always_inline)) {
         w0v = make_uint4(0u, 0u, 0u, 0u);
         w1v = make_uint4(0u, 0u, 0u, 0u);
-        sb0 = 0x7fu;
-        sb1 = 0x7fu;
+        sb01 = 0x7f7fu;
         if (cok) {
-            __builtin_memcpy(&w0v, wptr + (kb >> 1), 16);
-            __builtin_memcpy(&w1v, wptr + (kb >> 1) + 16, 16);
-            sb0 = sptr[kb >> 5];
-            sb1 = sptr[(kb >> 5) + 1];
+            w0v = mx_ld_g_u4(wptr + (kb >> 1));
+            w1v = mx_ld_g_u4(wptr + (kb >> 1) + 16);
+            sb01 = mx_ld_g_u16(sptr + (kb >> 5));
         }
         av = make_uint4(0u, 0u, 0u, 0u);
-        if (ap_a) __builtin_memcpy(&av, ap_a + kb, 16);
+        if (ap_a) av = mx_ld_g_u4(ap_a + kb);
         ac = sp_a ? sp_a[kb >> 5] : 0.f;
     };
 
     uint4 w0_cur, w1_cur, a_cur;
-    uint8_t s0_cur, s1_cur;
+    uint16_t sb01_cur;
     float ac_cur;
     auto store_tile = [&]() __attribute__((always_inline)) {
+        const uint8_t s0_cur = (uint8_t)(sb01_cur & 0xffu);
+        const uint8_t s1_cur = (uint8_t)(sb01_cur >> 8);
         uint32_t u0, u1, u2, u3, u4, u5, u6, u7;
         mx_e2m1_u32_to_i8x8(w0_cur.x, u0, u1);
         mx_e2m1_u32_to_i8x8(w0_cur.y, u2, u3);
@@ -2369,12 +2389,12 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
         if (a_h == 0) sh_act[a_grp][a_row] = ac_cur;
     };
 
-    load_all(0, w0_cur, w1_cur, s0_cur, s1_cur, a_cur, ac_cur);
+    load_all(0, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
     for (int kb = 0; kb < kc; kb += 64) {
         if (kb > 0) lds_barrier();
         store_tile();
         lds_barrier();
-        if (kb + 64 < kc) load_all(kb + 64, w0_cur, w1_cur, s0_cur, s1_cur, a_cur, ac_cur);
+        if (kb + 64 < kc) load_all(kb + 64, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
 
         if (m_active) {
 #pragma unroll 1
