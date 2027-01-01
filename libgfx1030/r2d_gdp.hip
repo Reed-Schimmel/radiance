@@ -4414,6 +4414,22 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
     const float el = __builtin_bit_cast(
         float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, sm.u2.p1.egl)));
 
+    // --------------------------------------------------- Prefetch Tw global loads behind Phase 1
+    float4 tw_pf[3];
+    {
+      const float* twf = (const float*)(sc.tw + (srow0 + c0) * 128);
+      const int tw_lim = (Lc <= 16) ? (Lc * 4)
+                       : (Lc <= 32) ? (64 + (Lc - 16) * 8)
+                       : (Lc <= 48) ? (192 + (Lc - 32) * 12)
+                                    : (384 + (Lc - 48) * 16);
+#pragma unroll
+      for (int p = 0; p < 3; ++p) {
+        const int idx = tid + p * 256;
+        tw_pf[p] = (idx < 640 && idx < tw_lim) ? *(const float4*)(twf + idx * 4)
+                                               : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+    }
+
     // --------------------------------------------------- Phase 1: merge K@H^T and Q@H^T (reuse H LDS)
     {
       float qh[2][4] = {};
@@ -4516,16 +4532,13 @@ __global__ __launch_bounds__(256) void r2d_gdp_scan_f32_v4_256_kernel(GdpArgs g,
 
     __syncthreads();
 
-    // --------------------------------------------------- Load Tw (0-ULP rounded F32)
+    // --------------------------------------------------- Store prefetched Tw (0-ULP rounded F32)
     {
-      const float* twf = (const float*)(sc.tw + (srow0 + c0) * 128);
-      const int tw_lim = (Lc <= 16) ? (Lc * 4)
-                       : (Lc <= 32) ? (64 + (Lc - 16) * 8)
-                       : (Lc <= 48) ? (192 + (Lc - 32) * 12)
-                                    : (384 + (Lc - 48) * 16);
-      for (int idx = tid; idx < 640; idx += 256)
-        *(float4*)&sm.u2.p2.tw[idx * 4] = (idx < tw_lim) ? *(const float4*)(twf + idx * 4)
-                                                         : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+      for (int p = 0; p < 3; ++p) {
+        const int idx = tid + p * 256;
+        if (idx < 640) *(float4*)&sm.u2.p2.tw[idx * 4] = tw_pf[p];
+      }
     }
     __syncthreads();
 
