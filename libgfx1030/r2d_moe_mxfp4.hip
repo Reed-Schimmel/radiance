@@ -1377,6 +1377,73 @@ static inline int64_t mx_prequant_scratch_bytes(long arows, long K) {
     return (total > 0 && total <= kCap) ? total : 0;
 }
 
+static inline int64_t mx_tilemap_max_t64(long T, int split_rem) {
+    const long min_rows = (long)split_rem + 1L;
+    const long by_split = (T + min_rows - 1L) / min_rows;
+    const long by_zero = (T + 63L) / 64L;
+    return by_split > by_zero ? by_split : by_zero;
+}
+
+static inline int64_t mx_tilemap_scratch_bytes(long T, long experts) {
+    if (T <= 0 || experts <= 0) return 0;
+    /* Reserve worst-case split_rem=16 so dispatch can tune threshold without reallocating. */
+    const int64_t max64 = mx_tilemap_max_t64(T, 16);
+    const int64_t max32 = experts;
+    const int64_t hdr = 256LL;
+    const int64_t t64_b = (max64 * 16LL + 255LL) & ~255LL;
+    const int64_t t32_b = (max32 * 16LL + 255LL) & ~255LL;
+    return hdr + t64_b + t32_b;
+}
+
+template <int BM_TILE = 64>
+__global__ __launch_bounds__(256)
+void mx_build_single_tiles_kernel(
+    const int* __restrict__ off, int experts, int T,
+    int4* __restrict__ tiles, int* __restrict__ counts) {
+    __shared__ int sh_wt[8];
+    const int tid = (int)threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int live = max(0, min(off[experts], T));
+    const int first_live = max(0, min(off[0], live));
+    if (live <= first_live) {
+        if (tid == 0) counts[0] = 0;
+        return;
+    }
+    int carry = 0;
+    for (int base = 0; base < experts; base += 256) {
+        const int ei = base + tid;
+        int es = 0, ee = 0, nt = 0;
+        if (ei < experts) {
+            es = max(0, off[ei]);
+            ee = min(off[ei + 1], live);
+            const int cnt = ee - es;
+            if (cnt > 0) nt = (cnt + BM_TILE - 1) / BM_TILE;
+        }
+        const int inc = r2d_moesort::wave_incl_scan_i32(nt, lane);
+        if (lane == 31) sh_wt[wave] = inc;
+        lds_barrier();
+        int below = 0, tot = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int v = sh_wt[w];
+            if (w < wave) below += v;
+            tot += v;
+        }
+        if (ei < experts && nt > 0) {
+            const int b = carry + below + inc - nt;
+            for (int k = 0; k < nt; ++k) {
+                const int rs = es + k * BM_TILE;
+                const int re = min(ee, rs + BM_TILE);
+                tiles[b + k] = make_int4(ei, rs, re, 0);
+            }
+        }
+        carry += tot;
+        lds_barrier();
+    }
+    if (tid == 0) counts[0] = carry;
+}
+
 template <int AG>
 __global__ __launch_bounds__(256)
 void mx_prequant_e4m3_to_i8_g32_kernel(
@@ -1819,12 +1886,13 @@ void mx_moe_prefill_idot4_v9d_bm64_bn128_bk64_kernel(
  * -> 3 WGs/CU = 24 waves/CU on gfx1030 vs 2 WGs/CU for v9d BM=64/BN=128). At 35-40 rows/expert
  * (live 4K prefill with prefill-span: 2 or M=2048), BM=32 eliminates ~45% wasted tile-row padding
  * and BN=256 halves A traffic & expert-tile scans. */
-template <bool FUSE_RELU2_FP8 = false>
+template <bool FUSE_RELU2_FP8 = false, bool USE_TILEMAP = false>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
     const uint8_t* __restrict__ a_i8, const float* __restrict__ a_sc, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
-    void* __restrict__ y_or_q, float* __restrict__ qs, MxMeta m) {
+    void* __restrict__ y_or_q, float* __restrict__ qs, MxMeta m,
+    const int4* __restrict__ d_tiles = nullptr, const int* __restrict__ d_ntiles = nullptr) {
     constexpr int BM = 32;
     constexpr int BN = 256;
 
@@ -1862,53 +1930,62 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
         }
     }
 
-    const int first_live = max(0, min(off[0], live));
-    if (live <= first_live) return;
+    int e, rs, re;
+    if constexpr (USE_TILEMAP) {
+        if ((int)blockIdx.x >= *d_ntiles) return;
+        const int4 td = d_tiles[blockIdx.x];
+        e = td.x;
+        rs = td.y;
+        re = td.z;
+    } else {
+        const int first_live = max(0, min(off[0], live));
+        if (live <= first_live) return;
 
-    if (tid == 0) {
-        sh_expert = -1;
-        sh_rs = 0;
-        sh_re = 0;
-    }
-    int carry = 0;
-    const int bx = (int)blockIdx.x;
-    for (int base = 0; base < m.experts; base += 256) {
-        const int ei = base + tid;
-        int es = 0, ee = 0, nt = 0;
-        if (ei < m.experts) {
-            es = max(0, off[ei]);
-            ee = min(off[ei + 1], live);
-            const int cnt = ee - es;
-            if (cnt > 0) nt = (cnt + BM - 1) / BM;
+        if (tid == 0) {
+            sh_expert = -1;
+            sh_rs = 0;
+            sh_re = 0;
         }
-        const int inc = r2d_moesort::wave_incl_scan_i32(nt, lane);
-        if (lane == 31) sh_tile_wt[wave] = inc;
-        lds_barrier();
-        int below = 0, tot = 0;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            const int v = sh_tile_wt[w];
-            below += w < wave ? v : 0;
-            tot += v;
-        }
-        if (ei < m.experts && nt > 0) {
-            const int tile0 = carry + below + inc - nt;
-            if (bx >= tile0 && bx < tile0 + nt) {
-                sh_expert = ei;
-                sh_rs = es + (bx - tile0) * BM;
-                sh_re = min(ee, sh_rs + BM);
+        int carry = 0;
+        const int bx = (int)blockIdx.x;
+        for (int base = 0; base < m.experts; base += 256) {
+            const int ei = base + tid;
+            int es = 0, ee = 0, nt = 0;
+            if (ei < m.experts) {
+                es = max(0, off[ei]);
+                ee = min(off[ei + 1], live);
+                const int cnt = ee - es;
+                if (cnt > 0) nt = (cnt + BM - 1) / BM;
             }
+            const int inc = r2d_moesort::wave_incl_scan_i32(nt, lane);
+            if (lane == 31) sh_tile_wt[wave] = inc;
+            lds_barrier();
+            int below = 0, tot = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int v = sh_tile_wt[w];
+                below += w < wave ? v : 0;
+                tot += v;
+            }
+            if (ei < m.experts && nt > 0) {
+                const int tile0 = carry + below + inc - nt;
+                if (bx >= tile0 && bx < tile0 + nt) {
+                    sh_expert = ei;
+                    sh_rs = es + (bx - tile0) * BM;
+                    sh_re = min(ee, sh_rs + BM);
+                }
+            }
+            carry += tot;
+            if (carry > bx) break;
+            lds_barrier();
         }
-        carry += tot;
-        if (carry > bx) break;
         lds_barrier();
-    }
-    lds_barrier();
 
-    const int e = sh_expert;
-    if (e < 0) return;
-    const int rs = sh_rs;
-    const int re = sh_re;
+        e = sh_expert;
+        if (e < 0) return;
+        rs = sh_rs;
+        re = sh_re;
+    }
     const int nr = re - rs;
 
     if (tid < BM) {
@@ -2182,12 +2259,13 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
 /* Wave 5 v9f: BM=64, BN=256, BK=64 prequant INT8 v_dot4c kernel (~22.8 KiB single-buffered LDS,
  * 8x8 thread tile, 1 WG/CU -> halves W unpacking vs v9e on heavy experts at large prefill chunks
  * while doubling A/W reuse vs v9d). */
-template <bool FUSE_RELU2_FP8 = false>
+template <bool FUSE_RELU2_FP8 = false, bool USE_TILEMAP = false>
 __global__ __launch_bounds__(256)
 void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
     const uint8_t* __restrict__ a_i8, const float* __restrict__ a_sc, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
-    void* __restrict__ y_or_q, float* __restrict__ qs, MxMeta m) {
+    void* __restrict__ y_or_q, float* __restrict__ qs, MxMeta m,
+    const int4* __restrict__ d_tiles = nullptr, const int* __restrict__ d_ntiles = nullptr) {
     constexpr int BM = 64;
     constexpr int BN = 256;
 
@@ -2225,53 +2303,62 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
         }
     }
 
-    const int first_live = max(0, min(off[0], live));
-    if (live <= first_live) return;
+    int e, rs, re;
+    if constexpr (USE_TILEMAP) {
+        if ((int)blockIdx.x >= *d_ntiles) return;
+        const int4 td = d_tiles[blockIdx.x];
+        e = td.x;
+        rs = td.y;
+        re = td.z;
+    } else {
+        const int first_live = max(0, min(off[0], live));
+        if (live <= first_live) return;
 
-    if (tid == 0) {
-        sh_expert = -1;
-        sh_rs = 0;
-        sh_re = 0;
-    }
-    int carry = 0;
-    const int bx = (int)blockIdx.x;
-    for (int base = 0; base < m.experts; base += 256) {
-        const int ei = base + tid;
-        int es = 0, ee = 0, nt = 0;
-        if (ei < m.experts) {
-            es = max(0, off[ei]);
-            ee = min(off[ei + 1], live);
-            const int cnt = ee - es;
-            if (cnt > 0) nt = (cnt + BM - 1) / BM;
+        if (tid == 0) {
+            sh_expert = -1;
+            sh_rs = 0;
+            sh_re = 0;
         }
-        const int inc = r2d_moesort::wave_incl_scan_i32(nt, lane);
-        if (lane == 31) sh_tile_wt[wave] = inc;
-        lds_barrier();
-        int below = 0, tot = 0;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            const int v = sh_tile_wt[w];
-            below += w < wave ? v : 0;
-            tot += v;
-        }
-        if (ei < m.experts && nt > 0) {
-            const int tile0 = carry + below + inc - nt;
-            if (bx >= tile0 && bx < tile0 + nt) {
-                sh_expert = ei;
-                sh_rs = es + (bx - tile0) * BM;
-                sh_re = min(ee, sh_rs + BM);
+        int carry = 0;
+        const int bx = (int)blockIdx.x;
+        for (int base = 0; base < m.experts; base += 256) {
+            const int ei = base + tid;
+            int es = 0, ee = 0, nt = 0;
+            if (ei < m.experts) {
+                es = max(0, off[ei]);
+                ee = min(off[ei + 1], live);
+                const int cnt = ee - es;
+                if (cnt > 0) nt = (cnt + BM - 1) / BM;
             }
+            const int inc = r2d_moesort::wave_incl_scan_i32(nt, lane);
+            if (lane == 31) sh_tile_wt[wave] = inc;
+            lds_barrier();
+            int below = 0, tot = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int v = sh_tile_wt[w];
+                below += w < wave ? v : 0;
+                tot += v;
+            }
+            if (ei < m.experts && nt > 0) {
+                const int tile0 = carry + below + inc - nt;
+                if (bx >= tile0 && bx < tile0 + nt) {
+                    sh_expert = ei;
+                    sh_rs = es + (bx - tile0) * BM;
+                    sh_re = min(ee, sh_rs + BM);
+                }
+            }
+            carry += tot;
+            if (carry > bx) break;
+            lds_barrier();
         }
-        carry += tot;
-        if (carry > bx) break;
         lds_barrier();
-    }
-    lds_barrier();
 
-    const int e = sh_expert;
-    if (e < 0) return;
-    const int rs = sh_rs;
-    const int re = sh_re;
+        e = sh_expert;
+        if (e < 0) return;
+        rs = sh_rs;
+        re = sh_re;
+    }
     const int nr = re - rs;
 
     if (tid < BM) {
@@ -5310,7 +5397,22 @@ int mx_body(const RadArgs* a, RadStream stream) {
                         hipLaunchKernelGGL((mx_prequant_e4m3_to_i8_g32_kernel<128>), dim3(gq), dim3(256), 0, st,
                                            (const uint8_t*)aq->data, (const float*)as->data, a_i8, a_sc,
                                            m.Arows, m.K, m.ar, m.asr);
-                    if ((m.N % 256) == 0 && m.T <= 25600) {
+                    if ((m.N % 256) == 0 && a->scratch_bytes >= need + mx_tilemap_scratch_bytes(m.T, m.experts)) {
+                        const int64_t t_base = ((int64_t)m.Arows * m.K + 255LL) & ~255LL;
+                        const int64_t sc_b = ((int64_t)m.Arows * (m.K / 32) * 4LL + 255LL) & ~255LL;
+                        uint8_t* tm = (uint8_t*)a->scratch + t_base + sc_b;
+                        int* d_counts = (int*)tm;
+                        int4* d_t64 = (int4*)(tm + 256LL);
+                        const long gx64 = ((long)m.T + 63) / 64 + m.experts;
+                        const long gy_h = ((long)m.N + 255) / 256;
+                        hipLaunchKernelGGL((mx_build_single_tiles_kernel<64>), dim3(1), dim3(256), 0, st,
+                                           (const int*)off->data, m.experts, m.T, d_t64, d_counts);
+                        hipLaunchKernelGGL((mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel<false, true>),
+                                           dim3((unsigned)gx64, (unsigned)gy_h), dim3(256), 0, st,
+                                           a_i8, a_sc, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                                           (const int*)sorted->data, (const int*)off->data, y->data, nullptr, m,
+                                           d_t64, d_counts);
+                    } else if ((m.N % 256) == 0 && m.T <= 25600) {
                         const long gx_e = ((long)m.T + 31) / 32 + m.experts;
                         const long gy_e = ((long)m.N + 255) / 256;
                         hipLaunchKernelGGL((mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel<false>),
@@ -5560,7 +5662,23 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
                 hipLaunchKernelGGL((mx_prequant_e4m3_to_i8_g32_kernel<128>), dim3(gq), dim3(256), 0, st,
                                    (const uint8_t*)aq->data, (const float*)as->data, a_i8, a_sc,
                                    m.Arows, m.K, m.ar, m.asr);
-            if ((m.N % 256) == 0 && m.T <= 96L * (long)m.experts) {
+            if ((m.N % 256) == 0 && m.T <= 96L * (long)m.experts &&
+                a->scratch_bytes >= need + mx_tilemap_scratch_bytes(m.T, m.experts)) {
+                const int64_t t_base = ((int64_t)m.Arows * m.K + 255LL) & ~255LL;
+                const int64_t sc_b = ((int64_t)m.Arows * (m.K / 32) * 4LL + 255LL) & ~255LL;
+                uint8_t* tm = (uint8_t*)a->scratch + t_base + sc_b;
+                int* d_counts = (int*)tm;
+                int4* d_t32 = (int4*)(tm + 256LL);
+                const long gx32 = ((long)m.T + 31) / 32 + m.experts;
+                const long gy_h = ((long)m.N + 255) / 256;
+                hipLaunchKernelGGL((mx_build_single_tiles_kernel<32>), dim3(1), dim3(256), 0, st,
+                                   (const int*)off->data, m.experts, m.T, d_t32, d_counts);
+                hipLaunchKernelGGL((mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel<true, true>),
+                                   dim3((unsigned)gx32, (unsigned)gy_h), dim3(256), 0, st,
+                                   a_i8, a_sc, w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                                   (const int*)sorted->data, (const int*)off->data, q->data, (float*)qs->data, m,
+                                   d_t32, d_counts);
+            } else if ((m.N % 256) == 0 && m.T <= 96L * (long)m.experts) {
                 const long gx_e = ((long)m.T + 31) / 32 + m.experts;
                 const long gy_e = ((long)m.N + 255) / 256;
                 hipLaunchKernelGGL((mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel<true>),
@@ -5610,7 +5728,8 @@ extern "C" int64_t r2d_rad_moe_mxfp4_scratch(const RadArgs* a) {
     }
     const long T = is_sorted ? arows : (arows * top_k);
     if (T < 2048) return 0;
-    return mx_prequant_scratch_bytes(arows, K);
+    const long ne = (long)r2d_geti_or(a, "n_expert", 512);
+    return mx_prequant_scratch_bytes(arows, K) + mx_tilemap_scratch_bytes(T, ne);
 }
 extern "C" int r2d_rad_moe_mxfp4(const RadArgs* a, RadStream stream) { return mx_body(a, stream); }
 extern "C" int r2d_rad_moe_mxfp4_relu2_fp8(const RadArgs* a, RadStream stream) {
