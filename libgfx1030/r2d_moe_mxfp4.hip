@@ -2492,7 +2492,7 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
 
         if (m_active) {
             if (m_hi_active) {
-#pragma unroll 1
+#pragma unroll
                 for (int g = 0; g < 2; ++g) {
                     int32_t sub_acc[8][8];
                     uint4 a4_0_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base0]);
@@ -2560,7 +2560,7 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
                     }
                 }
             } else {
-#pragma unroll 1
+#pragma unroll
                 for (int g = 0; g < 2; ++g) {
                     int32_t sub_acc[4][8];
                     uint4 a4_0_cur = *reinterpret_cast<const uint4*>(&sh_a[buf][g][r_base0]);
