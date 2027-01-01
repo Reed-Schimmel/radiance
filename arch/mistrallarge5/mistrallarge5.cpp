@@ -1405,6 +1405,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Sdsa::Config trunk_sdsa_cfg = m.sdsa_cfg;
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
     const bool lane1_win = g.world > 1 && s.n_moe > 0;
+    trunk_sdsa_cfg.overlap_lane = lane1_win;
     /* At one rank a shortcut block's routed arm, through MoeQ, is declared between its reads and
      * its mixer, as step() issues its first half there; the mixer, its write and the ffn read are
      * declared inside the MoE's declare (`between`), before the latent norm. MoeQ declares its ops
@@ -2131,23 +2132,29 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     rad_lane(c, 0);
                     issue_sp_moe_route();
                     rad_lane_join(c, 1, 0);
-                    rad_lane_join(c, 0, 1);
-                    rad_lane(c, 1);
-                    issue_sp_moe_ag(m.op_ag_moe_sp_ov);
-                    rad_lane(c, 0);
-                    l.sdsa.step(c, batch, /*idx_done=*/true);
-                    rad_lane_join(c, 1, 0);
+                    if (l.sdsa.step_pre_attn(c, batch, /*idx_done=*/true, /*lane1_ag=*/true)) {
+                        rad_lane_join(c, 0, 1);
+                        rad_lane(c, 1);
+                        issue_sp_moe_ag(m.op_ag_moe_sp_ov);
+                        rad_lane(c, 0);
+                        l.sdsa.step_attn_wo(c, batch);
+                        rad_lane_join(c, 1, 0);
+                    }
                 } else if (sp_moe_ov) {
                     issue_sdsa_ag(m.op_ag_sdsa);
-                    rad_lane_join(c, 0, 1);
-                    rad_lane(c, 1);
-                    issue_sp_moe_route_ag(m.op_ag_moe_sp_ov);
-                    rad_lane(c, 0);
-                    l.sdsa.step(c, batch, /*idx_done=*/true);
-                    rad_lane_join(c, 1, 0);
+                    if (l.sdsa.step_pre_attn(c, batch, /*idx_done=*/true, /*lane1_ag=*/true)) {
+                        rad_lane_join(c, 0, 1);
+                        rad_lane(c, 1);
+                        issue_sp_moe_route_ag(m.op_ag_moe_sp_ov);
+                        rad_lane(c, 0);
+                        l.sdsa.step_attn_wo(c, batch);
+                        rad_lane_join(c, 1, 0);
+                    }
                 } else {
                     issue_sdsa_ag(m.op_ag_sdsa);
-                    l.sdsa.step(c, batch, /*idx_done=*/true);
+                    if (l.sdsa.step_pre_attn(c, batch, /*idx_done=*/true, /*lane1_ag=*/m.dual_lane)) {
+                        l.sdsa.step_attn_wo(c, batch);
+                    }
                 }
             }
             if (!l.bl.ffn) continue;
