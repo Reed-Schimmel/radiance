@@ -1911,11 +1911,11 @@ static const RadConstraint cGemmNtQGatedI8h[] = {
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
 static const RadConstraint cGemmNtQQuantFp8I8[] = {
-    C_LE("M", 64), C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", 32),
+    C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", 32),
     C_EQ("group", R2D_FP8_BLOCK), C_EQ("out_group", 32), C_IN("dtype", "i8a8h"),
 };
 static const RadConstraint cGemmNtQRelu2HadI8g[] = {
-    C_LE("M", 64), C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
+    C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"),
 };
 /* r2d_gemm_mxfp4a8_gated_gemv: the gemv row's WMMA form (K a multiple of 128, M <= 8) with a block

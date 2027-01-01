@@ -199,7 +199,7 @@ struct NemoChonkRelu2Mlp {
             ff.cg() == RAD_SCALE_GROUP && (n_ff % RAD_SCALE_GROUP) == 0 &&
             (g.n_embd % RAD_SCALE_GROUP) == 0 &&
             rad_op_declared(b, "gemm_nt_q_relu2_had_i8g")) {
-            const int64_t hi = std::min<int64_t>(g.max_tok, 64);
+            const int64_t hi = g.max_tok;
             if (hi >= 1) {
                 op_up_relu2_i8g = rw(b, RAD_OP_OPT(b, "gemm_nt_q_relu2_had_i8g",
                                         RAD_PARAMS(RAD_RANGE("M", 1, hi),
@@ -841,7 +841,7 @@ struct NemoChonkMoe {
             w.lat.group == RAD_MX_GROUP && w.lat.ue8m0 && !w.lat.q8_fed &&
             (s.latent % RAD_MX_GROUP) == 0 && (s.embd % RAD_SCALE_GROUP) == 0 &&
             rad_op_declared(b, "gemm_nt_q_quant_fp8")) {
-            const int64_t hi = std::min<int64_t>(g.max_tok, 64);
+            const int64_t hi = (s.latent % 128) == 0 ? g.max_tok : std::min<int64_t>(g.max_tok, 64);
             if (hi >= 1) {
                 op_fc1_qfp8 = rw(b, RAD_OP_OPT(b, "gemm_nt_q_quant_fp8",
                                     RAD_PARAMS(RAD_RANGE("M", 1, hi),

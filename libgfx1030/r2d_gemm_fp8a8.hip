@@ -1265,12 +1265,127 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
 /* The narrow int8 launch with the split it must take; r2d_gemm_i8a8_nt_m16 below is libr4d's
  * raw signature over it (its weight pitches and scratch are not read: the plane's geometry is K,
  * the split in-block). */
-template <int SB>
+struct I8PfEpiArgs {
+    uint8_t*  Q;
+    float*    Qs;
+    uint16_t* Yb;
+    int       q_ld;
+    int       s_ld;
+    int       y_ld;
+    int       ue8m0;
+    int       round_mid;
+    float     limit;
+    float     inv_lim;
+};
+
+__device__ __forceinline__ float i8g_bf2f(uint16_t h) {
+    return __uint_as_float((uint32_t)h << 16);
+}
+__device__ __forceinline__ uint16_t i8g_f2bf(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+__device__ __forceinline__ float i8g_ue8m0_ceil(float raw) {
+    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+    const uint32_t bits = __float_as_uint(raw);
+    uint32_t e = (bits + 0x7fffffu) & 0x7f800000u;
+    if (e > 0x7f000000u) e = 0x7f000000u;
+    return __uint_as_float(e);
+}
+__device__ __forceinline__ float i8g_ue8m0_inv(float sc) {
+    const uint32_t sb = __float_as_uint(sc);
+    return __uint_as_float(sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb));
+}
+__device__ __forceinline__ float i8g_fast_tanh_pos(float x) {
+    const float e = __builtin_amdgcn_exp2f(x * (-2.8853900817779268147f));
+    const float big_t = (1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e);
+    return x < 0.004f ? x : big_t;
+}
+__device__ __forceinline__ float i8g_relu2c(float v, float limit, float inv, int round) {
+    const float vp = (v <= 0.0f) ? 0.0f : v;
+    const float x = (inv != 0.0f) ? (vp * inv) : (vp / limit);
+    float t = limit * i8g_fast_tanh_pos(x);
+    if (round) t = i8g_bf2f(i8g_f2bf(t));
+    return t * t;
+}
+
+__device__ __forceinline__ void i8pf_store_qfp8_row8(
+        const float a[8], int m, int n0, int wn, int ln, const I8PfEpiArgs& epi) {
+    float vf[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int in = 0; in < 8; ++in) {
+        const float f = i8g_bf2f(i8g_f2bf(a[in]));
+        vf[in] = f;
+        amax = fmaxf(amax, fabsf(f));
+    }
+    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+    float sc = amax > 0.0f
+        ? (epi.ue8m0 ? i8g_ue8m0_ceil(amax * (1.0f / 448.0f)) : amax * (1.0f / 448.0f))
+        : 1.0f;
+    float inv = (sc > 0.0f && isfinite(sc))
+        ? (epi.ue8m0 ? i8g_ue8m0_inv(sc) : (1.0f / sc))
+        : 0.0f;
+    if (!isfinite(inv)) { sc = 1.0f; inv = 0.0f; }
+    if (ln == 0) epi.Qs[(size_t)m * epi.s_ld + ((n0 + wn * 32) >> 5)] = sc;
+    uint32_t pk0 = 0, pk1 = 0;
+    pk0 = r2d_fp8::cvt_pk_fp8_f32(fminf(fmaxf(vf[0] * inv, -448.0f), 448.0f),
+                                  fminf(fmaxf(vf[1] * inv, -448.0f), 448.0f), pk0, false);
+    pk0 = r2d_fp8::cvt_pk_fp8_f32(fminf(fmaxf(vf[2] * inv, -448.0f), 448.0f),
+                                  fminf(fmaxf(vf[3] * inv, -448.0f), 448.0f), pk0, true);
+    pk1 = r2d_fp8::cvt_pk_fp8_f32(fminf(fmaxf(vf[4] * inv, -448.0f), 448.0f),
+                                  fminf(fmaxf(vf[5] * inv, -448.0f), 448.0f), pk1, false);
+    pk1 = r2d_fp8::cvt_pk_fp8_f32(fminf(fmaxf(vf[6] * inv, -448.0f), 448.0f),
+                                  fminf(fmaxf(vf[7] * inv, -448.0f), 448.0f), pk1, true);
+    const int ncol0 = n0 + wn * 32 + ln * 4;
+    *(uint32_t*)(epi.Q + (size_t)m * epi.q_ld + ncol0) = pk0;
+    *(uint32_t*)(epi.Q + (size_t)m * epi.q_ld + ncol0 + 16) = pk1;
+    if (epi.Yb) {
+        uint16_t* rp = epi.Yb + (size_t)m * epi.y_ld;
+        *(uint2*)(rp + ncol0) = make_uint2(
+            (uint32_t)i8g_f2bf(vf[0]) | ((uint32_t)i8g_f2bf(vf[1]) << 16),
+            (uint32_t)i8g_f2bf(vf[2]) | ((uint32_t)i8g_f2bf(vf[3]) << 16));
+        *(uint2*)(rp + ncol0 + 16) = make_uint2(
+            (uint32_t)i8g_f2bf(vf[4]) | ((uint32_t)i8g_f2bf(vf[5]) << 16),
+            (uint32_t)i8g_f2bf(vf[6]) | ((uint32_t)i8g_f2bf(vf[7]) << 16));
+    }
+}
+
+template <int BM>
+__device__ __forceinline__ void i8pf_relu2_had_i8g_flush(
+        const uint16_t sE[BM][128], int m0, int n0, int M, int wave, int lane,
+        const I8PfEpiArgs& epi) {
+    const int c_off = lane * 4;
+    for (int r = wave; r < BM; r += 8) {
+        const int m = m0 + r;
+        if (m < M) {
+            const uint2 hv = *(const uint2*)(&sE[r][c_off]);
+            float v[4] = {
+                i8g_bf2f((uint16_t)(hv.x & 0xffffu)),
+                i8g_bf2f((uint16_t)(hv.x >> 16)),
+                i8g_bf2f((uint16_t)(hv.y & 0xffffu)),
+                i8g_bf2f((uint16_t)(hv.y >> 16)),
+            };
+            r2d_fwht_wave<128>(v, lane);
+            float mx = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            mx = r2d_xor_max<32>(mx);
+            const float sc = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
+            if (lane == 0) epi.Qs[(size_t)m * epi.s_ld + (n0 >> 7)] = sc;
+            *(uint32_t*)(epi.Q + (size_t)m * epi.q_ld + n0 + c_off) =
+                q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+            if (epi.Yb) *(uint2*)(epi.Yb + (size_t)m * epi.y_ld + n0 + c_off) = hv;
+        }
+    }
+}
+
+template <int SB, int EPI = 0>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void r2d_gemm_i8a8_pf_dot4_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
-        __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld);
+        __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
+        I8PfEpiArgs epi);
 
 template <int BM, int BN, int SB, class CH = R2dUnchained>
 __global__ __launch_bounds__((BM / 16) * (BN / 16) * 32)
@@ -1296,11 +1411,11 @@ static int i8_nt_m16(long a, long ascale, long wq, long ws, long c,
             ((M > 32 && N >= 8192) || (M > 64 && K >= 4096 && N >= 2560))) {
             const dim3 grid((unsigned)(N / 128), (unsigned)((M + 63) / 64));
             if (sb == 256)
-                hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<256>), grid, dim3(256), 0, st,
-                                   A, As, W, Ws, C, M, K, N, use_a_ld, use_sa_ld, N);
+                hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<256, 0>), grid, dim3(256), 0, st,
+                                   A, As, W, Ws, C, M, K, N, use_a_ld, use_sa_ld, N, I8PfEpiArgs{});
             else
-                hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<128>), grid, dim3(256), 0, st,
-                                   A, As, W, Ws, C, M, K, N, use_a_ld, use_sa_ld, N);
+                hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<128, 0>), grid, dim3(256), 0, st,
+                                   A, As, W, Ws, C, M, K, N, use_a_ld, use_sa_ld, N, I8PfEpiArgs{});
             return hipGetLastError() == hipSuccess ? 0 : -5;
         }
         const int bm = (M <= 16 || N <= 1024) ? 16 : (M <= 32 ? 32 : (M <= 48 ? 48 : 64));
@@ -1521,16 +1636,18 @@ typedef __attribute__((address_space(1))) const r2d_u32x4* i8pf_g4u;
 typedef __attribute__((address_space(1))) const i8pf_v2u*  i8pf_g2u;
 typedef __attribute__((address_space(1))) i8pf_v2u*        i8pf_g2uw;
 
-template <int SB>
+template <int SB, int EPI>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 8)))
 void r2d_gemm_i8a8_pf_dot4_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
-        __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld) {
+        __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
+        I8PfEpiArgs epi) {
     constexpr int TPG = SB / 64;
     __shared__ __attribute__((aligned(16))) uint32_t sA[16][64];
     __shared__ __attribute__((aligned(16))) uint32_t sW[16][128];
     __shared__ float sS[64];
+    __shared__ __attribute__((aligned(16))) uint16_t sE[(EPI == 2) ? 64 : 1][128];
 
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int wm = wave >> 2, wn = wave & 3;
@@ -1651,45 +1768,85 @@ void r2d_gemm_i8a8_pf_dot4_kernel(
         }
     }
 
-    const int mbase = m0 + wm * 32 + lm * 4;
-    const int ncol0 = n0 + wn * 32 + ln * 4;
-    const int ncol1 = ncol0 + 16;
-    if (m0 + wm * 32 + 32 <= M) {
+    if constexpr (EPI == 0) {
+        const int mbase = m0 + wm * 32 + lm * 4;
+        const int ncol0 = n0 + wn * 32 + ln * 4;
+        const int ncol1 = ncol0 + 16;
+        if (m0 + wm * 32 + 32 <= M) {
 #pragma unroll
-        for (int im = 0; im < 4; ++im) {
-            __hip_bfloat16* rp = C + (size_t)(mbase + im) * c_ld;
-            *(i8pf_g2uw)(rp + ncol0) = i8pf_v2u{ bf16x2_rne_nan(acc[im][0], acc[im][1]),
-                                                 bf16x2_rne_nan(acc[im][2], acc[im][3]) };
-            *(i8pf_g2uw)(rp + ncol1) = i8pf_v2u{ bf16x2_rne_nan(acc[im][4], acc[im][5]),
-                                                 bf16x2_rne_nan(acc[im][6], acc[im][7]) };
-        }
-    } else {
-#pragma unroll
-        for (int im = 0; im < 4; ++im) {
-            const int m = mbase + im;
-            if (m < M) {
-                __hip_bfloat16* rp = C + (size_t)m * c_ld;
+            for (int im = 0; im < 4; ++im) {
+                __hip_bfloat16* rp = C + (size_t)(mbase + im) * c_ld;
                 *(i8pf_g2uw)(rp + ncol0) = i8pf_v2u{ bf16x2_rne_nan(acc[im][0], acc[im][1]),
                                                      bf16x2_rne_nan(acc[im][2], acc[im][3]) };
                 *(i8pf_g2uw)(rp + ncol1) = i8pf_v2u{ bf16x2_rne_nan(acc[im][4], acc[im][5]),
                                                      bf16x2_rne_nan(acc[im][6], acc[im][7]) };
             }
+        } else {
+#pragma unroll
+            for (int im = 0; im < 4; ++im) {
+                const int m = mbase + im;
+                if (m < M) {
+                    __hip_bfloat16* rp = C + (size_t)m * c_ld;
+                    *(i8pf_g2uw)(rp + ncol0) = i8pf_v2u{ bf16x2_rne_nan(acc[im][0], acc[im][1]),
+                                                         bf16x2_rne_nan(acc[im][2], acc[im][3]) };
+                    *(i8pf_g2uw)(rp + ncol1) = i8pf_v2u{ bf16x2_rne_nan(acc[im][4], acc[im][5]),
+                                                         bf16x2_rne_nan(acc[im][6], acc[im][7]) };
+                }
+            }
         }
+    } else if constexpr (EPI == 1) {
+        const int mbase = m0 + wm * 32 + lm * 4;
+#pragma unroll
+        for (int im = 0; im < 4; ++im) {
+            const int m = mbase + im;
+            if (m < M) i8pf_store_qfp8_row8(acc[im], m, n0, wn, ln, epi);
+        }
+    } else if constexpr (EPI == 2) {
+        const int rl_base = wm * 32 + lm * 4;
+        const int cl0 = wn * 32 + ln * 4;
+        const int cl1 = cl0 + 16;
+        lds_barrier();
+#pragma unroll
+        for (int im = 0; im < 4; ++im) {
+            uint16_t hb[8];
+#pragma unroll
+            for (int in = 0; in < 8; ++in) {
+                const float xf = i8g_bf2f(i8g_f2bf(acc[im][in]));
+                hb[in] = i8g_f2bf(i8g_relu2c(xf, epi.limit, epi.inv_lim, epi.round_mid));
+            }
+            *(uint2*)(&sE[rl_base + im][cl0]) = make_uint2(
+                (uint32_t)hb[0] | ((uint32_t)hb[1] << 16),
+                (uint32_t)hb[2] | ((uint32_t)hb[3] << 16));
+            *(uint2*)(&sE[rl_base + im][cl1]) = make_uint2(
+                (uint32_t)hb[4] | ((uint32_t)hb[5] << 16),
+                (uint32_t)hb[6] | ((uint32_t)hb[7] << 16));
+        }
+        lds_barrier();
+        i8pf_relu2_had_i8g_flush<64>(sE, m0, n0, M, wave, lane, epi);
     }
 }
 
 /* 128x128x64 double-buffered tile (256 threads, 2x4 waves, 8x8 thread tile, 4w/SIMD, 33.75 KB LDS)
  * with 3-op v_dot4_i32_i8(..., 0) zero-init on each scale group's first dot. */
-template <int SB>
+template <int SB, int EPI = 0>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(4, 6)))
 void r2d_gemm_i8a8_pf_dot4_128_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
-        __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld) {
+        __hip_bfloat16* __restrict__ C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
+        I8PfEpiArgs epi) {
     constexpr int TPG = SB / 64;
-    __shared__ __attribute__((aligned(16))) uint32_t sA[2][16][128];
-    __shared__ __attribute__((aligned(16))) uint32_t sW[2][16][128];
-    __shared__ float sS[2][128];
+    __shared__ __attribute__((aligned(16))) union {
+        struct {
+            uint32_t sA[2][16][128];
+            uint32_t sW[2][16][128];
+            float    sS[2][128];
+        } k;
+        uint16_t sE[(EPI == 2) ? 128 : 1][128];
+    } smem;
+    auto& sA = smem.k.sA;
+    auto& sW = smem.k.sW;
+    auto& sS = smem.k.sS;
 
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int wm = wave >> 2, wn = wave & 3;
@@ -1910,30 +2067,59 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
         }
     }
 
-    const int mbase0 = m0 + a_col0, mbase1 = m0 + a_col1;
-    const int ncol0 = n0 + w_col0, ncol1 = ncol0 + 16;
-    if (m0 + wm * 64 + 64 <= M) {
+    if constexpr (EPI == 0) {
+        const int mbase0 = m0 + a_col0, mbase1 = m0 + a_col1;
+        const int ncol0 = n0 + w_col0, ncol1 = ncol0 + 16;
+        if (m0 + wm * 64 + 64 <= M) {
 #pragma unroll
-        for (int im = 0; im < 8; ++im) {
-            const int m = (im < 4) ? (mbase0 + im) : (mbase1 + (im - 4));
-            __hip_bfloat16* rp = C + (size_t)m * c_ld;
-            *(i8pf_g2uw)(rp + ncol0) = i8pf_v2u{ bf16x2_rne_nan(acc[im][0], acc[im][1]),
-                                                 bf16x2_rne_nan(acc[im][2], acc[im][3]) };
-            *(i8pf_g2uw)(rp + ncol1) = i8pf_v2u{ bf16x2_rne_nan(acc[im][4], acc[im][5]),
-                                                 bf16x2_rne_nan(acc[im][6], acc[im][7]) };
-        }
-    } else {
-#pragma unroll
-        for (int im = 0; im < 8; ++im) {
-            const int m = (im < 4) ? (mbase0 + im) : (mbase1 + (im - 4));
-            if (m < M) {
+            for (int im = 0; im < 8; ++im) {
+                const int m = (im < 4) ? (mbase0 + im) : (mbase1 + (im - 4));
                 __hip_bfloat16* rp = C + (size_t)m * c_ld;
                 *(i8pf_g2uw)(rp + ncol0) = i8pf_v2u{ bf16x2_rne_nan(acc[im][0], acc[im][1]),
                                                      bf16x2_rne_nan(acc[im][2], acc[im][3]) };
                 *(i8pf_g2uw)(rp + ncol1) = i8pf_v2u{ bf16x2_rne_nan(acc[im][4], acc[im][5]),
                                                      bf16x2_rne_nan(acc[im][6], acc[im][7]) };
             }
+        } else {
+#pragma unroll
+            for (int im = 0; im < 8; ++im) {
+                const int m = (im < 4) ? (mbase0 + im) : (mbase1 + (im - 4));
+                if (m < M) {
+                    __hip_bfloat16* rp = C + (size_t)m * c_ld;
+                    *(i8pf_g2uw)(rp + ncol0) = i8pf_v2u{ bf16x2_rne_nan(acc[im][0], acc[im][1]),
+                                                         bf16x2_rne_nan(acc[im][2], acc[im][3]) };
+                    *(i8pf_g2uw)(rp + ncol1) = i8pf_v2u{ bf16x2_rne_nan(acc[im][4], acc[im][5]),
+                                                         bf16x2_rne_nan(acc[im][6], acc[im][7]) };
+                }
+            }
         }
+    } else if constexpr (EPI == 1) {
+        const int mbase0 = m0 + a_col0, mbase1 = m0 + a_col1;
+#pragma unroll
+        for (int im = 0; im < 8; ++im) {
+            const int m = (im < 4) ? (mbase0 + im) : (mbase1 + (im - 4));
+            if (m < M) i8pf_store_qfp8_row8(acc[im], m, n0, wn, ln, epi);
+        }
+    } else if constexpr (EPI == 2) {
+        lds_barrier();
+#pragma unroll
+        for (int im = 0; im < 8; ++im) {
+            const int rl = (im < 4) ? (a_col0 + im) : (a_col1 + (im - 4));
+            uint16_t hb[8];
+#pragma unroll
+            for (int in = 0; in < 8; ++in) {
+                const float xf = i8g_bf2f(i8g_f2bf(acc[im][in]));
+                hb[in] = i8g_f2bf(i8g_relu2c(xf, epi.limit, epi.inv_lim, epi.round_mid));
+            }
+            *(uint2*)(&smem.sE[rl][w_col0]) = make_uint2(
+                (uint32_t)hb[0] | ((uint32_t)hb[1] << 16),
+                (uint32_t)hb[2] | ((uint32_t)hb[3] << 16));
+            *(uint2*)(&smem.sE[rl][w_col1]) = make_uint2(
+                (uint32_t)hb[4] | ((uint32_t)hb[5] << 16),
+                (uint32_t)hb[6] | ((uint32_t)hb[7] << 16));
+        }
+        lds_barrier();
+        i8pf_relu2_had_i8g_flush<128>(smem.sE, m0, n0, M, wave, lane, epi);
     }
 }
 
@@ -2629,11 +2815,11 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_k128_kernel<false>), grid128, dim3(256), 0, st,
                                A, As, W, Ws, nullptr, nullptr, C, M, N, a_ld, sa_ld, 0, 0, N, 0);
         } else if (sb == 256) {
-            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<256>), grid128, dim3(256), 0, st,
-                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<256, 0>), grid128, dim3(256), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N, I8PfEpiArgs{});
         } else {
-            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<128>), grid128, dim3(256), 0, st,
-                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<128, 0>), grid128, dim3(256), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N, I8PfEpiArgs{});
         }
     } else if ((N <= 512 && ((N / 128) * ((M + 63) / 64)) < 128) || (g128 > 72 && g128 <= 80 && K <= 1536)) {
         const dim3 grid64((unsigned)(N / 64), (unsigned)((M + 63) / 64));
@@ -2647,11 +2833,11 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
     } else {
         const dim3 grid((unsigned)(N / 128), (unsigned)((M + 63) / 64));
         if (sb == 256) {
-            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<256>), grid, dim3(256), 0, st,
-                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<256, 0>), grid, dim3(256), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N, I8PfEpiArgs{});
         } else {
-            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<128>), grid, dim3(256), 0, st,
-                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<128, 0>), grid, dim3(256), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N, I8PfEpiArgs{});
         }
     }
     return hipGetLastError() == hipSuccess ? 0 : -5;
@@ -3064,14 +3250,6 @@ struct I8gInst {
 static std::mutex g_i8g_mu;
 static std::map<int, I8gCtrBlock> g_i8g_blocks;
 
-__device__ __forceinline__ float i8g_bf2f(uint16_t h) {
-    return __uint_as_float((uint32_t)h << 16);
-}
-__device__ __forceinline__ uint16_t i8g_f2bf(float f) {
-    const uint32_t u = __float_as_uint(f);
-    return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
 template <int MR, int D, class CH>
 __global__ __launch_bounds__(512) void r2d_gemm_i8v_gated_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
@@ -3385,33 +3563,6 @@ extern "C" int r2d_rad_gemm_i8a8h_gated_m16(const RadArgs* a, RadStream s) {
 // scale), zero global scratch and zero atomics for M <= 16.
 namespace {
 
-__device__ __forceinline__ float i8g_ue8m0_ceil(float raw) {
-    if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
-    const uint32_t bits = __float_as_uint(raw);
-    uint32_t e = (bits + 0x7fffffu) & 0x7f800000u;
-    if (e > 0x7f000000u) e = 0x7f000000u;
-    return __uint_as_float(e);
-}
-
-__device__ __forceinline__ float i8g_ue8m0_inv(float sc) {
-    const uint32_t sb = __float_as_uint(sc);
-    return __uint_as_float(sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb));
-}
-
-__device__ __forceinline__ float i8g_fast_tanh_pos(float x) {
-    const float e = __builtin_amdgcn_exp2f(x * (-2.8853900817779268147f));
-    const float big_t = (1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e);
-    return x < 0.004f ? x : big_t;
-}
-
-__device__ __forceinline__ float i8g_relu2c(float v, float limit, float inv, int round) {
-    const float vp = (v <= 0.0f) ? 0.0f : v;
-    const float x = (inv != 0.0f) ? (vp * inv) : (vp / limit);
-    float t = limit * i8g_fast_tanh_pos(x);
-    if (round) t = i8g_bf2f(i8g_f2bf(t));
-    return t * t;
-}
-
 static int i8v_qfp8_sk(int K, int N) {
     const int tiles32 = N / 32;
     const int nu = K / 128;
@@ -3706,8 +3857,9 @@ extern "C" int r2d_rad_relu2_clamped_had_quant_i8g(const RadArgs*, RadStream);
 
 extern "C" int64_t r2d_rad_gemm_i8a8_quant_fp8_scratch(const RadArgs* a) {
     const long long M = r2d_geti_or(a, "M", 0), N = r2d_geti_or(a, "N", 0);
-    if (M < 1 || M > R2D_GEMM_FP8_MAX_M || N < 1) return 0;
-    return M * N * 2;
+    if (M < 1 || N < 1) return 0;
+    const long long sm = M > R2D_GEMM_FP8_MAX_M ? (long long)R2D_GEMM_FP8_MAX_M : M;
+    return sm * N * 2;
 }
 
 extern "C" int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream s) {
@@ -3728,13 +3880,42 @@ extern "C" int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream s) {
     const long long K = r2d_geti_or(a, "K", r2d_dim(tw, 1));
     if (K < 128 || (K % 128) || N < 32 || (N % 32)) return R2D_NO(RAD_E_SHAPE);
     const long long M = r2d_numel(ta) / K;
-    if (M < 1 || M > R2D_GEMM_FP8_MAX_M || M > r2d_geti_or(a, "M", M)) return R2D_NO(RAD_E_SHAPE);
+    if (M < 1 || M > r2d_geti_or(a, "M", M)) return R2D_NO(RAD_E_SHAPE);
     const int a_ld = (int)r2d_row_pitch(ta), sa_ld = (int)r2d_row_pitch(tas);
     const int q_ld = (int)r2d_row_pitch(tq), s_ld = (int)r2d_row_pitch(tqs);
     if (a_ld < K || sa_ld < K / 128 || q_ld < N || s_ld < N / 32) return R2D_NO(RAD_E_STRIDE);
     const int y_ld = ty ? (int)r2d_row_pitch(ty) : (int)N;
     if (ty && y_ld < N) return R2D_NO(RAD_E_STRIDE);
     const int ue8m0 = r2d_geti_or(a, "ue8m0", 0) != 0 ? 1 : 0;
+
+    if (M > R2D_GEMM_FP8_MAX_M) {
+        if ((N % 128) != 0 || (a_ld % 16) != 0 || !r2d_aligned(r2d_p(ta), 16) ||
+            (q_ld % 4) != 0 || !r2d_aligned(r2d_p(tq), 4) ||
+            (ty && ((y_ld % 4) != 0 || !r2d_aligned(r2d_p(ty), 8))))
+            return R2D_NO(RAD_E_SHAPE);
+        I8PfEpiArgs epi{};
+        epi.Q = (uint8_t*)r2d_p(tq);
+        epi.Qs = (float*)r2d_p(tqs);
+        epi.Yb = ty ? (uint16_t*)r2d_p(ty) : nullptr;
+        epi.q_ld = q_ld; epi.s_ld = s_ld; epi.y_ld = y_ld;
+        epi.ue8m0 = ue8m0;
+        hipStream_t st = (hipStream_t)s;
+        const int g128 = (int)((N / 128) * ((M + 127) / 128));
+        if (M >= 128 && g128 >= 32 && !(g128 < 56 && M >= 256)) {
+            const dim3 grid128((unsigned)(N / 128), (unsigned)((M + 127) / 128));
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<128, 1>), grid128, dim3(256), 0, st,
+                               (const uint8_t*)r2d_p(ta), (const float*)r2d_p(tas),
+                               (const uint8_t*)r2d_p(tw), (const uint16_t*)r2d_p(tws),
+                               nullptr, (int)M, (int)K, (int)N, a_ld, sa_ld, (int)N, epi);
+        } else {
+            const dim3 grid((unsigned)(N / 128), (unsigned)((M + 63) / 64));
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<128, 1>), grid, dim3(256), 0, st,
+                               (const uint8_t*)r2d_p(ta), (const float*)r2d_p(tas),
+                               (const uint8_t*)r2d_p(tw), (const uint16_t*)r2d_p(tws),
+                               nullptr, (int)M, (int)K, (int)N, a_ld, sa_ld, (int)N, epi);
+        }
+        return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+    }
 
     const int SK = i8v_qfp8_sk((int)K, (int)N);
     if (M <= 16 && i8v_takes((int)M, (int)K, a_ld, r2d_p(ta)) &&
@@ -3787,8 +3968,9 @@ extern "C" int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream s) {
 
 extern "C" int64_t r2d_rad_gemm_i8a8_relu2_had_i8g_scratch(const RadArgs* a) {
     const long long M = r2d_geti_or(a, "M", 0), N = r2d_geti_or(a, "N", 0);
-    if (M < 1 || M > R2D_GEMM_FP8_MAX_M || N < 1) return 0;
-    return M * N * 2;
+    if (M < 1 || N < 1) return 0;
+    const long long sm = M > R2D_GEMM_FP8_MAX_M ? (long long)R2D_GEMM_FP8_MAX_M : M;
+    return sm * N * 2;
 }
 
 extern "C" int r2d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream s) {
@@ -3811,7 +3993,7 @@ extern "C" int r2d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream s) {
     const long long K = r2d_geti_or(a, "K", r2d_dim(tw, 1));
     if (K < 128 || (K % 128) || N < 128 || (N % 128)) return R2D_NO(RAD_E_SHAPE);
     const long long M = r2d_numel(ta) / K;
-    if (M < 1 || M > R2D_GEMM_FP8_MAX_M || M > r2d_geti_or(a, "M", M)) return R2D_NO(RAD_E_SHAPE);
+    if (M < 1 || M > r2d_geti_or(a, "M", M)) return R2D_NO(RAD_E_SHAPE);
     const int a_ld = (int)r2d_row_pitch(ta), sa_ld = (int)r2d_row_pitch(tas);
     const int q_ld = (int)r2d_row_pitch(tq), s_ld = (int)r2d_row_pitch(tqs);
     if (a_ld < K || sa_ld < K / 128 || q_ld < N || s_ld < N / 128) return R2D_NO(RAD_E_STRIDE);
@@ -3822,6 +4004,35 @@ extern "C" int r2d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream s) {
     int ex = 0;
     const float inv_lim = std::frexp(lf, &ex) == 0.5f && ex > -125 && ex < 126
                               ? std::ldexp(1.0f, 1 - ex) : 0.0f;
+
+    if (M > R2D_GEMM_FP8_MAX_M) {
+        if ((a_ld % 16) != 0 || !r2d_aligned(r2d_p(ta), 16) ||
+            (q_ld % 4) != 0 || !r2d_aligned(r2d_p(tq), 4) ||
+            (ty && ((y_ld % 4) != 0 || !r2d_aligned(r2d_p(ty), 8))))
+            return R2D_NO(RAD_E_SHAPE);
+        I8PfEpiArgs epi{};
+        epi.Q = (uint8_t*)r2d_p(tq);
+        epi.Qs = (float*)r2d_p(tqs);
+        epi.Yb = ty ? (uint16_t*)r2d_p(ty) : nullptr;
+        epi.q_ld = q_ld; epi.s_ld = s_ld; epi.y_ld = y_ld;
+        epi.round_mid = round_mid;
+        epi.limit = lf; epi.inv_lim = inv_lim;
+        hipStream_t st = (hipStream_t)s;
+        if (M >= 128) {
+            const dim3 grid128((unsigned)(N / 128), (unsigned)((M + 127) / 128));
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<128, 2>), grid128, dim3(256), 0, st,
+                               (const uint8_t*)r2d_p(ta), (const float*)r2d_p(tas),
+                               (const uint8_t*)r2d_p(tw), (const uint16_t*)r2d_p(tws),
+                               nullptr, (int)M, (int)K, (int)N, a_ld, sa_ld, (int)N, epi);
+        } else {
+            const dim3 grid((unsigned)(N / 128), (unsigned)((M + 63) / 64));
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_kernel<128, 2>), grid, dim3(256), 0, st,
+                               (const uint8_t*)r2d_p(ta), (const float*)r2d_p(tas),
+                               (const uint8_t*)r2d_p(tw), (const uint16_t*)r2d_p(tws),
+                               nullptr, (int)M, (int)K, (int)N, a_ld, sa_ld, (int)N, epi);
+        }
+        return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);
+    }
 
     const I8gInst* inst = (const I8gInst*)a->instance;
     const int SK = i8v_sk((int)K, (int)N, 128);
