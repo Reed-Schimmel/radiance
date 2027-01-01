@@ -1185,11 +1185,17 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
         return R2D_NO(RAD_E_DTYPE);
     if (!r2d_contig(x) || !r2d_contig(y)) return R2D_NO(RAD_E_STRIDE);
     const long n = (long)r2d_numel(x);
-    if (n <= 0 || (n % 256) != 0 || (long)r2d_numel(y) != n / 4) return R2D_NO(RAD_E_SHAPE);
+    const long part    = (long)r2d_pgeti_or(a->p, a->n_p, "part", 0);
+    const long n_parts = (long)r2d_pgeti_or(a->p, a->n_p, "n_parts", 1);
+    if (n_parts < 1 || part < 0 || part >= n_parts) return R2D_NO(RAD_E_SHAPE);
+    if (n <= 0 || (n % (256L * n_parts)) != 0 || (long)r2d_numel(y) != n / (4L * n_parts))
+        return R2D_NO(RAD_E_SHAPE);
     if (n > in->max_numel) return R2D_NO(RAD_E_SHAPE);
     const long col_off   = (long)r2d_pgeti_or(a->p, a->n_p, "col_off", 0);
     const long col_n     = (long)r2d_pgeti_or(a->p, a->n_p, "col_n", 0);
     const long row_pitch = (long)r2d_pgeti_or(a->p, a->n_p, "row_pitch", 0);
+    if ((col_off != 0 || col_n != 0 || row_pitch != 0) && n_parts > 1)
+        return R2D_NO(RAD_E_SHAPE);
     if (col_off != 0 || col_n != 0 || row_pitch != 0) {
         if (row_pitch <= 0 || col_n <= 0 || col_off < 0 ||
             col_n > row_pitch || col_off > row_pitch - col_n ||
@@ -1200,7 +1206,7 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
     if (!r2d_aligned(x->data, 16) || !r2d_aligned(y->data, 16)) return R2D_NO(RAD_E_ALIGN);
     const uintptr_t xp = (uintptr_t)x->data;
     const uintptr_t yp = (uintptr_t)y->data;
-    if (xp < yp + (uintptr_t)(n / 4) * 2 && yp < xp + (uintptr_t)n * 2)
+    if (xp < yp + (uintptr_t)(n / (4L * n_parts)) * 2 && yp < xp + (uintptr_t)n * 2)
         return R2D_NO(RAD_E_INVAL);
     const bool lane = r2d_geti_or(a, "overlap", 0) == 1;
     R2dArCfg cfgv;
@@ -1214,7 +1220,7 @@ extern "C" int r2d_rad_ar_rs_4rank_exact(const RadArgs* a, RadStream s) {
             in->peer_flags[2], in->my_scratch_coarse, in->my_flags, in->my_seq,
             in->slot16, r2d_addr(x), r2d_addr(y), n, in->rank,
             (long)(uintptr_t)s, nb, gate, gate ? in->gate_ctr : 0L,
-            col_off, col_n, row_pitch));
+            col_off, col_n, row_pitch, part, n_parts));
     return gate ? RAD_LINK_ENDED : RAD_OK;
 }
 
