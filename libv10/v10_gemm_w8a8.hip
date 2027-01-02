@@ -255,7 +255,6 @@ __global__ __launch_bounds__(kStreamLdsThreads) void w8a8_stream_nt_lds_kernel(
  */
 constexpr int kTileThreads = 256;
 constexpr int kTN          = 64;
-constexpr int kTilePad     = 18; /* 16 dwords (64B) + 2 dwords: 8B-aligned, 0-conflict ds_read_b64 */
 
 template <int TM, bool ALIGNED16, bool B_NT>
 __device__ __forceinline__ void w8a8_tiled_body(
@@ -266,16 +265,22 @@ __device__ __forceinline__ void w8a8_tiled_body(
     static_assert(TM == 16 || TM == 64, "TM must be 16 or 64");
     constexpr int MI = TM / 16;
 
-    __shared__ __align__(16) uint32_t sA[TM][kTilePad];
-    __shared__ __align__(16) uint32_t sB[kTN][kTilePad];
+    /* Vega 10 (gfx900) Phase 2: bit-exact v_mad_i32_i16 over 16 KiB XOR-swizzled i16x2 LDS. */
+    __shared__ __align__(16) v10_u32x4 sA[TM][8];
+    __shared__ __align__(16) v10_u32x4 sB[kTN][8];
 
     const int tid    = (int)threadIdx.x;
     const int tr     = tid >> 4; /* 0..15 */
     const int tc     = tid & 15; /* 0..15 */
+    const int tr_swz = tr & 7;
+    const int tc_swz = tc & 7;
     const int m0     = (int)blockIdx.y * TM;
     const int n0     = (int)blockIdx.x * kTN;
     const int st_row = tid >> 2; /* 0..63 */
     const int st_stp = tid & 3;  /* 0..3 (four 16B steps across KC=64) */
+    const int st_swz = st_row & 7;
+    const int st_c0  = (st_stp * 2 + 0) ^ st_swz;
+    const int st_c1  = (st_stp * 2 + 1) ^ st_swz;
 
     float sa[MI];
 #pragma unroll
@@ -295,6 +300,16 @@ __device__ __forceinline__ void w8a8_tiled_body(
         }
     }
 
+    auto store_i8x16_lds = [&](v10_u32x4 dst[8], v10_u32x4 raw) {
+        uint32_t h0, h1, h2, h3, h4, h5, h6, h7;
+        i8x4_to_i16x4(raw.x, h0, h1);
+        i8x4_to_i16x4(raw.y, h2, h3);
+        i8x4_to_i16x4(raw.z, h4, h5);
+        i8x4_to_i16x4(raw.w, h6, h7);
+        dst[st_c0] = v10_u32x4{ h0, h1, h2, h3 };
+        dst[st_c1] = v10_u32x4{ h4, h5, h6, h7 };
+    };
+
     for (int g = 0; g < G; ++g) {
 #pragma unroll 1
         for (int half = 0; half < 2; ++half) {
@@ -307,8 +322,7 @@ __device__ __forceinline__ void w8a8_tiled_body(
                     av = load_a_step16<ALIGNED16>(
                         A + (size_t)am * a_ld + k_base + (size_t)st_stp * 16);
                 }
-                *(v10_u32x2*)(&sA[st_row][st_stp * 4 + 0]) = v10_u32x2{ av.x, av.y };
-                *(v10_u32x2*)(&sA[st_row][st_stp * 4 + 2]) = v10_u32x2{ av.z, av.w };
+                store_i8x16_lds(sA[st_row], av);
             }
 
             const int bn = n0 + st_row;
@@ -317,25 +331,37 @@ __device__ __forceinline__ void w8a8_tiled_body(
                 bv = load_b_i8x16<ALIGNED16, B_NT>(
                     B + (size_t)bn * b_ld + k_base + (size_t)st_stp * 16);
             }
-            *(v10_u32x2*)(&sB[st_row][st_stp * 4 + 0]) = v10_u32x2{ bv.x, bv.y };
-            *(v10_u32x2*)(&sB[st_row][st_stp * 4 + 2]) = v10_u32x2{ bv.z, bv.w };
+            store_i8x16_lds(sB[st_row], bv);
 
             __syncthreads();
 
 #pragma unroll 1
             for (int kc = 0; kc < 8; ++kc) {
-                v10_u32x2 bf[4];
-#pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    bf[j] = *(const v10_u32x2*)(&sB[tc + j * 16][kc * 2]);
+                const int col_b = kc ^ tc_swz;
+                const int col_a = kc ^ tr_swz;
+                const v10_u32x4 b0 = sB[tc +  0][col_b];
+                const v10_u32x4 b1 = sB[tc + 16][col_b];
+                const v10_u32x4 b2 = sB[tc + 32][col_b];
+                const v10_u32x4 b3 = sB[tc + 48][col_b];
 #pragma unroll
                 for (int i = 0; i < MI; ++i) {
-                    const v10_u32x2 af = *(const v10_u32x2*)(&sA[tr + i * 16][kc * 2]);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        sub[i][j] = sdot4_i8x4(af.x, bf[j].x, sub[i][j]);
-                        sub[i][j] = sdot4_i8x4(af.y, bf[j].y, sub[i][j]);
-                    }
+                    const v10_u32x4 af = sA[tr + i * 16][col_a];
+                    sub[i][0] = dot2_i16x2(af.x, b0.x, sub[i][0]);
+                    sub[i][1] = dot2_i16x2(af.x, b1.x, sub[i][1]);
+                    sub[i][2] = dot2_i16x2(af.x, b2.x, sub[i][2]);
+                    sub[i][3] = dot2_i16x2(af.x, b3.x, sub[i][3]);
+                    sub[i][0] = dot2_i16x2(af.y, b0.y, sub[i][0]);
+                    sub[i][1] = dot2_i16x2(af.y, b1.y, sub[i][1]);
+                    sub[i][2] = dot2_i16x2(af.y, b2.y, sub[i][2]);
+                    sub[i][3] = dot2_i16x2(af.y, b3.y, sub[i][3]);
+                    sub[i][0] = dot2_i16x2(af.z, b0.z, sub[i][0]);
+                    sub[i][1] = dot2_i16x2(af.z, b1.z, sub[i][1]);
+                    sub[i][2] = dot2_i16x2(af.z, b2.z, sub[i][2]);
+                    sub[i][3] = dot2_i16x2(af.z, b3.z, sub[i][3]);
+                    sub[i][0] = dot2_i16x2(af.w, b0.w, sub[i][0]);
+                    sub[i][1] = dot2_i16x2(af.w, b1.w, sub[i][1]);
+                    sub[i][2] = dot2_i16x2(af.w, b2.w, sub[i][2]);
+                    sub[i][3] = dot2_i16x2(af.w, b3.w, sub[i][3]);
                 }
             }
             __syncthreads();

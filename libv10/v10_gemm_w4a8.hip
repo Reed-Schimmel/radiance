@@ -624,7 +624,6 @@ __global__ __launch_bounds__(64) V10_WAVES(2) void w4a8_tiled_m16_n64_kernel(
 constexpr int kTileThreads = 256;              /* 4 wave64s */
 constexpr int kTM          = 64;
 constexpr int kTN          = 64;
-constexpr int kTilePad     = 17;               /* 16 dwords (64 bytes) + 1 dword bank pad */
 
 template <bool ALIGNED16>
 __global__ __launch_bounds__(kTileThreads) V10_WAVES(2) void w4a8_tiled_kernel(
@@ -632,17 +631,25 @@ __global__ __launch_bounds__(kTileThreads) V10_WAVES(2) void w4a8_tiled_kernel(
     const uint8_t* __restrict__ B, const uint16_t* __restrict__ BS,
     uint16_t* __restrict__ Y, int M, int N, int G,
     int a_ld, int sa_ld, int b_rb, int sb_ld, int y_ld) {
-    __shared__ uint32_t sA[kTM][kTilePad];
-    __shared__ uint32_t sB[kTN][kTilePad];
+    /* Vega 10 (gfx900) Phase 2: 2x-rate v_pk_mad_i16 (21.9 TOPS peak, 100% bit-exact!).
+     * Signed i4 weights [-8, 7] * i8 activations [-128, 127] => |w*a| <= 1024; two 32-element
+     * (16-pair) chunks per 64-element half sum to <= 16384 << 32767 in int16x2 before int32 fold. */
+    __shared__ __align__(16) v10_u32x4 sA[kTM][8];
+    __shared__ __align__(16) v10_u32x4 sB[kTN][8];
 
-    const int tid = (int)threadIdx.x;
-    const int tr  = tid >> 4;                  /* 0..15 */
-    const int tc  = tid & 15;                  /* 0..15 */
-    const int m0  = (int)blockIdx.y * kTM;
-    const int n0  = (int)blockIdx.x * kTN;
+    const int tid    = (int)threadIdx.x;
+    const int tr     = tid >> 4;               /* 0..15 */
+    const int tc     = tid & 15;               /* 0..15 */
+    const int tr_swz = tr & 7;
+    const int tc_swz = tc & 7;
+    const int m0     = (int)blockIdx.y * kTM;
+    const int n0     = (int)blockIdx.x * kTN;
 
     const int st_row = tid >> 2;               /* 0..63 */
     const int st_stp = tid & 3;                /* 0..3 (four 16-elem steps across KC=64) */
+    const int st_swz = st_row & 7;
+    const int st_c0  = (st_stp * 2 + 0) ^ st_swz;
+    const int st_c1  = (st_stp * 2 + 1) ^ st_swz;
 
     float sa[4];
 #pragma unroll
@@ -662,28 +669,33 @@ __global__ __launch_bounds__(kTileThreads) V10_WAVES(2) void w4a8_tiled_kernel(
         }
     }
 
+    auto store_i8x16_lds = [&](v10_u32x4 dst[8], v10_u32x4 raw) {
+        uint32_t h0, h1, h2, h3, h4, h5, h6, h7;
+        i8x4_to_i16x4(raw.x, h0, h1);
+        i8x4_to_i16x4(raw.y, h2, h3);
+        i8x4_to_i16x4(raw.z, h4, h5);
+        i8x4_to_i16x4(raw.w, h6, h7);
+        dst[st_c0] = v10_u32x4{ h0, h1, h2, h3 };
+        dst[st_c1] = v10_u32x4{ h4, h5, h6, h7 };
+    };
+
     for (int g = 0; g < G; ++g) {
 #pragma unroll 1
         for (int half = 0; half < 2; ++half) {
             const size_t k_base = (size_t)g * kGroup + (size_t)half * 64;
 
-            /* Stage 64x64 int8 activation tile (16 bytes per thread, step-unpermuted). */
+            /* Stage 64x64 int8 activation tile as packed i16x2 (16 bytes -> 32 bytes/thread). */
             const int am = m0 + st_row;
             if (am < M) {
                 const v10_u32x4 av = load_a_step16<ALIGNED16>(
                     A + (size_t)am * a_ld + k_base + (size_t)st_stp * 16);
-                sA[st_row][st_stp * 4 + 0] = av.x;
-                sA[st_row][st_stp * 4 + 1] = av.y;
-                sA[st_row][st_stp * 4 + 2] = av.z;
-                sA[st_row][st_stp * 4 + 3] = av.w;
+                store_i8x16_lds(sA[st_row], av);
             } else {
-                sA[st_row][st_stp * 4 + 0] = 0u;
-                sA[st_row][st_stp * 4 + 1] = 0u;
-                sA[st_row][st_stp * 4 + 2] = 0u;
-                sA[st_row][st_stp * 4 + 3] = 0u;
+                sA[st_row][st_c0] = v10_u32x4{ 0u, 0u, 0u, 0u };
+                sA[st_row][st_c1] = v10_u32x4{ 0u, 0u, 0u, 0u };
             }
 
-            /* Stage 64x64 weight tile (8 bytes = 16 i4 codes per thread -> 4 signed int8x4 dwords). */
+            /* Stage 64x64 weight tile (8 bytes = 16 i4 codes -> 4 signed int8x4 -> packed i16x2). */
             const int bn = n0 + st_row;
             if (bn < N) {
                 const uint8_t* bp = B + (size_t)bn * b_rb + (k_base >> 1) + (size_t)st_stp * 8;
@@ -691,31 +703,59 @@ __global__ __launch_bounds__(kTileThreads) V10_WAVES(2) void w4a8_tiled_kernel(
                 uint32_t b0, b1, b2, b3;
                 unpack_i4x8(bw.x, b0, b1);
                 unpack_i4x8(bw.y, b2, b3);
-                sB[st_row][st_stp * 4 + 0] = b0;
-                sB[st_row][st_stp * 4 + 1] = b1;
-                sB[st_row][st_stp * 4 + 2] = b2;
-                sB[st_row][st_stp * 4 + 3] = b3;
+                store_i8x16_lds(sB[st_row], v10_u32x4{ b0, b1, b2, b3 });
             } else {
-                sB[st_row][st_stp * 4 + 0] = 0u;
-                sB[st_row][st_stp * 4 + 1] = 0u;
-                sB[st_row][st_stp * 4 + 2] = 0u;
-                sB[st_row][st_stp * 4 + 3] = 0u;
+                sB[st_row][st_c0] = v10_u32x4{ 0u, 0u, 0u, 0u };
+                sB[st_row][st_c1] = v10_u32x4{ 0u, 0u, 0u, 0u };
             }
 
             __syncthreads();
 
 #pragma unroll 1
-            for (int kc = 0; kc < 16; ++kc) {
-                uint32_t af[4], bf[4];
+            for (int kh = 0; kh < 2; ++kh) {
+                uint32_t p[4][4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) af[i] = sA[tr + i * 16][kc];
+                for (int ks = 0; ks < 4; ++ks) {
+                    const int kc    = kh * 4 + ks;
+                    const int col_b = kc ^ tc_swz;
+                    const int col_a = kc ^ tr_swz;
+                    const v10_u32x4 b0 = sB[tc +  0][col_b];
+                    const v10_u32x4 b1 = sB[tc + 16][col_b];
+                    const v10_u32x4 b2 = sB[tc + 32][col_b];
+                    const v10_u32x4 b3 = sB[tc + 48][col_b];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) bf[j] = sB[tc + j * 16][kc];
+                    for (int i = 0; i < 4; ++i) {
+                        const v10_u32x4 a = sA[tr + i * 16][col_a];
+                        if (ks == 0) {
+                            p[i][0] = pk_mul_i16(a.x, b0.x);
+                            p[i][1] = pk_mul_i16(a.x, b1.x);
+                            p[i][2] = pk_mul_i16(a.x, b2.x);
+                            p[i][3] = pk_mul_i16(a.x, b3.x);
+                        } else {
+                            p[i][0] = pk_mad_i16(a.x, b0.x, p[i][0]);
+                            p[i][1] = pk_mad_i16(a.x, b1.x, p[i][1]);
+                            p[i][2] = pk_mad_i16(a.x, b2.x, p[i][2]);
+                            p[i][3] = pk_mad_i16(a.x, b3.x, p[i][3]);
+                        }
+                        p[i][0] = pk_mad_i16(a.y, b0.y, p[i][0]);
+                        p[i][1] = pk_mad_i16(a.y, b1.y, p[i][1]);
+                        p[i][2] = pk_mad_i16(a.y, b2.y, p[i][2]);
+                        p[i][3] = pk_mad_i16(a.y, b3.y, p[i][3]);
+                        p[i][0] = pk_mad_i16(a.z, b0.z, p[i][0]);
+                        p[i][1] = pk_mad_i16(a.z, b1.z, p[i][1]);
+                        p[i][2] = pk_mad_i16(a.z, b2.z, p[i][2]);
+                        p[i][3] = pk_mad_i16(a.z, b3.z, p[i][3]);
+                        p[i][0] = pk_mad_i16(a.w, b0.w, p[i][0]);
+                        p[i][1] = pk_mad_i16(a.w, b1.w, p[i][1]);
+                        p[i][2] = pk_mad_i16(a.w, b2.w, p[i][2]);
+                        p[i][3] = pk_mad_i16(a.w, b3.w, p[i][3]);
+                    }
+                }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
 #pragma unroll
                     for (int j = 0; j < 4; ++j)
-                        sub[i][j] = sdot4_i8x4(af[i], bf[j], sub[i][j]);
+                        sub[i][j] = mad_i32_i16_h2_add(p[i][j], sub[i][j]);
                 }
             }
             __syncthreads();

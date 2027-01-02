@@ -278,6 +278,87 @@ V10_HD uint32_t i8x2_pack(float lo, float hi) {
     return (uint32_t)(uint8_t)f32_to_i8_rtne(lo) | ((uint32_t)(uint8_t)f32_to_i8_rtne(hi) << 8);
 }
 
+/* ================================================================== packed i16 (gfx900) */
+/* Sign-extend signed int8x4 -> two packed signed int16x2 (4 cycles, 100% exact). */
+V10_HD void i8x4_to_i16x4(uint32_t w, uint32_t& lo, uint32_t& hi) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t t0, t1;
+    asm(
+        "v_mov_b32_sdwa %0, sext(%2) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
+        "v_mov_b32_sdwa %0, sext(%2) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1\n\t"
+        "v_mov_b32_sdwa %1, sext(%2) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_2\n\t"
+        "v_mov_b32_sdwa %1, sext(%2) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_3"
+        : "=&v"(t0), "=&v"(t1)
+        : "v"(w)
+    );
+    lo = t0;
+    hi = t1;
+#else
+    auto sext8 = [](uint32_t b) -> uint32_t { return (uint32_t)(uint16_t)(int16_t)(int8_t)(b & 0xffu); };
+    lo = sext8(w) | (sext8(w >> 8) << 16);
+    hi = sext8(w >> 16) | (sext8(w >> 24) << 16);
+#endif
+}
+
+/* Vega 10 (gfx900) exact 2x signed i16 MAC -> i32 via v_mad_i32_i16 (2 cycles / 2 MACs =
+ * 12.3 TOPS peak, 1.5x faster than 6-cycle sdot4_i8x4, zero overflow for any i8*i8). */
+V10_HD int32_t dot2_i16x2(uint32_t a, uint32_t b, int32_t acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm(
+        "v_mad_i32_i16 %0, %1, %2, %0 op_sel:[0,0,0,0]\n\t"
+        "v_mad_i32_i16 %0, %1, %2, %0 op_sel:[1,1,0,0]"
+        : "+v"(acc)
+        : "v"(a), "v"(b)
+    );
+    return acc;
+#else
+    const int32_t a0 = (int16_t)(a & 0xffffu), a1 = (int16_t)(a >> 16);
+    const int32_t b0 = (int16_t)(b & 0xffffu), b1 = (int16_t)(b >> 16);
+    return acc + a0 * b0 + a1 * b1;
+#endif
+}
+
+/* Vega 10 (gfx900) 2x-rate packed signed i16 MUL & MAD (1 cycle / 2 MACs = 21.9 TOPS peak!).
+ * Bit-exact for bounded products (e.g. s4 [-8,7] * i8 [-128,127] <= 1024 -> 31 steps exact!). */
+V10_HD uint32_t pk_mul_i16(uint32_t a, uint32_t b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t out;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(out) : "v"(a), "v"(b));
+    return out;
+#else
+    const int16_t a0 = (int16_t)(a & 0xffffu), a1 = (int16_t)(a >> 16);
+    const int16_t b0 = (int16_t)(b & 0xffffu), b1 = (int16_t)(b >> 16);
+    return (uint32_t)(uint16_t)(int16_t)(a0 * b0) | ((uint32_t)(uint16_t)(int16_t)(a1 * b1) << 16);
+#endif
+}
+
+V10_HD uint32_t pk_mad_i16(uint32_t a, uint32_t b, uint32_t acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("v_pk_mad_i16 %0, %1, %2, %0" : "+v"(acc) : "v"(a), "v"(b));
+    return acc;
+#else
+    const int16_t a0 = (int16_t)(a & 0xffffu), a1 = (int16_t)(a >> 16);
+    const int16_t b0 = (int16_t)(b & 0xffffu), b1 = (int16_t)(b >> 16);
+    const int16_t c0 = (int16_t)(acc & 0xffffu), c1 = (int16_t)(acc >> 16);
+    return (uint32_t)(uint16_t)(int16_t)(a0 * b0 + c0) | ((uint32_t)(uint16_t)(int16_t)(a1 * b1 + c1) << 16);
+#endif
+}
+
+/* Fold packed signed i16x2 partial sum into int32 accumulator (acc += lo + hi, 2 cycles). */
+V10_HD int32_t mad_i32_i16_h2_add(uint32_t h2, int32_t acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm(
+        "v_mad_i32_i16 %0, %1, 1, %0 op_sel:[0,0,0,0]\n\t"
+        "v_mad_i32_i16 %0, %1, 1, %0 op_sel:[1,0,0,0]"
+        : "+v"(acc)
+        : "v"(h2)
+    );
+    return acc;
+#else
+    return acc + (int32_t)(int16_t)(h2 & 0xffffu) + (int32_t)(int16_t)(h2 >> 16);
+#endif
+}
+
 /* ================================================================== dot products */
 /* Vega 10 (gfx900) exact 4x signed i8 MAC -> i32 using 1-cycle VOP2 SDWA 24-bit multiply
  * + 3-input v_add3_u32 (6 cycles total, 2 temp VGPRs, avoids 4-cycle v_mul_lo_i32). */
@@ -321,6 +402,101 @@ V10_HD float dot2_f16x2(uint32_t a, uint32_t b, float acc) {
     const uint32_t blo = b & 0xffffu, bhi = b >> 16;
     return acc + f16_to_f32((uint16_t)alo) * f16_to_f32((uint16_t)blo)
                + f16_to_f32((uint16_t)ahi) * f16_to_f32((uint16_t)bhi);
+#endif
+}
+
+/* Vega 10 (gfx900) 2x-rate packed FP16 MUL & FMA (1 cycle / 2 ops = 24.6 TFLOPS peak on MI25). */
+V10_HD uint32_t pk_mul_f16(uint32_t a, uint32_t b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t out;
+    asm("v_pk_mul_f16 %0, %1, %2" : "=v"(out) : "v"(a), "v"(b));
+    return out;
+#else
+    const float a0 = f16_to_f32((uint16_t)(a & 0xffffu));
+    const float a1 = f16_to_f32((uint16_t)(a >> 16));
+    const float b0 = f16_to_f32((uint16_t)(b & 0xffffu));
+    const float b1 = f16_to_f32((uint16_t)(b >> 16));
+    return (uint32_t)f32_to_f16(a0 * b0) | ((uint32_t)f32_to_f16(a1 * b1) << 16);
+#endif
+}
+
+V10_HD uint32_t pk_fma_f16(uint32_t a, uint32_t b, uint32_t acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("v_pk_fma_f16 %0, %1, %2, %0" : "+v"(acc) : "v"(a), "v"(b));
+    return acc;
+#else
+    const float a0 = f16_to_f32((uint16_t)(a & 0xffffu));
+    const float a1 = f16_to_f32((uint16_t)(a >> 16));
+    const float b0 = f16_to_f32((uint16_t)(b & 0xffffu));
+    const float b1 = f16_to_f32((uint16_t)(b >> 16));
+    const float c0 = f16_to_f32((uint16_t)(acc & 0xffffu));
+    const float c1 = f16_to_f32((uint16_t)(acc >> 16));
+    return (uint32_t)f32_to_f16(a0 * b0 + c0) | ((uint32_t)f32_to_f16(a1 * b1 + c1) << 16);
+#endif
+}
+
+/* Exact signed int8x4 -> two packed f16x2 scaled by 2^-4 (0x2c002c00):
+ * [-128, 127] * 2^-4 -> [-8.0, +7.9375], 100% exact in IEEE FP16.
+ * Product <= 64.0; sum of 128 products/lane (GROUP <= 256) <= 8192 << 65504 (zero overflow),
+ * minimum non-zero product = 2^-8 >> 2^-14 (zero subnormals). */
+static constexpr uint32_t kV10ScaleI8ToF16H2 = 0x2c002c00u; /* {0.0625h, 0.0625h} */
+static constexpr float    kV10UnscaleI8F16   = 256.0f;      /* (2^4)^2 */
+
+V10_HD void i8x4_to_f16x4_scaled(uint32_t w, uint32_t& h01, uint32_t& h23) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t s_scale = __builtin_amdgcn_readfirstlane(kV10ScaleI8ToF16H2);
+    uint32_t t0, t1;
+    asm(
+        "v_cvt_f16_i16_sdwa %0, sext(%2) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
+        "v_cvt_f16_i16_sdwa %0, sext(%2) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1\n\t"
+        "v_pk_mul_f16 %0, %0, %3\n\t"
+        "v_cvt_f16_i16_sdwa %1, sext(%2) dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:BYTE_2\n\t"
+        "v_cvt_f16_i16_sdwa %1, sext(%2) dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_3\n\t"
+        "v_pk_mul_f16 %1, %1, %3"
+        : "=&v"(t0), "=&v"(t1)
+        : "v"(w), "s"(s_scale)
+    );
+    h01 = t0;
+    h23 = t1;
+#else
+    auto cvt = [](int8_t v) -> uint32_t { return (uint32_t)f32_to_f16((float)v * 0.0625f); };
+    h01 = cvt((int8_t)(w & 0xffu)) | (cvt((int8_t)((w >> 8) & 0xffu)) << 16);
+    h23 = cvt((int8_t)((w >> 16) & 0xffu)) | (cvt((int8_t)(w >> 24)) << 16);
+#endif
+}
+
+/* Fold packed f16x2 partial sum into FP32 accumulator (acc += h2.lo + h2.hi, 2 cycles). */
+V10_HD float mad_mix_f32_h2_add(uint32_t h2, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm(
+        "v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]\n\t"
+        "v_mad_mix_f32 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]"
+        : "+v"(acc)
+        : "v"(h2)
+    );
+    return acc;
+#else
+    const float lo = f16_to_f32((uint16_t)(h2 & 0xffffu));
+    const float hi = f16_to_f32((uint16_t)(h2 >> 16));
+    return acc + lo + hi;
+#endif
+}
+
+/* Fold packed f16x2 partial sum into FP32 accumulator with FP32 scale:
+ * acc += f16(h2.lo) * scale + f16(h2.hi) * scale (2 cycles via v_mad_mix_f32). */
+V10_HD float mad_mix_f32_h2_scale(uint32_t h2, float scale, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm(
+        "v_mad_mix_f32 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,0,0]\n\t"
+        "v_mad_mix_f32 %0, %1, %2, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]"
+        : "+v"(acc)
+        : "v"(h2), "v"(scale)
+    );
+    return acc;
+#else
+    const float lo = f16_to_f32((uint16_t)(h2 & 0xffffu));
+    const float hi = f16_to_f32((uint16_t)(h2 >> 16));
+    return acc + lo * scale + hi * scale;
 #endif
 }
 
