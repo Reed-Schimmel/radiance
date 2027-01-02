@@ -1355,9 +1355,9 @@ __device__ __forceinline__ void i8pf_store_qfp8_row8(
     }
 }
 
-template <int BM>
+template <int BM, int PITCH = 132>
 __device__ __forceinline__ void i8pf_relu2_had_i8g_flush(
-        const uint16_t sE[BM][128], int m0, int n0, int M, int wave, int lane,
+        const uint16_t sE[BM][PITCH], int m0, int n0, int M, int wave, int lane,
         const I8PfEpiArgs& epi) {
     const int c_off = lane * 4;
     for (int r = wave; r < BM; r += 8) {
@@ -1650,7 +1650,7 @@ void r2d_gemm_i8a8_pf_dot4_kernel(
     __shared__ __attribute__((aligned(16))) uint32_t sA[16][64];
     __shared__ __attribute__((aligned(16))) uint32_t sW[16][128];
     __shared__ float sS[64];
-    __shared__ __attribute__((aligned(16))) uint16_t sE[(EPI == 2) ? 64 : 1][128];
+    __shared__ __attribute__((aligned(16))) uint16_t sE[(EPI == 2) ? 64 : 1][132];
 
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int wm = wave >> 2, wn = wave & 3;
@@ -1845,7 +1845,7 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
             uint32_t sW[2][16][128];
             float    sS[2][128];
         } k;
-        uint16_t sE[(EPI == 2) ? 128 : 1][128];
+        uint16_t sE[(EPI == 2) ? 128 : 1][132];
     } smem;
     auto& sA = smem.k.sA;
     auto& sW = smem.k.sW;
@@ -1855,7 +1855,7 @@ void r2d_gemm_i8a8_pf_dot4_128_kernel(
     const int wm = wave >> 2, wn = wave & 3;
     const int lm = lane >> 2, ln = lane & 3;
 
-    constexpr unsigned kGroupM = 4u;
+    const unsigned kGroupM = (gridDim.x >= 32u && gridDim.y >= 16u) ? 8u : 4u;
     const unsigned per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
     const unsigned first = (lin / per) * kGroupM, rr = lin % per;
     const unsigned gm = min((unsigned)gridDim.y - first, kGroupM);
@@ -2147,7 +2147,7 @@ void r2d_gemm_i8a8_pf_dot4_128_k128_kernel(
     const int wm = wave >> 2, wn = wave & 3;
     const int lm = lane >> 2, ln = lane & 3;
 
-    constexpr unsigned kGroupM = 4u;
+    const unsigned kGroupM = (gridDim.x >= 32u && gridDim.y >= 16u) ? 8u : 4u;
     const unsigned per = kGroupM * gridDim.x, lin = blockIdx.y * gridDim.x + blockIdx.x;
     const unsigned first = (lin / per) * kGroupM, rr = lin % per;
     const unsigned gm = min((unsigned)gridDim.y - first, kGroupM);
@@ -3061,6 +3061,15 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_128_kernel<128, 0>), grid128, dim3(256), 0, st,
                                A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N, I8PfEpiArgs{});
         }
+    } else if ((N <= 512 && M >= 256 && M <= 768 && g64 < 128) || (g128 > 72 && g128 <= 80 && K <= 1536)) {
+        const dim3 grid64((unsigned)(N / 64), (unsigned)((M + 63) / 64));
+        if (sb == 256) {
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_64_kernel<256>), grid64, dim3(128), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+        } else {
+            hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_64_kernel<128>), grid64, dim3(128), 0, st,
+                               A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N);
+        }
     } else if (M <= 1024 && g64 < 120 && K >= 1024) {
         const dim3 grid32((unsigned)(N / 128), (unsigned)((M + 31) / 32));
         if (sb == 256) {
@@ -3070,7 +3079,7 @@ static int i8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K,
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_32x128_kernel<128, 0>), grid32, dim3(128), 0, st,
                                A, As, W, Ws, C, M, K, N, a_ld, sa_ld, N, I8PfEpiArgs{});
         }
-    } else if ((N <= 512 && g64 < 128) || (g128 > 72 && g128 <= 80 && K <= 1536)) {
+    } else if (N <= 512 && g64 < 128) {
         const dim3 grid64((unsigned)(N / 64), (unsigned)((M + 63) / 64));
         if (sb == 256) {
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_64_kernel<256>), grid64, dim3(128), 0, st,
@@ -4161,7 +4170,7 @@ extern "C" int r2d_rad_gemm_i8a8_quant_fp8(const RadArgs* a, RadStream s) {
                                (const uint8_t*)r2d_p(ta), (const float*)r2d_p(tas),
                                (const uint8_t*)r2d_p(tw), (const uint16_t*)r2d_p(tws),
                                nullptr, (int)M, (int)K, (int)N, a_ld, sa_ld, (int)N, epi);
-        } else if (M <= 1024 && g64 < 120 && K >= 1024) {
+        } else if (M <= 1024 && g64 < (M >= 512 ? 72 : 120) && K >= 1024) {
             const dim3 grid32((unsigned)(N / 128), (unsigned)((M + 31) / 32));
             hipLaunchKernelGGL((r2d_gemm_i8a8_pf_dot4_32x128_kernel<128, 1>), grid32, dim3(128), 0, st,
                                (const uint8_t*)r2d_p(ta), (const float*)r2d_p(tas),

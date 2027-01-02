@@ -26,15 +26,15 @@
 namespace {
 using namespace r2d_routersigmoid;
 
-template <int OWN>
+template <int OWN, bool VEC4_FAST = false, int K_CONST = 0>
 __global__ void __launch_bounds__(128)
     router_sigmoid_wave_kernel(const float* logits, const float* bias, int* ids, float* weights,
                                long lp, long bp, long ip, long wp, int m, int ne, int k, int norm,
                                float factor, int logit_bias) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= m) return;
-    (void)router_sigmoid_row<OWN>(logits, bias, ids, weights, lp, bp, ip, wp, r, ne, k, norm,
-                                  factor, lane, logit_bias);
+    (void)router_sigmoid_row<OWN, VEC4_FAST, K_CONST>(logits, bias, ids, weights, lp, bp, ip, wp,
+                                                      r, ne, k, norm, factor, lane, logit_bias);
 }
 
 }  /* namespace */
@@ -57,6 +57,12 @@ extern "C" int r2d_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream) {
     const int norm = (int)(r2d_geti_or(a, "norm", 0) != 0);
     const int logit_bias = (int)(r2d_geti_or(a, "logit_bias", 0) != 0);
     const dim3 grid((unsigned)((lg.shape[0] + 3) / 4));
+    if (ne == 512 && k == 10 && bias.stride[0] == 1 && (lg.stride[0] & 3) == 0 &&
+        (((uintptr_t)lg.data & 15u) == 0) && (((uintptr_t)bias.data & 15u) == 0))
+        return R2D_EMIT(stream, (router_sigmoid_wave_kernel<16, true, 10>), grid, dim3(128), 0,
+                        (const float*)lg.data, (const float*)bias.data, (int*)ids.data,
+                        (float*)w.data, lg.stride[0], bias.stride[0], ids.stride[0], w.stride[0],
+                        (int)lg.shape[0], (int)ne, (int)k, norm, factor, logit_bias);
     if (ne <= 9 * 32)
         return R2D_EMIT(stream, router_sigmoid_wave_kernel<9>, grid, dim3(128), 0,
                          (const float*)lg.data, (const float*)bias.data, (int*)ids.data,

@@ -1119,6 +1119,40 @@ struct NemoChonkMoe {
         RAD_ISSUE_N(c, moe.glm_router.op_select, sp, brows(moe.glm_router.w.logits, sp),
                     RAD_W(moe.glm_router.correction), brows(sp_ids, sp), brows(sp_ew, sp));
     }
+    void step_sp_router_only_slice(RadCtx* c, const ActQ& sp_route,
+                                   rad_buf sp_ids, rad_buf sp_ew,
+                                   int64_t r0, int64_t rows) const {
+        if (rows <= 0) return;
+        const int64_t E = g.n_embd;
+        RAD_ISSUE_N(c, moe.glm_router.op_project, rows,
+                    brow_slice(sp_route.x, r0, rows, E),
+                    RAD_W(moe.glm_router.projection),
+                    brow_slice(moe.glm_router.w.logits, r0, rows, s.experts));
+        RAD_ISSUE_N(c, moe.glm_router.op_select, rows,
+                    brow_slice(moe.glm_router.w.logits, r0, rows, s.experts),
+                    RAD_W(moe.glm_router.correction),
+                    brow_slice(sp_ids, r0, rows, s.top_k),
+                    brow_slice(sp_ew, r0, rows, s.top_k));
+    }
+    void step_sp_latent_and_router_tail(RadCtx* c, const ActQ& sp_route, const ActQ& sp_lat,
+                                        rad_buf sp_ids, rad_buf sp_ew, int64_t sp,
+                                        int64_t router_done_rows) const {
+        if (op_fc1_qfp8 && sp <= fc1_qfp8_rows) {
+            RAD_ISSUE_N(c, op_fc1_qfp8, sp,
+                        brows(sp_route.cq(), sp), brows(sp_route.cs(), sp),
+                        RAD_W(fc1.w), RAD_W(fc1.ws),
+                        brows(sp_lat.q, sp), brows(sp_lat.s, sp),
+                        RAD_NONE);
+        } else {
+            fc1.step(c, sp_route, sp_lat.x, sp);
+            if (lat_q.op)
+                RAD_ISSUE_N(c, lat_q.op, sp, brows(sp_lat.x, sp), brows(sp_lat.q, sp),
+                            brows(sp_lat.s, sp));
+        }
+        if (router_done_rows < sp)
+            step_sp_router_only_slice(c, sp_route, sp_ids, sp_ew,
+                                      router_done_rows, sp - router_done_rows);
+    }
     void step_routed_sp_experts(RadCtx* c, int64_t T) const {
         for (int64_t r0 = 0; r0 < T; r0 += moe.c.rows) {
             const int64_t n = (T - r0 < moe.c.rows) ? (T - r0) : moe.c.rows;

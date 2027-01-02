@@ -1793,7 +1793,7 @@ extern "C" int r2d_rad_gdp_gate_norm_had_quant_i8g(const RadArgs* a, RadStream s
 /* Register-resident zero-dynamic-LDS fused wide-residual write + 1/2-port read + RMSNorm +
  * FWHT-128 + per-(row, 128) int8 quantisation (matches wres_write + wres_read_had_quant_i8g
  * bit-for-bit with kThreads=256 and REG_G=3 covering n=3072 in one pass). */
-template <bool WF32, int PORTS, int REG_G>
+template <bool WF32, int PORTS, int REG_G, int NS_CONST = 0, class CH = R2dUnchained>
 __global__ __launch_bounds__(kThreads) void wres_write_read_had_quant_i8g_reg_kernel(
     const uint16_t* __restrict__ u, const uint16_t* __restrict__ u2,
     const void* __restrict__ wl, const void* __restrict__ rl,
@@ -1807,6 +1807,7 @@ __global__ __launch_bounds__(kThreads) void wres_write_read_had_quant_i8g_reg_ke
     int wbf16, long wst, int rbf16, long rst,
     int l0bf16, long l0st, int l1bf16, long l1st,
     float mf, float eps, float wadd, int y0vec, int y1vec) {
+    if constexpr (CH::on) r2d_chain_wait();
     constexpr int kNW = kThreads / 32;
     __shared__ float lds[PORTS][kNW];
     __shared__ float sh_beta[kMaxStreams];
@@ -1814,8 +1815,31 @@ __global__ __launch_bounds__(kThreads) void wres_write_read_had_quant_i8g_reg_ke
     __shared__ float sh_f[PORTS][kMaxStreams];
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
+    const int n_streams = (NS_CONST > 0) ? NS_CONST : ns;
+
+    const long r = (long)blockIdx.x;
+    const bool row_ok = (r < rows);
+    uint16_t* __restrict__ srow = row_ok ? (st + r * sld) : nullptr;
+    const uint16_t* __restrict__ urow = row_ok ? (u + r * uld) : nullptr;
+    const uint16_t* __restrict__ u2row = (row_ok && u2) ? (u2 + r * u2ld) : nullptr;
+
+    /* For NS_CONST == 3 (n = 3072, ng = 24), preload t = 0 ahead of lds_barrier() (overlapping
+     * wave-0's sigmoid evaluations while keeping VGPR <= 60 for full 8-WG/WGP occupancy) and
+     * load all 3 streams together per t before storing to avoid store-to-load alias stalls. */
+    uint2 u_t0{};
+    uint2 s_t0[NS_CONST == 3 ? 3 : 1];
+    if constexpr (NS_CONST == 3) {
+        if (row_ok) {
+            const long c0 = (long)wave * 128 + (long)lane * 4;
+            u_t0 = *reinterpret_cast<const uint2*>(urow + c0);
+#pragma unroll
+            for (int k = 0; k < 3; ++k)
+                s_t0[k] = *reinterpret_cast<const uint2*>(srow + (long)k * n + c0);
+        }
+    }
+
     if (wave == 0 && lane == 0) {
-        for (int k = 0; k < ns; ++k) {
+        for (int k = 0; k < n_streams; ++k) {
             sh_beta[k] = rnd(2.0f * sigm(coef(wl, wbf16, wst, k)));
             const float fg = mf * sigm(-coef(rl, rbf16, rst, k));
             sh_gamma[k] = rnd(1.0f - fg);
@@ -1825,24 +1849,39 @@ __global__ __launch_bounds__(kThreads) void wres_write_read_had_quant_i8g_reg_ke
         }
     }
     lds_barrier();
-
-    const long r = (long)blockIdx.x;
-    if (r >= rows) return;
-    uint16_t* __restrict__ srow = st + r * sld;
-    const uint16_t* __restrict__ urow = u + r * uld;
-    const uint16_t* __restrict__ u2row = u2 ? (u2 + r * u2ld) : nullptr;
+    if (!row_ok) {
+        if constexpr (CH::on) r2d_chain_done();
+        return;
+    }
 
     uint2 hx0[REG_G];
     uint2 hx1[PORTS == 2 ? REG_G : 1];
     float ss0 = 0.0f, ss1 = 0.0f;
 
+    if constexpr (NS_CONST == 3) {
+        const float gk[3]  = { sh_gamma[0], sh_gamma[1], sh_gamma[2] };
+        const float bk[3]  = { sh_beta[0],  sh_beta[1],  sh_beta[2] };
+        const float fk0[3] = { sh_f[0][0],  sh_f[0][1],  sh_f[0][2] };
+        float fk1[3] = { 0.f, 0.f, 0.f };
+        if constexpr (PORTS == 2) {
+            fk1[0] = sh_f[1][0]; fk1[1] = sh_f[1][1]; fk1[2] = sh_f[1][2];
+        }
+        uint2 u_cur = u_t0;
+        uint2 s_cur[3] = { s_t0[0], s_t0[1], s_t0[2] };
 #pragma unroll
-    for (int t = 0; t < REG_G; ++t) {
-        const long kb = (long)wave + (long)t * kNW;
-        if (kb < ng) {
+        for (int t = 0; t < REG_G; ++t) {
+            const long kb = (long)wave + (long)t * kNW;
             const long c0 = kb * 128 + (long)lane * 4;
+            uint2 u_nxt{}, s_nxt[3];
+            if (t + 1 < REG_G) {
+                const long c_nxt = ((long)wave + (long)(t + 1) * kNW) * 128 + (long)lane * 4;
+                u_nxt = *reinterpret_cast<const uint2*>(urow + c_nxt);
+#pragma unroll
+                for (int k = 0; k < 3; ++k)
+                    s_nxt[k] = *reinterpret_cast<const uint2*>(srow + (long)k * n + c_nxt);
+            }
             uint16_t ub[4];
-            nm_unpack_bf16_u2(*reinterpret_cast<const uint2*>(urow + c0), ub);
+            nm_unpack_bf16_u2(u_cur, ub);
             if (u2row) {
                 uint16_t u2b[4];
                 nm_unpack_bf16_u2(*reinterpret_cast<const uint2*>(u2row + c0), u2b);
@@ -1857,24 +1896,21 @@ __global__ __launch_bounds__(kThreads) void wres_write_read_had_quant_i8g_reg_ke
             float a1[PORTS == 2 ? 4 : 1];
             if constexpr (PORTS == 2) { a1[0] = 0.0f; a1[1] = 0.0f; a1[2] = 0.0f; a1[3] = 0.0f; }
 
-            for (int k = 0; k < ns; ++k) {
-                uint16_t* sk = srow + (long)k * n + c0;
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
                 uint16_t sb[4];
-                nm_unpack_bf16_u2(*reinterpret_cast<const uint2*>(sk), sb);
-                const float gk = sh_gamma[k], bk = sh_beta[k];
-                const float fk0 = sh_f[0][k];
-                const float fk1 = (PORTS == 2) ? sh_f[1][k] : 0.0f;
+                nm_unpack_bf16_u2(s_cur[k], sb);
                 uint16_t ob[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float kv = rnd(bf(sb[j]) * gk);
-                    const uint16_t ho = rne(kv + uv[j] * bk);
+                    const float kv = rnd(bf(sb[j]) * gk[k]);
+                    const uint16_t ho = rne(kv + uv[j] * bk[k]);
                     ob[j] = ho;
                     const float sv = bf(ho);
-                    a0[j] = a0[j] + fk0 * sv;
-                    if constexpr (PORTS == 2) a1[j] = a1[j] + fk1 * sv;
+                    a0[j] = a0[j] + fk0[k] * sv;
+                    if constexpr (PORTS == 2) a1[j] = a1[j] + fk1[k] * sv;
                 }
-                *reinterpret_cast<uint2*>(sk) = nm_pack_bf16_u2(ob);
+                *reinterpret_cast<uint2*>(srow + (long)k * n + c0) = nm_pack_bf16_u2(ob);
             }
             uint16_t t0[4];
 #pragma unroll
@@ -1893,6 +1929,71 @@ __global__ __launch_bounds__(kThreads) void wres_write_read_had_quant_i8g_reg_ke
                     ss1 += x1 * x1;
                 }
                 hx1[t] = nm_pack_bf16_u2(t1);
+            }
+            if (t + 1 < REG_G) {
+                u_cur = u_nxt;
+                s_cur[0] = s_nxt[0]; s_cur[1] = s_nxt[1]; s_cur[2] = s_nxt[2];
+            }
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < REG_G; ++t) {
+            const long kb = (long)wave + (long)t * kNW;
+            if (kb < ng) {
+                const long c0 = kb * 128 + (long)lane * 4;
+                uint16_t ub[4];
+                nm_unpack_bf16_u2(*reinterpret_cast<const uint2*>(urow + c0), ub);
+                if (u2row) {
+                    uint16_t u2b[4];
+                    nm_unpack_bf16_u2(*reinterpret_cast<const uint2*>(u2row + c0), u2b);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) ub[j] = rne(bf(ub[j]) + bf(u2b[j]));
+                }
+                float uv[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) uv[j] = bf(ub[j]);
+
+                float a0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                float a1[PORTS == 2 ? 4 : 1];
+                if constexpr (PORTS == 2) { a1[0] = 0.0f; a1[1] = 0.0f; a1[2] = 0.0f; a1[3] = 0.0f; }
+
+                for (int k = 0; k < ns; ++k) {
+                    uint16_t* sk = srow + (long)k * n + c0;
+                    uint16_t sb[4];
+                    nm_unpack_bf16_u2(*reinterpret_cast<const uint2*>(sk), sb);
+                    const float gk = sh_gamma[k], bk = sh_beta[k];
+                    const float fk0 = sh_f[0][k];
+                    const float fk1 = (PORTS == 2) ? sh_f[1][k] : 0.0f;
+                    uint16_t ob[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float kv = rnd(bf(sb[j]) * gk);
+                        const uint16_t ho = rne(kv + uv[j] * bk);
+                        ob[j] = ho;
+                        const float sv = bf(ho);
+                        a0[j] = a0[j] + fk0 * sv;
+                        if constexpr (PORTS == 2) a1[j] = a1[j] + fk1 * sv;
+                    }
+                    *reinterpret_cast<uint2*>(sk) = nm_pack_bf16_u2(ob);
+                }
+                uint16_t t0[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    t0[j] = rne(a0[j]);
+                    const float x0 = bf(t0[j]);
+                    ss0 += x0 * x0;
+                }
+                hx0[t] = nm_pack_bf16_u2(t0);
+                if constexpr (PORTS == 2) {
+                    uint16_t t1[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        t1[j] = rne(a1[j]);
+                        const float x1 = bf(t1[j]);
+                        ss1 += x1 * x1;
+                    }
+                    hx1[t] = nm_pack_bf16_u2(t1);
+                }
             }
         }
     }
@@ -1957,12 +2058,13 @@ __global__ __launch_bounds__(kThreads) void wres_write_read_had_quant_i8g_reg_ke
 #pragma unroll
     for (int t = 0; t < REG_G; ++t) {
         const long kb = (long)wave + (long)t * kNW;
-        if (kb < ng) {
+        if (NS_CONST == 3 || kb < ng) {
             emit_port(kb, hx0[t], w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
             if constexpr (PORTS == 2)
                 emit_port(kb, hx1[t], w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
         }
     }
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 extern "C" int r2d_wres_write_read_had_quant_i8g_reg(
@@ -1972,41 +2074,37 @@ extern "C" int r2d_wres_write_read_had_quant_i8g_reg(
     long rows, long n, int ns, long sld, long uld, long u2ld,
     long q0ld, long s0ld, long y0ld, long q1ld, long s1ld, long y1ld,
     int wbf16, long wst, int rbf16, long rst, int l0bf16, long l0st, int l1bf16, long l1st,
-    int wf32, int ports, float mf, float eps, float wadd, long stream) {
+    int wf32, int ports, float mf, float eps, float wadd, int chain, long stream) {
     const long ng = n / 128;
-    if (ng != 24 || (n & 127) != 0 || ns < 1 || ns > kMaxStreams) return 1;
+    if (ng != 24 || (n & 127) != 0 || ns < 1 || ns > kMaxStreams || rows <= 0) return 1;
     const int y0vec = (y0 && (y0ld & 3) == 0 && ((uintptr_t)y0 & 7u) == 0) ? 1 : 0;
     const int y1vec = (y1 && (y1ld & 3) == 0 && ((uintptr_t)y1 & 7u) == 0) ? 1 : 0;
+    RadStream rs_st = (RadStream)(uintptr_t)stream;
+    int rc = RAD_OK;
+#define R2D_WREG_LAUNCH(WF, P, NSC)                                                                \
+    do {                                                                                           \
+        rc = chain ? R2D_EMIT(rs_st, (wres_write_read_had_quant_i8g_reg_kernel<WF, P, 3, NSC, r4dchain>), \
+                              dim3((uint32_t)rows), dim3(kThreads), 0,                             \
+                              u, u2, wl, rl, st, logit0, w0, q0, s0, y0, logit1, w1, q1, s1, y1,  \
+                              rows, n, ng, ns, sld, uld, u2ld, q0ld, s0ld, y0ld, q1ld, s1ld, y1ld, \
+                              wbf16, wst, rbf16, rst, l0bf16, l0st, l1bf16, l1st, mf, eps, wadd,   \
+                              y0vec, y1vec)                                                        \
+                   : R2D_EMIT(rs_st, (wres_write_read_had_quant_i8g_reg_kernel<WF, P, 3, NSC, R2dUnchained>), \
+                              dim3((uint32_t)rows), dim3(kThreads), 0,                             \
+                              u, u2, wl, rl, st, logit0, w0, q0, s0, y0, logit1, w1, q1, s1, y1,  \
+                              rows, n, ng, ns, sld, uld, u2ld, q0ld, s0ld, y0ld, q1ld, s1ld, y1ld, \
+                              wbf16, wst, rbf16, rst, l0bf16, l0st, l1bf16, l1st, mf, eps, wadd,   \
+                              y0vec, y1vec);                                                       \
+    } while (0)
+#define R2D_WREG_NS(WF, P) do { if (ns == 3) R2D_WREG_LAUNCH(WF, P, 3); else R2D_WREG_LAUNCH(WF, P, 0); } while (0)
     if (ports == 2) {
-        if (wf32)
-            hipLaunchKernelGGL((wres_write_read_had_quant_i8g_reg_kernel<true, 2, 3>),
-                               dim3((uint32_t)rows), dim3(kThreads), 0, (hipStream_t)stream,
-                               u, u2, wl, rl, st, logit0, w0, q0, s0, y0, logit1, w1, q1, s1, y1,
-                               rows, n, ng, ns, sld, uld, u2ld, q0ld, s0ld, y0ld, q1ld, s1ld, y1ld,
-                               wbf16, wst, rbf16, rst, l0bf16, l0st, l1bf16, l1st, mf, eps, wadd,
-                               y0vec, y1vec);
-        else
-            hipLaunchKernelGGL((wres_write_read_had_quant_i8g_reg_kernel<false, 2, 3>),
-                               dim3((uint32_t)rows), dim3(kThreads), 0, (hipStream_t)stream,
-                               u, u2, wl, rl, st, logit0, w0, q0, s0, y0, logit1, w1, q1, s1, y1,
-                               rows, n, ng, ns, sld, uld, u2ld, q0ld, s0ld, y0ld, q1ld, s1ld, y1ld,
-                               wbf16, wst, rbf16, rst, l0bf16, l0st, l1bf16, l1st, mf, eps, wadd,
-                               y0vec, y1vec);
+        if (wf32) R2D_WREG_NS(true, 2);
+        else      R2D_WREG_NS(false, 2);
     } else {
-        if (wf32)
-            hipLaunchKernelGGL((wres_write_read_had_quant_i8g_reg_kernel<true, 1, 3>),
-                               dim3((uint32_t)rows), dim3(kThreads), 0, (hipStream_t)stream,
-                               u, u2, wl, rl, st, logit0, w0, q0, s0, y0, logit1, w1, q1, s1, y1,
-                               rows, n, ng, ns, sld, uld, u2ld, q0ld, s0ld, y0ld, q1ld, s1ld, y1ld,
-                               wbf16, wst, rbf16, rst, l0bf16, l0st, l1bf16, l1st, mf, eps, wadd,
-                               y0vec, y1vec);
-        else
-            hipLaunchKernelGGL((wres_write_read_had_quant_i8g_reg_kernel<false, 1, 3>),
-                               dim3((uint32_t)rows), dim3(kThreads), 0, (hipStream_t)stream,
-                               u, u2, wl, rl, st, logit0, w0, q0, s0, y0, logit1, w1, q1, s1, y1,
-                               rows, n, ng, ns, sld, uld, u2ld, q0ld, s0ld, y0ld, q1ld, s1ld, y1ld,
-                               wbf16, wst, rbf16, rst, l0bf16, l0st, l1bf16, l1st, mf, eps, wadd,
-                               y0vec, y1vec);
+        if (wf32) R2D_WREG_NS(true, 1);
+        else      R2D_WREG_NS(false, 1);
     }
-    return hipGetLastError() == hipSuccess ? 0 : -4;
+#undef R2D_WREG_NS
+#undef R2D_WREG_LAUNCH
+    return rc == RAD_OK ? 0 : -4;
 }

@@ -1470,14 +1470,21 @@ void mx_build_single_tiles_kernel(
     if (tid == 0) counts[0] = carry;
 }
 
-static __device__ __forceinline__ float mx_e4m3_f32_fast(uint32_t b) {
-    const uint32_t s = (b & 0x80u) << 24;
-    const uint32_t a = b & 0x7Fu;
-    const uint32_t norm = (a << 20) + 0x3C000000u;
-    const uint32_t sub = __float_as_uint((float)(int)(b & 7u) * (1.0f / 512.0f));
-    uint32_t mag = (a < 8u) ? sub : norm;
-    if (a == 0x7Fu) mag = 0x7fc00000u;
-    return __uint_as_float(s | mag);
+typedef _Float16 mx_f16x2 __attribute__((ext_vector_type(2)));
+
+static __device__ __forceinline__ void mx_e4m3x4_to_f32(
+    uint32_t w, float& f0, float& f1, float& f2, float& f3) {
+    const uint32_t lo = w & 0x00FF00FFu;
+    const uint32_t hi = (w >> 8) & 0x00FF00FFu;
+    const uint32_t h_ev = (lo + (lo & 0x00800080u)) << 7;
+    const uint32_t h_od = (hi + (hi & 0x00800080u)) << 7;
+    const mx_f16x2 k256 = { (_Float16)256.0f, (_Float16)256.0f };
+    const mx_f16x2 ev = __builtin_bit_cast(mx_f16x2, h_ev) * k256;
+    const mx_f16x2 od = __builtin_bit_cast(mx_f16x2, h_od) * k256;
+    f0 = (float)ev[0];
+    f2 = (float)ev[1];
+    f1 = (float)od[0];
+    f3 = (float)od[1];
 }
 
 template <int AG>
@@ -1487,54 +1494,45 @@ void mx_prequant_e4m3_to_i8_g32_kernel(
     uint8_t* __restrict__ a_i8, float* __restrict__ a_sc,
     int Arows, int K, long ar, long asr) {
     static_assert(AG == 32 || AG == 128, "a_group must be 32 or 128");
-    const int tid = (int)threadIdx.x;
-    const int r = (int)blockIdx.x * 4 + (tid >> 6);
-    if (r >= Arows) return;
-    const int sub = tid & 63;
-    const int g_lane = sub >> 1;
-    const int half = sub & 1;
-    const int ng32 = K >> 5;
-    mx_gptr_t aq_row = (mx_gptr_t)(aq + (long)r * ar);
-    const float* __restrict__ as_row = as + (long)r * asr;
-    uint8_t* __restrict__ q_row = a_i8 + (long)r * K;
-    float* __restrict__ sc_row = a_sc + (long)r * ng32;
-
-    for (int g32 = g_lane; g32 < ng32; g32 += 32) {
-        const int off = g32 * 32 + half * 16;
-        const uint4 a_cur = mx_ld_g_u4(aq_row + off);
-        const float af0  = mx_e4m3_f32_fast(a_cur.x & 255u);
-        const float af1  = mx_e4m3_f32_fast((a_cur.x >> 8) & 255u);
-        const float af2  = mx_e4m3_f32_fast((a_cur.x >> 16) & 255u);
-        const float af3  = mx_e4m3_f32_fast(a_cur.x >> 24);
-        const float af4  = mx_e4m3_f32_fast(a_cur.y & 255u);
-        const float af5  = mx_e4m3_f32_fast((a_cur.y >> 8) & 255u);
-        const float af6  = mx_e4m3_f32_fast((a_cur.y >> 16) & 255u);
-        const float af7  = mx_e4m3_f32_fast(a_cur.y >> 24);
-        const float af8  = mx_e4m3_f32_fast(a_cur.z & 255u);
-        const float af9  = mx_e4m3_f32_fast((a_cur.z >> 8) & 255u);
-        const float af10 = mx_e4m3_f32_fast((a_cur.z >> 16) & 255u);
-        const float af11 = mx_e4m3_f32_fast(a_cur.z >> 24);
-        const float af12 = mx_e4m3_f32_fast(a_cur.w & 255u);
-        const float af13 = mx_e4m3_f32_fast((a_cur.w >> 8) & 255u);
-        const float af14 = mx_e4m3_f32_fast((a_cur.w >> 16) & 255u);
-        const float af15 = mx_e4m3_f32_fast(a_cur.w >> 24);
-        const float m0 = fmaxf(fmaxf(fmaxf(fabsf(af0), fabsf(af1)), fmaxf(fabsf(af2), fabsf(af3))),
-                               fmaxf(fmaxf(fabsf(af4), fabsf(af5)), fmaxf(fabsf(af6), fabsf(af7))));
-        const float m1 = fmaxf(fmaxf(fmaxf(fabsf(af8), fabsf(af9)), fmaxf(fabsf(af10), fabsf(af11))),
-                               fmaxf(fmaxf(fabsf(af12), fabsf(af13)), fmaxf(fabsf(af14), fabsf(af15))));
-        float amax = fmaxf(m0, m1);
-        amax = fmaxf(amax, r2d_xor_lane<1>(amax));
-        const float inv_q = (amax > 0.f) ? (127.f * __builtin_amdgcn_rcpf(amax)) : 0.f;
-        const uint4 qo = make_uint4(
-            mx_pack_i8x4_rcp(af0, af2, af4, af6, inv_q),
-            mx_pack_i8x4_rcp(af1, af3, af5, af7, inv_q),
-            mx_pack_i8x4_rcp(af8, af10, af12, af14, inv_q),
-            mx_pack_i8x4_rcp(af9, af11, af13, af15, inv_q));
-        *reinterpret_cast<uint4*>(q_row + off) = qo;
-        if (half == 0) {
-            const float ac = as_row[(AG == 32) ? g32 : (g32 >> 2)];
-            sc_row[g32] = ac * (amax * (0.5f / 127.f));
-        }
+    const uint32_t ng32 = (uint32_t)(K >> 5);
+    const uint32_t tot_g = (uint32_t)Arows * ng32;
+    const uint32_t gid = blockIdx.x * 128u + (threadIdx.x >> 1);
+    if (gid >= tot_g) return;
+    const int half = (int)(threadIdx.x & 1u);
+    uint32_t r, g32;
+    if (ng32 == 32u) {
+        r = gid >> 5;
+        g32 = gid & 31u;
+    } else if (ng32 == 24u) {
+        r = (uint32_t)(((uint64_t)gid * 0xAAAAAAABull) >> 36);
+        g32 = gid - r * 24u;
+    } else {
+        r = gid / ng32;
+        g32 = gid - r * ng32;
+    }
+    const int off = (int)g32 * 32 + half * 16;
+    const uint4 a_cur = mx_ld_g_u4((mx_gptr_t)(aq + (long)r * ar + off));
+    float af0, af1, af2, af3, af4, af5, af6, af7, af8, af9, af10, af11, af12, af13, af14, af15;
+    mx_e4m3x4_to_f32(a_cur.x, af0, af1, af2, af3);
+    mx_e4m3x4_to_f32(a_cur.y, af4, af5, af6, af7);
+    mx_e4m3x4_to_f32(a_cur.z, af8, af9, af10, af11);
+    mx_e4m3x4_to_f32(a_cur.w, af12, af13, af14, af15);
+    const float m0 = fmaxf(fmaxf(fmaxf(fabsf(af0), fabsf(af1)), fmaxf(fabsf(af2), fabsf(af3))),
+                           fmaxf(fmaxf(fabsf(af4), fabsf(af5)), fmaxf(fabsf(af6), fabsf(af7))));
+    const float m1 = fmaxf(fmaxf(fmaxf(fabsf(af8), fabsf(af9)), fmaxf(fabsf(af10), fabsf(af11))),
+                           fmaxf(fmaxf(fabsf(af12), fabsf(af13)), fmaxf(fabsf(af14), fabsf(af15))));
+    float amax = fmaxf(m0, m1);
+    amax = fmaxf(amax, r2d_xor_lane<1>(amax));
+    const float inv_q = (amax > 0.f) ? (127.f * __builtin_amdgcn_rcpf(amax)) : 0.f;
+    const uint4 qo = make_uint4(
+        mx_pack_i8x4_rcp(af0, af2, af4, af6, inv_q),
+        mx_pack_i8x4_rcp(af1, af3, af5, af7, inv_q),
+        mx_pack_i8x4_rcp(af8, af10, af12, af14, inv_q),
+        mx_pack_i8x4_rcp(af9, af11, af13, af15, inv_q));
+    *reinterpret_cast<uint4*>(a_i8 + (long)r * K + off) = qo;
+    if (half == 0) {
+        const float ac = as[(long)r * asr + ((AG == 32) ? (long)g32 : (long)(g32 >> 2))];
+        a_sc[(long)r * (long)ng32 + (long)g32] = ac * (amax * (0.5f / 127.f));
     }
 }
 
@@ -2290,13 +2288,15 @@ void mx_moe_prefill_idot4_v9e_bm32_bn256_bk64_kernel(
 /* Wave 5 v9f: BM=64, BN=256, BK=64 prequant INT8 v_dot4c kernel (~22.8 KiB single-buffered LDS,
  * 8x8 thread tile, 1 WG/CU -> halves W unpacking vs v9e on heavy experts at large prefill chunks
  * while doubling A/W reuse vs v9d). */
-template <bool FUSE_RELU2_FP8 = false, bool USE_TILEMAP = false>
+template <bool FUSE_RELU2_FP8 = false, bool USE_TILEMAP = false, int INLINE_PREQ_AG = 0>
 __global__ __launch_bounds__(256)
 void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
     const uint8_t* __restrict__ a_i8, const float* __restrict__ a_sc, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     void* __restrict__ y_or_q, float* __restrict__ qs, MxMeta m,
     const int4* __restrict__ d_tiles = nullptr, const int* __restrict__ d_ntiles = nullptr) {
+    static_assert(INLINE_PREQ_AG == 0 || INLINE_PREQ_AG == 32 || INLINE_PREQ_AG == 128,
+                  "INLINE_PREQ_AG must be 0, 32, or 128");
     constexpr int BM = 64;
     constexpr int BN = 256;
 
@@ -2432,8 +2432,12 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
 
     lds_barrier();
     const int ar_a = sh_ar[a_row];
-    mx_gptr_t ap_a = (ar_a >= 0) ? (mx_gptr_t)(a_i8 + (long)ar_a * m.K + a_koff) : nullptr;
-    const float*   sp_a = (a_h == 0 && ar_a >= 0) ? (a_sc + (long)ar_a * ng32 + a_grp) : nullptr;
+    const long a_row_stride = (INLINE_PREQ_AG > 0) ? m.ar : (long)m.K;
+    mx_gptr_t ap_a = (ar_a >= 0) ? (mx_gptr_t)(a_i8 + (long)ar_a * a_row_stride + a_koff) : nullptr;
+    const float* sp_a = (a_h == 0 && ar_a >= 0)
+                            ? (a_sc + (long)ar_a * ((INLINE_PREQ_AG > 0) ? m.asr : (long)ng32) +
+                               ((INLINE_PREQ_AG > 0) ? 0L : (long)a_grp))
+                            : nullptr;
 
     const int wave_m = wave >> 2;
     const int wave_n = wave & 3;
@@ -2464,7 +2468,13 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
         }
         av = make_uint4(0u, 0u, 0u, 0u);
         if (ap_a) av = mx_ld_g_u4(ap_a + kb);
-        ac = sp_a ? sp_a[kb >> 5] : 0.f;
+        if constexpr (INLINE_PREQ_AG == 32) {
+            ac = sp_a ? sp_a[(kb >> 5) + a_grp] : 0.f;
+        } else if constexpr (INLINE_PREQ_AG == 128) {
+            ac = sp_a ? sp_a[((kb >> 5) + a_grp) >> 2] : 0.f;
+        } else {
+            ac = sp_a ? sp_a[kb >> 5] : 0.f;
+        }
     };
 
     uint4 w0_cur, w1_cur, a_cur;
@@ -2502,11 +2512,33 @@ void mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel(
         sh_w[buf][1][7 * BN + w_row] = u7;
         sh_sb[buf][1][w_row] = cok ? mx_e8m0(s1_cur) : 0.f;
 
-        sh_a[buf][a_grp][(a_k4_base + 0) * BM + a_row] = a_cur.x;
-        sh_a[buf][a_grp][(a_k4_base + 1) * BM + a_row] = a_cur.y;
-        sh_a[buf][a_grp][(a_k4_base + 2) * BM + a_row] = a_cur.z;
-        sh_a[buf][a_grp][(a_k4_base + 3) * BM + a_row] = a_cur.w;
-        if (a_h == 0) sh_act[buf][a_grp][a_row] = ac_cur;
+        uint4 aq_pack = a_cur;
+        float ac_pack = ac_cur;
+        if constexpr (INLINE_PREQ_AG > 0) {
+            float af0, af1, af2, af3, af4, af5, af6, af7, af8, af9, af10, af11, af12, af13, af14, af15;
+            mx_e4m3x4_to_f32(aq_pack.x, af0, af1, af2, af3);
+            mx_e4m3x4_to_f32(aq_pack.y, af4, af5, af6, af7);
+            mx_e4m3x4_to_f32(aq_pack.z, af8, af9, af10, af11);
+            mx_e4m3x4_to_f32(aq_pack.w, af12, af13, af14, af15);
+            const float m0 = fmaxf(fmaxf(fmaxf(fabsf(af0), fabsf(af1)), fmaxf(fabsf(af2), fabsf(af3))),
+                                   fmaxf(fmaxf(fabsf(af4), fabsf(af5)), fmaxf(fabsf(af6), fabsf(af7))));
+            const float m1 = fmaxf(fmaxf(fmaxf(fabsf(af8), fabsf(af9)), fmaxf(fabsf(af10), fabsf(af11))),
+                                   fmaxf(fmaxf(fabsf(af12), fabsf(af13)), fmaxf(fabsf(af14), fabsf(af15))));
+            float amax = fmaxf(m0, m1);
+            amax = fmaxf(amax, r2d_xor_lane<1>(amax));
+            const float inv_q = (amax > 0.f) ? (127.f * __builtin_amdgcn_rcpf(amax)) : 0.f;
+            aq_pack = make_uint4(
+                mx_pack_i8x4_rcp(af0, af2, af4, af6, inv_q),
+                mx_pack_i8x4_rcp(af1, af3, af5, af7, inv_q),
+                mx_pack_i8x4_rcp(af8, af10, af12, af14, inv_q),
+                mx_pack_i8x4_rcp(af9, af11, af13, af15, inv_q));
+            ac_pack *= (amax * (0.5f / 127.f));
+        }
+        sh_a[buf][a_grp][(a_k4_base + 0) * BM + a_row] = aq_pack.x;
+        sh_a[buf][a_grp][(a_k4_base + 1) * BM + a_row] = aq_pack.y;
+        sh_a[buf][a_grp][(a_k4_base + 2) * BM + a_row] = aq_pack.z;
+        sh_a[buf][a_grp][(a_k4_base + 3) * BM + a_row] = aq_pack.w;
+        if (a_h == 0) sh_act[buf][a_grp][a_row] = ac_pack;
     };
 
     load_all(0, w0_cur, w1_cur, sb01_cur, a_cur, ac_cur);
@@ -5559,7 +5591,35 @@ int mx_body(const RadArgs* a, RadStream stream) {
                 const long gy = ((long)m.N + 127) / 128;
                 if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return R2D_NO(RAD_E_SHAPE);
                 const int64_t need = mx_prequant_scratch_bytes(m.Arows, m.K);
-                if (need > 0 && a->scratch && a->scratch_bytes >= need &&
+                const int64_t tm_need = mx_tilemap_scratch_bytes(m.T, m.experts);
+                const bool can_inline_v9f =
+                    m.sorted_a && (m.N % 256) == 0 && m.N <= 1024 &&
+                    ((m.ar & 15L) == 0L) && (((uintptr_t)aq->data & 15u) == 0u) &&
+                    (m.K % 64) == 0 && (m.k[0] % 64) == 0 && (m.k[1] % 64) == 0 &&
+                    a->scratch && a->scratch_bytes >= tm_need &&
+                    ((long)m.T + 63) / 64 + m.experts <= 65535L;
+                if (can_inline_v9f) {
+                    int* d_counts = (int*)a->scratch;
+                    int4* d_t64 = (int4*)((uint8_t*)a->scratch + 256LL);
+                    const long gx64 = ((long)m.T + 63) / 64 + m.experts;
+                    const long gy_h = ((long)m.N + 255) / 256;
+                    hipLaunchKernelGGL((mx_build_single_tiles_kernel<64>), dim3(1), dim3(256), 0, st,
+                                       (const int*)off->data, m.experts, m.T, d_t64, d_counts);
+                    if (a_group == 32)
+                        hipLaunchKernelGGL((mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel<false, true, 32>),
+                                           dim3((unsigned)gy_h, (unsigned)gx64), dim3(256), 0, st,
+                                           (const uint8_t*)aq->data, (const float*)as->data,
+                                           w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                                           (const int*)sorted->data, (const int*)off->data, y->data, nullptr, m,
+                                           d_t64, d_counts);
+                    else
+                        hipLaunchKernelGGL((mx_moe_prefill_idot4_v9f_bm64_bn256_bk64_kernel<false, true, 128>),
+                                           dim3((unsigned)gy_h, (unsigned)gx64), dim3(256), 0, st,
+                                           (const uint8_t*)aq->data, (const float*)as->data,
+                                           w[0]->data, s[0]->data, w[1]->data, s[1]->data,
+                                           (const int*)sorted->data, (const int*)off->data, y->data, nullptr, m,
+                                           d_t64, d_counts);
+                } else if (need > 0 && a->scratch && a->scratch_bytes >= need &&
                     (m.K % 64) == 0 && (m.k[0] % 64) == 0 && (m.k[1] % 64) == 0) {
                     uint8_t* a_i8 = (uint8_t*)a->scratch;
                     float* a_sc = (float*)((uint8_t*)a->scratch + (((int64_t)m.Arows * m.K + 255LL) & ~255LL));

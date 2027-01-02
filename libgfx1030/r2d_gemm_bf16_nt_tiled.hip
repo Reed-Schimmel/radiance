@@ -668,7 +668,8 @@ enum { kBtLargeGrid = 128 };
 static constexpr int64_t kBf16ParSkMaxBytes = 32ll * 1024 * 1024;
 
 static inline bool bf16_par_sk_ok(int64_t M, int64_t N, int64_t K, int SK) {
-  return SK > 1 && (K % ((int64_t)SK * BT_BK)) == 0 && M >= 1 && M <= 1024 && N >= 1 &&
+  const int64_t m_cap = N <= 128 ? 2048 : 1024;
+  return SK > 1 && (K % ((int64_t)SK * BT_BK)) == 0 && M >= 1 && M <= m_cap && N >= 1 &&
          N <= 1024 && (int64_t)SK * M * N * 4 <= kBf16ParSkMaxBytes &&
          N * K < (1ll << 32);
 }
@@ -1008,7 +1009,7 @@ void r2d_router_splitk_reduce_topk_kernel(
 
 int r2d_gemm_bf16_nt_tiled_arm(int M, int N) {
   if (N <= 128) {
-    if (M >= 3072 && N >= 96) return 1;
+    if (M >= 1536 && N >= 96) return 1;
     const long long g32 = (long long)((N + 31) / 32) * ((M + 31) / 32);
     return g32 < 96 ? 4 : 3;
   }
@@ -1073,10 +1074,12 @@ extern "C" int64_t r2d_rad_gemm_bf16_tiled_scratch(const RadArgs* a) {
   const int64_t K = r2d_geti_or(a, "K", 0);
   if (M <= 64 || N < 64 || K < BT_BK_MIN || (K % BT_BK_MIN) != 0) return 0;
   if (r2d_geti_or(a, "tile", 0) != 0) return 0;
+  const int64_t m_cap = N <= 128 ? 2048 : 1024;
+  const int64_t M_sk = M > m_cap ? m_cap : M;
   Cfg c;
-  if (cfg_for(a, K, M, 16, BR_FLAT, &c, (N + 15) / 16) != RAD_OK) return 0;
-  if (!bf16_par_sk_ok(M, N, K, c.sk)) return 0;
-  return (int64_t)c.sk * M * N * 4;
+  if (cfg_for(a, K, M_sk, 16, BR_FLAT, &c, (N + 15) / 16) != RAD_OK) return 0;
+  if (!bf16_par_sk_ok(M_sk, N, K, c.sk)) return 0;
+  return (int64_t)c.sk * M_sk * N * 4;
 }
 
 extern "C" int r2d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
@@ -1101,7 +1104,7 @@ extern "C" int r2d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
     auto Cp = (__hip_bfloat16*)r2d_addr(g.y);
     auto Pp = (float*)a->scratch;
     hipStream_t st = (hipStream_t)s;
-    if (N <= 192) {
+    if (N <= 192 && (M < 512 || N < 96)) {
       dim3 grid((unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32), (unsigned)c.sk);
       hipLaunchKernelGGL(r2d_gemm_bf16_sk_32x32_kernel, grid, 64, 0, st,
                          Ap, Wp, Pp, M, K, N, ks, lda);
@@ -1113,8 +1116,14 @@ extern "C" int r2d_rad_gemm_bf16_tiled(const RadArgs* a, RadStream s) {
     if (hipGetLastError() != hipSuccess) return R2D_NO(RAD_E_DEVICE);
     if (ldc == N && ((MN & 3) == 0) && ((N & 3) == 0) && (((uintptr_t)Cp & 7u) == 0u)) {
       const unsigned rb = (unsigned)((MN / 4 + 255) / 256);
-      if (c.sk == 4)
+      if (c.sk == 2)
+        hipLaunchKernelGGL((r2d_gemm_bf16_splitk_reduce_vec4_kernel<2>), rb, 256, 0, st, Pp, Cp, MN, 2);
+      else if (c.sk == 4)
         hipLaunchKernelGGL((r2d_gemm_bf16_splitk_reduce_vec4_kernel<4>), rb, 256, 0, st, Pp, Cp, MN, 4);
+      else if (c.sk == 8)
+        hipLaunchKernelGGL((r2d_gemm_bf16_splitk_reduce_vec4_kernel<8>), rb, 256, 0, st, Pp, Cp, MN, 8);
+      else if (c.sk == 16)
+        hipLaunchKernelGGL((r2d_gemm_bf16_splitk_reduce_vec4_kernel<16>), rb, 256, 0, st, Pp, Cp, MN, 16);
       else if (c.sk == 20)
         hipLaunchKernelGGL((r2d_gemm_bf16_splitk_reduce_vec4_kernel<20>), rb, 256, 0, st, Pp, Cp, MN, 20);
       else

@@ -106,11 +106,14 @@ struct DsaScoreMeta {
     float norm;
 };
 
+template <class CH = R2dUnchained>
 __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(
     const int32_t* __restrict__ cu, int32_t* __restrict__ out,
     long cs, long os, int count, int row0) {
+    if constexpr (CH::on) r2d_chain_wait();
     for (int i = (int)threadIdx.x; i < count; i += (int)blockDim.x)
         out[(long)i * os] = cu[(long)i * cs] - row0;
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 typedef _Float16 nc_f16x2 __attribute__((ext_vector_type(2)));
@@ -157,7 +160,7 @@ __device__ __forceinline__ uint32_t nc_lut_pair_d16(const uint16_t* lut, uint32_
  * Eliminates sh_k staging & inner-loop barriers, uses a 512 B E4M3->FP16 LDS LUT
  * to keep VALU focused on v_dot2c_f32_f16, and swizzles grid(Q_tiles, K_tiles)
  * so all query tiles share each 512-key block hot in L2 cache (~2.5x vs 1lpk<8>). */
-__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_2d_kernel(
+__device__ __forceinline__ void dsa_token_score_h4_n128_2d_body(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
@@ -417,10 +420,21 @@ __global__ __launch_bounds__(128) void dsa_token_score_h4_n128_2d_kernel(
     }
 }
 
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_2d_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_score_h4_n128_2d_body(q, qs, gate, cache, bt, pos, cu, out, m);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 /* Templated zero-sh_k, zero-inner-barrier 2D sh_lut kernel for decode/verify (rows < 16).
  * KT=2 (256 keys/WG) doubles WG count at 16K-131K ctx and lowers VGPR pressure vs 1lpk. */
 template <int QT, int KT>
-__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_dec2d_kernel(
+__device__ __forceinline__ void dsa_token_score_h4_n128_dec2d_body(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
@@ -684,13 +698,24 @@ __global__ __launch_bounds__(128) void dsa_token_score_h4_n128_dec2d_kernel(
     }
 }
 
+template <int QT, int KT, class CH = R2dUnchained>
+__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_dec2d_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_score_h4_n128_dec2d_body<QT, KT>(q, qs, gate, cache, bt, pos, cu, out, m);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 /* 1-lane-per-key (1lpk) Q-tiled kernel for NemoChonk DSA (heads=4, n=128).
  * Block 128 (4 waves x 32 lanes): each wave handles 32 consecutive keys (1 key/lane),
  * so one WG covers 128 keys x QT query rows with zero wave shuffles and 100% coalesced
  * 128-byte output stores. Eliminates both the prefill rows<512 q4 cliff (64K-1M ctx)
  * and decode M=4..8 K-cache re-reading. */
 template <int QT>
-__global__ __launch_bounds__(128, (QT <= 4) ? 4 : 3) void dsa_token_score_h4_n128_1lpk_kernel(
+__device__ __forceinline__ void dsa_token_score_h4_n128_1lpk_body(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
@@ -973,20 +998,31 @@ __global__ __launch_bounds__(128, (QT <= 4) ? 4 : 3) void dsa_token_score_h4_n12
     }
 }
 
-/* Wave32 software-E4M3 Lightning Indexer scoring:
- * 4 waves per block, 1 block handles 32 key tokens of one query row (8 keys/wave).
- * Query row [heads, n] + combined head coefficients [heads] are staged once in LDS. */
-__global__ __launch_bounds__(128) void dsa_token_score_kernel(
+template <int QT, class CH = R2dUnchained>
+__global__ __launch_bounds__(128, (QT <= 4) ? 4 : 3) void dsa_token_score_h4_n128_1lpk_kernel(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_score_h4_n128_1lpk_body<QT>(q, qs, gate, cache, bt, pos, cu, out, m);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Wave32 software-E4M3 Lightning Indexer scoring:
+ * 4 waves per block, 1 block handles 32 key tokens of one query row (8 keys/wave).
+ * Query row [heads, n] + combined head coefficients [heads] are staged once in LDS. */
+__device__ __forceinline__ void dsa_token_score_body(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m,
+    uint8_t* qa) {
     constexpr int kKeysPerWave = 8;
     constexpr int kBlockKeys   = 4 * kKeysPerWave;
     __shared__ float coeffs[64];
     __shared__ float sh_e4m3[256];
     __shared__ int   sh_seq, sh_rem;
-    extern __shared__ uint8_t qa[]; /* m.heads * m.n bytes */
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1088,6 +1124,18 @@ __global__ __launch_bounds__(128) void dsa_token_score_kernel(
             if (lane == 0) out[(long)o_r * m.op + tok] = sum * k_sc * m.norm;
         }
     }
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(128) void dsa_token_score_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    extern __shared__ uint8_t qa[];
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_score_body(q, qs, gate, cache, bt, pos, cu, out, m, qa);
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 /* ========================================================================== dsa_token_select */
@@ -3303,8 +3351,12 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
     if (cu_part && (cu_part->rank != 1 || cu_part->shape[0] != cu.shape[0] || cu_part->stride[0] < 1))
         return R2D_NO(RAD_E_SHAPE);
 
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && rows <= 64;
     if (cu_part) {
-        const int rc = R2D_EMIT(stream, dsa_rebase_cu_kernel, dim3(1), dim3(64), 0,
+        const int rc = R2D_EMIT(stream,
+                                (chain ? dsa_rebase_cu_kernel<r4dchain>
+                                       : dsa_rebase_cu_kernel<R2dUnchained>),
+                                dim3(1), dim3(64), 0,
                                 (const int32_t*)cu.data, (int32_t*)cu_part->data,
                                 (long)cu.stride[0], (long)cu_part->stride[0],
                                 (int)cu.shape[0], (int)row0);
@@ -3330,35 +3382,50 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
     if (h == 4 && n == 128) {
         if (rows >= 16) {
             const dim3 grid((unsigned)((rows + 7) / 8), (unsigned)((out_cols + 511) / 512));
-            return R2D_EMIT(stream, dsa_token_score_h4_n128_2d_kernel, grid, dim3(128), 0,
+            return R2D_EMIT(stream,
+                            (chain ? dsa_token_score_h4_n128_2d_kernel<r4dchain>
+                                   : dsa_token_score_h4_n128_2d_kernel<R2dUnchained>),
+                            grid, dim3(128), 0,
                             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
         if (rows >= 5) {
             const dim3 grid((unsigned)((rows + 7) / 8), (unsigned)((out_cols + 255) / 256));
-            return R2D_EMIT(stream, (dsa_token_score_h4_n128_dec2d_kernel<8, 2>), grid, dim3(128), 0,
+            return R2D_EMIT(stream,
+                            (chain ? dsa_token_score_h4_n128_dec2d_kernel<8, 2, r4dchain>
+                                   : dsa_token_score_h4_n128_dec2d_kernel<8, 2, R2dUnchained>),
+                            grid, dim3(128), 0,
                             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
         if (rows >= 2) {
             const dim3 grid((unsigned)((rows + 3) / 4), (unsigned)((out_cols + 255) / 256));
-            return R2D_EMIT(stream, (dsa_token_score_h4_n128_dec2d_kernel<4, 2>), grid, dim3(128), 0,
+            return R2D_EMIT(stream,
+                            (chain ? dsa_token_score_h4_n128_dec2d_kernel<4, 2, r4dchain>
+                                   : dsa_token_score_h4_n128_dec2d_kernel<4, 2, R2dUnchained>),
+                            grid, dim3(128), 0,
                             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
         const unsigned gx = (unsigned)((out_cols + 127) / 128);
         const dim3 grid(gx, (unsigned)rows);
-        return R2D_EMIT(stream, dsa_token_score_h4_n128_1lpk_kernel<1>, grid, dim3(128), 0,
+        return R2D_EMIT(stream,
+                        (chain ? dsa_token_score_h4_n128_1lpk_kernel<1, r4dchain>
+                               : dsa_token_score_h4_n128_1lpk_kernel<1, R2dUnchained>),
+                        grid, dim3(128), 0,
                         (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                         (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                         (const int32_t*)cu.data, (float*)out.data, meta);
     }
     const uint32_t shmem = (uint32_t)(h * n);
     const dim3 grid((unsigned)((out_cols + 31) / 32), (unsigned)rows);
-    return R2D_EMIT(stream, dsa_token_score_kernel, grid, dim3(128), shmem,
+    return R2D_EMIT(stream,
+                    (chain ? dsa_token_score_kernel<r4dchain>
+                           : dsa_token_score_kernel<R2dUnchained>),
+                    grid, dim3(128), shmem,
                     (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                     (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                     (const int32_t*)cu.data, (float*)out.data, meta);

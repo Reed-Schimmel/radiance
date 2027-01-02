@@ -719,6 +719,20 @@ struct Sdsa {
         idx_wkw.step(ctx, sp_in, sp_kw, sp);
     }
 
+    void step_idx_sp_slice(RadCtx* ctx, const ActQ& sp_in, rad_buf sp_iqq, rad_buf sp_iqs,
+                           rad_buf sp_kw, int64_t sp, int64_t r0, int64_t rows) const {
+        if (rows <= 0) return;
+        RAD_ISSUE_N(ctx, op_qnorm, rows, brow_slice(sp_in.x, r0, rows, g.n_embd),
+                    RAD_W(w_qn_w), RAD_W(w_qn_b), brow_slice(w.qin.x, r0, rows, g.n_embd));
+        qin_quant.step_n(ctx, sp, r0, rows);
+        idx_wq_b.step(ctx, w.qin, w.iq, sp, r0, rows, r0);
+        RAD_ISSUE_N(ctx, op_iqq, rows * idx_heads,
+                    brow_slice(w.iq, r0, rows, idx_heads * kIdxDim),
+                    brow_slice(sp_iqq, r0 * idx_heads, rows * idx_heads, kIdxDim),
+                    brow_slice(sp_iqs, r0 * idx_heads, rows * idx_heads, 1));
+        idx_wkw.step(ctx, sp_in, sp_kw, sp, r0, rows, r0);
+    }
+
     bool step_pre_attn(RadCtx* ctx, const RadBatch* batch, bool idx_done = false,
                        bool lane1_ag = false) const {
         if (!ctx || !batch || batch->n_tok < 1) return false;
@@ -1043,7 +1057,11 @@ struct Sdsa {
         return true;
     }
 
-    void step_attn_wo(RadCtx* ctx, const RadBatch* batch) const {
+    void step_wo_slice(RadCtx* ctx, int64_t T, int64_t r0, int64_t rows) const {
+        if (rows > 0) wo.step(ctx, w.attn, w.out, T, r0, rows, r0);
+    }
+
+    void step_attn_wo(RadCtx* ctx, const RadBatch* batch, bool skip_wo = false) const {
         if (!ctx || !batch || batch->n_tok < 1) return;
         const int64_t T = batch->n_tok;
         const RadKVGroupBatch* cb = kv_batch(batch, caches.core);
@@ -1066,8 +1084,10 @@ struct Sdsa {
             attn_quant.step(ctx, T);
         }
         if (cb->stream) kv_stage_next(ctx, caches.core, layer);
-        wo.step(ctx, w.attn, w.out, T);
-        if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+        if (!skip_wo) {
+            wo.step(ctx, w.attn, w.out, T);
+            if (op_ar) RAD_ISSUE_N(ctx, op_ar, T * g.n_embd, brows(w.out, T), RAD_NONE);
+        }
     }
 
     void step(RadCtx* ctx, const RadBatch* batch, bool idx_done = false) const {

@@ -95,16 +95,16 @@ __device__ __forceinline__ float router_fast_sigmoid(float x) {
  * slot eliminates 64-bit comparisons inside the inner loop. Uses 32-bit DPP max + wave ballot
  * single-winner fast-path (with exact 64-bit fallback on ties) and coalesced float4 loads when
  * aligned at ne == 512. Bit-identical to the 64-bit scan. */
-template <int OWN>
+template <int OWN, bool VEC4_FAST = false, int K_CONST = 0>
 __device__ __forceinline__ int router_sigmoid_row(const float* logits, const float* bias, int* ids,
                                                  float* weights, long lp, long bp, long ip,
                                                  long wp, int r, int ne, int k, int norm,
                                                  float factor, int lane, int logit_bias = 0) {
     uint32_t key_hi[OWN];
     const float* lrow = logits + (long)r * lp;
-    const bool vec4 = (OWN == 16 && ne == 512 && bp == 1 &&
-                       (((uintptr_t)lrow & 15u) == 0) &&
-                       (!bias || (((uintptr_t)bias & 15u) == 0)));
+    const bool vec4 = VEC4_FAST || (OWN == 16 && ne == 512 && bp == 1 &&
+                                    (((uintptr_t)lrow & 15u) == 0) &&
+                                    (!bias || (((uintptr_t)bias & 15u) == 0)));
     if (vec4) {
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
@@ -121,7 +121,7 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
             key_hi[g * 4 + 2] = router_rank_hi(r2);
             key_hi[g * 4 + 3] = router_rank_hi(r3);
         }
-    } else {
+    } else if constexpr (!VEC4_FAST) {
 #pragma unroll
         for (int i = 0; i < OWN; ++i) {
             const int e = lane + 32 * i, s = e < ne ? e : 0;
@@ -132,7 +132,10 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
         }
     }
     int mine_e = 0;
-    for (int j = 0; j < k; ++j) {
+    const int k_lim = (K_CONST > 0) ? K_CONST : k;
+#pragma unroll
+    for (int j = 0; j < ((K_CONST > 0) ? K_CONST : 1); ++j) {
+        if constexpr (K_CONST == 0) break;
         uint32_t b_hi = 0u;
         int b_e = 0;
         if (vec4) {
@@ -144,7 +147,7 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
                     b_e = (i >> 2) * 128 + lane * 4 + (i & 3);
                 }
             }
-        } else {
+        } else if constexpr (!VEC4_FAST) {
 #pragma unroll
             for (int i = 0; i < OWN; ++i) {
                 const uint32_t kh = key_hi[i];
@@ -160,7 +163,7 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
             const unsigned long long mask = __ballot(b_hi == g_hi);
             if ((mask & (mask - 1ull)) == 0ull) {
                 const int wl = __builtin_ctzll(mask);
-                win_e = __shfl(b_e, wl);
+                win_e = __builtin_amdgcn_readlane(b_e, wl);
             } else {
                 const unsigned long long best =
                     b_hi ? (((unsigned long long)b_hi << 32) | (uint32_t)~b_e) : 0ull;
@@ -174,21 +177,78 @@ __device__ __forceinline__ int router_sigmoid_row(const float* logits, const flo
             for (int i = 0; i < OWN; ++i) {
                 if ((i >> 2) * 128 + lane * 4 + (i & 3) == win_e) key_hi[i] = 0u;
             }
-        } else {
+        } else if constexpr (!VEC4_FAST) {
 #pragma unroll
             for (int i = 0; i < OWN; ++i) {
                 if (lane + 32 * i == win_e) key_hi[i] = 0u;
             }
         }
     }
+    if constexpr (K_CONST == 0) {
+        for (int j = 0; j < k_lim; ++j) {
+            uint32_t b_hi = 0u;
+            int b_e = 0;
+            if (vec4) {
+#pragma unroll
+                for (int i = 0; i < OWN; ++i) {
+                    const uint32_t kh = key_hi[i];
+                    if (kh > b_hi) {
+                        b_hi = kh;
+                        b_e = (i >> 2) * 128 + lane * 4 + (i & 3);
+                    }
+                }
+            } else if constexpr (!VEC4_FAST) {
+#pragma unroll
+                for (int i = 0; i < OWN; ++i) {
+                    const uint32_t kh = key_hi[i];
+                    if (kh > b_hi) {
+                        b_hi = kh;
+                        b_e = lane + 32 * i;
+                    }
+                }
+            }
+            const uint32_t g_hi = router_wave_max_u32(b_hi);
+            int win_e = -1;
+            if (g_hi != 0u) {
+                const unsigned long long mask = __ballot(b_hi == g_hi);
+                if ((mask & (mask - 1ull)) == 0ull) {
+                    const int wl = __builtin_ctzll(mask);
+                    win_e = __builtin_amdgcn_readlane(b_e, wl);
+                } else {
+                    const unsigned long long best =
+                        b_hi ? (((unsigned long long)b_hi << 32) | (uint32_t)~b_e) : 0ull;
+                    const unsigned long long gbest = router_wave_max(best);
+                    win_e = gbest ? (int)~(uint32_t)gbest : -1;
+                }
+            }
+            if (lane == j) mine_e = (win_e >= 0) ? win_e : 0;
+            if (vec4) {
+#pragma unroll
+                for (int i = 0; i < OWN; ++i) {
+                    if ((i >> 2) * 128 + lane * 4 + (i & 3) == win_e) key_hi[i] = 0u;
+                }
+            } else if constexpr (!VEC4_FAST) {
+#pragma unroll
+                for (int i = 0; i < OWN; ++i) {
+                    if (lane + 32 * i == win_e) key_hi[i] = 0u;
+                }
+            }
+        }
+    }
     const int e = mine_e;
     const float chosen =
-        lane < k ? (1.0f / (1.0f + expf(-lrow[e]))) : 0.0f;
+        lane < k_lim ? (1.0f / (1.0f + expf(-lrow[e]))) : 0.0f;
     float total = 0;
-    for (int j = 0; j < k; ++j)
-        total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
+    if constexpr (K_CONST > 0) {
+#pragma unroll
+        for (int j = 0; j < K_CONST; ++j)
+            total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
+    } else {
+        for (int j = 0; j < k_lim; ++j)
+            total += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(chosen), j));
+    }
     const float mult = norm ? factor / (total + 1e-20f) : factor;
-    if (lane < k) {
+    if (lane < k_lim) {
         ids[(long)r * ip + lane] = e;
         weights[(long)r * wp + lane] = chosen * mult;
     }

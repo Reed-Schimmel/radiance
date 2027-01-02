@@ -75,10 +75,11 @@ constexpr uint32_t kWave = 32;
 constexpr uint32_t kScatterTile = 256;
 
 __global__ __launch_bounds__(kScatterTile) void scatter_hist_kernel(
-    const int32_t* __restrict__ ids, int32_t* __restrict__ bcnt, uint32_t T, uint32_t n_expert,
-    int32_t base, Protect prot) {
+    const int32_t* __restrict__ ids, int32_t* __restrict__ bcnt, uint32_t* __restrict__ done_ctr,
+    uint32_t T, uint32_t n_expert, int32_t base, Protect prot) {
     extern __shared__ int32_t s_h[];
     const uint32_t tid = threadIdx.x, b = blockIdx.x;
+    if (b == 0u && tid == 0u) *done_ctr = 0u;
     for (uint32_t e = tid; e < n_expert; e += blockDim.x) s_h[e] = 0;
     __syncthreads();
     const uint32_t i = b * kScatterTile + tid;
@@ -92,13 +93,13 @@ __global__ __launch_bounds__(kScatterTile) void scatter_hist_kernel(
 }
 
 constexpr uint32_t kScanBatch = 16;
+constexpr uint32_t kScanWg    = 64;
 
-__global__ __launch_bounds__(kMaxExpert) void scatter_scan_kernel(
+__global__ __launch_bounds__(kScanWg) void scatter_col_scan_kernel(
     int32_t* __restrict__ bcnt, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
     uint32_t n_tile, uint32_t n_expert) {
-    constexpr uint32_t NW = kMaxExpert / kWave;
-    __shared__ int32_t s_wt[NW];
-    const uint32_t e = threadIdx.x, lane = e % kWave, wave = e / kWave;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t e = blockIdx.x * kScanWg + tid;
     int32_t run = 0;
     if (e < n_expert) {
         for (uint32_t b0 = 0; b0 < n_tile; b0 += kScanBatch) {
@@ -117,20 +118,37 @@ __global__ __launch_bounds__(kMaxExpert) void scatter_scan_kernel(
                 run += v[k];
             }
         }
-        cnt[e] = run;
+        __hip_atomic_store(&cnt[e], run, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
-    const int32_t x = wave_incl_scan_i32(run, lane);
-    if (lane == kWave - 1) s_wt[wave] = x;
-    lds_barrier();
-    int32_t below = 0, tot = 0;
-#pragma unroll
-    for (uint32_t w = 0; w < NW; ++w) {
-        const int32_t c = s_wt[w];
-        below += (w < wave) ? c : 0;
-        tot   += c;
+    __syncthreads();
+    __shared__ uint32_t s_last;
+    if (tid == 0u) {
+        uint32_t* done_ctr = reinterpret_cast<uint32_t*>(off + n_expert);
+        const uint32_t prev =
+            __hip_atomic_fetch_add(done_ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = (prev + 1u == gridDim.x) ? 1u : 0u;
     }
-    if (e < n_expert) off[e] = below + x - run;     /* inclusive -> exclusive */
-    if (e == 0) off[n_expert] = tot;
+    __syncthreads();
+    if (!s_last) return;
+
+    __shared__ int32_t s_wt[2];
+    const uint32_t lane = tid & 31u, wave = tid >> 5;
+    int32_t base_sum = 0;
+    for (uint32_t e0 = 0; e0 < n_expert; e0 += kScanWg) {
+        const uint32_t ei = e0 + tid;
+        const int32_t c = (ei < n_expert)
+            ? __hip_atomic_load(&cnt[ei], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT)
+            : 0;
+        const int32_t inc = wave_incl_scan_i32(c, lane);
+        if (lane == 31u) s_wt[wave] = inc;
+        __syncthreads();
+        const int32_t w_off = (wave == 1u) ? s_wt[0] : 0;
+        if (ei < n_expert) off[ei] = base_sum + w_off + inc - c;
+        base_sum += s_wt[0] + s_wt[1];
+        __syncthreads();
+    }
+    if (tid == 0u)
+        __hip_atomic_store(&off[n_expert], base_sum, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
 /* Placement and tail. Each routed slot goes to its expert's offset plus the expert's count in
@@ -237,9 +255,10 @@ __device__ __forceinline__ void mg_store_u4_nt(uint4* p, uint4 v) {
     __builtin_nontemporal_store(u4v{ v.x, v.y, v.z, v.w }, (u4v*)p);
 }
 
-template <uint32_t NW, uint32_t MAX_SLOTS = kGatherWideSlots, bool USE_NT = false, bool PIPE2 = false>
-__global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
-    const uint16_t* __restrict__ ye, const uint16_t* __restrict__ ew,
+template <uint32_t NW, uint32_t MAX_SLOTS = kGatherWideSlots, bool USE_NT = false,
+          bool PIPE2 = false, bool EW_F32 = false>
+__device__ __forceinline__ void gather_wide_body(
+    const uint16_t* __restrict__ ye, const void* __restrict__ ew,
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
     uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
     const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
@@ -255,18 +274,26 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
      * read off any lane. */
     const uint32_t jl = lane < top_k ? lane : 0u;
     const int32_t  il = inv[(size_t)t * top_k + jl];
-    const int32_t  wl = (int32_t)ew[(size_t)t * ew_ld + jl];
+    const uint32_t wl = EW_F32
+        ? __float_as_uint(((const float*)ew)[(size_t)t * ew_ld + jl])
+        : (uint32_t)((const uint16_t*)ew)[(size_t)t * ew_ld + jl];
     int32_t si[MAX_SLOTS];
     float   sw[MAX_SLOTS];
 #pragma unroll
     for (uint32_t j = 0; j < MAX_SLOTS; ++j) {
         si[j] = __builtin_amdgcn_readlane(il, (int)j);
-        sw[j] = bf16_to_f32((uint16_t)__builtin_amdgcn_readlane(wl, (int)j));
+        const uint32_t wb = (uint32_t)__builtin_amdgcn_readlane((int)wl, (int)j);
+        sw[j] = EW_F32 ? __uint_as_float(wb) : bf16_to_f32((uint16_t)wb);
     }
     if (c >= n) return;
     float acc[kGatherWideCols];
 #pragma unroll
     for (uint32_t q = 0; q < kGatherWideCols; ++q) acc[q] = 0.0f;
+
+    auto mac = [&](int idx, float wj, float xv) {
+        if constexpr (EW_F32) acc[idx] = fmaf(wj, xv, acc[idx]);
+        else                  acc[idx] += wj * xv;
+    };
 
     float gate = 0.0f;
     uint4 shv  = make_uint4(0, 0, 0, 0);
@@ -294,8 +321,8 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
                 const uint32_t d[4] = { y0.x, y0.y, y0.z, y0.w };
 #pragma unroll
                 for (uint32_t q = 0; q < 4; ++q) {
-                    acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
-                    acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                    mac(2 * (int)q,     wj, bf16_to_f32((uint16_t)(d[q] & 0xFFFFu)));
+                    mac(2 * (int)q + 1, wj, bf16_to_f32((uint16_t)(d[q] >> 16)));
                 }
             }
             if (lv1) {
@@ -303,8 +330,8 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
                 const uint32_t d[4] = { y1.x, y1.y, y1.z, y1.w };
 #pragma unroll
                 for (uint32_t q = 0; q < 4; ++q) {
-                    acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
-                    acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                    mac(2 * (int)q,     wj, bf16_to_f32((uint16_t)(d[q] & 0xFFFFu)));
+                    mac(2 * (int)q + 1, wj, bf16_to_f32((uint16_t)(d[q] >> 16)));
                 }
             }
         }
@@ -337,8 +364,8 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
                 const uint32_t d[4] = { yv[j].x, yv[j].y, yv[j].z, yv[j].w };
 #pragma unroll
                 for (uint32_t q = 0; q < 4; ++q) {
-                    acc[2 * q]     += wj * bf16_to_f32((uint16_t)(d[q] & 0xFFFFu));
-                    acc[2 * q + 1] += wj * bf16_to_f32((uint16_t)(d[q] >> 16));
+                    mac(2 * (int)q,     wj, bf16_to_f32((uint16_t)(d[q] & 0xFFFFu)));
+                    mac(2 * (int)q + 1, wj, bf16_to_f32((uint16_t)(d[q] >> 16)));
                 }
             }
         }
@@ -359,6 +386,20 @@ __global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
     }
     if constexpr (USE_NT) mg_store_u4_nt((uint4*)(y + (size_t)t * y_ld + c), make_uint4(o[0], o[1], o[2], o[3]));
     else *(uint4*)(y + (size_t)t * y_ld + c) = make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+template <uint32_t NW, uint32_t MAX_SLOTS = kGatherWideSlots, bool USE_NT = false,
+          bool PIPE2 = false, bool EW_F32 = false, class CH = R2dUnchained>
+__global__ __launch_bounds__(NW * kWave) void gather_wide_kernel(
+    const uint16_t* __restrict__ ye, const void* __restrict__ ew,
+    const int32_t* __restrict__ inv, uint16_t* __restrict__ y,
+    uint32_t M, uint32_t n, uint32_t top_k, uint32_t ye_ld, uint32_t ew_ld, uint32_t y_ld,
+    const uint16_t* __restrict__ sh, const uint16_t* __restrict__ sg,
+    uint32_t sh_ld, uint32_t sg_ld, int sig) {
+    if constexpr (CH::on) r2d_chain_wait();
+    gather_wide_body<NW, MAX_SLOTS, USE_NT, PIPE2, EW_F32>(
+        ye, ew, inv, y, M, n, top_k, ye_ld, ew_ld, y_ld, sh, sg, sh_ld, sg_ld, sig);
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 /* ================================================================== the plugin entries */
@@ -449,10 +490,12 @@ static int moe_scatter_body(const RadArgs* a, RadStream s, const RadTensor* inv)
 
     int rc2 = R2D_EMIT(s, scatter_hist_kernel, dim3((unsigned)n_tile), dim3(kScatterTile),
                         (unsigned)(n_expert * (long long)sizeof(int32_t)),
-                        idp, bcnt, (uint32_t)T, (uint32_t)n_expert, (int32_t)base, prot);
+                        idp, bcnt, reinterpret_cast<uint32_t*>(op + n_expert),
+                        (uint32_t)T, (uint32_t)n_expert, (int32_t)base, prot);
     if (rc2 != RAD_OK) return rc2;
     R2D_MOE_CHK();
-    rc2 = R2D_EMIT(s, scatter_scan_kernel, dim3(1), dim3(kMaxExpert), 0,
+    const unsigned scan_grid = (unsigned)((n_expert + kScanWg - 1) / kScanWg);
+    rc2 = R2D_EMIT(s, scatter_col_scan_kernel, dim3(scan_grid), dim3(kScanWg), 0,
                     bcnt, op, cp, (uint32_t)n_tile, (uint32_t)n_expert);
     if (rc2 != RAD_OK) return rc2;
     R2D_MOE_CHK();
@@ -555,7 +598,8 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
     auto al16 = [](const void* p, long long ld) {
         return ((uintptr_t)p % 16) == 0 && ld % (long long)kGatherWideCols == 0;
     };
-    const bool wide_ok = ew->dtype == RAD_BF16 && !small &&
+    const bool ew_f32 = (ew->dtype == RAD_F32);
+    const bool wide_ok = (ew->dtype == RAD_BF16 || (ew_f32 && M >= 256)) && !small &&
                          top_k <= (long long)kGatherWideSlots &&
                          eff_n % (long long)kGatherWideCols == 0 && al16(ye->data, ye_ld) &&
                          al16(Y_ptr, y_ld) && (!sh || al16(sh_ptr, sh_ld));
@@ -570,20 +614,33 @@ static int moe_gather_body(const RadArgs* a, RadStream s, bool given) {
          * <false, false> restores cached loads/stores and the pre-cd9910c9 non-pipelined schedule
          * after USE_NT+PIPE2 regressed M=32 (c=32) by +53%..+130%. */
         const bool use_nt = (M >= 256);
+        const bool chain_w = r2d_chain_flag();
         const auto go = [&](auto k) {
             return R2D_EMIT(s, k,
                             dim3((unsigned)((M + NW - 1) / NW), gw), dim3(NW * kWave), 0,
-                            (const uint16_t*)ye->data, (const uint16_t*)ew->data, inv,
+                            (const uint16_t*)ye->data, ew->data, inv,
                             Y_ptr, (uint32_t)M, (uint32_t)eff_n, (uint32_t)top_k,
                             (uint32_t)ye_ld, (uint32_t)ew_ld, (uint32_t)y_ld,
                             sh_ptr, sh ? (const uint16_t*)sg->data : nullptr,
                             (uint32_t)sh_ld, (uint32_t)sg_ld, sig);
         };
-        const int rc2 = use_nt
-            ? (top_k <= 10 ? go((gather_wide_kernel<NW, 10u, true, true>))
-                           : go((gather_wide_kernel<NW, kGatherWideSlots, true, true>)))
-            : (top_k <= 10 ? go((gather_wide_kernel<NW, 10u, false, false>))
-                           : go((gather_wide_kernel<NW, kGatherWideSlots, false, false>)));
+        auto dispatch_wide = [&](auto f32_tag) {
+            constexpr bool F32W = decltype(f32_tag)::value;
+            if (chain_w) {
+                return use_nt
+                    ? (top_k <= 10 ? go((gather_wide_kernel<NW, 10u, true, true, F32W, r4dchain>))
+                                   : go((gather_wide_kernel<NW, kGatherWideSlots, true, true, F32W, r4dchain>)))
+                    : (top_k <= 10 ? go((gather_wide_kernel<NW, 10u, false, false, F32W, r4dchain>))
+                                   : go((gather_wide_kernel<NW, kGatherWideSlots, false, false, F32W, r4dchain>)));
+            }
+            return use_nt
+                ? (top_k <= 10 ? go((gather_wide_kernel<NW, 10u, true, true, F32W, R2dUnchained>))
+                               : go((gather_wide_kernel<NW, kGatherWideSlots, true, true, F32W, R2dUnchained>)))
+                : (top_k <= 10 ? go((gather_wide_kernel<NW, 10u, false, false, F32W, R2dUnchained>))
+                               : go((gather_wide_kernel<NW, kGatherWideSlots, false, false, F32W, R2dUnchained>)));
+        };
+        const int rc2 = ew_f32 ? dispatch_wide(std::true_type{})
+                               : dispatch_wide(std::false_type{});
         if (rc2 != RAD_OK) return rc2;
         R2D_MOE_CHK();
         return RAD_OK;

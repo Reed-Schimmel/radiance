@@ -646,27 +646,49 @@ struct WideJunction {
     }
 
     void step_sp_local_slice(RadCtx* c, rad_buf sp_u, int64_t r0, int64_t rows,
-                             int64_t E, int64_t streams, const ActQ& sp_a0) const {
+                             int64_t E, int64_t streams, const ActQ& sp_a0,
+                             const ActQ& sp_a1 = ActQ{}, int64_t rank = 0, int64_t sp = 0) const {
+        if (rows <= 0) return;
         const int64_t ng = E / sp_a0.cg();
+        const int64_t ng1 = (r[1] && sp_a1.cg() > 0) ? (E / sp_a1.cg()) : ng;
+        const RadOperand u2_opd =
+            (w && w->u2) ? brow_slice(w->u2, rank * sp + r0, rows, E) : RAD_NONE;
         if (op_sp_wr) {
             RAD_ISSUE_N(c, op_sp_wr, rows,
                         brow_slice(sp_u, r0, rows, E),
-                        RAD_NONE,
+                        u2_opd,
                         RAD_W(w->wl), RAD_W(w->rl),
                         brow_slice(r[0]->S, r0, rows, streams * E),
                         RAD_W(r[0]->logit), RAD_W(r[0]->gain),
                         brow_slice(sp_a0.cq(), r0, rows, E),
                         brow_slice(sp_a0.cs(), r0, rows, ng),
                         sp_a0.x ? brow_slice(sp_a0.x, r0, rows, E) : RAD_NONE,
-                        RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE);
+                        r[1] ? RAD_W(r[1]->logit) : RAD_NONE,
+                        r[1] ? RAD_W(r[1]->gain) : RAD_NONE,
+                        (r[1] && sp_a1.cq()) ? brow_slice(sp_a1.cq(), r0, rows, E) : RAD_NONE,
+                        (r[1] && sp_a1.cs()) ? brow_slice(sp_a1.cs(), r0, rows, ng1) : RAD_NONE,
+                        (r[1] && sp_a1.x) ? brow_slice(sp_a1.x, r0, rows, E) : RAD_NONE);
             return;
         }
         if (w) {
             RAD_ISSUE_N(c, w->op_sp, rows,
                         brow_slice(sp_u, r0, rows, E),
-                        RAD_NONE,
+                        u2_opd,
                         RAD_W(w->wl), RAD_W(w->rl),
                         brow_slice(r[0]->S, r0, rows, streams * E));
+        }
+        if (op_sp_dual && r[1]) {
+            RAD_ISSUE_N(c, op_sp_dual, rows,
+                        brow_slice(r[0]->S, r0, rows, streams * E),
+                        RAD_W(r[0]->logit), RAD_W(r[0]->gain),
+                        RAD_W(r[1]->logit), RAD_W(r[1]->gain),
+                        brow_slice(sp_a0.cq(), r0, rows, E),
+                        brow_slice(sp_a0.cs(), r0, rows, ng),
+                        sp_a0.x ? brow_slice(sp_a0.x, r0, rows, E) : RAD_NONE,
+                        brow_slice(sp_a1.cq(), r0, rows, E),
+                        brow_slice(sp_a1.cs(), r0, rows, ng1),
+                        sp_a1.x ? brow_slice(sp_a1.x, r0, rows, E) : RAD_NONE);
+            return;
         }
         RAD_ISSUE_N(c, op_sp_read, rows,
                     brow_slice(r[0]->S, r0, rows, streams * E),

@@ -494,7 +494,7 @@ struct alignas(16) AnchorSmem {
   static constexpr int kMaxN = (HN > 0) ? HN : GMAXN;
   static constexpr int kChunk = (HN == 3) ? 8 : 6;
   static constexpr int kRepChunk = 5;
-  static constexpr int kAbBatch = (HN == 3) ? 8 : 6;
+  static constexpr int kAbBatch = (HN == 3) ? 14 : 6;
   static constexpr int kMaxAbTok = 48;
 
   int s_flag;
@@ -718,11 +718,6 @@ __device__ __forceinline__ void r2d_gdp_anchor_v64_body(GdpArgs g) {
             for (int r = 0; r <= kMaxN; ++r) acc[c][r] = 0.f;
           if (k1->ab_aligned) {
             for (int k = tid * 8; k < k1->K_in; k += THR * 8) {
-              r2d_u32x4 xv[kAbBatch];
-#pragma unroll
-              for (int c = 0; c < kAbBatch; ++c)
-                xv[c] = c < ab0 ? *(const r2d_u32x4*)(x_base + (long)c * k1->in_xp + k)
-                                : r2d_u32x4{ 0u, 0u, 0u, 0u };
               r2d_u32x4 wv[1 + kMaxN];
               wv[0] = *(const r2d_u32x4*)(wa + k);
 #pragma unroll
@@ -733,10 +728,11 @@ __device__ __forceinline__ void r2d_gdp_anchor_v64_body(GdpArgs g) {
 #pragma unroll
               for (int c = 0; c < kAbBatch; ++c) {
                 if (c < ab0) {
-                  const float xf0 = bf16w_lo(xv[c][0]), xf1 = bf16w_hi(xv[c][0]);
-                  const float xf2 = bf16w_lo(xv[c][1]), xf3 = bf16w_hi(xv[c][1]);
-                  const float xf4 = bf16w_lo(xv[c][2]), xf5 = bf16w_hi(xv[c][2]);
-                  const float xf6 = bf16w_lo(xv[c][3]), xf7 = bf16w_hi(xv[c][3]);
+                  const r2d_u32x4 xvc = *(const r2d_u32x4*)(x_base + (long)c * k1->in_xp + k);
+                  const float xf0 = bf16w_lo(xvc[0]), xf1 = bf16w_hi(xvc[0]);
+                  const float xf2 = bf16w_lo(xvc[1]), xf3 = bf16w_hi(xvc[1]);
+                  const float xf4 = bf16w_lo(xvc[2]), xf5 = bf16w_hi(xvc[2]);
+                  const float xf6 = bf16w_lo(xvc[3]), xf7 = bf16w_hi(xvc[3]);
 #pragma unroll
                   for (int r = 0; r <= kMaxN; ++r) {
                     if (HN > 0 || r <= n) {

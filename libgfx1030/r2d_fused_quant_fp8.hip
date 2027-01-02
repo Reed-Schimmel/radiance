@@ -2829,7 +2829,7 @@ extern "C" int r2d_wres_write_read_had_quant_i8g_reg(
     long rows, long n, int ns, long sld, long uld, long u2ld,
     long q0ld, long s0ld, long y0ld, long q1ld, long s1ld, long y1ld,
     int wbf16, long wst, int rbf16, long rst, int l0bf16, long l0st, int l1bf16, long l1st,
-    int wf32, int ports, float mf, float eps, float wadd, long stream);
+    int wf32, int ports, float mf, float eps, float wadd, int chain, long stream);
 
 extern "C" int r2d_wres_write_read_had_quant_i8g(
     const R2dArWresI8gArgs* args, int ports, int group, int chain, long stream) {
@@ -2838,7 +2838,7 @@ extern "C" int r2d_wres_write_read_had_quant_i8g(
     if (group != (int)kGroup && group != 2 * (int)kGroup) return -2;
     if (args->M <= 0 || args->n <= 0 || (args->n % group) != 0) return -2;
     if (args->ns < 1 || args->ns > R2D_ARWRES_MAX) return -2;
-    if (!chain && group == 128 && args->n == 3072 &&
+    if (group == 128 && args->n == 3072 &&
         (((uintptr_t)args->u & 7u) == 0) && (((uintptr_t)args->s_buf & 7u) == 0) &&
         (!args->u2 || ((uintptr_t)args->u2 & 7u) == 0) && ((args->sld & 3) == 0)) {
         const int f_rc = r2d_wres_write_read_had_quant_i8g_reg(
@@ -2854,7 +2854,7 @@ extern "C" int r2d_wres_write_read_had_quant_i8g(
             args->wbf16, args->wst, args->rbf16, args->rst,
             args->pbf16[0], args->rst_p[0], ports == 2 ? args->pbf16[1] : 0,
             ports == 2 ? args->rst_p[1] : 1L, args->wf32, ports, args->mf, args->eps, args->wadd,
-            stream);
+            chain, stream);
         if (f_rc == 0) return 0;
         if (f_rc < 0) return f_rc;
     }

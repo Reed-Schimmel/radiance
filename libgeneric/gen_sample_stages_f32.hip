@@ -763,7 +763,7 @@ __global__ __launch_bounds__(kTopkThreads) void topk_kernel(
 // ---------------------------------------------------------------------------- sample_logprobs
 constexpr uint32_t kMaxLogprobs = 64;
 
-__global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
+__device__ __forceinline__ void logprobs_body(
     const float* __restrict__ lg, const SP* __restrict__ sp, float* __restrict__ st,
     uint32_t n_vocab, uint32_t k, uint32_t lg_ld, uint32_t st_ld, int32_t vocab_off) {
     __shared__ unsigned long long cand[kMaxLogprobs];
@@ -815,6 +815,15 @@ __global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
     }
 }
 
+template <class CH = GenUnchained>
+__global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
+    const float* __restrict__ lg, const SP* __restrict__ sp, float* __restrict__ st,
+    uint32_t n_vocab, uint32_t k, uint32_t lg_ld, uint32_t st_ld, int32_t vocab_off) {
+    if constexpr (CH::on) gen_chain_wait();
+    logprobs_body(lg, sp, st, n_vocab, k, lg_ld, st_ld, vocab_off);
+    if constexpr (CH::on) gen_chain_done();
+}
+
 // ---------------------------------------------------------------------------- the narrowing stages
 //
 // All four read a fixed-width candidate set in place: index -1 and value -infinity mark a hole, and
@@ -823,7 +832,7 @@ __global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
 
 enum { NR_TOPP = 0, NR_MINP, NR_TYPICAL, NR_XTC };
 
-__global__ __launch_bounds__(kThreads) void narrow_kernel(
+__device__ __forceinline__ void narrow_body(
     int32_t* __restrict__ ci, float* __restrict__ cv, const SP* __restrict__ sp,
     uint32_t n_cand, uint32_t ci_ld, uint32_t cv_ld, int which) {
     __shared__ float red[kWaves];
@@ -1094,6 +1103,15 @@ __global__ __launch_bounds__(kThreads) void narrow_kernel(
     }
 }
 
+template <class CH = GenUnchained>
+__global__ __launch_bounds__(kThreads) void narrow_kernel(
+    int32_t* __restrict__ ci, float* __restrict__ cv, const SP* __restrict__ sp,
+    uint32_t n_cand, uint32_t ci_ld, uint32_t cv_ld, int which) {
+    if constexpr (CH::on) gen_chain_wait();
+    narrow_body(ci, cv, sp, n_cand, ci_ld, cv_ld, which);
+    if constexpr (CH::on) gen_chain_done();
+}
+
 // ---------------------------------------------------------------------------- sample_pick
 // ref_sample_pick: the inverse CDF over the candidate set, walked in candidate order with an f32
 // sum, on one thread like top_p because the walk's rounding is the contract. The fallback is the
@@ -1325,15 +1343,17 @@ static int gen_sample_argmax_f32(long lg, long tok, int M, int n_vocab, int lg_l
 }
 
 static int gen_sample_logprobs_f32(long lg, long params, long stats, int M, int n_vocab, int k,
-                                   int lg_ld, int st_ld, int vocab_off, long stream) {
+                                   int lg_ld, int st_ld, int vocab_off, long stream,
+                                   bool chain = false) {
     if (!lg || !stats) return GEN_NO(RAD_E_INVAL);
     if (M <= 0 || n_vocab <= 0 || k <= 0 || (uint32_t)k > kMaxLogprobs) return GEN_NO(RAD_E_SHAPE);
     if (!lg_ld) lg_ld = n_vocab;
     if (!st_ld) st_ld = 2 + 2 * k;
-    return stage_rc(gen_emit((RadStream)(uintptr_t)stream, logprobs_kernel, dim3((uint32_t)M),
-                             dim3(kTopkThreads), 0, (const float*)lg, (const SP*)params,
-                             (float*)stats, (uint32_t)n_vocab, (uint32_t)k, (uint32_t)lg_ld,
-                             (uint32_t)st_ld, (int32_t)vocab_off));
+    return stage_rc(gen_emit((RadStream)(uintptr_t)stream,
+                             chain ? logprobs_kernel<r4dchain> : logprobs_kernel<GenUnchained>,
+                             dim3((uint32_t)M), dim3(kTopkThreads), 0, (const float*)lg,
+                             (const SP*)params, (float*)stats, (uint32_t)n_vocab, (uint32_t)k,
+                             (uint32_t)lg_ld, (uint32_t)st_ld, (int32_t)vocab_off));
 }
 
 static int gen_sample_topk_f32(long lg, long params, long cand_idx, long cand_val, long pairs,
@@ -1366,16 +1386,18 @@ extern "C" int gen_sample_topk(long lg, long params, long cand_idx, long cand_va
 }
 
 static int gen_sample_narrow_f32(long cand_idx, long cand_val, long params, int M, int n_cand,
-                                 int which, int ci_ld, int cv_ld, long stream) {
+                                 int which, int ci_ld, int cv_ld, long stream,
+                                 bool chain = false) {
     if (!cand_idx || !cand_val || !params) return GEN_NO(RAD_E_INVAL);
     if (M <= 0 || n_cand <= 0 || which < 0 || which > 3) return GEN_NO(RAD_E_SHAPE);
     if (!ci_ld) ci_ld = n_cand;
     if (!cv_ld) cv_ld = n_cand;
     const uint32_t lds = n_cand <= (int)kMaxCand ? 2u * (uint32_t)n_cand * (uint32_t)sizeof(float) : 0u;
-    return stage_rc(gen_emit((RadStream)(uintptr_t)stream, narrow_kernel, dim3((uint32_t)M),
-                             dim3(kThreads), lds, (int32_t*)cand_idx, (float*)cand_val,
-                             (const SP*)params, (uint32_t)n_cand, (uint32_t)ci_ld, (uint32_t)cv_ld,
-                             which));
+    return stage_rc(gen_emit((RadStream)(uintptr_t)stream,
+                             chain ? narrow_kernel<r4dchain> : narrow_kernel<GenUnchained>,
+                             dim3((uint32_t)M), dim3(kThreads), lds, (int32_t*)cand_idx,
+                             (float*)cand_val, (const SP*)params, (uint32_t)n_cand,
+                             (uint32_t)ci_ld, (uint32_t)cv_ld, which));
 }
 
 static int gen_sample_pick_f32(long cand_idx, long cand_val, long params, long tok,
@@ -1583,9 +1605,10 @@ extern "C" int gen_rad_sample_logprobs(const RadArgs* a, RadStream s) {
     if (st_ld < 0) return GEN_NO(RAD_E_STRIDE);
     if (Ms < M) return GEN_NO(RAD_E_SHAPE);
     const long long voff = gen_geti_or(a, "vocab_off", 0);
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return gen_sample_logprobs_f32(gen_addr(lg), gen_addr(pr), gen_addr(st), (int)M, (int)nv,
                                    (int)k, (int)ld, (int)st_ld, (int)voff,
-                                   (long)(uintptr_t)s);
+                                   (long)(uintptr_t)s, ch);
 }
 
 /* ------------------------------------------------------------------ top-k */
@@ -1645,9 +1668,10 @@ static int narrow(const RadArgs* a, int which, RadStream s) {
     long long M, n_cand, ci_ld, cv_ld;
     GEN_NEED(cand_of(a, ci, cv, &M, &n_cand, &ci_ld, &cv_ld));
     GEN_NEED(params_ok(pr, M));
+    const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return gen_sample_narrow_f32(gen_addr(ci), gen_addr(cv), gen_addr(pr), (int)M,
                                  (int)n_cand, which, (int)ci_ld, (int)cv_ld,
-                                 (long)(uintptr_t)s);
+                                 (long)(uintptr_t)s, ch);
 }
 
 extern "C" int gen_rad_sample_topp(const RadArgs* a, RadStream s)    { return narrow(a, 0, s); }
