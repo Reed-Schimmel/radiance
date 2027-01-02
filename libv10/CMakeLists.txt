@@ -36,6 +36,8 @@ set(V10_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/v10_vocab_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v10_collectives.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/v10_moe.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v10_audio_misc.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/v10_gen_ops.hip
 )
 
 set(V10_DECL_SRCS

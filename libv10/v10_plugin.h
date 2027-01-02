@@ -113,6 +113,22 @@ int     v10_rad_layout_moe_i8(const RadParam*, int, int, const RadEncoding*, con
 int64_t v10_rad_moe_gemm_bf16_scratch(const RadArgs*);
 int     v10_rad_moe_gemm_bf16(const RadArgs*, RadStream);
 
+/* --- Audio, speech & misc elementwise (v10_audio_misc.hip) --- */
+int v10_rad_token_map(const RadArgs*, RadStream);
+int v10_rad_ds41_rope_rows(const RadArgs*, RadStream);
+int v10_rad_attn_dense_rope_h64(const RadArgs*, RadStream);
+int v10_rad_scale_rows(const RadArgs*, RadStream);
+int v10_rad_conv1d_bf16(const RadArgs*, RadStream);
+int v10_rad_conv_t1d_bf16(const RadArgs*, RadStream);
+
+/* --- Image / DiT & quant ops (v10_gen_ops.hip, v10_iqr_layout.cpp) --- */
+int v10_rad_quant_act_i8g(const RadArgs*, RadStream);
+int v10_rad_conv2d_nhwc(const RadArgs*, RadStream);
+int v10_rad_attn_prefix_self(const RadArgs*, RadStream);
+int v10_rad_layout_conv_tap(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, RadLayout*);
+int v10_rad_relayout_conv_tap(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
+int v10_rad_unrelayout_conv_tap(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
+
 /* --- Shape hooks (v10_shapes.cpp) --- */
 int v10_shape_gemm_w4a8(const RadParam*, int, int, RadOpdDesc*);
 int v10_shape_gemm_bf16(const RadParam*, int, int, RadOpdDesc*);

@@ -293,7 +293,7 @@ void run_guard_checks(const RadKernelInfo* v10_k) {
         CHECK_EQ(run_bad(ts, base_ps), (int)RAD_E_INVAL);
     }
 
-    /* Invalid causal=2, head_dim=0/1/513, rank-4 rejection */
+    /* Invalid causal=2, head_dim=0/1/1153, rank-4 rejection */
     {
         auto ps = base_ps; ps[3] = RAD_INT("causal", 2);
         CHECK_EQ(run_bad(base_t, ps), (int)RAD_E_SHAPE);
@@ -302,7 +302,7 @@ void run_guard_checks(const RadKernelInfo* v10_k) {
         CHECK_EQ(run_bad(base_t, ps), (int)RAD_E_SHAPE);
         ps[1] = RAD_INT("head_dim", 1);
         CHECK_EQ(run_bad(base_t, ps), (int)RAD_E_SHAPE);
-        ps[1] = RAD_INT("head_dim", 513);
+        ps[1] = RAD_INT("head_dim", 1153);
         CHECK_EQ(run_bad(base_t, ps), (int)RAD_E_SHAPE);
 
         RadTensor ts4[5];
@@ -417,6 +417,7 @@ int main(int argc, char** argv) {
         { "total_one_hd72",             72,  4,  1, 0, { 0, 1 },             0,  0,  0, 1,   0, false, 0.0, LayoutMode::Contig3D },
         { "hdp256_gqa2",               256,  4,  2, 0, { 0, 29, 64 },        0,  0,  0, 1,   0, false, 0.0, LayoutMode::Contig3D },
         { "hdp512_causal",             512,  2,  1, 1, { 0, 33 },            0,  0,  0, 1,   0, true,  0.1, LayoutMode::Contig3D },
+        { "hdp1024_vae_mid",          1024,  1,  1, 0, { 0, 32 },            0,  0,  0, 1,   0, false, 0.1, LayoutMode::Contig2D },
         { "odd_tiny_hd3",                3,  4,  2, 0, { 0, 19, 41 },        0,  0,  0, 1,   0, false, 0.0, LayoutMode::Contig3D },
         { "pitched_2d_sep_hd72",        72,  8,  1, 0, { 0, 32, 96 },        0,  0,  0, 1,   0, false, 0.0, LayoutMode::Pitched2DSeparate },
         { "fused_qkv_2d_single_alloc",  72,  8,  2, 0, { 0, 28, 76 },        0,  0,  0, 1,   0, false, 0.0, LayoutMode::FusedQKV2D },

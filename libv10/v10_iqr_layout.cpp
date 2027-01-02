@@ -1479,3 +1479,82 @@ extern "C" int v10_rad_unrelayout_logits_i8(const RadParam* p, int n_p, int oper
     });
     return RAD_OK;
 }
+
+/* ================================================================== conv2d_nhwc tap-major layout */
+
+namespace {
+
+int conv2d_tap_geom(const RadParam* p, int n_p, const RadTensor* pl, int n,
+                    long long* cout, long long* cin, long long* k) {
+    *cout = v10_pgeti_or(p, n_p, "cout", 0);
+    *cin  = v10_pgeti_or(p, n_p, "cin", 0);
+    *k    = v10_pgeti_or(p, n_p, "k", 0);
+    if (n != 1 || !pl || *cout <= 0 || *cin <= 0 || *k <= 0) return RAD_E_SHAPE;
+    if (pl[0].dtype != RAD_BF16 || pl[0].rank != 2 ||
+        pl[0].shape[0] * pl[0].shape[1] != *cout * *cin * *k * *k)
+        return RAD_E_SHAPE;
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+extern "C" int v10_rad_layout_conv_tap(const RadParam* p, int n_p, int operand,
+                                       const RadEncoding* enc, const int* sel,
+                                       const RadTensor* pl, int n, RadLayout* out) {
+    (void)sel;
+    if (!out) return RAD_E_INVAL;
+    if (operand != 1) return RAD_E_UNSUPPORTED;
+    if (!enc || !rad_enc_is(enc, "plain")) return RAD_E_DTYPE;
+    long long co = 0, ci = 0, k = 0;
+    const int rc = conv2d_tap_geom(p, n_p, pl, n, &co, &ci, &k);
+    if (rc != RAD_OK) return rc;
+    std::memset(out, 0, sizeof(*out));
+    out->tag      = "v10.conv.tap_major";
+    out->dtype    = RAD_BF16;
+    out->rank     = 2;
+    out->shape[0] = co;
+    out->shape[1] = k * k * ci;
+    out->align    = 256;
+    out->bytes    = co * k * k * ci * 2;
+    return RAD_OK;
+}
+
+extern "C" int v10_rad_relayout_conv_tap(const RadParam* p, int n_p, int operand,
+                                         const RadEncoding* enc, const int* sel,
+                                         const RadTensor* pl, int n, void* dst,
+                                         int64_t dst_bytes) {
+    RadLayout L;
+    const int rc = v10_rad_layout_conv_tap(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (dst_bytes != L.bytes || !dst || !pl[0].data) return RAD_E_SHAPE;
+    long long co = 0, ci = 0, k = 0;
+    conv2d_tap_geom(p, n_p, pl, n, &co, &ci, &k);
+    const uint16_t* s = (const uint16_t*)pl[0].data;
+    uint16_t* d       = (uint16_t*)dst;
+    const long long kk = k * k;
+    for (long long o = 0; o < co; ++o)
+        for (long long c = 0; c < ci; ++c)
+            for (long long t = 0; t < kk; ++t)
+                d[(o * kk + t) * ci + c] = s[(o * ci + c) * kk + t];
+    return RAD_OK;
+}
+
+extern "C" int v10_rad_unrelayout_conv_tap(const RadParam* p, int n_p, int operand,
+                                           const RadEncoding* enc, const int* sel,
+                                           const void* src, int64_t src_bytes,
+                                           const RadTensor* pl, int n) {
+    RadLayout L;
+    const int rc = v10_rad_layout_conv_tap(p, n_p, operand, enc, sel, pl, n, &L);
+    if (rc != RAD_OK) return rc;
+    if (src_bytes != L.bytes || !src || !pl[0].data) return RAD_E_SHAPE;
+    long long co = 0, ci = 0, k = 0;
+    conv2d_tap_geom(p, n_p, pl, n, &co, &ci, &k);
+    const uint16_t* s = (const uint16_t*)src;
+    uint16_t* d       = (uint16_t*)pl[0].data;
+    const long long kk = k * k;
+    for (long long o = 0; o < co; ++o)
+        for (long long c = 0; c < ci; ++c)
+            for (long long t = 0; t < kk; ++t)
+                d[(o * ci + c) * kk + t] = s[(o * kk + t) * ci + c];
+    return RAD_OK;
+}

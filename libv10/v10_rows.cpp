@@ -53,7 +53,7 @@ static const RadConstraint cAttnPagedGq[] = {
     C_GE("gqa", 1), C_EQ("group", 128), C_IN("act", "sigmoid"),
 };
 static const RadConstraint cAttnDenseBf16[] = {
-    C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 512), C_GE("gqa", 1),
+    C_IN("dtype", "bf16"), C_GE("head_dim", 2), C_LE("head_dim", 1152), C_GE("gqa", 1),
 };
 static const RadConstraint cAttnPagedGqBs4[] = {
     C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16 i8"),
@@ -247,6 +247,37 @@ static const RadConstraint cMoeGemmBf16[] = {
 };
 
 /* ================================================================== kernel rows */
+
+static const RadConstraint cTokenMap[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1),
+};
+static const RadConstraint cDs41RopeRows[] = {
+    C_GE("M", 1), C_GE("n_head", 1), C_GE("head_dim", 2), C_GE("rot", 2),
+    C_DIV("rot", 2), C_GE("off", 0), C_GE("inverse", 0), C_LE("inverse", 1),
+    C_IN("mode", "gptj neox"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnDenseRopeH64[] = {
+    C_EQ("head_dim", 64), C_GE("max_seqlen", 1), C_LE("max_seqlen", 8), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cScaleRows[] = {
+    C_GE("M", 1), C_GE("n", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cConv1dBf16[] = {
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cConvT1dBf16[] = {
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cQuantActI8g[] = {
+    C_GE("M", 1), C_GE("n", 1), C_GE("group", 1), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cConv2dNhwcBf16[] = {
+    C_IN("dtype", "bf16"),
+};
+static const RadConstraint cAttnPrefixSelf[] = {
+    C_GE("head_dim", 64), C_LE("head_dim", 128), C_DIV("head_dim", 64),
+    C_GE("gqa", 1), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", "bf16"),
+};
 
 enum { V10_PRIO = 100 };
 
@@ -750,6 +781,64 @@ static const RadKernelInfo kKernels[] = {
       "world_size 3..8, dtype in f32/u32/i32", "32-bit x -> y",
       RAD_DOMAIN_DEVICE, V10_PRIO - 1, ROW(cAgNHost), NOTUNE,
       v10_arn_host_init, v10_arn_fini, v10_rad_all_gather_f32_nrank, nullptr, nullptr, nullptr, nullptr },
+
+    /* --- Audio, speech & misc elementwise (v10_audio_misc.hip) --- */
+    { "v10_token_map_i32", "token_map", "embed",
+      "ids through an id table, -1 outside [0, n_vocab)",
+      "any M >= 1, n_vocab >= 1", "i32 ids, table and mapped",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cTokenMap), NOTUNE,
+      nullptr, nullptr, v10_rad_token_map, nullptr, nullptr, nullptr, nullptr },
+
+    { "v10_ds41_rope_rows_bf16", "ds41_rope_rows", "attn",
+      "rotary from a rope_table plane over columns [off, off+rot) of each head, in place",
+      "any M, heads and head_dim, gptj or neox, inverse 0/1", "bf16 x, f32 cos_sin, i32 positions",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cDs41RopeRows), NOTUNE,
+      nullptr, nullptr, v10_rad_ds41_rope_rows, nullptr, nullptr, nullptr, nullptr },
+
+    { "v10_attn_dense_rope_h64_bf16", "attn_dense_rope", "attn",
+      "wave64 ds41_rope_rows on q and k then bidirectional attn_dense within segments <= 8 rows",
+      "head_dim=64, max_seqlen in 1..8, gptj or neox", "bf16 q/k/v/out, f32 cos_sin, i32 pos/cu",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cAttnDenseRopeH64), NOTUNE,
+      nullptr, nullptr, v10_rad_attn_dense_rope_h64, nullptr, nullptr, nullptr, nullptr },
+
+    { "v10_scale_rows_bf16", "scale_rows", "elem",
+      "one scalar per row (optional sigmoid/softplus) broadcast across row, optional bf16 add",
+      "any M >= 1, n >= 1", "bf16 x, sc, optional add, y; f32 arithmetic",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cScaleRows), NOTUNE,
+      nullptr, nullptr, v10_rad_scale_rows, nullptr, nullptr, nullptr, nullptr },
+
+    { "v10_conv1d_bf16", "conv1d", "conv",
+      "wave64 1-D convolution over sequences (causal, symmetric, or explicit zero-padded)",
+      "any cin, cout, k, dil, stride; canonical [cout, cin, k] weights", "bf16 x/w/y/bias/res, f32 acc",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cConv1dBf16), NOTUNE,
+      nullptr, nullptr, v10_rad_conv1d_bf16, nullptr, nullptr, nullptr, nullptr },
+
+    { "v10_conv_t1d_bf16", "conv_t1d", "conv",
+      "wave64 transposed 1-D convolution over sequences (canonical [cin, cout, k] weights)",
+      "any cin, cout, stride, k >= stride", "bf16 x/w/b/y, f32 acc",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cConvT1dBf16), NOTUNE,
+      nullptr, nullptr, v10_rad_conv_t1d_bf16, nullptr, nullptr, nullptr, nullptr },
+
+    /* --- Image / DiT & quant ops (v10_gen_ops.hip) --- */
+    { "v10_quant_act_i8g", "quant_act_i8g", "quant",
+      "wave64 per-group symmetric int8 activation quantiser (amax/127, RTNE)",
+      "any M >= 1, n >= 1, group >= 1", "bf16 x -> i8 q + f32 scale",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cQuantActI8g), NOTUNE,
+      nullptr, nullptr, v10_rad_quant_act_i8g, nullptr, nullptr, nullptr, nullptr },
+
+    { "v10_conv2d_nhwc_bf16", "conv2d_nhwc", "conv",
+      "wave64 2-D NHWC image convolution (128x64x64 tiled v_mad_mix_f32 + direct fallback)",
+      "any cin/cout/k/stride/up; tap-major [cout, k*k, cin] weight layout", "bf16 x/w/b/y, f32 acc",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cConv2dNhwcBf16), NOTUNE,
+      nullptr, nullptr, v10_rad_conv2d_nhwc, nullptr,
+      v10_rad_layout_conv_tap, v10_rad_relayout_conv_tap, nullptr, v10_rad_unrelayout_conv_tap },
+
+    { "v10_attn_prefix_self_bf16", "attn_prefix_self", "attn",
+      "wave64 flash attention over paged prefix plus own rows (bf16 & i8 Q.K)",
+      "head_dim in {64,128}, block_size=16, any gqa, causal in {0,1}, qk in {bf16,i8}, pv=bf16",
+      "bf16 q/k/v/kv/out, i8 k8 + f32 ks when qk=i8, f32 softmax",
+      RAD_DOMAIN_DEVICE, V10_PRIO, ROW(cAttnPrefixSelf), NOTUNE,
+      nullptr, nullptr, v10_rad_attn_prefix_self, nullptr, nullptr, nullptr, nullptr },
 };
 
 /* ================================================================== plugin exports */

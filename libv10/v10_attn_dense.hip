@@ -30,7 +30,7 @@ constexpr int kDenseThreads  = 256; /* 4 wave64s */
 constexpr int kDenseSubWaves = 8;   /* 8 x 32-lane half-waves */
 constexpr int kDenseTile     = 16;  /* keys per LDS tile */
 constexpr int kDenseMinHD    = 2;
-constexpr int kDenseMaxHDP   = 512;
+constexpr int kDenseMaxHDP   = 1152;
 
 __device__ __forceinline__ float subwave_sum32(float v) {
     v += v10_xor_lane<16>(v);
@@ -198,6 +198,98 @@ v10_attn_dense_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict
     }
 }
 
+/* Wide-head path (513..1152, e.g. 2D VAE mid-block single-head 1024-channel attention):
+ * 4 wave64s per block (256 threads), 1 wave64 per (q_pos, g_off), 18 cols/lane (64*18 = 1152). */
+__global__ void __launch_bounds__(256)
+v10_attn_dense_wide_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
+                           const uint16_t* __restrict__ v, const int32_t* __restrict__ cu,
+                           uint16_t* __restrict__ out, int head_dim, int n_head, int gqa,
+                           long long total_q, long long total_k,
+                           long long q_ld, long long k_ld, long long v_ld, long long o_ld,
+                           float scale, int causal, int window, int wright, int block_sz, int cdiv)
+{
+    constexpr int kWideWaves = 4;
+    constexpr int kPerLane   = 18; /* 64 * 18 = 1152 */
+    const int tid  = (int)threadIdx.x;
+    const int wid  = tid >> 6; /* 0..3 */
+    const int lane = tid & 63; /* 0..63 */
+    const int h_kv = (int)blockIdx.y;
+    const int seq  = (int)blockIdx.z;
+
+    const long long c0 = (long long)cu[seq];
+    const long long c1 = (long long)cu[seq + 1];
+    if (c0 < 0 || c1 < c0) return;
+    const long long s0   = c0 / cdiv;
+    const long long s1   = c1 / cdiv;
+    const long long slen = s1 - s0;
+    if (slen <= 0 || s1 > total_q || s1 > total_k) return;
+
+    const long long qg_idx = (long long)blockIdx.x * kWideWaves + wid;
+    const long long q_pos  = qg_idx / gqa;
+    const int g_off        = (int)(qg_idx % gqa);
+    const int h_q          = h_kv * gqa + g_off;
+    if (q_pos >= slen || h_q >= n_head) return;
+
+    const uint16_t* qr = q + (s0 + q_pos) * q_ld + (long long)h_q * head_dim;
+    float qf[kPerLane];
+    float o_acc[kPerLane];
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+        const int d = lane + i * 64;
+        qf[i]    = (d < head_dim) ? (bf16_to_f32(qr[d]) * scale) : 0.0f;
+        o_acc[i] = 0.0f;
+    }
+
+    long long kb = 0, ke = slen;
+    if (causal) ke = q_pos + 1;
+    if (window > 0) {
+        const long long lo = q_pos - (long long)window + 1;
+        if (lo > kb) kb = lo;
+        if (!causal) {
+            const long long hi = q_pos + (long long)(wright > 0 ? wright : window) + 1;
+            if (hi < ke) ke = hi;
+        }
+    }
+    if (block_sz > 0) {
+        const long long bstart = (q_pos / block_sz) * block_sz;
+        const long long bend   = bstart + block_sz;
+        if (bstart > kb) kb = bstart;
+        if (bend < ke)   ke = bend;
+    }
+
+    float m_i = -1.0e38f;
+    float l_i = 0.0f;
+    for (long long kp = kb; kp < ke; ++kp) {
+        const uint16_t* kr = k + (s0 + kp) * k_ld + (long long)h_kv * head_dim;
+        const uint16_t* vr = v + (s0 + kp) * v_ld + (long long)h_kv * head_dim;
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int d = lane + i * 64;
+            if (d < head_dim) dot += qf[i] * bf16_to_f32(kr[d]);
+        }
+        const float score = wave_sum(dot);
+        const float m_new = fmaxf(m_i, score);
+        const float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+        const float w     = expf(score - m_new);
+        l_i = l_i * alpha + w;
+        m_i = m_new;
+#pragma unroll
+        for (int i = 0; i < kPerLane; ++i) {
+            const int d = lane + i * 64;
+            if (d < head_dim) o_acc[i] = o_acc[i] * alpha + w * bf16_to_f32(vr[d]);
+        }
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    uint16_t* dst = out + (s0 + q_pos) * o_ld + (long long)h_q * head_dim;
+#pragma unroll
+    for (int i = 0; i < kPerLane; ++i) {
+        const int d = lane + i * 64;
+        if (d < head_dim) dst[d] = f32_to_bf16(o_acc[i] * inv_l);
+    }
+}
+
 /* Explicitly validate rank-2 [total, nh * head_dim] or rank-3 [total, nh, head_dim] layout.
  * Handles size-1 head axes (nh == 1 or hk == 1) with arbitrary stride[1] and pitched stride[0]. */
 static inline int extract_dense_layout(const RadTensor* t, long long head_dim,
@@ -346,7 +438,18 @@ extern "C" int v10_rad_attn_dense(const RadArgs* a, RadStream stream) {
 
     if      (head_dim <= 128) V10_LAUNCH_DENSE(128);
     else if (head_dim <= 256) V10_LAUNCH_DENSE(256);
-    else                      V10_LAUNCH_DENSE(512);
+    else if (head_dim <= 512) V10_LAUNCH_DENSE(512);
+    else {
+        const long long w_tiles = (msl * gqa + 3) / 4;
+        if (w_tiles <= 0 || w_tiles > 0x7fffffffLL) return V10_NO(RAD_E_UNSUPPORTED);
+        const dim3 wgrid((unsigned)w_tiles, (unsigned)hk, (unsigned)num_seqs);
+        hipLaunchKernelGGL(v10_attn_dense_wide_kernel, wgrid, block, 0, st,
+                           (const uint16_t*)v10_p(Q), (const uint16_t*)v10_p(K),
+                           (const uint16_t*)v10_p(V), (const int32_t*)v10_p(CU),
+                           (uint16_t*)v10_wp(O), (int)head_dim, (int)nh, (int)gqa,
+                           total, total_k, q_ld, k_ld, v_ld, o_ld, scale, (int)causal,
+                           (int)window, (int)wright, (int)block_s, (int)cdiv);
+    }
 #undef V10_LAUNCH_DENSE
 
     return hipGetLastError() == hipSuccess ? RAD_OK : V10_NO(RAD_E_DEVICE);
