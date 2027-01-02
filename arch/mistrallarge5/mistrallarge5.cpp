@@ -2029,11 +2029,15 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         m.mtp_moe.step_routed_compute(c, nullptr, L);
         rad_lane(c, 1);
         m.mtp.step_join_ar_ffn_only(c, batch, use_pruned);
+        /* step_routed_ar_norm reads only w.moe.* and writes w.ln.* (separate ArInst from
+         * step_join_ar_ffn_only: n=768 vs n=3072), so overlap it on L0 ahead of the join;
+         * step_routed_finish (writes w.branch) and step_head_combine (reads r1/x0) stay after. */
+        rad_lane(c, 0);
+        m.mtp_moe.step_routed_ar_norm(c, L);
         rad_lane_join(c, 1, 0);
         rad_lane(c, 1);
         m.mtp_moe.step_shared(c, L);
         rad_lane(c, 0);
-        m.mtp_moe.step_routed_ar_norm(c, L);
         m.mtp_moe.step_routed_finish(c, L);
         const bool combine_on_l0 = m.mtp.u2_replicated && m.mtp.op_moe_combine != 0;
         if (combine_on_l0) m.mtp.step_head_combine(c, batch);
