@@ -422,8 +422,9 @@ enum {
 };
 
 enum {
-    RAD_GLP_HOOK_POST_LAYER = 0,
-    RAD_GLP_HOOK_HC_FOLD    = 1
+    RAD_GLP_HOOK_POST_LAYER         = 0,
+    RAD_GLP_HOOK_HC_FOLD            = 1,
+    RAD_GLP_HOOK_WIDE_RESIDUAL_READ = 2
 };
 
 enum {

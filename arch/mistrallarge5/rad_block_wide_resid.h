@@ -35,6 +35,7 @@
 #define RAD_NEMOCHONK_WIDE_RESID_H
 
 #include <arch/rad_linear.h>
+#include <arch/rad_block_hc.h>
 
 #include <cmath>
 
@@ -88,6 +89,7 @@ struct WideRead {
     WideResid::Config cfg{};
     rad_weight logit = 0, gain = 0;
     rad_op     op_read = 0, op_fused = 0;
+    const HcProject* cvec_proj = nullptr;
     NormQuant  norm{};
     ActQ       out_act{};
     rad_buf    S = 0, rd = 0;
@@ -128,7 +130,8 @@ struct WideRead {
     }
     int declare_ops(RadBuilder* b, const Geom& g) {
         op_read = op_fused = 0;
-        if (out_act.q8_fed && out_act.q8_rot && out_act.cq() && out_act.cs() &&
+        const bool steered = cvec_proj && cvec_proj->steered();
+        if (!steered && out_act.q8_fed && out_act.q8_rot && out_act.cq() && out_act.cs() &&
             (out_act.cg() == 128 || out_act.cg() == 256) && (g.n_embd % out_act.cg()) == 0 &&
             rad_op_declared(b, "wres_read_had_quant_i8g")) {
             op_fused = rw(b, RAD_OP_OPT(b, "wres_read_had_quant_i8g",
@@ -156,7 +159,7 @@ struct WideRead {
         RAD_ARCH_TRY(declare_weights(b, nm, g, c, layer, name, src, streams, scratch, out));
         return declare_ops(b, g);
     }
-    void step(RadCtx* c, int64_t T) const {
+    void step(RadCtx* c, int64_t T, const RadBatch* batch = nullptr) const {
         if (op_fused) {
             RAD_ISSUE_N(c, op_fused, T, brows(S, T), RAD_W(logit), RAD_W(gain),
                         brows(out_act.cq(), T), brows(out_act.cs(), T),
@@ -164,6 +167,7 @@ struct WideRead {
             return;
         }
         RAD_ISSUE_N(c, op_read, T, brows(S, T), RAD_W(logit), brows(rd, T));
+        if (cvec_proj && cvec_proj->steered()) cvec_proj->step(c, batch, 0, T);
         norm.step(c, T);
     }
 };
@@ -353,7 +357,9 @@ struct WideJunction {
         op_arw = 0;
         op_dual = 0;
         if (!rd0) return RAD_E_INVAL;
-        if (can_fuse_ar_i8g(b, g, c, wr, rd0, rd1)) {
+        const bool any_cvec = (rd0->cvec_proj && rd0->cvec_proj->steered()) ||
+                              (rd1 && rd1->cvec_proj && rd1->cvec_proj->steered());
+        if (!any_cvec && can_fuse_ar_i8g(b, g, c, wr, rd0, rd1)) {
             RadParam ps[11];
             int np = 0;
             ps[np++] = RAD_RANGE("M", 1, g.max_tok);
@@ -402,7 +408,7 @@ struct WideJunction {
             }
         }
         if (wr) RAD_ARCH_TRY(wr->declare_ops(b, g));
-        if (rd1 && wide_read_dual_can_fuse(b, g, c, rd0->out_act, rd1->out_act)) {
+        if (!any_cvec && rd1 && wide_read_dual_can_fuse(b, g, c, rd0->out_act, rd1->out_act)) {
             op_dual = rw(b, RAD_OP_OPT(b, "wres_read_had_quant_i8g_dual",
                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                                   RAD_INT("streams", c.streams),
@@ -420,7 +426,7 @@ struct WideJunction {
         return RAD_OK;
     }
 
-    void step(RadCtx* c, int64_t T) const {
+    void step(RadCtx* c, int64_t T, const RadBatch* batch = nullptr) const {
         if (op_arw) {
             RAD_ISSUE_N(c, op_arw, T,
                         brows(w->u, T), w->u2 ? brows(w->u2, T) : RAD_NONE,
@@ -446,8 +452,8 @@ struct WideJunction {
                         r[1]->out_act.x ? brows(r[1]->out_act.x, T) : RAD_NONE);
             return;
         }
-        if (r[0]) r[0]->step(c, T);
-        if (r[1]) r[1]->step(c, T);
+        if (r[0]) r[0]->step(c, T, batch);
+        if (r[1]) r[1]->step(c, T, batch);
     }
 
     int declare_local_wr(RadBuilder* b, const Geom& g, const WideResid::Config& c,
