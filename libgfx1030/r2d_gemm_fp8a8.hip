@@ -905,7 +905,7 @@ __global__ __launch_bounds__(BW * 32) void r2d_gemm_i8a8_kernel(
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
         int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     r2d_gemm_i8a8_body<MT, BW, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK);
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -2913,7 +2913,7 @@ void r2d_gemm_i8a8_sm_dot4_kernel(
     const uint16_t* wsp = Ws + (size_t)((n0 >> 4) + wn) * (size_t)nkb * 16 + ln * 2;
     uint16_t rws0 = wsp[0], rws1 = wsp[1];
 
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
 
     const uint8_t* ap[A_ITERS];
     int ag[A_ITERS], asw[A_ITERS];

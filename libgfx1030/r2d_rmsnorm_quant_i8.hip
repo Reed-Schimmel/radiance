@@ -592,7 +592,7 @@ __global__ __launch_bounds__(THR) void r2d_r4dchain_ar_rmsnorm_quant_i8_wide(R2D
     extern __shared__ uint16_t ybuf[];
     __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
-    r2d_chain_wait();
+    r2d_chain_wait_vec();
     ar_rmsnorm_quant_i8_wide_body<WF32, RES, POST, SCL, THR, WS>(R2D_ARQ8W_ARGS);
     r2d_chain_done();
 }
@@ -753,7 +753,7 @@ __global__ __launch_bounds__(1024) void ar_rmsnorm_quant_i8_tail_kernel(R2D_ARQ8
 }
 template <bool WF32, bool RES, bool POST, bool SCL, uint32_t EPT, int WS>
 __global__ __launch_bounds__(1024) void r2d_r4dchain_ar_rmsnorm_quant_i8_tail(R2D_ARQ8T_PARAMS) {
-    r2d_chain_wait();
+    r2d_chain_wait_vec();
     ar_rmsnorm_quant_i8_tail_body<WF32, RES, POST, SCL, EPT, WS>(R2D_ARQ8T_ARGS);
     r2d_chain_done();
 }
@@ -959,7 +959,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_sp_kernel(R2D_ARQ8S_P
 }
 template <uint32_t EPT, uint32_t THR, int WS>
 __global__ __launch_bounds__(THR) void r2d_r4dchain_ar_rmsnorm_quant_i8_sp(R2D_ARQ8S_PARAMS) {
-    r2d_chain_wait();
+    r2d_chain_wait_vec();
     ar_rmsnorm_quant_i8_sp_body<EPT, THR, WS>(R2D_ARQ8S_ARGS);
     r2d_chain_done();
 }

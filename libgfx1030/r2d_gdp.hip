@@ -346,7 +346,7 @@ __device__ __forceinline__ void r2d_gdp_update_body(GdpArgs g) {
 
 template <class CH>
 __global__ __launch_bounds__(UTHR) void r2d_gdp_update_kernel(GdpArgs g) {
-  if (CH::on) r2d_chain_wait();
+  if (CH::on) r2d_chain_wait_vec();
   r2d_gdp_update_body(g);
   if (CH::on) r2d_chain_done();
 }
@@ -416,7 +416,7 @@ __device__ __forceinline__ void r2d_gdp_replay_body(GdpArgs g) {
 
 template <class CH>
 __global__ __launch_bounds__(UTHR) void r2d_gdp_replay_kernel(GdpArgs g) {
-  if (CH::on) r2d_chain_wait();
+  if (CH::on) r2d_chain_wait_vec();
   r2d_gdp_replay_body(g);
   if (CH::on) r2d_chain_done();
 }
@@ -1437,7 +1437,7 @@ template <bool FUSE_CONV, bool FUSE_AB, bool FUSE_GATE, int THR, int HN, class C
 __global__ __launch_bounds__(THR)
 __attribute__((amdgpu_waves_per_eu((THR == 256 && HN == 3) ? 8 : 4, 12)))
 void r2d_gdp_anchor_v64_kernel(GdpArgs g) {
-  if (CH::on) r2d_chain_wait();
+  if (CH::on) r2d_chain_wait_vec();
   r2d_gdp_anchor_v64_body<FUSE_CONV, FUSE_AB, FUSE_GATE, THR, HN>(g);
   if (CH::on) r2d_chain_done();
 }

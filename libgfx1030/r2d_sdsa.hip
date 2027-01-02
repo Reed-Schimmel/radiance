@@ -93,7 +93,7 @@ __global__ __launch_bounds__(128) void dsa_index_store_kernel(
     const uint8_t* __restrict__ k, const float* __restrict__ ks,
     const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
     int M, int n, int bs, long pages, long kp, long ksp, long smp, long cp, long ct) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_index_store_body(k, ks, sm, cache, M, n, bs, pages, kp, ksp, smp, cp, ct);
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -1342,7 +1342,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     int nb, int bs, int topk, int win, int nseq, int s_cols,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s, int cap) {
     extern __shared__ uint32_t sh_key[];
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_token_select_body(scores, bt, pos, cu, slots, length, nb, bs, topk, win, nseq, s_cols,
                           s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s, cap, sh_key);
     if constexpr (CH::on) r2d_chain_done();
@@ -1545,7 +1545,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p1_hist12(
     uint32_t* __restrict__ part_hist, DsaSelSplitRow* __restrict__ row_st,
     int nb, int bs, int win, int nseq, int s_cols, int S,
     long s_ld, long bt_rs, long bt_cs, long pos_s, long cu_s) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_sel_split_p1_body(scores, bt, pos, cu, part_hist, row_st,
                           nb, bs, win, nseq, s_cols, S,
                           s_ld, bt_rs, bt_cs, pos_s, cu_s);
@@ -1707,7 +1707,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p2_red12(
     const uint32_t* __restrict__ part_hist,
     uint32_t* __restrict__ off_cand, DsaSelSplitRow* __restrict__ row_st,
     int topk, int S) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_sel_split_p2_body(part_hist, off_cand, row_st, topk, S);
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -1852,7 +1852,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p3_collect(
     uint64_t* __restrict__ cand,
     int nb, int bs, int S, int cand_stride,
     long s_ld, long bt_rs, long bt_cs) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_sel_split_p3_body(scores, bt, off_cand, row_st, cand,
                           nb, bs, S, cand_stride, s_ld, bt_rs, bt_cs);
     if constexpr (CH::on) r2d_chain_done();
@@ -2192,7 +2192,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_sel_split_p4_finalize(
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int nb, int bs, int topk, int win, int nseq, int s_cols, int cand_stride,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_sel_split_p4_body(scores, bt, pos, cu, cand, row_st, slots, length,
                           nb, bs, topk, win, nseq, s_cols, cand_stride,
                           s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s);
@@ -2988,7 +2988,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_prefill12_kernel
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int nb, int bs, int topk, int win, int nseq, int s_cols,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_token_select_prefill12_body(scores, bt, pos, cu, slots, length,
                                     nb, bs, topk, win, nseq, s_cols,
                                     s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s);
@@ -3114,7 +3114,7 @@ __global__ __launch_bounds__(128) void dsa_index_store_fused_kernel(
     const uint16_t* __restrict__ gate_in, float* __restrict__ gate_out,
     int M, int bs, int gate_cols, float eps, long pages, long kp, long smp, long cp, long ct,
     long gip, long gop) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_index_store_fused_body(k, sm, cache, norm_w, norm_b, gate_in, gate_out,
                                M, bs, gate_cols, eps, pages, kp, smp, cp, ct, gip, gop);
     if constexpr (CH::on) r2d_chain_done();

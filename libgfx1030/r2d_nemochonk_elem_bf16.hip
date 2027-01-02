@@ -207,7 +207,7 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
     uint16_t* __restrict__ y, const int32_t* __restrict__ active_rows, long rows, NmFastDiv ng_div,
     long xld, long qld, long sld, long yld, float limit, float inv, int round,
     int xvec, int yvec) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t sub = V8 ? (lane >> 2) : (lane >> 3);
     const uint32_t slane = V8 ? (lane & 3u) : (lane & 7u);

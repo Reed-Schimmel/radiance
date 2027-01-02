@@ -1379,7 +1379,7 @@ __global__ __launch_bounds__(kThreads) R2D_WAVES(H8 ? 6 : 5)
 void mqa_sparse_h256_kernel(Meta M) {
     /* mqa_karg() reloads Meta fields from a copied kernarg base register after the wait, so
      * keep r2d_chain_wait() here to satisfy chain_scalar_audit. */
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     (void)M;
     if constexpr (FP8) mqa_sparse_h256_fp8_body<H8>();
     else               mqa_sparse_h256_bf16_body<H8>();
@@ -1617,7 +1617,7 @@ __device__ __forceinline__ void mqa_lut_4pairs_d16(
 template <class CH>
 __global__ __launch_bounds__(kThreads)
 void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     (void)M;
 
     union __align__(16) MqaSh {
@@ -2020,7 +2020,7 @@ void mqa_sparse_h256_fp8_h4_kernel(Meta M) {
 template <class CH>
 __global__ __launch_bounds__(kThreads)
 void mqa_sparse_h256_bf16_h4_kernel(Meta M) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     (void)M;
 
     __shared__ __align__(16) float sh_o[4][4][kD];
@@ -2366,7 +2366,7 @@ template <int BITS, class CH>
 __global__ __launch_bounds__(kThreads)
 void mqa_sparse_h256_i4r_kernel(Meta M) {
     static_assert(BITS == 4 || BITS == 6, "i4r / i6r code widths");
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     (void)M;
 
     union __align__(16) MqaI4rSh {
