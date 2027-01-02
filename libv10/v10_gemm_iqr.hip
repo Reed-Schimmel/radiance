@@ -13,7 +13,10 @@
  *                              activations -> bf16 [M, N].
  *
  * Hardware instructions used on gfx900:
- *   - v_dot4_i32_i8 (__builtin_amdgcn_sdot4 via sdot4_i8x4)
+ *   - v_mul_i32_i24_sdwa + v_add3_u32 (decode streaming sdot4_i8x4)
+ *   - v_mad_i32_i16 (default bit-exact int8 tiled prefill)
+ *   - v_pk_mad_i16 (2x-rate bit-exact s4/s2 tiled prefill)
+ *   - v_pk_fma_f16 + v_mad_mix_f32 (opt-in RAD_V10_FAST_FP16=1 2x-rate int8 tiled prefill)
  *   - v_mul_u32_u24 (__umul24)
  *   - v_alignbit_b32 (__builtin_amdgcn_alignbit), v_perm_b32 (__builtin_amdgcn_perm)
  *   - __builtin_nontemporal_load for weight streaming at decode (M <= 4)
@@ -21,6 +24,7 @@
 
 #include <map>
 #include <mutex>
+#include <type_traits>
 #include "v10_common.h"
 #include "v10_args.h"
 #include "v10_iqr.h"
@@ -4501,7 +4505,7 @@ void i8a8_m16_kw4_tn32_kernel(
 constexpr int kI8TileThreads = 256;
 constexpr int kI8TN          = 64;
 
-template <int TM, bool ALIGN16, bool B_NT, int GROUP, bool TWO_LEVEL>
+template <int TM, bool ALIGN16, bool B_NT, int GROUP, bool TWO_LEVEL, bool FAST_FP16 = false>
 __global__ __launch_bounds__(kI8TileThreads)
 V10_WAVES((TM == 64) ? 2 : 3)
 void i8a8_tiled_kernel(
@@ -4517,10 +4521,12 @@ void i8a8_tiled_kernel(
     V20I8BScaleDev bd;
     if (!v10_i8_resolve_bs<TWO_LEVEL>(BS, N, G, &bd)) return;
 
-    /* Vega 10 (gfx900) Phase 2: bit-exact v_mad_i32_i16 (4 cycles / 4 MACs vs 6 cycles for
-     * i24_sdwa, 100% bit-exact int32 with zero overflow for any i8*i8). Each 64-element K-tile
-     * is sign-extended i8 -> i16x2 ONCE on LDS store (4 insts / 4 bytes). XOR-swizzled
-     * [row][u4 ^ (row & 7)] gives 0-bank-conflict ds_read_b128 in 17 KiB LDS with 0 VGPR spills. */
+    /* Vega 10 (gfx900) Phase 2:
+     *   - Default (FAST_FP16=false): bit-exact v_mad_i32_i16 (4 cycles / 4 MACs, 0 overflow).
+     *   - Opt-in  (FAST_FP16=true, RAD_V10_FAST_FP16=1): 2x-rate packed FP16 v_pk_fma_f16
+     *     (22.4 TFLOPS peak, i8*2^-4 exact in FP16, max sum 8192 << 65504, rel_l2 ~4e-3).
+     * XOR-swizzled [row][u4 ^ (row & 7)] gives 0-bank-conflict ds_read_b128 in 17 KiB LDS
+     * with 0 VGPR spills. */
     __shared__ __align__(16) v10_u32x4 sA[TM][8];
     __shared__ __align__(16) v10_u32x4 sB[kI8TN][8];
     __shared__ float sSA[2][TM];
@@ -4562,20 +4568,28 @@ void i8a8_tiled_kernel(
     const bool sb_ok = is_sb && (sb_n < N);
     const float s2_coop = sb_ok ? v10_i8_row_s2<TWO_LEVEL>(bd, sb_n) : 0.0f;
 
-    float   acc[MI][4];
-    int32_t sub[MI][4];
+    float acc[MI][4];
+    using SubT = typename std::conditional<FAST_FP16, uint32_t, int32_t>::type;
+    SubT sub[MI][4];
 #pragma unroll
     for (int i = 0; i < MI; ++i) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; sub[i][j] = 0; }
+        for (int j = 0; j < 4; ++j) { acc[i][j] = 0.0f; sub[i][j] = (SubT)0; }
     }
 
     auto store_i8x16_lds = [&](v10_u32x4 dst[8], v10_u32x4 raw) {
         uint32_t h0, h1, h2, h3, h4, h5, h6, h7;
-        i8x4_to_i16x4(raw.x, h0, h1);
-        i8x4_to_i16x4(raw.y, h2, h3);
-        i8x4_to_i16x4(raw.z, h4, h5);
-        i8x4_to_i16x4(raw.w, h6, h7);
+        if constexpr (FAST_FP16) {
+            i8x4_to_f16x4_scaled(raw.x, h0, h1);
+            i8x4_to_f16x4_scaled(raw.y, h2, h3);
+            i8x4_to_f16x4_scaled(raw.z, h4, h5);
+            i8x4_to_f16x4_scaled(raw.w, h6, h7);
+        } else {
+            i8x4_to_i16x4(raw.x, h0, h1);
+            i8x4_to_i16x4(raw.y, h2, h3);
+            i8x4_to_i16x4(raw.z, h4, h5);
+            i8x4_to_i16x4(raw.w, h6, h7);
+        }
         dst[st_c0] = v10_u32x4{ h0, h1, h2, h3 };
         dst[st_c1] = v10_u32x4{ h4, h5, h6, h7 };
     };
@@ -4589,7 +4603,10 @@ void i8a8_tiled_kernel(
         if (a0_in) store_i8x16_lds(sA[st_row], ac0);
         store_i8x16_lds(sB[st_row], bc);
 
-        if (is_sa) sSA[0][tid] = sa_ok ? ldg_f32(AS + (size_t)sa_m * (size_t)sa_ld) : 0.0f;
+        if (is_sa) {
+            const float v = sa_ok ? ldg_f32(AS + (size_t)sa_m * (size_t)sa_ld) : 0.0f;
+            sSA[0][tid] = FAST_FP16 ? (v * kV10UnscaleI8F16) : v;
+        }
         if (is_sb) sSB[0][tid - TM] = sb_ok ? v10_i8_group_sb<TWO_LEVEL>(bd, sb_n, 0, s2_coop) : 0.0f;
     }
     __syncthreads();
@@ -4611,22 +4628,41 @@ void i8a8_tiled_kernel(
 #pragma unroll
             for (int i = 0; i < MI; ++i) {
                 const v10_u32x4 a = sA[tr + i * 16][col_a];
-                sub[i][0] = dot2_i16x2(a.x, b0.x, sub[i][0]);
-                sub[i][1] = dot2_i16x2(a.x, b1.x, sub[i][1]);
-                sub[i][2] = dot2_i16x2(a.x, b2.x, sub[i][2]);
-                sub[i][3] = dot2_i16x2(a.x, b3.x, sub[i][3]);
-                sub[i][0] = dot2_i16x2(a.y, b0.y, sub[i][0]);
-                sub[i][1] = dot2_i16x2(a.y, b1.y, sub[i][1]);
-                sub[i][2] = dot2_i16x2(a.y, b2.y, sub[i][2]);
-                sub[i][3] = dot2_i16x2(a.y, b3.y, sub[i][3]);
-                sub[i][0] = dot2_i16x2(a.z, b0.z, sub[i][0]);
-                sub[i][1] = dot2_i16x2(a.z, b1.z, sub[i][1]);
-                sub[i][2] = dot2_i16x2(a.z, b2.z, sub[i][2]);
-                sub[i][3] = dot2_i16x2(a.z, b3.z, sub[i][3]);
-                sub[i][0] = dot2_i16x2(a.w, b0.w, sub[i][0]);
-                sub[i][1] = dot2_i16x2(a.w, b1.w, sub[i][1]);
-                sub[i][2] = dot2_i16x2(a.w, b2.w, sub[i][2]);
-                sub[i][3] = dot2_i16x2(a.w, b3.w, sub[i][3]);
+                if constexpr (FAST_FP16) {
+                    sub[i][0] = pk_fma_f16(a.x, b0.x, sub[i][0]);
+                    sub[i][1] = pk_fma_f16(a.x, b1.x, sub[i][1]);
+                    sub[i][2] = pk_fma_f16(a.x, b2.x, sub[i][2]);
+                    sub[i][3] = pk_fma_f16(a.x, b3.x, sub[i][3]);
+                    sub[i][0] = pk_fma_f16(a.y, b0.y, sub[i][0]);
+                    sub[i][1] = pk_fma_f16(a.y, b1.y, sub[i][1]);
+                    sub[i][2] = pk_fma_f16(a.y, b2.y, sub[i][2]);
+                    sub[i][3] = pk_fma_f16(a.y, b3.y, sub[i][3]);
+                    sub[i][0] = pk_fma_f16(a.z, b0.z, sub[i][0]);
+                    sub[i][1] = pk_fma_f16(a.z, b1.z, sub[i][1]);
+                    sub[i][2] = pk_fma_f16(a.z, b2.z, sub[i][2]);
+                    sub[i][3] = pk_fma_f16(a.z, b3.z, sub[i][3]);
+                    sub[i][0] = pk_fma_f16(a.w, b0.w, sub[i][0]);
+                    sub[i][1] = pk_fma_f16(a.w, b1.w, sub[i][1]);
+                    sub[i][2] = pk_fma_f16(a.w, b2.w, sub[i][2]);
+                    sub[i][3] = pk_fma_f16(a.w, b3.w, sub[i][3]);
+                } else {
+                    sub[i][0] = dot2_i16x2(a.x, b0.x, sub[i][0]);
+                    sub[i][1] = dot2_i16x2(a.x, b1.x, sub[i][1]);
+                    sub[i][2] = dot2_i16x2(a.x, b2.x, sub[i][2]);
+                    sub[i][3] = dot2_i16x2(a.x, b3.x, sub[i][3]);
+                    sub[i][0] = dot2_i16x2(a.y, b0.y, sub[i][0]);
+                    sub[i][1] = dot2_i16x2(a.y, b1.y, sub[i][1]);
+                    sub[i][2] = dot2_i16x2(a.y, b2.y, sub[i][2]);
+                    sub[i][3] = dot2_i16x2(a.y, b3.y, sub[i][3]);
+                    sub[i][0] = dot2_i16x2(a.z, b0.z, sub[i][0]);
+                    sub[i][1] = dot2_i16x2(a.z, b1.z, sub[i][1]);
+                    sub[i][2] = dot2_i16x2(a.z, b2.z, sub[i][2]);
+                    sub[i][3] = dot2_i16x2(a.z, b3.z, sub[i][3]);
+                    sub[i][0] = dot2_i16x2(a.w, b0.w, sub[i][0]);
+                    sub[i][1] = dot2_i16x2(a.w, b1.w, sub[i][1]);
+                    sub[i][2] = dot2_i16x2(a.w, b2.w, sub[i][2]);
+                    sub[i][3] = dot2_i16x2(a.w, b3.w, sub[i][3]);
+                }
             }
         }
     };
@@ -4652,7 +4688,10 @@ void i8a8_tiled_kernel(
                 const int gbuf  = g & 1;
                 const int ngbuf = gbuf ^ 1;
                 if (g + 1 < G) {
-                    if (is_sa) sSA[ngbuf][tid] = sa_ok ? ldg_f32(AS + (size_t)sa_m * (size_t)sa_ld + (size_t)(g + 1)) : 0.0f;
+                    if (is_sa) {
+                        const float v = sa_ok ? ldg_f32(AS + (size_t)sa_m * (size_t)sa_ld + (size_t)(g + 1)) : 0.0f;
+                        sSA[ngbuf][tid] = FAST_FP16 ? (v * kV10UnscaleI8F16) : v;
+                    }
                     if (is_sb) sSB[ngbuf][tid - TM] = sb_ok ? v10_i8_group_sb<TWO_LEVEL>(bd, sb_n, g + 1, s2_coop) : 0.0f;
                 }
 #pragma unroll
@@ -4661,8 +4700,13 @@ void i8a8_tiled_kernel(
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const float sb = sSB[gbuf][tc + j * 16];
-                        acc[i][j] = acc[i][j] + ((float)sub[i][j] * sa) * sb;
-                        sub[i][j] = 0;
+                        if constexpr (FAST_FP16) {
+                            acc[i][j] = mad_mix_f32_h2_scale(sub[i][j], sa * sb, acc[i][j]);
+                            sub[i][j] = 0u;
+                        } else {
+                            acc[i][j] = acc[i][j] + ((float)sub[i][j] * sa) * sb;
+                            sub[i][j] = 0;
+                        }
                     }
                 }
             }
@@ -5104,11 +5148,17 @@ extern "C" int v10_rad_gemm_i8a8(const RadArgs* a, RadStream stream) {
     do {                                                                                          \
         const dim3 grid((unsigned)((N + kI8TN - 1) / kI8TN), (unsigned)((M + (TMV) - 1) / (TMV)));\
         const dim3 block(kI8TileThreads);                                                         \
-        if (al16) i8a8_tiled_kernel<TMV, true,  BNTV, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
-        else      i8a8_tiled_kernel<TMV, false, BNTV, GV, TLV><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+        if (fast16) {                                                                             \
+            if (al16) i8a8_tiled_kernel<TMV, true,  BNTV, GV, TLV, true><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            else      i8a8_tiled_kernel<TMV, false, BNTV, GV, TLV, true><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+        } else {                                                                                  \
+            if (al16) i8a8_tiled_kernel<TMV, true,  BNTV, GV, TLV, false><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+            else      i8a8_tiled_kernel<TMV, false, BNTV, GV, TLV, false><<<grid, block, 0, st>>>(Ap, ASp, Bp, bs_desc, Yp, (int)M, (int)N, (int)G, (int)a_ld, (int)sa_ld, (int)b_ld, (int)y_ld); \
+        }                                                                                         \
     } while (0)
 
-    const bool al16 = a_al16 && b_al16;
+    const bool al16   = a_al16 && b_al16;
+    const bool fast16 = (v10_fast_fp16_on() != 0);
 
 #define V10_I8_DISPATCH(GV, TLV)                                                                  \
     do {                                                                                          \

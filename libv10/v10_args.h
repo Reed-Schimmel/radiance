@@ -119,8 +119,16 @@ static inline int v10_trace_on(void) {
     if (on < 0) { const char* e = std::getenv("RAD_V10_TRACE"); on = (e && *e && *e != '0'); }
     return on;
 }
+/* Opt-in 2x-rate packed FP16 prefill (v_pk_fma_f16, ~22.4 TFLOPS peak on MI25) for plain/IQ8R
+ * int8 tiled GEMMs (v10_gemm_i8a8 / v10_gemm_i8a8_g256, ~1.9x faster than Phase 1). Default 0
+ * uses bit-exact int32 accumulation (v_mad_i32_i16 / v_pk_mad_i16). */
+static inline int v10_fast_fp16_on(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = std::getenv("RAD_V10_FAST_FP16"); on = (e && *e && *e != '0'); }
+    return on;
+}
 static inline int v10_refused(int code, const char* file, int line) {
-    if (v10_trace_on()) std::fprintf(stderr, "[v20] %s:%d refused -> %d\n", file, line, code);
+    if (v10_trace_on()) std::fprintf(stderr, "[v10] %s:%d refused -> %d\n", file, line, code);
     return code;
 }
 #define V10_NO(code) v10_refused((code), __FILE__, __LINE__)
