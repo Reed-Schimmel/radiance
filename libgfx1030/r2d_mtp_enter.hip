@@ -127,7 +127,7 @@ void mtp_norm_kernel(const uint16_t* __restrict__ h,
                                                        long n, int hc, int flat,
                                                        long hrow, long erow, float eps,
                                                        float wadd) {
-    if (CH::on) r2d_chain_wait_vec();
+    if (CH::on) r2d_chain_wait();
     mtp_norm_kernel_body(h, e, wh, we, ss, nh, ne, n, hc, flat, hrow, erow, eps, wadd);
     if (CH::on) r2d_chain_done();
 }

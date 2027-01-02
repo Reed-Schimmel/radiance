@@ -130,7 +130,7 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_kernel(R2D_EL_PARAMS) {
     embed_lookup_body(tok, wte, x, n_embd, n_vocab, vocab_off, x_ld, mult);
 }
 __global__ __launch_bounds__(kThreads) void r2d_r4dchain_embed_lookup(R2D_EL_PARAMS) {
-    r2d_chain_wait_vec();
+    r2d_chain_wait();
     embed_lookup_body(tok, wte, x, n_embd, n_vocab, vocab_off, x_ld, mult);
     r2d_chain_done();
 }
@@ -231,7 +231,7 @@ __global__ __launch_bounds__(kThreads) void gather_rows_kernel(R2D_GR_PARAMS) {
     gather_rows_body(x, idx, y, n, src_rows, x_ld, y_ld);
 }
 __global__ __launch_bounds__(kThreads) void r2d_r4dchain_gather_rows(R2D_GR_PARAMS) {
-    r2d_chain_wait_vec();
+    r2d_chain_wait();
     gather_rows_body(x, idx, y, n, src_rows, x_ld, y_ld);
     r2d_chain_done();
 }

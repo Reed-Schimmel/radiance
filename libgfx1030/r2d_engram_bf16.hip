@@ -459,7 +459,7 @@ __global__ __launch_bounds__(kEgThreads) void engram_gate_kernel(
     const WT* __restrict__ wq, const WT* __restrict__ wv,
     const WT* __restrict__ wb, uint16_t* __restrict__ h, uint32_t n, float eps,
     float inv_sqrt_n, uint64_t kp, uint64_t vp, uint64_t hp, uint32_t vec) {
-    if (CH::on) r2d_chain_wait_vec();
+    if (CH::on) r2d_chain_wait();
     engram_gate_body<HC, WT>(key, val, mask, wk, wq, wv, wb, h, n, eps, inv_sqrt_n, kp, vp, hp,
                              vec);
     if (CH::on) r2d_chain_done();

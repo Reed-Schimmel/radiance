@@ -44,7 +44,6 @@ struct DraftTopK {
     rad_op op_topk    = 0;
     rad_op op_gather  = 0;   /* all_gather of (id, val) pairs when sharded */
     rad_op op_merge   = 0;   /* row_topk_merge (merge_topk) or pair_argmax (!merge_topk) */
-    int64_t r_pair    = 0;   /* R * 2 elements per row in op_gather */
     bool   sharded    = false;
     bool   pair_always = false;
     bool   merge_topk = false;
@@ -92,10 +91,9 @@ struct DraftTopK {
                              const char* merge_dtype, rad_buf pair, rad_buf gath,
                              rad_buf idx, rad_buf val) {
         if (!sharded) return RAD_OK;
-        r_pair = R * 2;
         op_gather = rw(b, RAD_OP(b, "all_gather",
                            RAD_PARAMS(RAD_INT("world_size", g.world),
-                                      RAD_RANGE("numel", R * 2, max_m * R * 2),
+                                      RAD_INT("numel", max_m * R * 2),
                                       RAD_STR("dtype", "f32"),
                                       RAD_INT("row", R * 2)),
                            RAD_NOWEIGHTS),
@@ -134,10 +132,9 @@ struct DraftTopK {
                                        RAD_STR("dtype", dtype)),
                             RAD_NOWEIGHTS),
                          { dlog }, { idx, val, pair });
-            r_pair = R * 2;
             op_gather = rw(b, RAD_OP(b, "all_gather",
                                RAD_PARAMS(RAD_INT("world_size", g.world),
-                                          RAD_RANGE("numel", R * 2, max_m * R * 2),
+                                          RAD_INT("numel", max_m * R * 2),
                                           RAD_STR("dtype", "f32"),
                                           RAD_INT("row", R * 2)),
                                RAD_NOWEIGHTS),
@@ -185,7 +182,7 @@ struct DraftTopK {
     void step_merge(RadCtx* c, int64_t S, rad_buf pair, rad_buf gath, rad_buf idx,
                     rad_buf val) const {
         if (!op_merge) return;
-        RAD_ISSUE_N(c, op_gather, S * r_pair, brows(pair, S), brows(gath, S));
+        RAD_ISSUE(c, op_gather, brows(pair, S), brows(gath, S));
         RAD_ISSUE_N(c, op_merge, S, brows(gath, S), brows(idx, S), brows(val, S));
     }
 
@@ -194,7 +191,7 @@ struct DraftTopK {
         if (sharded) {
             RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),
                         brows(pair, S));
-            RAD_ISSUE_N(c, op_gather, S * r_pair, brows(pair, S), brows(gath, S));
+            RAD_ISSUE(c, op_gather, brows(pair, S), brows(gath, S));
             RAD_ISSUE_N(c, op_merge, S, brows(gath, S), brows(out_tok, S), RAD_NONE);
         } else if (pair_always) {
             RAD_ISSUE_N(c, op_topk, S, brows(dlog, S), brows(idx, S), brows(val, S),

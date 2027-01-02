@@ -660,7 +660,7 @@ __global__ void r2d_ar_wres_write_4rank_oneshot_kernel(
     const void* __restrict__ wl, const void* __restrict__ rl, unsigned short* __restrict__ s_buf,
     int n16, int n, int ns, long sld, int wbf16, long wst, int rbf16, long rst, float mf,
     int slot_stride16, int rank, int drain, int acq, int pub, int u2_rep) {
-  if (CH::on) r2d_chain_wait_vec();
+  if (CH::on) r2d_chain_wait();
   constexpr int WS = 4;
   constexpr int NPEERS = 3;
 
