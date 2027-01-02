@@ -972,7 +972,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
         const r2d_u32x4 v = *(i8v_gu4)p;
         return make_uint4(v[0], v[1], v[2], v[3]);
     };
-    struct Slot { uint4 w[4]; float wsc; };
+    struct Slot { uint4 w[4]; uint16_t wsc_raw; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
     const int rot = (ROT && SK > 1 && (ng / UG) > 1) ? (((ts * 5 + ks * 3) % (ng / UG)) * UG) : 0;
@@ -987,11 +987,11 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
         s.w[3] = ld_w(ch + 1536);
         if constexpr (UG == 1) {
             const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
-            s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+            s.wsc_raw = wst[(size_t)gabs * 16];
         } else {
             if (((kbase / 128 + gm) % UG) == UG - 1) {
                 const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
-                s.wsc = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+                s.wsc_raw = wst[(size_t)gabs * 16];
             }
         }
     };
@@ -1023,6 +1023,7 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                 const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
                 if constexpr (UG == 1) {
                     const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
+                    float wsc = 0.f;
 #pragma unroll
                     for (int m = 0; m < MR; ++m) {
                         const uint8_t* a_row = A + (size_t)m * a_ld + k0;
@@ -1042,9 +1043,10 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                             t = i8v_dot4((int)hi.w, (int)a1.w, t);
                         }
                         const int sum = t + (int)r2d_xor_lane_u32<16>((uint32_t)t);
+                        if (m == 0) wsc = __uint_as_float((uint32_t)r[d].wsc_raw << 16);
                         const float as = ((i8v_cf32)(uintptr_t)(
                             Ascale + (size_t)m * sa_ld + gabs))[0];
-                        acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
+                        acc[m] = fmaf((float)sum, as * wsc, acc[m]);
                     }
                 } else {
 #pragma unroll
@@ -1069,12 +1071,13 @@ __device__ __forceinline__ void r2d_gemm_i8v_body(
                     }
                     if (((kbase / 128 + gmap(g)) % UG) == UG - 1) {
                         const int gabs = __builtin_amdgcn_readfirstlane(k0 / SB);
+                        const float wsc = __uint_as_float((uint32_t)r[d].wsc_raw << 16);
 #pragma unroll
                         for (int m = 0; m < MR; ++m) {
                             const int sum = part[m] + (int)r2d_xor_lane_u32<16>((uint32_t)part[m]);
                             const float as = ((i8v_cf32)(uintptr_t)(
                                 Ascale + (size_t)m * sa_ld + gabs))[0];
-                            acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
+                            acc[m] = fmaf((float)sum, as * wsc, acc[m]);
                             part[m] = 0;
                         }
                     }
@@ -1132,7 +1135,7 @@ static int i8v_launch(const uint8_t* A, const float* As, const uint8_t* W, const
     const int MR = M;
     const int want = I8V_BLOCK_WAVES;
     int tpb = (want + SK - 1) / SK;
-    if ((N / 16 + tpb - 1) / tpb < 72) tpb = 1;
+    while (tpb > 1 && (N / 16 + tpb - 1) / tpb < 72) --tpb;
     const int waves = tpb * SK;
     if (waves > 16) return -1;
     const int nblocks = (N / 16 + tpb - 1) / tpb;
@@ -3846,7 +3849,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_quant_fp8_kernel(
         const r2d_u32x4 v = __builtin_nontemporal_load((i8v_gu4)ptr);
         return make_uint4(v[0], v[1], v[2], v[3]);
     };
-    struct Slot { uint4 w[4]; float wsc; };
+    struct Slot { uint4 w[4]; uint16_t wsc_raw; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
     auto load_slot = [&](Slot& s, int g) {
@@ -3857,7 +3860,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_quant_fp8_kernel(
         s.w[1] = ld_w(ch + 512);
         s.w[2] = ld_w(ch + 1024);
         s.w[3] = ld_w(ch + 1536);
-        s.wsc  = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+        s.wsc_raw = wst[(size_t)gabs * 16];
     };
 
     Slot r[D];
@@ -3879,6 +3882,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_quant_fp8_kernel(
             if (g < ng) {
                 const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
                 const int gabs = __builtin_amdgcn_readfirstlane(k0 >> 7);
+                float wsc = 0.f;
 #pragma unroll
                 for (int m = 0; m < MR; ++m) {
                     const uint8_t* a_row = A + (size_t)m * a_ld + k0;
@@ -3898,8 +3902,9 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_quant_fp8_kernel(
                         t = i8v_dot4((int)hi.w, (int)a1.w, t);
                     }
                     const int sum = t + (int)r2d_xor_lane_u32<16>((uint32_t)t);
+                    if (m == 0) wsc = __uint_as_float((uint32_t)r[d].wsc_raw << 16);
                     const float as = ((i8v_cf32)(uintptr_t)(Ascale + (size_t)m * sa_ld + gabs))[0];
-                    acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
+                    acc[m] = fmaf((float)sum, as * wsc, acc[m]);
                 }
             }
             if constexpr (MR <= 4) load_slot(r[d], g + D < ng ? g + D : ng - 1);
@@ -3968,7 +3973,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
         const r2d_u32x4 v = __builtin_nontemporal_load((i8v_gu4)ptr);
         return make_uint4(v[0], v[1], v[2], v[3]);
     };
-    struct Slot { uint4 w[4]; float wsc; };
+    struct Slot { uint4 w[4]; uint16_t wsc_raw; };
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
     auto load_slot = [&](Slot& s, int g) {
@@ -3979,7 +3984,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
         s.w[1] = ld_w(ch + 512);
         s.w[2] = ld_w(ch + 1024);
         s.w[3] = ld_w(ch + 1536);
-        s.wsc  = __uint_as_float((uint32_t)wst[(size_t)gabs * 16] << 16);
+        s.wsc_raw = wst[(size_t)gabs * 16];
     };
 
     Slot r[D];
@@ -4001,6 +4006,7 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
             if (g < ng) {
                 const int k0 = __builtin_amdgcn_readfirstlane(kbase + gmap(g) * 128);
                 const int gabs = __builtin_amdgcn_readfirstlane(k0 >> 7);
+                float wsc = 0.f;
 #pragma unroll
                 for (int m = 0; m < MR; ++m) {
                     const uint8_t* a_row = A + (size_t)m * a_ld + k0;
@@ -4020,8 +4026,9 @@ __global__ __launch_bounds__(512) void r2d_gemm_i8v_relu2_had_i8g_kernel(
                         t = i8v_dot4((int)hi.w, (int)a1.w, t);
                     }
                     const int sum = t + (int)r2d_xor_lane_u32<16>((uint32_t)t);
+                    if (m == 0) wsc = __uint_as_float((uint32_t)r[d].wsc_raw << 16);
                     const float as = ((i8v_cf32)(uintptr_t)(Ascale + (size_t)m * sa_ld + gabs))[0];
-                    acc[m] = fmaf((float)sum, as * r[d].wsc, acc[m]);
+                    acc[m] = fmaf((float)sum, as * wsc, acc[m]);
                 }
             }
             if constexpr (MR <= 4) load_slot(r[d], g + D < ng ? g + D : ng - 1);
