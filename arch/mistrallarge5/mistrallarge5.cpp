@@ -1311,6 +1311,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)m.trunk_g8, (long long)s.moe.latent, (long long)s.moe.shared_ff);
         return RAD_E_UNSUPPORTED;
     }
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.cvec_on = (ctx->cvec != nullptr && m.b_proj_on != 0);
+    if (m.cvec_on && (ctx->cvec->mode == RAD_CVEC_MODE_CAST || ctx->cvec->tgate_n_gates > 0)) {
+        fprintf(stderr, "radiance: mistrallarge5: CAST and token-gated control vectors are not "
+                        "supported at wide_residual_read (non-idempotent across multiple reads per block)\n");
+        return RAD_E_UNSUPPORTED;
+    }
     {
         const char* sp_env = std::getenv("RADIANCE_ML5_SP");
         const bool env_sp_on = !(sp_env && sp_env[0] == '0' && !sp_env[1]);
@@ -1324,7 +1331,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             s.n_sdsa == 0 ||
             (((8 * (Sdsa::kIdxDim + s.idx_heads) * 2) % 16) == 0 &&
              ((8 * s.idx_heads * 4) % 16) == 0);
-        m.sp_wres_ok = env_sp_on && g.world == 4 && g.wire_exact && m.trunk_i8 && !g.w_bf16 &&
+        m.sp_wres_ok = env_sp_on && !m.cvec_on && g.world == 4 && g.wire_exact && m.trunk_i8 && !g.w_bf16 &&
                        !m.want_df && !m.calib_out_dir &&
                        (g.n_embd % 64) == 0 && (g.n_embd % m.trunk_g8) == 0 &&
                        (m.trunk_g8 == 128 || m.trunk_g8 == 256) &&
@@ -1380,10 +1387,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * all-reduce (and MoE's local routed + shared combine) into the wide-residual write. On shortcut
      * MoE blocks, the trunk loop runs inside a lane-1 window so collectives (ffn_junc and latent
      * ar_gather_ln / ar_ln) overlap with independent routed and shared compute on lane 0. */
-    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
-    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
-    m.cvec_on = (ctx->cvec != nullptr && m.b_proj_on != 0);
-    if (m.cvec_on) m.sp_wres_ok = false;
     const bool fuse_ar_wres = !m.cvec_on && WideWrite::can_fuse_ar(b, g, s.wr);
     Sdsa::Config trunk_sdsa_cfg = m.sdsa_cfg;
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
@@ -1445,7 +1448,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int i = bl.mix;
         if (m.cvec_on) {
             RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)bi_idx), g,
-                                          bi_idx, ctx->cvec, m.b_proj_on, m.rd, 1, 0, row_gates));
+                                          bi_idx, ctx->cvec, m.b_proj_on, m.rd, 1, 0, 0,
+                                          /*allow_hc_fold=*/false, /*allow_wide_resid_read=*/true));
             lay.mix_read.cvec_proj = &lay.proj;
             lay.route_read.cvec_proj = &lay.proj;
             lay.ffn_read.cvec_proj = &lay.proj;

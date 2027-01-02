@@ -1233,7 +1233,8 @@ struct HcProject {
 
     int declare(RadBuilder* b, const char* name, const Geom& g, int64_t layer,
                 const RadControlVector* cv, rad_buf mask, rad_buf stream, int64_t hc_streams,
-                int64_t k = 0, rad_buf row_gates = 0, bool allow_hc_fold = false) {
+                int64_t k = 0, rad_buf row_gates = 0, bool allow_hc_fold = false,
+                bool allow_wide_resid_read = false) {
         if (!b || !stream || !cv || hc_streams < 1) return RAD_OK;
         if (mask && !width_matches(g, cv, hc_streams)) {
             fprintf(stderr, "radiance: %s: control vector width %lld does not match residual "
@@ -1291,6 +1292,18 @@ struct HcProject {
             if (allow_hc_fold && cv->glp_hook_point == RAD_GLP_HOOK_POST_LAYER) {
                 fprintf(stderr, "radiance: %s: mHC architecture does not support "
                                 "residual_stream_post_layer; use hc_fold_pre_engram "
+                                "(glp.spec_version >= 3)\n", name);
+                return RAD_E_INVAL;
+            }
+            if (cv->glp_hook_point == RAD_GLP_HOOK_WIDE_RESIDUAL_READ &&
+                !allow_wide_resid_read) {
+                fprintf(stderr, "radiance: %s: wide_residual_read requires a wide-residual "
+                                "architecture (mistrallarge5)\n", name);
+                return RAD_E_INVAL;
+            }
+            if (allow_wide_resid_read && cv->glp_hook_point == RAD_GLP_HOOK_POST_LAYER) {
+                fprintf(stderr, "radiance: %s: wide-residual architecture does not support "
+                                "residual_stream_post_layer; use wide_residual_read "
                                 "(glp.spec_version >= 3)\n", name);
                 return RAD_E_INVAL;
             }

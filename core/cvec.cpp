@@ -352,6 +352,11 @@ bool is_mhc_fold_arch(const std::string& arch) {
            std::strcmp(fam, "hyv4flash") == 0;
 }
 
+bool is_wide_resid_arch(const std::string& arch) {
+    if (arch.empty()) return false;
+    return std::strcmp(canonical_arch_family(arch), "mistrallarge5") == 0;
+}
+
 bool arch_hint_compatible(const std::string& hint, const std::string& arch) {
     if (hint == arch) return true;
     const char* fh = canonical_arch_family(hint);
@@ -823,6 +828,16 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (glp_hook_point == RAD_GLP_HOOK_HC_FOLD && !arch.empty() && !is_mhc_fold_arch(arch)) {
             return fail("control vector " + path + ": glp.hook_point 'hc_fold_pre_engram' requires "
                         "an mHC architecture, not '" + arch + "'");
+        }
+        if (glp_hook_point == RAD_GLP_HOOK_POST_LAYER && is_wide_resid_arch(arch)) {
+            return fail("control vector " + path + ": wide-residual architecture '" + arch +
+                        "' has no residual_stream_post_layer; use hook_point 'wide_residual_read' "
+                        "(glp.spec_version >= 3)");
+        }
+        if (glp_hook_point == RAD_GLP_HOOK_WIDE_RESIDUAL_READ && !arch.empty() &&
+            !is_wide_resid_arch(arch)) {
+            return fail("control vector " + path + ": glp.hook_point 'wide_residual_read' requires "
+                        "a wide-residual architecture (mistrallarge5), not '" + arch + "'");
         }
 
         bool has_da = false;

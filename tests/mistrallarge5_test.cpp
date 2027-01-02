@@ -2193,4 +2193,128 @@ TEST(mistrallarge5_tp4_sp_runs_on_mixed_decode_prefill_batch) {
     }
 }
 
+TEST(mistrallarge5_cvec_wide_residual_read_declare_step_and_no_dead_sp_buffers) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "1024");
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding i8_128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_128.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    const int64_t n_embd = f.meta()->n_embd;
+    const int64_t n_layers = 8;
+    std::vector<float> dirs((size_t)(n_layers * n_embd), 0.0f);
+    for (int64_t l = 0; l < n_layers; ++l) dirs[(size_t)(l * n_embd)] = 1.0f;
+    std::vector<float> scales((size_t)n_layers, 1.0f);
+    std::vector<float> rscales((size_t)n_layers, 1.0f);
+
+    RadControlVector cv{};
+    cv.dir = dirs.data();
+    cv.scales = scales.data();
+    cv.rank_scales = rscales.data();
+    cv.n_layers = n_layers;
+    cv.n_embd = n_embd;
+    cv.rank = 1;
+    cv.mode = RAD_CVEC_MODE_PROJECT;
+    cv.glp_hook_point = RAD_GLP_HOOK_WIDE_RESIDUAL_READ;
+    cv.glp_stream_conv = RAD_GLP_STREAM_SINGLE;
+
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.encs = {
+            { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx },
+            { "attn_idx_wkw", rad_enc_plain(RAD_BF16) }, { "mtp.", rad_enc_plain(RAD_BF16) },
+            { "gdp_out", i8_128 }, { "ffn_latent_out", i8_128 },
+            { "gdp_in", iq8r }, { "attn_qkv", iq8r }, { "attn_output", iq8r },
+            { "attn_idx_wq_b", iq8r }, { "ffn_up", iq8r }, { "ffn_down", iq8r },
+            { "ffn_latent_in", iq8r }, { "ffn_up_shexp", iq8r }, { "ffn_down_shexp", iq8r },
+            { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },
+            { "", rad_enc_plain(RAD_BF16) },
+        };
+        RadBuildCtx ctx = build_ctx(rank, 4);
+        ctx.max_tok = 288;
+        ctx.cvec = &cv;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[rank];
+        CHECK(m.cvec_on);
+        CHECK(!m.sp_wres_ok);
+        /* Verify no dead persistent SP buffers were allocated when cvec_on is true. */
+        CHECK_EQ(m.sp_y, (rad_buf)0);
+        CHECK_EQ(m.sp_act.x, (rad_buf)0);
+        CHECK_EQ(m.sp_ab, (rad_buf)0);
+        CHECK_EQ(m.sp_sdsa_iqq, (rad_buf)0);
+        CHECK_EQ(m.sp_route.x, (rad_buf)0);
+        auto batch = kit(b, { 1 }, { 16 });
+        batch->b.control_vector = 1;
+        auto v = run_passes(b, mistrallarge5::step, { batch.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+        const auto ops = issued_ops(b, *v[0]);
+        CHECK(count_issued(ops, "hc_glp") > 0);
+    }
+}
+
+TEST(mistrallarge5_cvec_rejects_post_layer_and_non_idempotent_modes) {
+    Chonk f;
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    const int64_t n_embd = f.meta()->n_embd;
+    const int64_t n_layers = 8;
+    std::vector<float> dirs((size_t)(n_layers * n_embd), 0.0f);
+    dirs[0] = 1.0f;
+    std::vector<float> scales((size_t)n_layers, 1.0f);
+    std::vector<float> rscales((size_t)n_layers, 1.0f);
+
+    /* 1. residual_stream_post_layer GLP must be rejected by mistrallarge5. */
+    {
+        RadControlVector cv{};
+        cv.dir = dirs.data();
+        cv.scales = scales.data();
+        cv.rank_scales = rscales.data();
+        cv.n_layers = n_layers;
+        cv.n_embd = n_embd;
+        cv.rank = 1;
+        cv.mode = RAD_CVEC_MODE_PROJECT;
+        cv.glp_hook_point = RAD_GLP_HOOK_POST_LAYER;
+        cv.glp_stream_conv = RAD_GLP_STREAM_SINGLE;
+        RadBuilder b;
+        b.encs = { { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx }, { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_INVAL);
+    }
+    /* 2. CAST mode must be rejected at wide_residual_read. */
+    {
+        RadControlVector cv{};
+        cv.dir = dirs.data();
+        cv.scales = scales.data();
+        cv.n_layers = n_layers;
+        cv.n_embd = n_embd;
+        cv.mode = RAD_CVEC_MODE_CAST;
+        RadBuilder b;
+        b.encs = { { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx }, { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+    /* 3. Token-gated (tgate) mode must be rejected at wide_residual_read. */
+    {
+        RadControlVector cv{};
+        cv.dir = dirs.data();
+        cv.scales = scales.data();
+        cv.rank_scales = rscales.data();
+        cv.n_layers = n_layers;
+        cv.n_embd = n_embd;
+        cv.rank = 1;
+        cv.mode = RAD_CVEC_MODE_PROJECT;
+        cv.glp_hook_point = RAD_GLP_HOOK_WIDE_RESIDUAL_READ;
+        cv.tgate_n_gates = 1;
+        RadBuilder b;
+        b.encs = { { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx }, { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.cvec = &cv;
+        CHECK_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+}
+
 RAD_TEST_MAIN()
