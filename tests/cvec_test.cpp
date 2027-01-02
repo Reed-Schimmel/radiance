@@ -2137,7 +2137,20 @@ TEST(glp_hook_points_fail_closed_for_unsupported_sites) {
     CHECK(load(make_hp(3, "hc_fold_pre_engram"), n, 4, "hp-hc-v3-badarch.gguf", "", "llama").rc < 0);
     CHECK_OK(load(make_hp(3, "residual_stream_post_layer"), n, 4, "hp-v3.gguf", "", "qwen35").rc);
     CHECK(load(make_hp(3, "residual_stream_post_layer"), n, 4, "hp-v3-mhc-bad.gguf", "", "deepseek41").rc < 0);
+    CHECK(load(make_hp(2, "wide_residual_read"), n, 4, "hp-wres-v2.gguf", "", "mistrallarge5").rc < 0);
+    CHECK_OK(load(make_hp(3, "wide_residual_read"), n, 4, "hp-wres-v3-ok.gguf", "", "mistrallarge5").rc);
+    CHECK(load(make_hp(3, "wide_residual_read"), n, 4, "hp-wres-v3-llama.gguf", "", "llama").rc < 0);
+    CHECK(load(make_hp(3, "wide_residual_read"), n, 4, "hp-wres-v3-qwen.gguf", "", "qwen35").rc < 0);
+    CHECK(load(make_hp(3, "wide_residual_read"), n, 4, "hp-wres-v3-dsv.gguf", "", "deepseek41").rc < 0);
+    CHECK(load(make_hp(3, "residual_stream_post_layer"), n, 4, "hp-v3-ml5-bad.gguf", "", "mistrallarge5").rc < 0);
     CHECK(load(make_hp(2, "unknown_site"), n, 4, "hp-bad.gguf").rc < 0);
+    {
+        const Loaded l = load(make_hp(3, "wide_residual_read"), n, 4, "hp-wres-fold.gguf", "", "mistrallarge5");
+        CHECK_OK(l.rc);
+        std::vector<float> rows;
+        std::string why;
+        CHECK(rad::control_vector_fold(l.cv, &rows, &why) < 0);
+    }
 }
 
 TEST(glp_arch_hint_aliases_and_cross_family_refusal) {
@@ -2158,6 +2171,14 @@ TEST(glp_arch_hint_aliases_and_cross_family_refusal) {
     check_alias("qwen4-35b-a3b", "qwen4exp", 1, "residual_stream_post_layer", true);
     check_alias("dsv41", "deepseek41", 3, "hc_fold_pre_engram", true);
     check_alias("glm_moe_dsa", "glm5next", 3, "hc_fold_pre_engram", true);
+    check_alias("mistrallarge5", "mistrallarge5", 3, "wide_residual_read", true);
+    check_alias("mistral_large_5", "mistrallarge5", 3, "wide_residual_read", true);
+    check_alias("mistral_5_nano", "mistrallarge5", 3, "wide_residual_read", true);
+    check_alias("mistral5nano", "mistrallarge5", 3, "wide_residual_read", true);
+    check_alias("nemochonk", "mistrallarge5", 3, "wide_residual_read", true);
+    check_alias("nemochonk_nano", "mistrallarge5", 3, "wide_residual_read", true);
+    check_alias("nemochonk_nano", "mistrallarge5", 3, "residual_stream_post_layer", false);
+    check_alias("mistral_5_nano", "qwen35", 3, "wide_residual_read", false);
     check_alias("gemma4", "qwen4exp", 1, nullptr, false);
 }
 

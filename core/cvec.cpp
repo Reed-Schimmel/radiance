@@ -337,6 +337,9 @@ const char* canonical_arch_family(const std::string& s) {
     if (n == "hyv4flash" || n == "hy4") return "hyv4flash";
     if (n == "ernie55" || n == "ernie5_5" || n == "ernie5_5_flash" || n == "ernie5")
         return "ernie55";
+    if (n == "mistrallarge5" || n == "mistral_large_5" || n == "mistral_5_nano" ||
+        n == "mistral5nano" || n == "nemochonk" || n == "nemochonk_nano")
+        return "mistrallarge5";
     return "";
 }
 
@@ -347,6 +350,11 @@ bool is_mhc_fold_arch(const std::string& arch) {
            std::strcmp(fam, "glm5next") == 0 ||
            std::strcmp(fam, "ernie55") == 0 ||
            std::strcmp(fam, "hyv4flash") == 0;
+}
+
+bool is_wide_resid_arch(const std::string& arch) {
+    if (arch.empty()) return false;
+    return std::strcmp(canonical_arch_family(arch), "mistrallarge5") == 0;
 }
 
 bool arch_hint_compatible(const std::string& hint, const std::string& arch) {
@@ -799,9 +807,15 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
                                 ": glp.hook_point 'hc_fold_pre_engram' requires glp.spec_version >= 3",
                                 RAD_E_UNSUPPORTED);
                 glp_hook_point = RAD_GLP_HOOK_HC_FOLD;
+            } else if (raw_hp == "wide_residual_read") {
+                if (glp_spec_ver < 3)
+                    return fail("control vector " + path +
+                                ": glp.hook_point 'wide_residual_read' requires glp.spec_version >= 3",
+                                RAD_E_UNSUPPORTED);
+                glp_hook_point = RAD_GLP_HOOK_WIDE_RESIDUAL_READ;
             } else {
                 return fail("control vector " + path + ": unsupported glp.hook_point '" + raw_hp +
-                            "' (supported: 'residual_stream_post_layer', 'hc_fold_pre_engram')",
+                            "' (supported: 'residual_stream_post_layer', 'hc_fold_pre_engram', 'wide_residual_read')",
                             RAD_E_UNSUPPORTED);
             }
             hp_str = raw_hp;
@@ -814,6 +828,16 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         if (glp_hook_point == RAD_GLP_HOOK_HC_FOLD && !arch.empty() && !is_mhc_fold_arch(arch)) {
             return fail("control vector " + path + ": glp.hook_point 'hc_fold_pre_engram' requires "
                         "an mHC architecture, not '" + arch + "'");
+        }
+        if (glp_hook_point == RAD_GLP_HOOK_POST_LAYER && is_wide_resid_arch(arch)) {
+            return fail("control vector " + path + ": wide-residual architecture '" + arch +
+                        "' has no residual_stream_post_layer; use hook_point 'wide_residual_read' "
+                        "(glp.spec_version >= 3)");
+        }
+        if (glp_hook_point == RAD_GLP_HOOK_WIDE_RESIDUAL_READ && !arch.empty() &&
+            !is_wide_resid_arch(arch)) {
+            return fail("control vector " + path + ": glp.hook_point 'wide_residual_read' requires "
+                        "a wide-residual architecture (mistrallarge5), not '" + arch + "'");
         }
 
         bool has_da = false;
@@ -901,7 +925,8 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     int64_t n_dir = 0, n_probe = 0, dir_first = -1, dir_last = -1, max_j = 0;
     int64_t dir_width = n_embd;
     bool dir_width_set = false;
-    const int64_t min_layer = (is_glp && glp_hook_point == RAD_GLP_HOOK_POST_LAYER) ? 0 : 1;
+    const int64_t min_layer = (is_glp && (glp_hook_point == RAD_GLP_HOOK_POST_LAYER ||
+                                          glp_hook_point == RAD_GLP_HOOK_WIDE_RESIDUAL_READ)) ? 0 : 1;
     std::vector<std::vector<const GgufTensor*>> by_layer((size_t) n_model_layers);
     std::vector<std::vector<const GgufTensor*>> probe_by_layer((size_t) n_model_layers);
     for (const GgufTensor& t : f.tensors()) {
@@ -1257,8 +1282,10 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     out->glp_contrast = glp_contrast;
     out->glp_derived_at = glp_derived_at;
     if (is_glp) {
-        if (glp_hook_point == RAD_GLP_HOOK_HC_FOLD && dir_width != n_embd && !has_stream_conv)
-            return fail("control vector " + path + ": hc_fold_pre_engram requires direction width == n_embd");
+        if ((glp_hook_point == RAD_GLP_HOOK_HC_FOLD ||
+             glp_hook_point == RAD_GLP_HOOK_WIDE_RESIDUAL_READ) &&
+            dir_width != n_embd && !has_stream_conv)
+            return fail("control vector " + path + ": hook_point requires direction width == n_embd");
         out->glp_hook_point  = glp_hook_point;
         out->glp_clamp       = glp_clamp;
         if (has_stream_conv) {
@@ -3242,6 +3269,8 @@ int control_vector_fold(const ControlVector& cv, std::vector<float>* rows, std::
     if (cv.is_glp && cv.glp_hook_point == RAD_GLP_HOOK_HC_FOLD)
         return fail("control vector: hc_fold_pre_engram requires paired attention writer and "
                     "mean-stream broadcast, which is not supported in control-vector slots");
+    if (cv.is_glp && cv.glp_hook_point == RAD_GLP_HOOK_WIDE_RESIDUAL_READ)
+        return fail("control vector: wide_residual_read is not supported in control-vector slots");
     if (cv.is_glp && (cv.has_glp_probes || cv.has_glp_biases ||
                       cv.glp_clamp != RAD_GLP_CLAMP_NONE || cv.glp_clamp_tau != 0.0f ||
                       cv.has_glp_layer_taus))

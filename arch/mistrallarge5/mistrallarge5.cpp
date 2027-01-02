@@ -430,6 +430,7 @@ struct Layer {
     WideRead       mix_read{}, route_read{}, ffn_read{};
     WideWrite      mix_write{}, ffn_write{};
     WideJunction   mix_junc{}, ffn_junc{};
+    HcProject      proj{};
     GdpQ           gdp{};
     Sdsa           sdsa{};
     NemoChonkDense dense{};
@@ -461,6 +462,8 @@ struct Model {
     /* An int8 trunk (i8 codes, a scale per 128 or IQ8R's 256 of K), from the first dense FFN's w2;
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
+    bool    cvec_on = false;
+    rad_buf b_proj_on = 0;
     bool    dual_lane = false;
     bool    sp_wres_ok = false;
     bool    sp_mixed_ok = false;
@@ -1313,6 +1316,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)m.trunk_g8, (long long)s.moe.latent, (long long)s.moe.shared_ff);
         return RAD_E_UNSUPPORTED;
     }
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    m.cvec_on = (ctx->cvec != nullptr && m.b_proj_on != 0);
+    if (m.cvec_on && (ctx->cvec->mode == RAD_CVEC_MODE_CAST || ctx->cvec->tgate_n_gates > 0)) {
+        fprintf(stderr, "radiance: mistrallarge5: CAST and token-gated control vectors are not "
+                        "supported at wide_residual_read (non-idempotent across multiple reads per block)\n");
+        return RAD_E_UNSUPPORTED;
+    }
     {
         const char* sp_env = std::getenv("RADIANCE_ML5_SP");
         const bool env_sp_on = !(sp_env && sp_env[0] == '0' && !sp_env[1]);
@@ -1326,7 +1336,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             s.n_sdsa == 0 ||
             (((8 * (Sdsa::kIdxDim + s.idx_heads) * 2) % 16) == 0 &&
              ((8 * s.idx_heads * 4) % 16) == 0);
-        m.sp_wres_ok = env_sp_on && g.world == 4 && g.wire_exact && m.trunk_i8 && !g.w_bf16 &&
+        m.sp_wres_ok = env_sp_on && !m.cvec_on && g.world == 4 && g.wire_exact && m.trunk_i8 && !g.w_bf16 &&
                        !m.want_df && !m.calib_out_dir &&
                        (g.n_embd % 64) == 0 && (g.n_embd % m.trunk_g8) == 0 &&
                        (m.trunk_g8 == 128 || m.trunk_g8 == 256) &&
@@ -1375,7 +1385,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.embed_ar = reduce(b, g, m.embd, true);
     if (!m.embed || (g.world > 1 && !m.embed_ar)) return RAD_E_INVAL;
     RAD_ARCH_TRY(m.enter.declare(b, g, s.wr, m.embd, m.S));
-    const bool lane1_win = g.world > 1 && s.n_moe > 0;
+    const bool lane1_win = !m.cvec_on && g.world > 1 && s.n_moe > 0;
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     if (m.sp_wres_ok) {
         m.op_embed_rs = rw(b, RAD_OP_OPT(b, "ar_reduce_scatter",
@@ -1427,7 +1437,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * all-reduce (and MoE's local routed + shared combine) into the wide-residual write. On shortcut
      * MoE blocks, the trunk loop runs inside a lane-1 window so collectives (ffn_junc and latent
      * ar_gather_ln / ar_ln) overlap with independent routed and shared compute on lane 0. */
-    const bool fuse_ar_wres = WideWrite::can_fuse_ar(b, g, s.wr);
+    const bool fuse_ar_wres = !m.cvec_on && WideWrite::can_fuse_ar(b, g, s.wr);
     Sdsa::Config trunk_sdsa_cfg = m.sdsa_cfg;
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
     trunk_sdsa_cfg.overlap_lane = lane1_win;
@@ -1480,9 +1490,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     WideWrite* pending = nullptr;
     bool lane1_gather_inv = false;
     bool lane1_gather_sorted = false;
+    size_t blk_idx = 0;
     for (Layer& lay : m.layers) {
+        const int64_t bi_idx = (int64_t)blk_idx++;
         const Block& bl = lay.bl;
         const int i = bl.mix;
+        if (m.cvec_on) {
+            RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)bi_idx), g,
+                                          bi_idx, ctx->cvec, m.b_proj_on, m.rd, 1, 0, 0,
+                                          /*allow_hc_fold=*/false, /*allow_wide_resid_read=*/true));
+            lay.mix_read.cvec_proj = &lay.proj;
+            lay.route_read.cvec_proj = &lay.proj;
+            lay.ffn_read.cvec_proj = &lay.proj;
+        }
         RAD_ARCH_TRY(lay.mix_read.declare_weights(
             b, nm, g, s.wr, i, nm.f("blk.%d.attn_read", i),
             read_src(nm, i, "attention_connection", "attention_norm"), m.S, m.rd, m.act));
@@ -1560,7 +1580,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             pending = &lay.mix_write;
             if (!bl.ffn) return RAD_OK;
             ActQ ffn_act = m.act;
-            if (m.trunk_i8 && !m.calib_out_dir && !m.g.w_bf16 &&
+            if (!m.cvec_on && m.trunk_i8 && !m.calib_out_dir && !m.g.w_bf16 &&
                 (rad_op_declared(b, "ar_wres_write_read_had_quant_i8g") ||
                  rad_op_declared(b, "wres_read_had_quant_i8g"))) {
                 ffn_act.x = 0;
@@ -2436,7 +2456,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (sout_pre_ar && l.mix_junc.op_local_wr)
             l.mix_junc.step_local_wr(c, T);
         else
-            l.mix_junc.step(c, T);
+            l.mix_junc.step(c, T, batch);
         sout_pre_ar = false;
         if (m.have_df && bi > 0) {
             for (int ti = 0; ti < m.n_taps; ++ti)
@@ -2460,7 +2480,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             rad_lane(c, 1);
             if (l.bl.mixer == 'M') l.gdp.step(c, batch);
             else                   l.sdsa.step(c, batch);
-            l.ffn_junc.step(c, T);
+            l.ffn_junc.step(c, T, batch);
             rad_lane(c, 0);
             l.moe.step_routed_compute(c, batch, T);
             const bool do_pre_ar = (T == 1) && (m.op_ar_sout != 0) &&
@@ -2484,7 +2504,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else                   l.sdsa.step(c, batch);
         if (!l.bl.ffn) continue;
         if (headstart) {
-            l.ffn_junc.step(c, T);
+            l.ffn_junc.step(c, T, batch);
             l.moe.step_experts(c, batch);
             continue;
         }
@@ -2495,7 +2515,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
              * collective (lane 1) beside the shared expert (lane 0) before fc2. */
             rad_lane_join(c, 0, 1);
             rad_lane(c, 1);
-            l.ffn_junc.step(c, T);
+            l.ffn_junc.step(c, T, batch);
             rad_lane(c, 0);
             l.moe.step_routed_compute(c, batch, T);
             rad_lane_join(c, 1, 0);
@@ -2508,7 +2528,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
             l.moe.step_routed_finish(c, T);
             continue;
         }
-        l.ffn_junc.step(c, T);
+        l.ffn_junc.step(c, T, batch);
         if (l.bl.ffn == '-') l.dense.step(c, batch);
         else                 l.moe.step(c, batch);
     }
@@ -2554,6 +2574,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * it; a serial head runs at any depth, so it is not fixed. Without the head, `auto` is 0. */
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
+    out->control_vector_ok = 1;
     out->ar_slots_bounded = 1;
     if (dflash2_wanted(meta)) {
         Shape s{};
