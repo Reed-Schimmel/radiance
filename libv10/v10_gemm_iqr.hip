@@ -4861,10 +4861,10 @@ extern "C" int v10_rad_gemm_i8a8(const RadArgs* a, RadStream stream) {
             if (BS->shape[0] < min_bytes) return V10_NO(RAD_E_SHAPE);
             bs_desc.row_bytes = BS->shape[0];
         } else if (BS->rank >= 2) {
-            if (!v10_contig(BS)) return V10_NO(RAD_E_STRIDE);
             for (uint32_t d = 0; d < BS->rank; ++d) {
                 if (BS->shape[d] <= 0) return V10_NO(RAD_E_SHAPE);
             }
+            if (!v10_contig(BS)) return V10_NO(RAD_E_STRIDE);
             const long long bs_cols = BS->shape[BS->rank - 1];
             if (bs_cols != K && bs_cols != G) return V10_NO(RAD_E_SHAPE);
             long long bs_rows = 1;
