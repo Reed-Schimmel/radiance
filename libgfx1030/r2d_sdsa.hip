@@ -93,7 +93,7 @@ __global__ __launch_bounds__(128) void dsa_index_store_kernel(
     const uint8_t* __restrict__ k, const float* __restrict__ ks,
     const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
     int M, int n, int bs, long pages, long kp, long ksp, long smp, long cp, long ct) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_index_store_body(k, ks, sm, cache, M, n, bs, pages, kp, ksp, smp, cp, ct);
     if constexpr (CH::on) r2d_chain_done();
 }
@@ -106,11 +106,14 @@ struct DsaScoreMeta {
     float norm;
 };
 
+template <class CH = R2dUnchained>
 __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(
     const int32_t* __restrict__ cu, int32_t* __restrict__ out,
     long cs, long os, int count, int row0) {
+    if constexpr (CH::on) r2d_chain_wait();
     for (int i = (int)threadIdx.x; i < count; i += (int)blockDim.x)
         out[(long)i * os] = cu[(long)i * cs] - row0;
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 typedef _Float16 nc_f16x2 __attribute__((ext_vector_type(2)));
@@ -157,7 +160,7 @@ __device__ __forceinline__ uint32_t nc_lut_pair_d16(const uint16_t* lut, uint32_
  * Eliminates sh_k staging & inner-loop barriers, uses a 512 B E4M3->FP16 LDS LUT
  * to keep VALU focused on v_dot2c_f32_f16, and swizzles grid(Q_tiles, K_tiles)
  * so all query tiles share each 512-key block hot in L2 cache (~2.5x vs 1lpk<8>). */
-__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_2d_kernel(
+__device__ __forceinline__ void dsa_token_score_h4_n128_2d_body(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
@@ -417,10 +420,21 @@ __global__ __launch_bounds__(128) void dsa_token_score_h4_n128_2d_kernel(
     }
 }
 
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_2d_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_score_h4_n128_2d_body(q, qs, gate, cache, bt, pos, cu, out, m);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 /* Templated zero-sh_k, zero-inner-barrier 2D sh_lut kernel for decode/verify (rows < 16).
  * KT=2 (256 keys/WG) doubles WG count at 16K-131K ctx and lowers VGPR pressure vs 1lpk. */
 template <int QT, int KT>
-__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_dec2d_kernel(
+__device__ __forceinline__ void dsa_token_score_h4_n128_dec2d_body(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
@@ -684,13 +698,24 @@ __global__ __launch_bounds__(128) void dsa_token_score_h4_n128_dec2d_kernel(
     }
 }
 
+template <int QT, int KT, class CH = R2dUnchained>
+__global__ __launch_bounds__(128) void dsa_token_score_h4_n128_dec2d_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_score_h4_n128_dec2d_body<QT, KT>(q, qs, gate, cache, bt, pos, cu, out, m);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
 /* 1-lane-per-key (1lpk) Q-tiled kernel for NemoChonk DSA (heads=4, n=128).
  * Block 128 (4 waves x 32 lanes): each wave handles 32 consecutive keys (1 key/lane),
  * so one WG covers 128 keys x QT query rows with zero wave shuffles and 100% coalesced
  * 128-byte output stores. Eliminates both the prefill rows<512 q4 cliff (64K-1M ctx)
  * and decode M=4..8 K-cache re-reading. */
 template <int QT>
-__global__ __launch_bounds__(128, (QT <= 4) ? 4 : 3) void dsa_token_score_h4_n128_1lpk_kernel(
+__device__ __forceinline__ void dsa_token_score_h4_n128_1lpk_body(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
@@ -973,20 +998,31 @@ __global__ __launch_bounds__(128, (QT <= 4) ? 4 : 3) void dsa_token_score_h4_n12
     }
 }
 
-/* Wave32 software-E4M3 Lightning Indexer scoring:
- * 4 waves per block, 1 block handles 32 key tokens of one query row (8 keys/wave).
- * Query row [heads, n] + combined head coefficients [heads] are staged once in LDS. */
-__global__ __launch_bounds__(128) void dsa_token_score_kernel(
+template <int QT, class CH = R2dUnchained>
+__global__ __launch_bounds__(128, (QT <= 4) ? 4 : 3) void dsa_token_score_h4_n128_1lpk_kernel(
     const uint8_t* __restrict__ q, const float* __restrict__ qs,
     const float* __restrict__ gate, const uint8_t* __restrict__ cache,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
     const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_score_h4_n128_1lpk_body<QT>(q, qs, gate, cache, bt, pos, cu, out, m);
+    if constexpr (CH::on) r2d_chain_done();
+}
+
+/* Wave32 software-E4M3 Lightning Indexer scoring:
+ * 4 waves per block, 1 block handles 32 key tokens of one query row (8 keys/wave).
+ * Query row [heads, n] + combined head coefficients [heads] are staged once in LDS. */
+__device__ __forceinline__ void dsa_token_score_body(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m,
+    uint8_t* qa) {
     constexpr int kKeysPerWave = 8;
     constexpr int kBlockKeys   = 4 * kKeysPerWave;
     __shared__ float coeffs[64];
     __shared__ float sh_e4m3[256];
     __shared__ int   sh_seq, sh_rem;
-    extern __shared__ uint8_t qa[]; /* m.heads * m.n bytes */
 
     const int tid  = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1088,6 +1124,18 @@ __global__ __launch_bounds__(128) void dsa_token_score_kernel(
             if (lane == 0) out[(long)o_r * m.op + tok] = sum * k_sc * m.norm;
         }
     }
+}
+
+template <class CH = R2dUnchained>
+__global__ __launch_bounds__(128) void dsa_token_score_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, DsaScoreMeta m) {
+    extern __shared__ uint8_t qa[];
+    if constexpr (CH::on) r2d_chain_wait();
+    dsa_token_score_body(q, qs, gate, cache, bt, pos, cu, out, m, qa);
+    if constexpr (CH::on) r2d_chain_done();
 }
 
 /* ========================================================================== dsa_token_select */
@@ -1385,8 +1433,10 @@ struct DsaSelSplitRow {
 static inline int dsa_sel_choose_splits(int M, long max_rem) {
     if (M < 1 || M > kSelSplitMaxM || max_rem <= kSelLdsCap) return 1;
     int s = kSelSplitTargetWgs / M;
-    if (s > kSelSplitMaxSplits) s = kSelSplitMaxSplits;
-    long by_len = (max_rem + 2047L) / 2048L;
+    /* Cap split count at 16 so p2_red12 never drags 512 KB of part_hist through 1 WG. */
+    if (s > 16) s = 16;
+    /* Require >= 8K tokens (32 KB scores) per split so part_hist (16 KB/split) stays smaller than scores. */
+    long by_len = (max_rem + 8191L) / 8192L;
     if ((long)s > by_len) s = (int)by_len;
     if (s < 2) return 1;
     return s;
@@ -1425,20 +1475,24 @@ __device__ __forceinline__ void dsa_sel_split_p1_body(
     uint32_t* __restrict__ part_hist, DsaSelSplitRow* __restrict__ row_st,
     int nb, int bs, int win, int nseq, int s_cols, int S,
     long s_ld, long bt_rs, long bt_cs, long pos_s, long cu_s) {
-    __shared__ uint32_t sh_hist[kSelSplitBins];
+    __shared__ __align__(16) uint32_t sh_hist[kSelSplitBins];
     __shared__ int sh_seq;
 
     const int s = (int)blockIdx.x;
     const int m = (int)blockIdx.y;
     const int t = (int)threadIdx.x;
 
-    if (t == 0) sh_seq = -1;
-    __syncthreads();
-    for (int i = t; i < nseq; i += kSelThreads)
-        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
-    __syncthreads();
-
-    const int seq = sh_seq;
+    int seq;
+    if (nseq == 1) {
+        seq = (m >= cu[0] && m < cu[cu_s]) ? 0 : -1;
+    } else {
+        if (t == 0) sh_seq = -1;
+        __syncthreads();
+        for (int i = t; i < nseq; i += kSelThreads)
+            if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
+        __syncthreads();
+        seq = sh_seq;
+    }
     const int p   = (seq >= 0) ? pos[(long)m * pos_s] : -1;
     if (seq < 0 || p < 0) {
         if (s == 0 && t == 0) {
@@ -1471,7 +1525,11 @@ __device__ __forceinline__ void dsa_sel_split_p1_body(
         row_st[m] = r;
     }
 
-    for (int i = t; i < kSelSplitBins; i += kSelThreads) sh_hist[i] = 0u;
+    {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (int i4 = t; i4 < (kSelSplitBins >> 2); i4 += kSelThreads)
+            *(uint4*)(sh_hist + (i4 << 2)) = z4;
+    }
     __syncthreads();
 
     const int blk_lo = s * bps;
@@ -1520,7 +1578,12 @@ __device__ __forceinline__ void dsa_sel_split_p1_body(
     }
 
     uint32_t* dst = part_hist + ((size_t)m * (size_t)S + (size_t)s) * (size_t)kSelSplitBins;
-    for (int i = t; i < kSelSplitBins; i += kSelThreads) dst[i] = sh_hist[i];
+    if ((((uintptr_t)dst) & 15u) == 0u) {
+        for (int i4 = t; i4 < (kSelSplitBins >> 2); i4 += kSelThreads)
+            *(uint4*)(dst + (i4 << 2)) = *(const uint4*)(sh_hist + (i4 << 2));
+    } else {
+        for (int i = t; i < kSelSplitBins; i += kSelThreads) dst[i] = sh_hist[i];
+    }
 }
 
 template <class CH = R2dUnchained>
@@ -2202,7 +2265,7 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int nb, int bs, int topk, int win, int nseq, int s_cols,
     long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s) {
-    __shared__ union {
+    __shared__ __align__(16) union {
         uint32_t suf[kSelSplitBins];
         struct {
             uint32_t key[kSelPfCandCap];
@@ -2222,13 +2285,17 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
     const int lane = t & 31;
     const int wave = t >> 5;
 
-    if (t == 0) sh_seq = -1;
-    __syncthreads();
-    for (int i = t; i < nseq; i += kSelThreads)
-        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
-    __syncthreads();
-
-    const int seq = sh_seq;
+    int seq;
+    if (nseq == 1) {
+        seq = (m >= cu[0] && m < cu[cu_s]) ? 0 : -1;
+    } else {
+        if (t == 0) sh_seq = -1;
+        __syncthreads();
+        for (int i = t; i < nseq; i += kSelThreads)
+            if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
+        __syncthreads();
+        seq = sh_seq;
+    }
     const int p   = (seq >= 0) ? pos[(long)m * pos_s] : -1;
     int32_t* ou   = slots + (size_t)m * (size_t)o_ld;
 
@@ -2259,7 +2326,11 @@ __device__ __forceinline__ void dsa_token_select_prefill12_body(
     };
 
     /* Pass 1: 12-bit coarse histogram over [0, rem_end). */
-    for (int i = t; i < kSelSplitBins; i += kSelThreads) u_lds.suf[i] = 0u;
+    {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (int i4 = t; i4 < (kSelSplitBins >> 2); i4 += kSelThreads)
+            *(uint4*)(u_lds.suf + (i4 << 2)) = z4;
+    }
     __syncthreads();
 
     if (vec4_ok) {
@@ -2992,6 +3063,21 @@ __device__ __forceinline__ float dsa_isf_bf16_rne(float f) {
     uint32_t r = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
     return __uint_as_float(r);
 }
+/* Branchless bit-exact f32 -> E4M3FN RNE (verified 0 mismatches over all 2^31 magnitudes +
+ * negative sign symmetry against r2d_fp8::f32_to_e4m3 / rad_f32_to_fp8e4m3). */
+__device__ __forceinline__ uint32_t dsa_isf_f32_to_e4m3(float f) {
+    const uint32_t u = __builtin_bit_cast(uint32_t, f);
+    const uint32_t s = (u >> 24) & 0x80u;
+    const uint32_t a = u & 0x7fffffffu;
+    const uint32_t n_u = a - (120u << 23);
+    const uint32_t n_q = (n_u + 0x7ffffu + ((n_u >> 20) & 1u)) >> 20;
+    const uint32_t sub = __builtin_bit_cast(uint32_t, __builtin_bit_cast(float, a) + 16384.0f) - 0x46800000u;
+    uint32_t r = (a < 0x3c800000u) ? sub : n_q;
+    r = (r > 0x7eu) ? 0x7eu : r;
+    r = (a >= 0x43e00000u) ? 0x7eu : r;
+    r = (a >  0x7f800000u) ? 0x7fu : r;
+    return s | r;
+}
 
 __device__ __forceinline__ void dsa_index_store_fused_body(
     const uint16_t* __restrict__ k, const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
@@ -3008,10 +3094,18 @@ __device__ __forceinline__ void dsa_index_store_fused_body(
     const float w2 = norm_w[lane * 4 + 2];
     const float w3 = norm_w[lane * 4 + 3];
     const bool has_b = norm_b != nullptr;
-    const float b0 = has_b ? norm_b[lane * 4 + 0] : 0.0f;
-    const float b1 = has_b ? norm_b[lane * 4 + 1] : 0.0f;
-    const float b2 = has_b ? norm_b[lane * 4 + 2] : 0.0f;
-    const float b3 = has_b ? norm_b[lane * 4 + 3] : 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    if (has_b) {
+        if ((((uintptr_t)norm_b) & 15u) == 0u) {
+            const float4 bv = *(const float4*)(norm_b + lane * 4);
+            b0 = bv.x; b1 = bv.y; b2 = bv.z; b3 = bv.w;
+        } else {
+            b0 = norm_b[lane * 4 + 0];
+            b1 = norm_b[lane * 4 + 1];
+            b2 = norm_b[lane * 4 + 2];
+            b3 = norm_b[lane * 4 + 3];
+        }
+    }
 
     const int32_t slot = __builtin_amdgcn_readfirstlane(sm[(long)m * smp]);
     const uint16_t* xp = k + (long)m * kp + lane * 4;
@@ -3049,8 +3143,10 @@ __device__ __forceinline__ void dsa_index_store_fused_body(
     const float sc  = dsa_isf_ceil_pow2(__fdiv_rn(amax, 448.0f));
     const float inv = dsa_isf_pow2_rcp(sc);
 
-    int pk = r2d_fp8::cvt_pk_fp8_f32(dsa_isf_clamp448(y0 * inv), dsa_isf_clamp448(y1 * inv), 0, false);
-    pk = r2d_fp8::cvt_pk_fp8_f32(dsa_isf_clamp448(y2 * inv), dsa_isf_clamp448(y3 * inv), pk, true);
+    const uint32_t pk = dsa_isf_f32_to_e4m3(dsa_isf_clamp448(y0 * inv))
+                      | (dsa_isf_f32_to_e4m3(dsa_isf_clamp448(y1 * inv)) << 8)
+                      | (dsa_isf_f32_to_e4m3(dsa_isf_clamp448(y2 * inv)) << 16)
+                      | (dsa_isf_f32_to_e4m3(dsa_isf_clamp448(y3 * inv)) << 24);
 
     const long page = (long)(bs == 16 ? (slot >> 4) : (slot / bs));
     const long off  = (long)(bs == 16 ? (slot & 15) : (slot % bs));
@@ -3066,7 +3162,7 @@ __global__ __launch_bounds__(128) void dsa_index_store_fused_kernel(
     const uint16_t* __restrict__ gate_in, float* __restrict__ gate_out,
     int M, int bs, int gate_cols, float eps, long pages, long kp, long smp, long cp, long ct,
     long gip, long gop) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     dsa_index_store_fused_body(k, sm, cache, norm_w, norm_b, gate_in, gate_out,
                                M, bs, gate_cols, eps, pages, kp, smp, cp, ct, gip, gop);
     if constexpr (CH::on) r2d_chain_done();
@@ -3255,8 +3351,12 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
     if (cu_part && (cu_part->rank != 1 || cu_part->shape[0] != cu.shape[0] || cu_part->stride[0] < 1))
         return R2D_NO(RAD_E_SHAPE);
 
+    const bool chain = r2d_geti_or(a, "chain", 0) != 0 && rows <= 64;
     if (cu_part) {
-        const int rc = R2D_EMIT(stream, dsa_rebase_cu_kernel, dim3(1), dim3(64), 0,
+        const int rc = R2D_EMIT(stream,
+                                (chain ? dsa_rebase_cu_kernel<r4dchain>
+                                       : dsa_rebase_cu_kernel<R2dUnchained>),
+                                dim3(1), dim3(64), 0,
                                 (const int32_t*)cu.data, (int32_t*)cu_part->data,
                                 (long)cu.stride[0], (long)cu_part->stride[0],
                                 (int)cu.shape[0], (int)row0);
@@ -3282,35 +3382,50 @@ extern "C" int r2d_rad_dsa_token_score(const RadArgs* a, RadStream stream) {
     if (h == 4 && n == 128) {
         if (rows >= 16) {
             const dim3 grid((unsigned)((rows + 7) / 8), (unsigned)((out_cols + 511) / 512));
-            return R2D_EMIT(stream, dsa_token_score_h4_n128_2d_kernel, grid, dim3(128), 0,
+            return R2D_EMIT(stream,
+                            (chain ? dsa_token_score_h4_n128_2d_kernel<r4dchain>
+                                   : dsa_token_score_h4_n128_2d_kernel<R2dUnchained>),
+                            grid, dim3(128), 0,
                             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
         if (rows >= 5) {
             const dim3 grid((unsigned)((rows + 7) / 8), (unsigned)((out_cols + 255) / 256));
-            return R2D_EMIT(stream, (dsa_token_score_h4_n128_dec2d_kernel<8, 2>), grid, dim3(128), 0,
+            return R2D_EMIT(stream,
+                            (chain ? dsa_token_score_h4_n128_dec2d_kernel<8, 2, r4dchain>
+                                   : dsa_token_score_h4_n128_dec2d_kernel<8, 2, R2dUnchained>),
+                            grid, dim3(128), 0,
                             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
         if (rows >= 2) {
             const dim3 grid((unsigned)((rows + 3) / 4), (unsigned)((out_cols + 255) / 256));
-            return R2D_EMIT(stream, (dsa_token_score_h4_n128_dec2d_kernel<4, 2>), grid, dim3(128), 0,
+            return R2D_EMIT(stream,
+                            (chain ? dsa_token_score_h4_n128_dec2d_kernel<4, 2, r4dchain>
+                                   : dsa_token_score_h4_n128_dec2d_kernel<4, 2, R2dUnchained>),
+                            grid, dim3(128), 0,
                             (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                             (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                             (const int32_t*)cu.data, (float*)out.data, meta);
         }
         const unsigned gx = (unsigned)((out_cols + 127) / 128);
         const dim3 grid(gx, (unsigned)rows);
-        return R2D_EMIT(stream, dsa_token_score_h4_n128_1lpk_kernel<1>, grid, dim3(128), 0,
+        return R2D_EMIT(stream,
+                        (chain ? dsa_token_score_h4_n128_1lpk_kernel<1, r4dchain>
+                               : dsa_token_score_h4_n128_1lpk_kernel<1, R2dUnchained>),
+                        grid, dim3(128), 0,
                         (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                         (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                         (const int32_t*)cu.data, (float*)out.data, meta);
     }
     const uint32_t shmem = (uint32_t)(h * n);
     const dim3 grid((unsigned)((out_cols + 31) / 32), (unsigned)rows);
-    return R2D_EMIT(stream, dsa_token_score_kernel, grid, dim3(128), shmem,
+    return R2D_EMIT(stream,
+                    (chain ? dsa_token_score_kernel<r4dchain>
+                           : dsa_token_score_kernel<R2dUnchained>),
+                    grid, dim3(128), shmem,
                     (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,
                     (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data,
                     (const int32_t*)cu.data, (float*)out.data, meta);
@@ -3394,7 +3509,8 @@ extern "C" int r2d_rad_dsa_token_select(const RadArgs* a, RadStream stream) {
     const long max_rem_l = std::min<long>((long)s_cols, live_cols);
     const bool chain = r2d_geti_or(a, "chain", 0) != 0 && M <= 64;
 
-    if (scores && M <= kSelSplitMaxM && max_rem_l > kSelLdsCap && topk <= kSelSplitMaxTopk) {
+    const bool prefer_pf12 = (max_rem_l <= 16384L && topk <= kSelPfCandCap);
+    if (scores && !prefer_pf12 && M <= kSelSplitMaxM && max_rem_l > kSelLdsCap && topk <= kSelSplitMaxTopk) {
         const int S = dsa_sel_choose_splits((int)M, max_rem_l);
         if (S >= 2 && a->scratch && a->scratch_bytes > 0) {
             const DsaSelScratchLayout L = dsa_sel_scratch_layout((int)M, S, (int)topk);

@@ -215,7 +215,7 @@ template <int MT, int RN, class CH = R2dUnchained>
 __global__ void __launch_bounds__(128) logits_k128_i8_kernel(
     const uint16_t* __restrict__ x, const uint8_t* __restrict__ w, float* __restrict__ y,
     int M, int N, long stride, long a_ld, long c_ld) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wave = tid >> 5;

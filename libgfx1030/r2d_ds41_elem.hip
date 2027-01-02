@@ -1102,7 +1102,7 @@ __device__ __forceinline__ void mix_fused_run(DS_MIX_FUSED_PARAMS) {
 }
 template <int HC, class CH>
 __global__ __launch_bounds__(128) void mix_fused_kernel(DS_MIX_FUSED_PARAMS) {
-    if (CH::on) r2d_chain_wait();
+    if (CH::on) r2d_chain_wait_vec();
     mix_fused_run<HC>(h, hp, fn, fp, chunks, o, rows);
     if (CH::on) r2d_chain_done();
 }
