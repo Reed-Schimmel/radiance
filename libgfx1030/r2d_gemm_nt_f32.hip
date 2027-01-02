@@ -34,7 +34,7 @@ __global__ void __launch_bounds__(128) gemm_nt_f32_decode_kernel(const uint16_t*
                                                                  float* __restrict__ y,
                                                                  int M, int N, int K,
                                                                  long ldx, long ldw, long ldy) {
-    if constexpr (CH::on) r2d_chain_wait();
+    if constexpr (CH::on) r2d_chain_wait_vec();
     const int tid  = (int)threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -122,30 +122,49 @@ __global__ void __launch_bounds__(128) gemm_nt_f32_decode_kernel(const uint16_t*
     if constexpr (CH::on) r2d_chain_done();
 }
 
-/* High-throughput prefill tiled kernel for bf16 weights (M >= 32, N >= 32, K % 8 == 0, 16B aligned):
- * 32x32 output tile, BK=128, 512 threads (16 waves = 4x4 of 8x8 outputs), 16 KiB bf16 LDS.
- * Targets 2 WGs/CU (VGPR <= 128, SCR = 0) while preserving exact k = lane, lane+32, ... fmaf
- * order and DPP r2d_wave_sum (byte-identical to reference). */
+__device__ __forceinline__ uint4 gnf32_pack_k32(uint2 lo, uint2 hi) {
+#ifdef __HIP_DEVICE_COMPILE__
+    return make_uint4(
+        __builtin_amdgcn_perm(hi.x, lo.x, 0x05040100u),
+        __builtin_amdgcn_perm(hi.x, lo.x, 0x07060302u),
+        __builtin_amdgcn_perm(hi.y, lo.y, 0x05040100u),
+        __builtin_amdgcn_perm(hi.y, lo.y, 0x07060302u));
+#else
+    return make_uint4(
+        (lo.x & 0xFFFFu) | ((hi.x & 0xFFFFu) << 16),
+        (lo.x >> 16)     | (hi.x & 0xFFFF0000u),
+        (lo.y & 0xFFFFu) | ((hi.y & 0xFFFFu) << 16),
+        (lo.y >> 16)     | (hi.y & 0xFFFF0000u));
+#endif
+}
+
+/* High-throughput prefill tiled kernel for bf16 weights (M >= 32, N >= 32, K % 8 == 0, 8B aligned):
+ * 32x32 output tile, BK=128, 512 threads (16 waves = 4x4 of 8x8 outputs), 32 KiB packed LDS.
+ * Packs (k, k + 32) bf16 pairs into 32-bit LDS dwords so lane l reads bank l via conflict-free
+ * ds_read_b32 (4x lower DS bank cycles vs ds_read_u16), uses lds_barrier() to keep L0 vector
+ * cache hot, and preserves exact k = lane, lane+32, ... fmaf order (byte-identical to reference). */
 __global__ void __launch_bounds__(512, 2)
 gemm_nt_f32_tiled32_bf16_kernel(const uint16_t* __restrict__ x,
                                 const uint16_t* __restrict__ w,
                                 float* __restrict__ y,
                                 int M, int N, int K,
                                 long ldx, long ldw, long ldy) {
-    __shared__ __align__(16) uint16_t sx[2][32][128];
-    __shared__ __align__(16) uint16_t sw[2][32][128];
+    __shared__ __align__(16) uint32_t sx[2][32][64];
+    __shared__ __align__(16) uint32_t sw[2][32][64];
 
-    const int tid  = (int)threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const int m0   = (int)blockIdx.y * 32;
-    const int n0   = (int)blockIdx.x * 32;
-    const int wm   = (wave >> 2) * 8;
-    const int wn   = (wave & 3) * 8;
-    const int lr   = tid >> 4;         /* 0..31 */
-    const int lc   = (tid & 15) << 3;  /* 0, 8, ..., 120 */
-    const bool x_in = (m0 + lr) < M;
-    const bool w_in = (n0 + lr) < N;
+    const int tid    = (int)threadIdx.x;
+    const int wave   = tid >> 5;
+    const int lane   = tid & 31;
+    const int m0     = (int)blockIdx.y * 32;
+    const int n0     = (int)blockIdx.x * 32;
+    const int wm     = (wave >> 2) * 8;
+    const int wn     = (wave & 3) * 8;
+    const int lr     = tid >> 4;                              /* 0..31 */
+    const int c      = tid & 15;                              /* 0..15 */
+    const int k_lo   = ((c >> 3) << 6) + ((c & 7) << 2);      /* 0..28 or 64..92 */
+    const int pk_col = ((c >> 3) << 5) + ((c & 7) << 2);      /* 0..28 or 32..60 */
+    const bool x_in  = (m0 + lr) < M;
+    const bool w_in  = (n0 + lr) < N;
     const uint16_t* xr = x + (long)(m0 + lr) * ldx;
     const uint16_t* wr = w + (long)(n0 + lr) * ldw;
 
@@ -157,72 +176,160 @@ gemm_nt_f32_tiled32_bf16_kernel(const uint16_t* __restrict__ x,
 
     const int n_full = K / 128;
     if (n_full > 0) {
-        if (x_in) *(uint4*)&sx[0][lr][lc] = *(const uint4*)(xr + lc);
-        if (w_in) *(uint4*)&sw[0][lr][lc] = *(const uint4*)(wr + lc);
-        __syncthreads();
+        if (x_in) {
+            const uint2 xlo = *(const uint2*)(xr + k_lo);
+            const uint2 xhi = *(const uint2*)(xr + k_lo + 32);
+            *(uint4*)&sx[0][lr][pk_col] = gnf32_pack_k32(xlo, xhi);
+        }
+        if (w_in) {
+            const uint2 wlo = *(const uint2*)(wr + k_lo);
+            const uint2 whi = *(const uint2*)(wr + k_lo + 32);
+            *(uint4*)&sw[0][lr][pk_col] = gnf32_pack_k32(wlo, whi);
+        }
+        lds_barrier();
     }
     int buf = 0;
     for (int kt = 0; kt < n_full; ++kt) {
         const int nxt = buf ^ 1;
         const bool has_nxt = (kt + 1 < n_full);
-        uint4 rx{}, rw{};
+        uint2 rx_lo{}, rx_hi{}, rw_lo{}, rw_hi{};
         if (has_nxt) {
-            const int kn = (kt + 1) * 128 + lc;
-            if (x_in) rx = *(const uint4*)(xr + kn);
-            if (w_in) rw = *(const uint4*)(wr + kn);
+            const int kn = (kt + 1) * 128 + k_lo;
+            if (x_in) {
+                rx_lo = *(const uint2*)(xr + kn);
+                rx_hi = *(const uint2*)(xr + kn + 32);
+            }
+            if (w_in) {
+                rw_lo = *(const uint2*)(wr + kn);
+                rw_hi = *(const uint2*)(wr + kn + 32);
+            }
         }
-        #pragma unroll 1
-        for (int step = 0; step < 4; ++step) {
-            const int koff = step * 32 + lane;
-            float xv[8], wv[8];
+        #pragma unroll 2
+        for (int pair = 0; pair < 2; ++pair) {
+            const int poff = pair * 32 + lane;
+            uint32_t xp[8], wp[8];
             #pragma unroll
-            for (int i = 0; i < 8; ++i) xv[i] = bf16_to_f32(sx[buf][wm + i][koff]);
+            for (int i = 0; i < 8; ++i) xp[i] = sx[buf][wm + i][poff];
             #pragma unroll
-            for (int j = 0; j < 8; ++j) wv[j] = bf16_to_f32(sw[buf][wn + j][koff]);
+            for (int j = 0; j < 8; ++j) wp[j] = sw[buf][wn + j][poff];
+
+            float xv0[8], wv0[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) xv0[i] = __uint_as_float(xp[i] << 16);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wv0[j] = __uint_as_float(wp[j] << 16);
             #pragma unroll
             for (int i = 0; i < 8; ++i)
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+                for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv0[i], wv0[j], acc[i][j]);
+
+            float xv1[8], wv1[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) xv1[i] = __uint_as_float(xp[i] & 0xFFFF0000u);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wv1[j] = __uint_as_float(wp[j] & 0xFFFF0000u);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv1[i], wv1[j], acc[i][j]);
         }
         if (has_nxt) {
-            if (x_in) *(uint4*)&sx[nxt][lr][lc] = rx;
-            if (w_in) *(uint4*)&sw[nxt][lr][lc] = rw;
-            __syncthreads();
+            if (x_in) *(uint4*)&sx[nxt][lr][pk_col] = gnf32_pack_k32(rx_lo, rx_hi);
+            if (w_in) *(uint4*)&sw[nxt][lr][pk_col] = gnf32_pack_k32(rw_lo, rw_hi);
+            lds_barrier();
             buf = nxt;
         }
     }
     const int k0 = n_full * 128;
     if (k0 < K) {
         const int tbuf = buf ^ 1;
-        if (x_in && k0 + lc < K) *(uint4*)&sx[tbuf][lr][lc] = *(const uint4*)(xr + k0 + lc);
-        if (w_in && k0 + lc < K) *(uint4*)&sw[tbuf][lr][lc] = *(const uint4*)(wr + k0 + lc);
-        __syncthreads();
-        for (int step = 0; step < 4; ++step) {
-            const int koff = step * 32 + lane;
-            if (k0 + koff < K) {
-                float xv[8], wv[8];
+        if (x_in) {
+            const uint2 xlo = (k0 + k_lo < K)      ? *(const uint2*)(xr + k0 + k_lo)      : make_uint2(0u, 0u);
+            const uint2 xhi = (k0 + k_lo + 32 < K) ? *(const uint2*)(xr + k0 + k_lo + 32) : make_uint2(0u, 0u);
+            *(uint4*)&sx[tbuf][lr][pk_col] = gnf32_pack_k32(xlo, xhi);
+        }
+        if (w_in) {
+            const uint2 wlo = (k0 + k_lo < K)      ? *(const uint2*)(wr + k0 + k_lo)      : make_uint2(0u, 0u);
+            const uint2 whi = (k0 + k_lo + 32 < K) ? *(const uint2*)(wr + k0 + k_lo + 32) : make_uint2(0u, 0u);
+            *(uint4*)&sw[tbuf][lr][pk_col] = gnf32_pack_k32(wlo, whi);
+        }
+        lds_barrier();
+        for (int pair = 0; pair < 2; ++pair) {
+            const int poff = pair * 32 + lane;
+            const int kg0 = k0 + pair * 64 + lane;
+            if (kg0 < K) {
+                uint32_t xp[8], wp[8];
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) xv[i] = bf16_to_f32(sx[tbuf][wm + i][koff]);
+                for (int i = 0; i < 8; ++i) xp[i] = sx[tbuf][wm + i][poff];
                 #pragma unroll
-                for (int j = 0; j < 8; ++j) wv[j] = bf16_to_f32(sw[tbuf][wn + j][koff]);
+                for (int j = 0; j < 8; ++j) wp[j] = sw[tbuf][wn + j][poff];
+                float xv0[8], wv0[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) xv0[i] = __uint_as_float(xp[i] << 16);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) wv0[j] = __uint_as_float(wp[j] << 16);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i)
                     #pragma unroll
-                    for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+                    for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv0[i], wv0[j], acc[i][j]);
+                if (kg0 + 32 < K) {
+                    float xv1[8], wv1[8];
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) xv1[i] = __uint_as_float(xp[i] & 0xFFFF0000u);
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) wv1[j] = __uint_as_float(wp[j] & 0xFFFF0000u);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(xv1[i], wv1[j], acc[i][j]);
+                }
             }
         }
     }
 
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int r = m0 + wm + i;
+    auto flush_half_4x8 = [&](int i0) __attribute__((always_inline)) {
+        float v1[16];
+        const bool hi16 = (lane & 16) != 0;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int c = n0 + wn + j;
-            const float v = r2d_wave_sum(acc[i][j]);
-            if (lane == 0 && r < M && c < N) y[(long)r * ldy + c] = v;
+        for (int m = 0; m < 16; ++m) {
+            const float a = acc[i0 + (m >> 3)][m & 7];
+            const float b = acc[i0 + 2 + (m >> 3)][m & 7];
+            const float keep = hi16 ? b : a;
+            const float send = hi16 ? a : b;
+            v1[m] = keep + swap16(send);
         }
-    }
+        float v2[8];
+        const bool hi8 = (lane & 8) != 0;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const float keep = hi8 ? v1[m + 8] : v1[m];
+            const float send = hi8 ? v1[m]     : v1[m + 8];
+            v2[m] = keep + r2d_xor_lane<8>(send);
+        }
+        float v3[4];
+        const bool hi4 = (lane & 4) != 0;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const float keep = hi4 ? v2[m + 4] : v2[m];
+            const float send = hi4 ? v2[m]     : v2[m + 4];
+            v3[m] = keep + r2d_xor_lane<4>(send);
+        }
+        float v4[2];
+        const bool hi2 = (lane & 2) != 0;
+        #pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            const float keep = hi2 ? v3[m + 2] : v3[m];
+            const float send = hi2 ? v3[m]     : v3[m + 2];
+            v4[m] = keep + r2d_xor_lane<2>(send);
+        }
+        const bool hi1 = (lane & 1) != 0;
+        const float out = (hi1 ? v4[1] : v4[0]) + r2d_xor_lane<1>(hi1 ? v4[0] : v4[1]);
+        const int r = m0 + wm + i0 + (lane >> 3);
+        const int col = n0 + wn + (lane & 7);
+        if (r < M && col < N) y[(long)r * ldy + col] = out;
+    };
+    flush_half_4x8(0);
+    flush_half_4x8(4);
 }
 
 /* Prefill tiled kernel (M > 8, N >= 8): 16x16 output tile across 8 waves (256 threads), BK=64.

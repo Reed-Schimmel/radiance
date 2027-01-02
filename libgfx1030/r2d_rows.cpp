@@ -1919,11 +1919,11 @@ static const RadConstraint cGemmNtQGatedI8h[] = {
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
 static const RadConstraint cGemmNtQQuantFp8I8[] = {
-    C_LE("M", 64), C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", 32),
+    C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", 32),
     C_EQ("group", R2D_FP8_BLOCK), C_EQ("out_group", 32), C_IN("dtype", "i8a8h"),
 };
 static const RadConstraint cGemmNtQRelu2HadI8g[] = {
-    C_LE("M", 64), C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
+    C_DIV("K", R2D_FP8_BLOCK), C_DIV("N", R2D_FP8_BLOCK),
     C_EQ("group", R2D_FP8_BLOCK), C_IN("dtype", "i8a8h"),
 };
 /* r2d_gemm_mxfp4a8_gated_gemv: the gemv row's WMMA form (K a multiple of 128, M <= 8) with a block
@@ -8316,6 +8316,7 @@ extern "C" int rad_kernel_chain(int i) {
      * row beside quant_act_i8g's, the grouped GEMM's gather). */
     static const char* const kChainedR2d[] = {
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
+        "logit_rerank",
         /* Gemma 4's sliding-layer prologue (r2d_qk_norm_rope.hip, one kernel, r4dchain form) */
         "qk_norm_rope_neox_bf16",
         "had_quant_act_i8g", "moe_gather_bf16",
@@ -8325,7 +8326,7 @@ extern "C" int rad_kernel_chain(int i) {
         "mla_project_kv_bf16", "mla_expand_gate_bf16", "mla_expand_gate_had_quant_i8g",
         "engram_ids_i32", "engram_ids_multi_i32", "engram_norm_bf16",
         "engram_gate_bf16", "engram_gate_ihc_attn_bf16",
-        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_4rank", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_i8g_4rank_g256", "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g_4rank_g256", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "wres_write_read_had_quant_i8g_local", "wres_write_read_had_quant_i8g_local_g256", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled", "gdp_update_k128_bf16", "mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_i4r", "mqa_attn_sparse_h256_i6r", "kv_store_fp8ds", "dsa_index_store_fp8", "dsa_token_select_f32", "wres_read_had_quant_i8g", "wres_read_bf16", "ar_wres_write_4rank", "rmsnorm_had_quant_i8g"
+        "idx_score_bf16", "swiglu_clamped_had_quant_i8g", "mla_row_norm_rope_store_bf16", "ar_rmsnorm_4rank", "ar_rmsnorm_ihc_junction_4rank", "ar_rmsnorm_had_quant_i8g_4rank", "ar_rmsnorm_had_quant_i8g_4rank_g256", "ar_gather_rmsnorm_had_quant_i8g_4rank", "ar_gather_rmsnorm_had_quant_i8g_4rank_g256", "ar_rmsnorm_post_had_quant_i8g_4rank", "ar_wres_write_read_had_quant_i8g_4rank", "wres_write_read_had_quant_i8g_local", "wres_write_read_had_quant_i8g_local_g256", "qsa_work_pool_tail_bf16", "qsa_norm_work_pool_tail_bf16", "qsa_norm_work_pool_tail_fp8", "qsa_norm_work_pool_tail_i8", "gemm_nt_f32_bf16", "router_sigmoid_topk_scatter_f32", "logits_gemm_bf16", "logits_gemm_bf16_cols", "dfly_sel_i32", "cast_rowtopk_f32", "moe_gather_inv_had_quant_i8g", "moe_gather_inv_had_quant_i8g_256", "gemm_bf16_nt_bias_tiled", "gdp_update_k128_bf16", "mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse_h256_bf16", "mqa_attn_sparse_h256_i4r", "mqa_attn_sparse_h256_i6r", "kv_store_fp8ds", "dsa_index_store_fp8", "dsa_token_score_fp8", "dsa_token_select_f32", "wres_read_had_quant_i8g", "wres_read_bf16", "ar_wres_write_4rank", "rmsnorm_had_quant_i8g"
     };
     for (const char* p : kChainedR2d)
         if (std::strcmp(k->name, p) == 0) return 2;
