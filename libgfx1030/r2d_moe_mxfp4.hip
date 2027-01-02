@@ -84,6 +84,12 @@ static __device__ __forceinline__ uint4 mx_ld_g_u4(mx_gptr_t p) {
     const mx_u32x4 v = *(mx_gu4)p;
     return make_uint4(v[0], v[1], v[2], v[3]);
 }
+static __device__ __forceinline__ uint4 mx_ld_nt_g_u4(mx_gptr_t p) {
+    typedef uint32_t mx_u32x4 __attribute__((ext_vector_type(4)));
+    typedef __attribute__((address_space(1))) const mx_u32x4* mx_gu4;
+    const mx_u32x4 v = __builtin_nontemporal_load((mx_gu4)p);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
 static __device__ __forceinline__ uint16_t mx_ld_g_u16(mx_gptr_t p) {
     typedef __attribute__((address_space(1))) const uint16_t* mx_gu16;
     return *(mx_gu16)p;
@@ -229,6 +235,26 @@ __device__ __forceinline__ uint16_t mx_e4m3_to_f16(uint32_t b) {
 
 __device__ __forceinline__ uint32_t mx_e4m3_pair_f16x2(uint32_t lo, uint32_t hi) {
     return (uint32_t)mx_e4m3_to_f16(lo) | ((uint32_t)mx_e4m3_to_f16(hi) << 16);
+}
+
+/* Exact E4M3 (4 packed bytes) -> 2 packed f16x2 dwords, bit-identical to mx_e4m3_to_f16 for
+ * ALL 256 byte values (including 0x7F/0xFF -> +/-qNaN 0x7E00/0xFE00). Uses ONE v_perm_b32 for
+ * all 4 subnormals instead of 4 separate lookups, and has zero FP16 denorm-mode dependency. */
+__device__ __forceinline__ void mx_e4m3x4_to_f16x2_exact(uint32_t q, uint32_t& lo, uint32_t& hi) {
+#ifdef __HIP_DEVICE_COMPILE__
+    const uint32_t sub_hi = __builtin_amdgcn_perm(0x23222120u, 0x1E1C1800u, q & 0x07070707u);
+    auto one = [](uint32_t b, uint32_t sh) -> uint32_t {
+        const uint32_t s = (b & 0x80u) << 8;
+        const uint32_t a = b & 0x7Fu;
+        const uint32_t m = (a & 0x78u) ? ((a << 7) + 0x2000u) : (sh << 8);
+        return s | ((a == 0x7Fu) ? 0x7E00u : m);
+    };
+    lo = one(q & 0xFFu, sub_hi & 0xFFu) | (one((q >> 8) & 0xFFu, (sub_hi >> 8) & 0xFFu) << 16);
+    hi = one((q >> 16) & 0xFFu, (sub_hi >> 16) & 0xFFu) | (one(q >> 24, sub_hi >> 24) << 16);
+#else
+    lo = mx_e4m3_pair_f16x2(q & 0xFFu, (q >> 8) & 0xFFu);
+    hi = mx_e4m3_pair_f16x2((q >> 16) & 0xFFu, q >> 24);
+#endif
 }
 
 [[maybe_unused]] __device__ __forceinline__ uint32_t mx_pk_f16(float a, float b) {
@@ -3955,31 +3981,42 @@ static __device__ __forceinline__ int mx_compact_expert_128(
 static __device__ __forceinline__ int mx_compact_expert_256(
     const int* __restrict__ off, int experts, int live, int target,
     int tid, int wave, int lane, uint16_t sh_wbase[16], int& sh_expert) {
-    if (tid == 0) sh_expert = -1;
-    int carry = 0;
-    for (int base = 0; base < experts; base += 256) {
-        const int ei = base + tid;
-        const bool act = (ei < experts) && (min(off[ei + 1], live) > max(0, off[ei]));
-        const uint32_t bm = (uint32_t)__ballot(act);
-        if (lane == 0) sh_wbase[wave] = (uint16_t)__popc(bm);
-        lds_barrier();
+    // Single-pass compaction for up to 512 experts using all 16 entries of sh_wbase[]:
+    // 2 barriers (1 for empty/tail WGs) instead of 4 barriers across 2 serialized passes.
+    const int e0 = tid;
+    const int e1 = tid + 256;
+    const bool act0 = (e0 < experts) && (min(off[e0 + 1], live) > max(0, off[e0]));
+    const bool hi_half = (experts > 256);
+    const bool act1 = hi_half && (e1 < experts) && (min(off[e1 + 1], live) > max(0, off[e1]));
+    const uint32_t bm0 = (uint32_t)__ballot(act0);
+    const uint32_t bm1 = hi_half ? (uint32_t)__ballot(act1) : 0u;
+    if (lane == 0) {
+        sh_wbase[wave] = (uint16_t)__popc(bm0);
+        if (hi_half) sh_wbase[wave + 8] = (uint16_t)__popc(bm1);
+    }
+    lds_barrier();
 
-        int p0 = 0, pass_act = 0;
+    int p0 = 0, b1 = 0, p1 = 0, total_act = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int v = sh_wbase[i];
+        if (i < wave) p0 += v;
+        b1 += v;
+    }
+    total_act = b1;
+    if (hi_half) {
+        p1 = b1;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int v = sh_wbase[i];
-            if (i < wave) p0 += v;
-            pass_act += v;
+            const int v = sh_wbase[i + 8];
+            if (i < wave) p1 += v;
+            total_act += v;
         }
-        if (target < carry + pass_act) {
-            const uint32_t mask = (1u << lane) - 1u;
-            if (act && (carry + p0 + (int)__popc(bm & mask) == target)) sh_expert = ei;
-            lds_barrier();
-            return sh_expert;
-        }
-        carry += pass_act;
-        if (base + 256 < experts) lds_barrier();
     }
+    if (target < 0 || target >= total_act) return -1;
+    const uint32_t mask = (1u << lane) - 1u;
+    if (act0 && (p0 + (int)__popc(bm0 & mask) == target)) sh_expert = e0;
+    if (hi_half && act1 && (p1 + (int)__popc(bm1 & mask) == target)) sh_expert = e1;
     lds_barrier();
     return sh_expert;
 }
@@ -4774,6 +4811,15 @@ __device__ __forceinline__ uint32_t mx_lut_pair_d16(const uint16_t* lut, uint32_
     return (uint32_t)lut[lo] | ((uint32_t)lut[hi] << 16);
 }
 
+/* Prevents LLVM LICM from hoisting 32..64 unpacked FP16 weight VGPRs out of row loops
+ * (zero emitted instructions; keeps w packed as 4 VGPRs/col for max wave occupancy). */
+__device__ __forceinline__ void mx_frag8_f16_local(uint32_t dw, uint32_t* wh) {
+#ifdef __HIP_DEVICE_COMPILE__
+    __asm__ volatile("" : "+v"(dw));
+#endif
+    r2d_mx_frag8_f16(dw, wh);
+}
+
 template <int COLS_W, int AG, bool NT_W = false, int THR = 256>
 __global__ __launch_bounds__(THR)
 void mx_moe_decode_k1024_kernel(
@@ -5139,7 +5185,8 @@ __global__ __launch_bounds__(THR) void mx_moe_decode_kernel(
  * and doubling sh_a reuse), br<=2 weight reuse, streaming ah 1 uint4 at a time (V=80, 12 w/SIMD,
  * LDS=3428B, SCR=0, VS=0, SS=0). Beats k768_ldsa (V=95, 10 w/SIMD) by -38 us/vs (-40 us d3). */
 template <int AG>
-__global__ __launch_bounds__(256) void mx_moe_decode_k768_ldsa_r2_256_kernel(
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 16)))
+void mx_moe_decode_k768_ldsa_r2_256_kernel(
     const uint8_t* __restrict__ aq, const float* __restrict__ as, const void* w0, const void* s0,
     const void* w1, const void* s1, const int* __restrict__ sorted, const int* __restrict__ off,
     void* __restrict__ y_or_q, float* __restrict__ qs, MxMeta m, int max_act) {
@@ -5190,12 +5237,13 @@ __global__ __launch_bounds__(256) void mx_moe_decode_k768_ldsa_r2_256_kernel(
     const int cls = e & 1;
     const int fy  = m.N / m.parts;
     const int fc  = m.n[cls] / m.parts;
-    const uint8_t* wbase = mx_entry(cls ? w1 : w0, m.wstep[cls], e >> 1);
-    const uint8_t* sbase = mx_entry(cls ? s1 : s0, m.sstep[cls], e >> 1);
+    mx_gptr_t wbase = mx_entry_g(cls ? w1 : w0, m.wstep[cls], e >> 1);
+    mx_gptr_t sbase = mx_entry_g(cls ? s1 : s0, m.sstep[cls], e >> 1);
+    const bool w_al = (((uintptr_t)wbase | (uintptr_t)m.wrow[cls]) & 15u) == 0u;
 
     bool cok[COLS_W];
-    const uint8_t* wrow[COLS_W];
-    const uint8_t* srow[COLS_W];
+    mx_gptr_t wrow[COLS_W];
+    mx_gptr_t srow[COLS_W];
 #pragma unroll
     for (int nc = 0; nc < COLS_W; ++nc) {
         const int n = n0 + nc;
@@ -5208,11 +5256,23 @@ __global__ __launch_bounds__(256) void mx_moe_decode_k768_ldsa_r2_256_kernel(
         srow[nc] = sbase + (long)wn * m.srow[cls];
     }
 
+    auto ld_w = [&](mx_gptr_t p) __attribute__((always_inline)) -> uint4 {
+        if (w_al) return mx_ld_nt_g_u4(p);
+        uint4 out;
+        __builtin_memcpy(&out, (const uint8_t*)p, 16);
+        return out;
+    };
+
     for (int r = s; r < end; ) {
         const int br = (end - r >= 2) ? 2 : 1;
         int ar_b[2] = { -1, -1 };
         float tot0[2] = { 0.f, 0.f };
         float tot1[2] = { 0.f, 0.f };
+        // Overlap g=0 weight + scale DRAM loads with activation load, E4M3->FP16, and lds_barrier!
+        uint4 w0_cur = make_uint4(0u, 0u, 0u, 0u), w1_cur = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t s0_cur = 0x7fu, s1_cur = 0x7fu;
+        if (cok[0]) { w0_cur = ld_w(wrow[0] + (sub * 16)); s0_cur = (uint32_t)mx_ld_g_u8(srow[0] + sub); }
+        if (cok[1]) { w1_cur = ld_w(wrow[1] + (sub * 16)); s1_cur = (uint32_t)mx_ld_g_u8(srow[1] + sub); }
         for (int bi = 0; bi < br; ++bi) {
             const int sv = sorted[r + bi];
             const int t = (sv >= 0) ? (m.sorted_a ? (r + bi) : (sv / m.topk)) : -1;
@@ -5222,10 +5282,13 @@ __global__ __launch_bounds__(256) void mx_moe_decode_k768_ldsa_r2_256_kernel(
                 if (tid < 96) {
                     uint2 a8b;
                     __builtin_memcpy(&a8b, aq + (long)ar * m.ar + tid * 8, 8);
-                    sh_a[bi][tid * 4 + 0] = mx_e4m3_pair_f16x2(a8b.x & 255u, (a8b.x >> 8) & 255u);
-                    sh_a[bi][tid * 4 + 1] = mx_e4m3_pair_f16x2((a8b.x >> 16) & 255u, a8b.x >> 24);
-                    sh_a[bi][tid * 4 + 2] = mx_e4m3_pair_f16x2(a8b.y & 255u, (a8b.y >> 8) & 255u);
-                    sh_a[bi][tid * 4 + 3] = mx_e4m3_pair_f16x2((a8b.y >> 16) & 255u, a8b.y >> 24);
+                    uint32_t ah0, ah1;
+                    mx_e4m3x4_to_f16x2_exact(a8b.x, ah0, ah1);
+                    sh_a[bi][tid * 4 + 0] = ah0;
+                    sh_a[bi][tid * 4 + 1] = ah1;
+                    mx_e4m3x4_to_f16x2_exact(a8b.y, ah0, ah1);
+                    sh_a[bi][tid * 4 + 2] = ah0;
+                    sh_a[bi][tid * 4 + 3] = ah1;
                 }
                 if (tid < 24) sh_as[bi][tid] = as[(long)ar * m.asr + tid];
             }
@@ -5235,38 +5298,40 @@ __global__ __launch_bounds__(256) void mx_moe_decode_k768_ldsa_r2_256_kernel(
 #pragma unroll 1
         for (int g = 0; g < 3; ++g) {
             const int grp_k = sub + 8 * g;
-            const int koff = grp_k * 32;
-            uint4 w0v = make_uint4(0u, 0u, 0u, 0u), w1v = make_uint4(0u, 0u, 0u, 0u);
-            float s0f = 0.f, s1f = 0.f;
-            if (cok[0]) { w0v = mx_ld_nt_u4(wrow[0] + (koff >> 1)); s0f = mx_e8m0((uint32_t)srow[0][grp_k]); }
-            if (cok[1]) { w1v = mx_ld_nt_u4(wrow[1] + (koff >> 1)); s1f = mx_e8m0((uint32_t)srow[1][grp_k]); }
+            const uint4 w0v = w0_cur, w1v = w1_cur;
+            const float s0f = mx_e8m0(s0_cur), s1f = mx_e8m0(s1_cur);
+            if (g + 1 < 3) {
+                const int nxt_k = grp_k + 8;
+                if (cok[0]) { w0_cur = ld_w(wrow[0] + (nxt_k * 16)); s0_cur = (uint32_t)mx_ld_g_u8(srow[0] + nxt_k); }
+                if (cok[1]) { w1_cur = ld_w(wrow[1] + (nxt_k * 16)); s1_cur = (uint32_t)mx_ld_g_u8(srow[1] + nxt_k); }
+            }
             for (int bi = 0; bi < br; ++bi) {
                 if (ar_b[bi] < 0) continue;
                 const uint4* sap = reinterpret_cast<const uint4*>(sh_a[bi]) + grp_k * 4;
                 float sub0 = 0.f, sub1 = 0.f;
+                uint4 ah_a = sap[0], ah_b;
                 {
-                    const uint4 ah = sap[0];
                     uint32_t wh[4];
-                    if (cok[0]) { r2d_mx_frag8_f16(w0v.x, wh); sub0 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub0, ah.x, wh[0]), ah.y, wh[1]), ah.z, wh[2]), ah.w, wh[3]); }
-                    if (cok[1]) { r2d_mx_frag8_f16(w1v.x, wh); sub1 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub1, ah.x, wh[0]), ah.y, wh[1]), ah.z, wh[2]), ah.w, wh[3]); }
+                    if (cok[0]) { mx_frag8_f16_local(w0v.x, wh); sub0 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub0, ah_a.x, wh[0]), ah_a.y, wh[1]), ah_a.z, wh[2]), ah_a.w, wh[3]); }
+                    if (cok[1]) { mx_frag8_f16_local(w1v.x, wh); sub1 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub1, ah_a.x, wh[0]), ah_a.y, wh[1]), ah_a.z, wh[2]), ah_a.w, wh[3]); }
                 }
+                ah_b = sap[1];
                 {
-                    const uint4 ah = sap[1];
                     uint32_t wh[4];
-                    if (cok[0]) { r2d_mx_frag8_f16(w0v.y, wh); sub0 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub0, ah.x, wh[0]), ah.y, wh[1]), ah.z, wh[2]), ah.w, wh[3]); }
-                    if (cok[1]) { r2d_mx_frag8_f16(w1v.y, wh); sub1 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub1, ah.x, wh[0]), ah.y, wh[1]), ah.z, wh[2]), ah.w, wh[3]); }
+                    if (cok[0]) { mx_frag8_f16_local(w0v.y, wh); sub0 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub0, ah_b.x, wh[0]), ah_b.y, wh[1]), ah_b.z, wh[2]), ah_b.w, wh[3]); }
+                    if (cok[1]) { mx_frag8_f16_local(w1v.y, wh); sub1 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub1, ah_b.x, wh[0]), ah_b.y, wh[1]), ah_b.z, wh[2]), ah_b.w, wh[3]); }
                 }
+                ah_a = sap[2];
                 {
-                    const uint4 ah = sap[2];
                     uint32_t wh[4];
-                    if (cok[0]) { r2d_mx_frag8_f16(w0v.z, wh); sub0 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub0, ah.x, wh[0]), ah.y, wh[1]), ah.z, wh[2]), ah.w, wh[3]); }
-                    if (cok[1]) { r2d_mx_frag8_f16(w1v.z, wh); sub1 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub1, ah.x, wh[0]), ah.y, wh[1]), ah.z, wh[2]), ah.w, wh[3]); }
+                    if (cok[0]) { mx_frag8_f16_local(w0v.z, wh); sub0 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub0, ah_a.x, wh[0]), ah_a.y, wh[1]), ah_a.z, wh[2]), ah_a.w, wh[3]); }
+                    if (cok[1]) { mx_frag8_f16_local(w1v.z, wh); sub1 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub1, ah_a.x, wh[0]), ah_a.y, wh[1]), ah_a.z, wh[2]), ah_a.w, wh[3]); }
                 }
+                ah_b = sap[3];
                 {
-                    const uint4 ah = sap[3];
                     uint32_t wh[4];
-                    if (cok[0]) { r2d_mx_frag8_f16(w0v.w, wh); sub0 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub0, ah.x, wh[0]), ah.y, wh[1]), ah.z, wh[2]), ah.w, wh[3]); }
-                    if (cok[1]) { r2d_mx_frag8_f16(w1v.w, wh); sub1 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub1, ah.x, wh[0]), ah.y, wh[1]), ah.z, wh[2]), ah.w, wh[3]); }
+                    if (cok[0]) { mx_frag8_f16_local(w0v.w, wh); sub0 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub0, ah_b.x, wh[0]), ah_b.y, wh[1]), ah_b.z, wh[2]), ah_b.w, wh[3]); }
+                    if (cok[1]) { mx_frag8_f16_local(w1v.w, wh); sub1 = mx_fdot2(mx_fdot2(mx_fdot2(mx_fdot2(sub1, ah_b.x, wh[0]), ah_b.y, wh[1]), ah_b.z, wh[2]), ah_b.w, wh[3]); }
                 }
                 const float ai = sh_as[bi][grp_k];
                 if (cok[0]) tot0[bi] += (sub0 * ai) * s0f;
