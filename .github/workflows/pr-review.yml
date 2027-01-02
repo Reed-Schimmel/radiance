@@ -28,7 +28,7 @@ jobs:
     if: >-
       !github.event.pull_request.draft
     runs-on: ${{ vars.RADIANCE_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 90
     permissions:
       contents: read
       pull-requests: write
@@ -103,5 +103,10 @@ jobs:
           checkpoint_range: 'true'
           incremental: 'true'
           resolve_outdated: 'true'
-          effort: medium
+          # Keep DeepSeek, but allow the free backend enough time to respond.
+          # Lower concurrency reduces pressure while effort=low avoids a second round.
+          llm_timeout: 600
+          review_concurrency: 2
+          review_task_timeout: 30
+          effort: low
           stream_progress: 'true'
